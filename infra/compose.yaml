@@ -1,0 +1,57 @@
+# ============================================================================
+# NovelDirector local infrastructure
+#
+#   docker compose -f infra/compose.yaml up -d
+#   docker compose -f infra/compose.yaml --profile async up -d   # + Redis
+#
+# The MVP renders synchronously in-process, so Redis is optional and is kept
+# behind a profile. Credentials mirror the root .env.example.
+# ============================================================================
+
+name: noveldirector
+
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    container_name: noveldirector-db
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-noveldirector}
+      POSTGRES_USER: ${POSTGRES_USER:-noveldirector}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-noveldirector}
+      # Deterministic collation for reproducible ordering in tests.
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C"
+    ports:
+      - "${POSTGRES_PORT:-5433}:5432"
+    volumes:
+      - noveldirector-pgdata:/var/lib/postgresql/data
+      # Enable extensions for a fresh cluster. Migrations also create them.
+      - ./initdb:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U ${POSTGRES_USER:-noveldirector} -d ${POSTGRES_DB:-noveldirector}
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    container_name: noveldirector-redis
+    profiles: ["async"]
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - noveldirector-redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+volumes:
+  noveldirector-pgdata:
+  noveldirector-redisdata:

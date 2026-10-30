@@ -1,0 +1,2582 @@
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import logging
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, ValidationError
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.config import settings
+from app.core.errors import Conflict, HardValidationFailed, NotFound
+from app.core.model_config import model_config_manager
+from app.db.session import fetch_all, fetch_one
+from app.services import fake_llm, length
+from app.services.analytics import record_event
+from app.services.common import (
+    checksum,
+    count_words,
+    json_dumps,
+    touch_project,
+    transaction,
+)
+from app.services.facts import check_facts, covers
+from app.services.model_gateway import model_gateway
+from app.services.state.presentation import transition_spec, write_spec_body
+from app.services.state.state_view import load_state
+
+logger = logging.getLogger("noveldirector.render")
+
+REVIEW_DIMENSIONS = (
+    "hook",
+    "emotion_fit",
+    "pacing",
+    "payoff_density",
+    "ooc",
+    "water",
+    "pov",
+)
+
+
+class ReviewDimensions(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    hook: float
+    emotion_fit: float
+    pacing: float
+    payoff_density: float
+    ooc: float
+    water: float
+    pov: float
+
+
+class ReviewScores(BaseModel):
+    """Contract for the Reviewer node's JSON output.
+
+    Before this existed, a missing key crashed the request with KeyError/500 and
+    a stringly-typed total_score crashed float(). Validation makes malformed
+    model output a *degraded* review instead of an outage.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    dimensions: ReviewDimensions
+    total_score: float
+    hard_checks: dict[str, Any] = {}
+    text_checks: dict[str, Any] = {}
+
+
+def _key(prefix: str, value: str | None, *, fallback: str | None = None) -> str:
+    """Build an idempotency key.
+
+    A missing key used to fall back to a random UUID, so every retry became a
+    brand-new job: duplicate renders, duplicate chapter versions and duplicate
+    model spend. Callers must now either pass the client key or a deterministic
+    fallback derived from the logical inputs.
+    """
+    raw = value or fallback
+    if not raw:
+        raise HardValidationFailed(
+            "missing idempotency key and no deterministic fallback",
+            details={"prefix": prefix},
+        )
+    candidate = f"{prefix}:{raw}"
+    if len(candidate) <= 80:
+        return candidate
+    return f"{prefix}:{hashlib.sha256(candidate.encode()).hexdigest()[:48]}"
+
+
+def _deterministic_key(prefix: str, *parts: Any) -> str:
+    material = "|".join("" if part is None else str(part) for part in parts)
+    return _key(prefix, hashlib.sha256(material.encode("utf-8")).hexdigest()[:48])
+
+
+async def _chapter(session: AsyncSession, project_id: str, chapter_id: str) -> dict[str, Any]:
+    row = await fetch_one(
+        session,
+        "SELECT * FROM chapters WHERE project_id = :pid AND id = :cid",
+        pid=project_id,
+        cid=chapter_id,
+    )
+    if not row:
+        raise NotFound("chapter not found", details={"chapter_id": chapter_id})
+    return row
+
+
+async def update_chapter_settings(
+    session: AsyncSession,
+    project_id: str,
+    chapter_id: str,
+    length_preset: str,
+) -> dict[str, Any]:
+    """调整章节篇幅档位（FR-ONB-08）。
+
+    档位只决定目标字数与每拍预算，不改已写正文：字数硬校验按平台区间判定，
+    所以改档后若现有版本已落在新区间之外，返回 `needs_rerender=True` 提示重渲染，
+    而不是悄悄把旧正文判成不合格。定稿/发布后的章节不允许再改。
+    """
+    async with transaction(session):
+        await session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext(:pid))"), {"pid": project_id}
+        )
+        chapter = await _chapter(session, project_id, chapter_id)
+        if chapter["status"] in {"finalized", "published"}:
+            raise Conflict(
+                "chapter is already finalized; length preset can no longer change",
+                details={"chapter_id": chapter_id, "status": chapter["status"]},
+            )
+        project = await fetch_one(
+            session,
+            "SELECT pp.chapter_word_min, pp.chapter_word_max "
+            "FROM projects p LEFT JOIN platform_profiles pp ON pp.id = p.platform_id "
+            "WHERE p.id = :pid",
+            pid=project_id,
+        )
+        plan = length.beat_plan(
+            (project or {}).get("chapter_word_min"),
+            (project or {}).get("chapter_word_max"),
+            length_preset,
+        )
+        updated = await fetch_one(
+            session,
+            "UPDATE chapters SET length_preset = :preset, updated_at = now() "
+            "WHERE project_id = :pid AND id = :cid RETURNING *",
+            pid=project_id,
+            cid=chapter_id,
+            preset=plan["preset"],
+        )
+        version = await fetch_one(
+            session,
+            "SELECT word_count FROM chapter_versions "
+            "WHERE project_id = :pid AND chapter_id = :cid AND is_current",
+            pid=project_id,
+            cid=chapter_id,
+        )
+        words = int((version or {}).get("word_count") or 0)
+        return {
+            "chapter": updated,
+            "length_plan": plan,
+            "current_word_count": words if version else None,
+            "needs_rerender": bool(version)
+            and not (plan["range_min"] <= words <= plan["range_max"]),
+        }
+
+
+def _format_character_fingerprints(state: dict[str, Any], actors: list[Any] | None = None) -> str:
+    """Extract and format character dialogue styles and traits per FR-REN-01."""
+    chars = state.get("characters", [])
+    if not chars:
+        return ""
+    relevant = []
+    actor_ids = {str(a) for a in (actors or [])}
+    for c in chars:
+        if actor_ids and str(c.get("id")) in actor_ids or not actor_ids and c.get("role") in {"protagonist", "deuteragonist", "antagonist"}:
+            relevant.append(c)
+    if not relevant:
+        relevant = chars[:3]
+    lines = []
+    for c in relevant:
+        name = c.get("name") or "未知角色"
+        role = c.get("role") or "配角"
+        style = c.get("speech_style") or c.get("dialogue_style") or "符合商业网文主流口吻"
+        traits = ", ".join(c.get("traits", [])) if isinstance(c.get("traits"), list) else str(c.get("traits") or "")
+        lines.append(f"- 【{name}】({role})：语言风格要求：{style}；人设特征：{traits or '果决'}")
+    return "\n".join(lines)
+
+
+async def render_gate_report(
+    session: AsyncSession, project_id: str, chapter_id: str
+) -> dict[str, Any]:
+    """渲染闸门的**只读判定**，返回结构化缺项而不是直接抛错。
+
+    评审 D3：旧闸门只判 `status == 'directing'` 与「每条 must_enact 恰一个主
+    呈现」，既不判完成度也不给缺项清单，前端只能「点了才 409」。现在把判定
+    拆出来，UI 在按钮上直接列还差什么。
+    """
+    active_session = await fetch_one(
+        session,
+        "SELECT id FROM director_sessions WHERE project_id = :pid AND chapter_id = :cid "
+        "AND status = 'active'",
+        pid=project_id,
+        cid=chapter_id,
+    )
+    chapter = await fetch_one(
+        session,
+        """
+        SELECT c.status, c.goal_id, c.goal_reached_at,
+               g.structural_completion, g.completion_detail
+        FROM chapters c LEFT JOIN goals g ON g.id = c.goal_id
+        WHERE c.project_id = :pid AND c.id = :cid
+        """,
+        pid=project_id,
+        cid=chapter_id,
+    )
+    if not chapter:
+        raise NotFound("chapter not found", details={"chapter_id": chapter_id})
+
+    detail = chapter.get("completion_detail") or {}
+    manual = detail.get("manual_conclude") if isinstance(detail, dict) else None
+    coverage = float(detail.get("must_happen_coverage") or 0.0) if isinstance(detail, dict) else 0.0
+    completion = float(chapter.get("structural_completion") or 0.0)
+    hook_planned = bool(detail.get("hook_planned")) if isinstance(detail, dict) else False
+    must_rows = (detail.get("must_happen") or []) if isinstance(detail, dict) else []
+    covered = sum(1 for row in must_rows if row.get("covered"))
+    total_must = len(must_rows)
+
+    rows = await fetch_all(
+        session,
+        """
+        SELECT i.id, i.entity_type, i.field, i.presentation_state,
+               count(bdi.id) FILTER (WHERE bdi.is_primary AND bdi.mode = 'enact') AS primaries
+        FROM delta_items i
+        JOIN state_deltas d ON d.id = i.delta_id
+        LEFT JOIN beat_delta_items bdi ON bdi.delta_item_id = i.id
+        WHERE d.project_id = :pid AND d.chapter_id = :cid
+          AND d.status = 'committed'
+          AND d.branch_no = (SELECT current_branch FROM projects WHERE id = :pid)
+          AND i.presentation_requirement = 'must_enact'
+        GROUP BY i.id, i.entity_type, i.field, i.presentation_state
+        """,
+        pid=project_id,
+        cid=chapter_id,
+    )
+    problems = [
+        {
+            "delta_item_id": str(r["id"]),
+            "entity_type": r["entity_type"],
+            "field": r["field"],
+            "presentation_state": r["presentation_state"],
+            "primaries": int(r["primaries"] or 0),
+        }
+        for r in rows
+        if r["presentation_state"] != "assigned" or int(r["primaries"] or 0) != 1
+    ]
+
+    missing: list[str] = []
+    if active_session:
+        missing.append("session_active")
+    # 结构完成度只对「已经进入推进流程」的章节强制。一章从大纲直接渲染（demo、
+    # 或作者用规划稿直接成章）没有推进轮，完成度天然是 0；把它一并拦掉会让
+    # 「没走导演台就不能渲染」变成硬规则，而 PRD 只要求「推进阶段达标才解锁」。
+    strict = chapter.get("status") in {"directing", "goal_reached"} or bool(rows)
+    if strict and not manual:
+        if completion < 0.9:
+            missing.append(f"structural_completion:{completion:.2f}/0.90")
+        if coverage < 1.0:
+            missing.append(f"must_happen:{covered}/{total_must}")
+        if not hook_planned:
+            missing.append("hook_spec")
+    if problems:
+        missing.append(f"spec_assignment:{len(problems)}")
+
+    return {
+        "chapter_id": chapter_id,
+        "ready": not missing,
+        "missing": missing,
+        "completion": completion,
+        "must_happen": {"covered": covered, "total": total_must, "coverage": coverage},
+        "hook_planned": hook_planned,
+        "manual_conclude": manual,
+        "chapter_status": chapter.get("status"),
+        "goal_reached_at": chapter.get("goal_reached_at"),
+        "active_session_id": str(active_session["id"]) if active_session else None,
+        "problems": problems,
+    }
+
+
+async def list_script_cards(
+    session: AsyncSession, project_id: str, chapter_id: str
+) -> dict[str, Any]:
+    """FR-DIR-12：场景脚本卡。每场一卡，列 Beat 与其主呈现的状态变化。
+
+    评审 P1-8：后端此前**没有** beats/specs 的读接口，右栏只能列 Delta 摘要
+    还标成 `Beat #N`。Delta 不是 Beat，一条 Delta 可以派生多个 Beat。
+    """
+    chapter = await _chapter(session, project_id, chapter_id)
+    scenes = await fetch_all(
+        session,
+        "SELECT id, seq, location_name, goal_text, conflict, summary, outcome, pov_character "
+        "FROM scenes WHERE project_id = :pid AND chapter_id = :cid ORDER BY seq",
+        pid=project_id,
+        cid=chapter_id,
+    )
+    beats = await fetch_all(
+        session,
+        "SELECT id, scene_id, seq, beat_type, delta_summary FROM beats "
+        "WHERE project_id = :pid AND chapter_id = :cid ORDER BY seq",
+        pid=project_id,
+        cid=chapter_id,
+    )
+    specs = await fetch_all(
+        session,
+        "SELECT beat_id, id, spec_version, spec FROM beat_render_specs "
+        "WHERE project_id = :pid AND chapter_id = :cid AND is_current",
+        pid=project_id,
+        cid=chapter_id,
+    )
+    spec_by_beat = {str(row["beat_id"]): row for row in specs}
+
+    cards: dict[str, list[dict[str, Any]]] = {}
+    for beat in beats:
+        spec = spec_by_beat.get(str(beat["id"])) or {}
+        body = spec.get("spec") or {}
+        cards.setdefault(str(beat["scene_id"]), []).append(
+            {
+                "beat_id": str(beat["id"]),
+                "seq": int(beat["seq"]),
+                "beat_type": beat["beat_type"],
+                "delta_summary": beat["delta_summary"],
+                "spec_id": str(spec["id"]) if spec else None,
+                "spec_version": int(spec["spec_version"]) if spec else None,
+                "facts": body.get("facts_to_present") or [],
+                "presentation_order": body.get("presentation_order") or [],
+                "must_not_include": body.get("must_not_include") or [],
+                "focus": body.get("focus"),
+            }
+        )
+
+    return {
+        "chapter_id": chapter_id,
+        "chapter_status": chapter["status"],
+        "scenes": [
+            {
+                "id": str(scene["id"]),
+                "seq": int(scene["seq"]),
+                "location_name": scene["location_name"],
+                "goal_text": scene["goal_text"],
+                "conflict": scene["conflict"],
+                "summary": scene["summary"],
+                "outcome": scene["outcome"],
+                "pov_character": str(scene["pov_character"]) if scene["pov_character"] else None,
+                "beats": cards.get(str(scene["id"]), []),
+            }
+            for scene in scenes
+        ],
+    }
+
+
+async def patch_beat_spec(
+    session: AsyncSession,
+    project_id: str,
+    chapter_id: str,
+    beat_id: str,
+    payload: Any,
+) -> dict[str, Any]:
+    """只许改呈现顺序与禁写项；动事实就 422（PRD 15.6 / FR-DIR-12）。"""
+    async with transaction(session):
+        beat = await fetch_one(
+            session,
+            "SELECT id, chapter_id FROM beats WHERE project_id = :pid AND id = :bid",
+            pid=project_id,
+            bid=beat_id,
+        )
+        if not beat:
+            raise NotFound("beat not found", details={"beat_id": beat_id})
+        if str(beat["chapter_id"]) != str(chapter_id):
+            raise HardValidationFailed(
+                "beat does not belong to this chapter",
+                details={"beat_id": beat_id, "chapter_id": chapter_id},
+            )
+        current = await fetch_one(
+            session,
+            "SELECT id, spec FROM beat_render_specs WHERE project_id = :pid "
+            "AND beat_id = :bid AND is_current",
+            pid=project_id,
+            bid=beat_id,
+        )
+        if not current:
+            raise HardValidationFailed(
+                "beat has no current render spec yet", details={"beat_id": beat_id}
+            )
+        body = dict(current.get("spec") or {})
+        fact_ids = [
+            str(fact.get("delta_item_id"))
+            for fact in (body.get("facts_to_present") or [])
+            if fact.get("delta_item_id")
+        ]
+        order = getattr(payload, "presentation_order", None)
+        must_not = getattr(payload, "must_not_include", None)
+        if order is not None:
+            requested = [str(item) for item in order]
+            unknown = [item for item in requested if item not in fact_ids]
+            if unknown:
+                raise HardValidationFailed(
+                    "呈现顺序只能重排本拍已有的事实，不能新增或改写事实",
+                    details={"unknown_delta_item_ids": unknown, "allowed": fact_ids},
+                )
+            missing = [item for item in fact_ids if item not in requested]
+            if missing:
+                raise HardValidationFailed(
+                    "呈现顺序必须包含本拍全部事实",
+                    details={"missing_delta_item_ids": missing},
+                )
+            body["presentation_order"] = requested
+        if must_not is not None:
+            body["must_not_include"] = [
+                str(text_value).strip() for text_value in must_not if str(text_value).strip()
+            ][:20]
+        row = await write_spec_body(session, project_id, chapter_id, beat_id, body)
+    return {
+        "beat_id": beat_id,
+        "spec_id": str(row["id"]),
+        "spec_version": int(row["spec_version"]),
+        "spec": row["spec"],
+    }
+
+
+async def _render_gate(session: AsyncSession, project_id: str, chapter_id: str) -> None:
+    report = await render_gate_report(session, project_id, chapter_id)
+    if report["ready"]:
+        return
+    if "session_active" in report["missing"]:
+        raise Conflict(
+            "本章导演推进会话仍在进行中（未收束）。请在导演台完成推进并收束会话后，方可进入渲染。",
+            details={"chapter_id": chapter_id, "gate": report},
+        )
+    if report["chapter_status"] == "directing":
+        raise HardValidationFailed(
+            "本章大纲目标推进尚未达标（status = directing）。必须在导演台完成多轮推进收束会话（达成 goal_reached）后方可渲染。",
+            details={"chapter_status": report["chapter_status"], "gate": report},
+        )
+    raise HardValidationFailed(
+        "本章尚未满足渲染条件：" + "、".join(report["missing"]),
+        details={"gate": report, "missing": report["missing"]},
+    )
+
+
+async def _replay_render_job(
+    session: AsyncSession, project_id: str, key: str
+) -> dict[str, Any] | None:
+    """Return the finished render for this idempotency key, if any."""
+    job = await fetch_one(
+        session,
+        "SELECT * FROM render_jobs WHERE project_id = :pid AND idempotency_key = :key",
+        pid=project_id,
+        key=key,
+    )
+    if not job or job["status"] != "succeeded":
+        return None
+    version_id = (job.get("payload") or {}).get("chapter_version_id")
+    if not version_id:
+        return None
+    version = await fetch_one(
+        session,
+        "SELECT * FROM chapter_versions WHERE project_id = :pid AND id = :vid",
+        pid=project_id,
+        vid=version_id,
+    )
+    if not version:
+        return None
+    return {"chapter_version": version, "render_job": job, "replay": True}
+
+
+async def _mark_render_job_failed(
+    session: AsyncSession, project_id: str, job_id: str, reason: str
+) -> None:
+    async with transaction(session):
+        await session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext(:pid))"), {"pid": project_id}
+        )
+        await session.execute(
+            text(
+                """
+                UPDATE render_jobs
+                SET status = 'failed', finished_at = now(), updated_at = now(),
+                    payload = payload || CAST(:payload AS JSONB)
+                WHERE id = :jid AND status <> 'succeeded'
+                """
+            ),
+            {
+                "jid": job_id,
+                "payload": json_dumps({"error": reason}),
+            },
+        )
+
+
+async def _prepare_render(
+    session: AsyncSession,
+    project_id: str,
+    chapter_id: str,
+    idempotency_key: str | None,
+) -> dict[str, Any]:
+    """Phase 1: validate the gate and reserve a `render_jobs` row.
+
+    Returns either ``{"replay": <finished render>}`` or the render context
+    (job row, beats, project, specs, state). Everything in the context is a
+    plain dict, so it can be handed to a background task that owns a different
+    session.
+    """
+    key = _key("render", idempotency_key) if idempotency_key else None
+
+    async with transaction(session):
+        await session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext(:pid))"), {"pid": project_id}
+        )
+        if key is not None:
+            replay = await _replay_render_job(session, project_id, key)
+            if replay:
+                return {"replay": replay, "key": key}
+
+        chapter = await _chapter(session, project_id, chapter_id)
+        if chapter["status"] in {"finalized", "published"}:
+            raise Conflict(
+                "chapter is finalized; roll back before re-rendering",
+                details={"chapter_id": chapter_id, "status": chapter["status"]},
+            )
+        if chapter["status"] == "invalidated":
+            raise Conflict(
+                "chapter was invalidated by rollback; commit a new Delta before rendering",
+                details={"chapter_id": chapter_id},
+            )
+        await _render_gate(session, project_id, chapter_id)
+
+        beats = await fetch_all(
+            session,
+            """
+            SELECT b.*, s.location_name, s.goal_text, s.conflict, s.summary AS scene_summary
+            FROM beats b JOIN scenes s ON s.id = b.scene_id
+            WHERE b.project_id = :pid AND b.chapter_id = :cid
+            ORDER BY s.seq, b.seq
+            """,
+            pid=project_id,
+            cid=chapter_id,
+        )
+        if not beats:
+            raise HardValidationFailed(
+                "chapter has no Beats to render", details={"chapter_id": chapter_id}
+            )
+
+        project = await fetch_one(
+            session,
+            "SELECT p.id, p.state_version, p.current_branch, p.current_plan_version_id, "
+            "       pp.chapter_word_min, pp.chapter_word_max "
+            "FROM projects p LEFT JOIN platform_profiles pp ON pp.id = p.platform_id "
+            "WHERE p.id = :pid",
+            pid=project_id,
+        )
+        beat_length = length.beat_plan(
+            project.get("chapter_word_min"),
+            project.get("chapter_word_max"),
+            chapter.get("length_preset"),
+        )
+        spec_rows = await fetch_all(
+            session,
+            "SELECT s.* FROM beat_render_specs s "
+            "WHERE s.project_id = :pid AND s.chapter_id = :cid AND s.is_current",
+            pid=project_id,
+            cid=chapter_id,
+        )
+        specs_by_beat = {str(row["beat_id"]): row for row in spec_rows}
+        state = await load_state(session, project_id)
+
+        if key is None:
+            # Deterministic fallback: same state version + same plan + same
+            # current specs means the same logical render, so a client retry
+            # (or a double click) must replay instead of rendering twice.
+            fingerprint = ",".join(
+                f"{row['beat_id']}:{row['spec_version']}"
+                for row in sorted(spec_rows, key=lambda item: str(item["beat_id"]))
+            )
+            key = _deterministic_key(
+                "render",
+                project_id,
+                chapter_id,
+                int(project["state_version"]),
+                project.get("current_plan_version_id"),
+                fingerprint,
+            )
+            replay = await _replay_render_job(session, project_id, key)
+            if replay:
+                return {"replay": replay, "key": key}
+
+        base_payload = json_dumps({"beats_total": len(beats), "beats_done": 0})
+        job = await fetch_one(
+            session,
+            "SELECT * FROM render_jobs WHERE project_id = :pid AND idempotency_key = :key",
+            pid=project_id,
+            key=key,
+        )
+        if job and job["status"] == "succeeded":
+            # The version row may have been deleted by a rollback even though
+            # the job still says succeeded; fall through and render again.
+            replay = await _replay_render_job(session, project_id, key)
+            if replay:
+                return {"replay": replay, "key": key}
+        if job and job["status"] in {"queued", "running"}:
+            # Never start a second render for the same logical request: it
+            # would double the model spend and race the version counter.
+            raise Conflict(
+                "this render is already in progress",
+                details={
+                    "chapter_id": chapter_id,
+                    "render_job_id": str(job["id"]),
+                    "status": job["status"],
+                },
+            )
+        # A different key does not make it a different render: the partial
+        # unique index only allows one active chapter job, so inserting a new
+        # row would raise IntegrityError (a 500) instead of a clear 409.
+        active = await fetch_one(
+            session,
+            """
+            SELECT id, status FROM render_jobs
+            WHERE project_id = :pid AND chapter_id = :cid
+              AND beat_id IS NULL AND status IN ('queued', 'running')
+              AND idempotency_key <> :key
+            LIMIT 1
+            """,
+            pid=project_id,
+            cid=chapter_id,
+            key=key,
+        )
+        if active:
+            raise Conflict(
+                "a render is already in progress for this chapter",
+                details={
+                    "chapter_id": chapter_id,
+                    "render_job_id": str(active["id"]),
+                    "status": active["status"],
+                },
+            )
+        if job:
+            # A failed attempt reuses its row so the client's key still works
+            # and the retry stays traceable as the same logical job.
+            job = await fetch_one(
+                session,
+                """
+                UPDATE render_jobs
+                SET status = 'queued', attempt = attempt + 1,
+                    payload = CAST(:payload AS JSONB), last_error = NULL,
+                    locked_at = NULL, locked_by = NULL, finished_at = NULL,
+                    updated_at = now()
+                WHERE id = :jid
+                RETURNING *
+                """,
+                jid=job["id"],
+                payload=base_payload,
+            )
+        else:
+            job = await fetch_one(
+                session,
+                """
+                INSERT INTO render_jobs
+                    (project_id, chapter_id, job_type, status, attempt,
+                     idempotency_key, payload)
+                VALUES (:pid, :cid, 'render_chapter', 'queued', 1, :key,
+                        CAST(:payload AS JSONB))
+                RETURNING *
+                """,
+                pid=project_id,
+                cid=chapter_id,
+                key=key,
+                payload=base_payload,
+            )
+
+    return {
+        "key": key,
+        "job": job,
+        "beats": beats,
+        "project": project,
+        "specs_by_beat": specs_by_beat,
+        "state": state,
+        "beat_length": beat_length,
+    }
+
+
+async def _execute_render(
+    session: AsyncSession,
+    project_id: str,
+    chapter_id: str,
+    user_id: str,
+    ctx: dict[str, Any],
+) -> dict[str, Any]:
+    """Phase 2 + 3: generate Beat prose, then persist the chapter atomically."""
+    job = ctx["job"]
+    beats = ctx["beats"]
+    project = ctx["project"]
+    specs_by_beat = ctx["specs_by_beat"]
+    state = ctx["state"]
+    beat_length = ctx["beat_length"]
+    job_id = str(job["id"])
+
+    await session.execute(
+        text(
+            "UPDATE render_jobs SET status = 'running', updated_at = now() "
+            "WHERE id = :jid AND status = 'queued'"
+        ),
+        {"jid": job_id},
+    )
+    await session.commit()
+
+    rendered: list[str] = []
+    beat_payloads: list[dict[str, Any]] = []
+    beat_map: dict[str, Any] = {}
+    beat_types: list[str] = []
+    degraded_beats: list[str] = []
+    try:
+        for index, beat in enumerate(beats, start=1):
+            spec = specs_by_beat.get(str(beat["id"]))
+            spec_body = (spec or {}).get("spec") or {}
+            prev_tail = rendered[-1].strip()[-300:] if rendered else ""
+            fingerprints = _format_character_fingerprints(state, spec_body.get("actors"))
+            word_guide = length.word_guide(beat_length)
+
+            messages = [
+                {
+                    "role": "system",
+                    "content": (
+                        "你是商业网文共创系统的Narrator节点。\n"
+                        "写作铁律：\n"
+                        "1. 严格只呈现BeatRenderSpec中指定的facts_to_present，严禁把未安排或offstage的情节写出来；\n"
+                        f"2. {word_guide}；\n"
+                        "3. 保持设定的POV视角，严禁上帝视角说教；\n"
+                        "4. 严格遵循各出场角色的语言指纹与性格，严禁千人一面或产生OOC；\n"
+                        "5. 若提供了【上一拍结尾衔接】，必须顺承其语境、动作与情绪气口，保证段落行云流水。"
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": (
+                        f"【场景环境】{beat.get('location_name', '当前场景')}\n"
+                        f"【场景目标】{beat.get('goal_text', '')}\n"
+                        f"【场景冲突】{beat.get('conflict', '')}\n"
+                        f"【本Beat序号与类型】Beat #{beat.get('seq')}, {beat.get('beat_type')}\n"
+                        f"【本Beat概要】{beat.get('delta_summary') or ''}\n"
+                        + (f"【出场角色语言指纹】\n{fingerprints}\n" if fingerprints else "")
+                        + (
+                            f"【上一拍结尾衔接】\n...{prev_tail}\n"
+                            "（请顺承上一拍语境与动作，自然衔接，严禁产生镜头断层）\n"
+                            if prev_tail
+                            else ""
+                        )
+                        + f"【渲染规格(BeatRenderSpec)】\n{json_dumps(spec_body)}\n"
+                        f"请写出本Beat正文段落："
+                    ),
+                },
+            ]
+
+            res = await model_gateway.invoke(
+                node="narrator",
+                messages=messages,
+                project_id=project_id,
+                chapter_id=chapter_id,
+                beat_id=str(beat["id"]),
+                user_id=user_id,
+                session=session,
+                prompt_template="beat_render",
+                prompt_version="v1",
+                render_job_id=job_id,
+                fallback_fn=lambda b=beat, s=spec_body: fake_llm.render_beat(
+                    b, b, state, s, target_words=beat_length["beat_words"]
+                ),
+            )
+            content = res.content
+            if not content.strip():
+                raise HardValidationFailed(
+                    "model returned empty prose for a Beat; chapter was not written",
+                    details={"beat_id": str(beat["id"]), "model": res.model},
+                )
+
+            rendered.append(content)
+            beat_types.append(str(beat.get("beat_type")))
+            if res.fallback:
+                # Real model failed and the local fake wrote this beat. The text
+                # is a placeholder, not authored prose: record it and block
+                # finalize instead of shipping it silently.
+                degraded_beats.append(str(beat["id"]))
+            beat_map[str(beat["id"])] = {
+                "seq": beat["seq"],
+                "beat_type": beat["beat_type"],
+                "spec_id": str(spec["id"]) if spec else None,
+                "chars": len(content),
+            }
+            beat_payloads.append(
+                {
+                    "beat_id": str(beat["id"]),
+                    "spec_id": spec.get("id") if spec else None,
+                    "spec_version": spec.get("spec_version") if spec else None,
+                    "content": content,
+                    "model": res.model,
+                    # Cost attribution: the run row links back to the exact
+                    # `usage_records` row this Beat's call produced.
+                    "usage_record_id": res.usage_record_id,
+                }
+            )
+            # Persist progress so the UI can show "3/8 拍" during a render that
+            # takes minutes, and flush the usage row the gateway wrote. Both go
+            # out before the next (slow) model call, releasing the connection.
+            await session.execute(
+                text(
+                    "UPDATE render_jobs SET payload = payload || CAST(:payload AS JSONB), "
+                    "updated_at = now() WHERE id = :jid"
+                ),
+                {
+                    "jid": job_id,
+                    "payload": json_dumps({"beats_done": index}),
+                },
+            )
+            await session.commit()
+    except Exception:
+        await session.rollback()
+        await _mark_render_job_failed(session, project_id, job_id, "generation_failed")
+        raise
+
+    # ---- persist the result in one short transaction ----
+    precheck = await fetch_one(
+        session,
+        "SELECT status FROM chapters WHERE project_id = :pid AND id = :cid",
+        pid=project_id,
+        cid=chapter_id,
+    )
+    if (precheck or {}).get("status") in {"finalized", "published", "invalidated"}:
+        await _mark_render_job_failed(
+            session, project_id, job_id, "chapter_became_immutable"
+        )
+        raise Conflict(
+            "chapter became immutable while rendering; discard this render",
+            details={"chapter_id": chapter_id, "status": (precheck or {}).get("status")},
+        )
+
+    async with transaction(session):
+        await session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext(:pid))"), {"pid": project_id}
+        )
+        locked_chapter = await _chapter(session, project_id, chapter_id)
+        if locked_chapter["status"] in {"finalized", "published", "invalidated"}:
+            raise Conflict(
+                "chapter became immutable while rendering; discard this render",
+                details={
+                    "chapter_id": chapter_id,
+                    "status": locked_chapter["status"],
+                },
+            )
+
+        version_row = await fetch_one(
+            session,
+            "SELECT COALESCE(MAX(version), 0) AS v FROM chapter_versions WHERE chapter_id = :cid",
+            cid=chapter_id,
+        )
+        next_version = int(version_row["v"]) + 1
+        await session.execute(
+            text(
+                "UPDATE chapter_versions SET is_current = FALSE "
+                "WHERE project_id = :pid AND chapter_id = :cid AND is_current"
+            ),
+            {"pid": project_id, "cid": chapter_id},
+        )
+        chapter_version = await fetch_one(
+            session,
+            """
+            INSERT INTO chapter_versions
+                (chapter_id, project_id, version, content, word_count, state_version,
+                 beat_map, is_current, render_params, plan_version_id)
+            VALUES
+                (:cid, :pid, :version, '', 0, :state_version, '{}'::jsonb, TRUE,
+                 CAST(:params AS JSONB), :plan)
+            RETURNING *
+            """,
+            cid=chapter_id,
+            pid=project_id,
+            version=next_version,
+            state_version=int(project["state_version"]),
+            params=json_dumps(
+                {
+                    "mode": (
+                        "fake"
+                        if model_config_manager.get_config().provider == "fake"
+                        else "model"
+                    ),
+                    "provider": model_config_manager.get_config().provider,
+                    "beats": len(beats),
+                }
+            ),
+            plan=project.get("current_plan_version_id"),
+        )
+        chapter_version_id = str(chapter_version["id"])
+
+        await session.execute(
+            text(
+                "UPDATE beat_render_runs SET is_current = FALSE "
+                "WHERE project_id = :pid AND chapter_id = :cid AND is_current"
+            ),
+            {"pid": project_id, "cid": chapter_id},
+        )
+        for payload in beat_payloads:
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO beat_render_runs
+                        (render_job_id, project_id, chapter_id, beat_id, spec_id,
+                         spec_version, state_version, content, model, prompt_template,
+                         prompt_version, usage_record_id, is_current, chapter_version_id)
+                    VALUES
+                        (:job, :pid, :cid, :bid, :spec, :spec_version, :state_version,
+                         :content, :model, 'beat_render', 'v1', :usage, TRUE, :version)
+                    """
+                ),
+                {
+                    "job": job_id,
+                    "pid": project_id,
+                    "cid": chapter_id,
+                    "bid": payload["beat_id"],
+                    "spec": payload["spec_id"],
+                    "spec_version": payload["spec_version"],
+                    "state_version": int(project["state_version"]),
+                    "content": payload["content"],
+                    "model": payload["model"],
+                    "usage": payload.get("usage_record_id"),
+                    "version": chapter_version_id,
+                },
+            )
+
+        full_text = "\n\n".join(rendered)
+        word_count = count_words(full_text)
+        await session.execute(
+            text(
+                "UPDATE chapter_versions SET content = :content, word_count = :wc, "
+                "beat_map = CAST(:map AS JSONB), "
+                "render_params = render_params || CAST(:params AS JSONB) WHERE id = :vid"
+            ),
+            {
+                "content": full_text,
+                "wc": word_count,
+                "map": json_dumps(beat_map),
+                "params": json_dumps(
+                    {"degraded": True, "degraded_beats": degraded_beats}
+                    if degraded_beats
+                    else {"degraded": False}
+                ),
+                "vid": chapter_version_id,
+            },
+        )
+
+        await session.execute(
+            text(
+                """
+                UPDATE chapters
+                SET status = 'rendered',
+                    state_version_before = COALESCE(state_version_before, :sv),
+                    state_version_after = :sv,
+                    word_count = :wc,
+                    updated_at = now()
+                WHERE project_id = :pid AND id = :cid
+                """
+            ),
+            {
+                "sv": int(project["state_version"]),
+                "wc": word_count,
+                "pid": project_id,
+                "cid": chapter_id,
+            },
+        )
+        # Keep the shelf's word count / last-edited stamp honest.
+        await touch_project(session, project_id)
+        await session.execute(
+            text("DELETE FROM chapter_chunks WHERE project_id = :pid AND chapter_id = :cid"),
+            {"pid": project_id, "cid": chapter_id},
+        )
+        await session.execute(
+            text(
+                """
+                INSERT INTO chapter_chunks
+                    (project_id, chapter_id, chunk_seq, content, facts)
+                VALUES (:pid, :cid, 1, :content, CAST(:facts AS JSONB))
+                """
+            ),
+            {
+                "pid": project_id,
+                "cid": chapter_id,
+                "content": full_text,
+                "facts": json_dumps([{"beat_id": k, **v} for k, v in beat_map.items()]),
+            },
+        )
+        job = await fetch_one(
+            session,
+            """
+            UPDATE render_jobs
+            SET status = 'succeeded', finished_at = now(), updated_at = now(),
+                payload = CAST(:payload AS JSONB)
+            WHERE id = :jid
+            RETURNING *
+            """,
+            payload=json_dumps(
+                {
+                    "chapter_version_id": chapter_version_id,
+                    "word_count": word_count,
+                    "beat_types": beat_types,
+                    "degraded": bool(degraded_beats),
+                    "degraded_beats": degraded_beats,
+                    "beats_total": len(beats),
+                    "beats_done": len(beats),
+                }
+            ),
+            jid=job_id,
+        )
+        chapter_version = await fetch_one(
+            session,
+            "SELECT * FROM chapter_versions WHERE id = :vid",
+            vid=chapter_version_id,
+        )
+
+    return {
+        "chapter_version": chapter_version,
+        "render_job": job,
+        "replay": False,
+        "degraded": bool(degraded_beats),
+        "degraded_beats": degraded_beats,
+    }
+
+
+async def render_chapter(
+    session: AsyncSession,
+    project_id: str,
+    chapter_id: str,
+    user_id: str,
+    idempotency_key: str | None = None,
+) -> dict[str, Any]:
+    """Render a chapter without holding a transaction across model calls.
+
+    A chapter is 5-12 minutes of model time. The old implementation kept a pool
+    connection, a write transaction and `pg_advisory_xact_lock` for that whole
+    window, so a handful of concurrent renders exhausted the pool and blocked
+    every write on the project. The flow is now three phases:
+
+    1. short transaction: validate, reserve a `render_jobs` row;
+    2. no transaction: generate Beat prose (progress is committed per Beat);
+    3. short transaction: write the new version and runs atomically.
+
+    `POST /render?background=true` runs the same two later phases in a task with
+    its own session, because an HTTP request is the wrong owner for a 10-minute
+    job: the connection dies with the tab, and nothing is pollable.
+    """
+    ctx = await _prepare_render(session, project_id, chapter_id, idempotency_key)
+    if "replay" in ctx:
+        return ctx["replay"]
+    return await _run_render_job(session, project_id, chapter_id, user_id, ctx)
+
+
+async def _run_render_job(
+    session: AsyncSession,
+    project_id: str,
+    chapter_id: str,
+    user_id: str,
+    ctx: dict[str, Any],
+) -> dict[str, Any]:
+    """Run a reserved job, and make sure it never stays stuck at `running`.
+
+    `_execute_render` marks its own failure for model errors, but the persist
+    phase can still raise after that point: the chapter may turn immutable
+    between the precheck and the advisory lock, the version insert can hit a
+    DB error, or a background task can be cancelled on shutdown. Any of those
+    leaves the row at `running`, and `_prepare_render` answers every retry with
+    409 "already in progress" — a job the author can never restart from the UI.
+    """
+    try:
+        return await _execute_render(session, project_id, chapter_id, user_id, ctx)
+    except BaseException:
+        await session.rollback()
+        try:
+            await _mark_render_job_failed(
+                session, project_id, str(ctx["job"]["id"]), "render_aborted"
+            )
+        except Exception:  # keep the original failure visible
+            logger.exception(
+                "could not mark render job failed project=%s job=%s",
+                project_id,
+                ctx["job"]["id"],
+            )
+        raise
+
+
+# Strong references to in-flight background renders. asyncio only keeps weak
+# references to tasks, so without this a GC pass can drop a running render.
+_BACKGROUND_RENDERS: set[asyncio.Task[Any]] = set()
+
+
+async def _run_background_render(
+    project_id: str,
+    chapter_id: str,
+    user_id: str,
+    ctx: dict[str, Any],
+) -> None:
+    from app.db.session import SessionLocal
+
+    try:
+        async with SessionLocal() as background_session:
+            await _run_render_job(
+                background_session, project_id, chapter_id, user_id, ctx
+            )
+    except Exception:
+        logger.exception(
+            "background render failed project=%s chapter=%s job=%s",
+            project_id,
+            chapter_id,
+            ctx["job"]["id"],
+        )
+
+
+async def start_render_background(
+    session: AsyncSession,
+    project_id: str,
+    chapter_id: str,
+    user_id: str,
+    idempotency_key: str | None = None,
+) -> dict[str, Any]:
+    """Queue a chapter render and return immediately with a pollable job."""
+    ctx = await _prepare_render(session, project_id, chapter_id, idempotency_key)
+    if "replay" in ctx:
+        return {**ctx["replay"], "queued": False, "idempotency_key": ctx["key"]}
+
+    job = ctx["job"]
+    task = asyncio.create_task(
+        _run_background_render(project_id, chapter_id, user_id, ctx)
+    )
+    _BACKGROUND_RENDERS.add(task)
+    task.add_done_callback(_BACKGROUND_RENDERS.discard)
+    return {
+        "queued": True,
+        "render_job_id": str(job["id"]),
+        "idempotency_key": ctx["key"],
+        "status": job["status"],
+        "beats_total": len(ctx["beats"]),
+        "beats_done": 0,
+    }
+
+
+async def render_job_status(
+    session: AsyncSession, project_id: str, chapter_id: str, job_id: str
+) -> dict[str, Any]:
+    """Poll one render job: status, per-Beat progress, failure reason."""
+    job = await fetch_one(
+        session,
+        "SELECT * FROM render_jobs WHERE project_id = :pid AND chapter_id = :cid "
+        "AND id = :jid",
+        pid=project_id,
+        cid=chapter_id,
+        jid=job_id,
+    )
+    if not job:
+        raise NotFound("render job not found", details={"render_job_id": job_id})
+    payload = job.get("payload") or {}
+    total = int(payload.get("beats_total") or 0)
+    done = int(payload.get("beats_done") or 0)
+    return {
+        "render_job_id": str(job["id"]),
+        "status": job["status"],
+        "attempt": int(job.get("attempt") or 0),
+        "beats_total": total,
+        "beats_done": done,
+        "progress": (done / total) if total else (1.0 if job["status"] == "succeeded" else 0.0),
+        "chapter_version_id": payload.get("chapter_version_id"),
+        "word_count": payload.get("word_count"),
+        "degraded": bool(payload.get("degraded")),
+        "degraded_beats": payload.get("degraded_beats") or [],
+        "error": payload.get("error") or job.get("last_error"),
+        "created_at": str(job.get("created_at")),
+        "finished_at": str(job.get("finished_at")) if job.get("finished_at") else None,
+    }
+
+
+async def list_versions(
+    session: AsyncSession, project_id: str, chapter_id: str
+) -> list[dict[str, Any]]:
+    await _chapter(session, project_id, chapter_id)
+    return await fetch_all(
+        session,
+        """
+        SELECT id, chapter_id, version, word_count, state_version, is_current,
+               plan_version_id, created_at
+        FROM chapter_versions
+        WHERE project_id = :pid AND chapter_id = :cid
+        ORDER BY version DESC
+        """,
+        pid=project_id,
+        cid=chapter_id,
+    )
+
+
+async def get_version(
+    session: AsyncSession, project_id: str, chapter_id: str, version_id: str
+) -> dict[str, Any]:
+    row = await fetch_one(
+        session,
+        "SELECT * FROM chapter_versions WHERE project_id = :pid AND chapter_id = :cid AND id = :vid",
+        pid=project_id,
+        cid=chapter_id,
+        vid=version_id,
+    )
+    if not row:
+        raise NotFound("chapter version not found", details={"version_id": version_id})
+    return row
+
+
+async def review_chapter(
+    session: AsyncSession,
+    project_id: str,
+    chapter_id: str,
+    user_id: str,
+) -> dict[str, Any]:
+    """Review the current chapter text.
+
+    The reviewer call is a model call like any other, so it runs outside the
+    write transaction (P0-6). Only the snapshot needed to build the prompt is
+    read inside Tx1; the report is written in Tx2 after re-checking that the
+    chapter text did not change while the model was thinking.
+    """
+    async with transaction(session):
+        await session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext(:pid))"), {"pid": project_id}
+        )
+        chapter = await _chapter(session, project_id, chapter_id)
+        if chapter["status"] in {"finalized", "published"}:
+            raise Conflict(
+                "chapter is already finalized",
+                details={"chapter_id": chapter_id, "status": chapter["status"]},
+            )
+        if chapter["status"] == "invalidated":
+            raise Conflict(
+                "chapter was invalidated by rollback; commit a new Delta before review",
+                details={"chapter_id": chapter_id},
+            )
+        version = await fetch_one(
+            session,
+            "SELECT * FROM chapter_versions WHERE project_id = :pid AND chapter_id = :cid "
+            "AND is_current",
+            pid=project_id,
+            cid=chapter_id,
+        )
+        if not version:
+            raise Conflict(
+                "chapter has no current rendered version",
+                details={"chapter_id": chapter_id},
+            )
+        beat_map = version.get("beat_map") or {}
+        beat_types = [v.get("beat_type") for v in beat_map.values()]
+
+        # 15.8 的「本章规划钩子」在 goals.promised_payoff 上。`chapters` 没有
+        # hook_text 列（文档和库都没有），原来读 `chapter.get("hook_text")` 永远
+        # 回落成一句通用文案，等于没给校审任何规划信息。
+        goal = None
+        if chapter.get("goal_id"):
+            goal = await fetch_one(
+                session,
+                "SELECT promised_payoff, hook_type FROM goals "
+                "WHERE project_id = :pid AND id = :gid",
+                pid=project_id,
+                gid=str(chapter["goal_id"]),
+            )
+        planned_hook = ((goal or {}).get("promised_payoff") or "").strip()
+        hook_type = (goal or {}).get("hook_type") or chapter.get("hook_type")
+        hook_text = planned_hook or "章末必须留有强悬念、反转或读者期待感"
+        version_id = str(version["id"])
+        content_text = version["content"] or ""
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "你是商业网文平台的校审专家（Reviewer节点）。\n"
+                    "请根据网文商业标准评估章节正文，对hook(悬念/钩子), emotion_fit(情绪拟合), pacing(节奏), "
+                    "payoff_density(爽点增量), ooc(角色一致性), water(去水度), pov(视角稳定)进行评分并给出结构化JSON。\n"
+                    "在评估【hook】时，请重点核查本章结尾是否有效兑现了大纲预定的悬念钩子；在评估【ooc】时，核查台词是否千人一面。"
+                ),
+            },
+            {
+                "role": "user",
+                "content": (
+                    f"【本章预定大纲钩子】{hook_text}\n"
+                    f"正文全文（{count_words(content_text)}字）：\n{content_text[:3500]}\n"
+                    f"请给出JSON评估结果："
+                ),
+            },
+        ]
+
+    res = await model_gateway.invoke(
+        node="reviewer",
+        messages=messages,
+        project_id=project_id,
+        chapter_id=chapter_id,
+        user_id=user_id,
+        session=session,
+        prompt_template="chapter_review",
+        prompt_version="v1",
+        response_format="json_object",
+        fallback_fn=lambda: fake_llm.review_scores(content_text, [b for b in beat_types if b]),
+    )
+    # Release the connection the usage insert opened before entering Tx2.
+    await session.commit()
+
+    is_fake_provider = model_config_manager.get_config().provider == "fake"
+    degraded_review = False
+    validated: ReviewScores | None = None
+    if isinstance(res.parsed_json, dict):
+        try:
+            validated = ReviewScores.model_validate(res.parsed_json)
+        except ValidationError as exc:
+            logger.warning(
+                "reviewer returned malformed scores chapter=%s errors=%s",
+                chapter_id,
+                exc.errors()[:3],
+            )
+    if validated is None:
+        # PRD 15.14: fallback must be visible. A fake provider is expected;
+        # a real provider producing nothing valid is a degraded review.
+        degraded_review = not is_fake_provider
+        validated = ReviewScores.model_validate(
+            fake_llm.review_scores(content_text, [b for b in beat_types if b])
+        )
+    scores = validated.model_dump()
+
+    async with transaction(session):
+        await session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext(:pid))"), {"pid": project_id}
+        )
+        chapter = await _chapter(session, project_id, chapter_id)
+        if chapter["status"] in {"finalized", "published", "invalidated"}:
+            raise Conflict(
+                "chapter became immutable while reviewing; discard this review",
+                details={"chapter_id": chapter_id, "status": chapter["status"]},
+            )
+        version = await fetch_one(
+            session,
+            "SELECT * FROM chapter_versions WHERE project_id = :pid AND chapter_id = :cid "
+            "AND is_current",
+            pid=project_id,
+            cid=chapter_id,
+        )
+        if not version or str(version["id"]) != version_id:
+            raise Conflict(
+                "chapter text changed while reviewing; re-run review on the current version",
+                details={"chapter_id": chapter_id, "chapter_version_id": version_id},
+            )
+        project = await fetch_one(
+            session,
+            "SELECT p.id, p.state_version, p.platform_id, pp.review_pass_score, "
+            "pp.chapter_word_min, pp.chapter_word_max "
+            "FROM projects p LEFT JOIN platform_profiles pp ON pp.id = p.platform_id "
+            "WHERE p.id = :pid",
+            pid=project_id,
+        )
+
+        hard_checks = dict(scores.get("hard_checks") or {})
+        hard_checks["state_version_matches"] = int(version["state_version"]) == int(
+            project["state_version"]
+        )
+        # FR-ONB-08 字数硬校验：区间只认 PlatformProfile，目标值由本章 preset 决定。
+        # 模型自报的 chapter_length 一律覆盖掉 —— 否则审稿模型写一个宽松区间就能把
+        # 硬校验架空（v1.3.2 review P0-2）。
+        length_plan = length.beat_plan(
+            project.get("chapter_word_min"),
+            project.get("chapter_word_max"),
+            chapter.get("length_preset"),
+        )
+        words = count_words(version["content"])
+        hard_checks["chapter_length"] = {
+            "words": words,
+            "target_words": length_plan["target_words"],
+            "range_min": length_plan["range_min"],
+            "range_max": length_plan["range_max"],
+            "preset": length_plan["preset"],
+            "hard": True,
+            "in_range": length_plan["range_min"] <= words <= length_plan["range_max"],
+        }
+        if degraded_review:
+            hard_checks["model_degraded"] = True
+        # 15.8：第二层固定一条「规划钩子兑现」检查。钩子应该在章末落地，
+        # 所以先看最后 30% 正文，再退回全文；阈值放宽到 0.4 是刻意的——
+        # 这是软检查，宁可漏报也不要因为改了几个字就误判。
+        content_text = version["content"] or ""
+        tail = content_text[int(len(content_text) * 0.7) :]
+        hook_present = True
+        hook_evidence = ""
+        if planned_hook:
+            hook_present = covers(tail, planned_hook, threshold=0.4) or covers(
+                content_text, planned_hook
+            )
+            if not hook_present:
+                hook_evidence = content_text[-120:]
+        text_checks = dict(scores.get("text_checks") or {})
+        text_checks["hook_payoff"] = {
+            "planned_hook": planned_hook,
+            "hook_type": hook_type,
+            "present": hook_present,
+            "evidence": hook_evidence,
+            "hard": False,
+            "note": "" if planned_hook else "本章未配置规划钩子，跳过兑现检查",
+        }
+        scalar_checks = {
+            key: value for key, value in hard_checks.items() if not isinstance(value, dict)
+        }
+        hard_dict_checks = {
+            key: value
+            for key, value in hard_checks.items()
+            if isinstance(value, dict) and value.get("hard")
+        }
+        required_checks = {"state_version_matches", "chapter_length"}
+        hard_passed = (
+            bool(version["content"])
+            # `all([])` used to be True: an empty hard_checks dict passed the
+            # gate. Require the checks the server itself computes.
+            and required_checks.issubset(hard_checks.keys())
+            and all(bool(value) for value in scalar_checks.values())
+            and all(
+                bool(value.get("in_range", True)) for value in hard_dict_checks.values()
+            )
+        )
+        pass_score = float((project or {}).get("review_pass_score") or 70)
+        passed = bool(hard_passed) and float(scores["total_score"]) >= pass_score
+
+        round_row = await fetch_one(
+            session,
+            "SELECT COALESCE(MAX(round), 0) AS n FROM review_reports "
+            "WHERE chapter_version_id = :vid",
+            vid=version["id"],
+        )
+        round_no = int(round_row["n"]) + 1
+        report = await fetch_one(
+            session,
+            """
+            INSERT INTO review_reports
+                (chapter_id, chapter_version_id, round, profile_snapshot, hard_checks,
+                 hard_passed, text_checks, total_score, dimensions, passed, project_id,
+                 state_version)
+            VALUES
+                (:cid, :vid, :round, CAST(:profile AS JSONB), CAST(:hard AS JSONB),
+                 :hard_passed, CAST(:text AS JSONB), :score, CAST(:dims AS JSONB),
+                 :passed, :pid, :state_version)
+            RETURNING *
+            """,
+            cid=chapter_id,
+            vid=version["id"],
+            round=round_no,
+            profile=json_dumps(
+                {
+                    "platform_id": project.get("platform_id"),
+                    "review_pass_score": pass_score,
+                }
+            ),
+            hard=json_dumps(hard_checks),
+            hard_passed=hard_passed,
+            text=json_dumps(text_checks),
+            score=scores["total_score"],
+            dims=json_dumps(scores["dimensions"]),
+            passed=passed,
+            pid=project_id,
+            state_version=int(project["state_version"]),
+        )
+
+        pending_issues: list[dict[str, Any]] = []
+        if degraded_review:
+            pending_issues.append(
+                {
+                    "dimension": "other",
+                    "severity": "high",
+                    "evidence": "真实模型校审失败，报告源于本地降级估分",
+                    "fix_instruction": "当前校审报告处于模型降级状态，禁止作为定稿依据。请检查模型配置后重新校审。",
+                }
+            )
+        if not hard_passed:
+            pending_issues.append(
+                {
+                    "dimension": "other",
+                    "severity": "high",
+                    "evidence": json_dumps(hard_checks),
+                    "fix_instruction": "重新渲染当前章，确保正文存在且状态版本一致。",
+                }
+            )
+        dims = scores["dimensions"]
+        if planned_hook and not hook_present:
+            pending_issues.append(
+                {
+                    "dimension": "hook",
+                    "severity": "high",
+                    "evidence": f"规划钩子：{planned_hook}",
+                    "fix_instruction": (
+                        f"章末没有兑现大纲预定的钩子。把「{planned_hook}」落到结尾，"
+                        "或回到导演台调整本章规划后重渲染。"
+                    ),
+                }
+            )
+        if dims["water"] < 60:
+            pending_issues.append(
+                {
+                    "dimension": "water",
+                    "severity": "medium",
+                    "evidence": f"water={dims['water']}",
+                    "fix_instruction": "删掉重复的环境描写，增加具体动作。",
+                }
+            )
+        if dims["hook"] < 7:
+            pending_issues.append(
+                {
+                    "dimension": "hook",
+                    "severity": "medium",
+                    "evidence": f"hook={dims['hook']}",
+                    "fix_instruction": "在章末加入更强的未解问题。",
+                }
+            )
+        issues: list[dict[str, Any]] = []
+        for issue in pending_issues:
+            issues.append(
+                await fetch_one(
+                    session,
+                    """
+                    INSERT INTO review_issues
+                        (report_id, dimension, severity, evidence, fix_instruction,
+                         project_id, chapter_id)
+                    VALUES
+                        (:rid, :dim, :sev, :evidence, :fix, :pid, :cid)
+                    RETURNING *
+                    """,
+                    rid=report["id"],
+                    dim=issue["dimension"],
+                    sev=issue["severity"],
+                    evidence=issue["evidence"],
+                    fix=issue["fix_instruction"],
+                    pid=project_id,
+                    cid=chapter_id,
+                )
+            )
+
+        await session.execute(
+            text(
+                "UPDATE chapters SET status = :status, updated_at = now() "
+                "WHERE project_id = :pid AND id = :cid"
+            ),
+            {
+                "status": "reviewing" if passed else "fixing",
+                "pid": project_id,
+                "cid": chapter_id,
+            },
+        )
+
+    return {"report": report, "issues": issues}
+
+async def list_reviews(
+    session: AsyncSession, project_id: str, chapter_id: str
+) -> list[dict[str, Any]]:
+    await _chapter(session, project_id, chapter_id)
+    reports = await fetch_all(
+        session,
+        "SELECT * FROM review_reports WHERE project_id = :pid AND chapter_id = :cid "
+        "ORDER BY round DESC, created_at DESC",
+        pid=project_id,
+        cid=chapter_id,
+    )
+    if not reports:
+        return []
+    issues = await fetch_all(
+        session,
+        "SELECT * FROM review_issues WHERE project_id = :pid AND chapter_id = :cid "
+        "ORDER BY created_at",
+        pid=project_id,
+        cid=chapter_id,
+    )
+    return [{"report": r, "issues": [i for i in issues if str(i["report_id"]) == str(r["id"])]} for r in reports]
+
+
+async def finalize_chapter(
+    session: AsyncSession,
+    project_id: str,
+    chapter_id: str,
+    user_id: str,
+) -> dict[str, Any]:
+    async with transaction(session):
+        await session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext(:pid))"), {"pid": project_id}
+        )
+        chapter = await _chapter(session, project_id, chapter_id)
+        if chapter["status"] == "finalized":
+            raise Conflict("chapter is already finalized", details={"chapter_id": chapter_id})
+        if chapter["status"] == "invalidated":
+            raise Conflict(
+                "chapter was invalidated by rollback; commit a new Delta before finalizing",
+                details={"chapter_id": chapter_id},
+            )
+        version = await fetch_one(
+            session,
+            "SELECT * FROM chapter_versions WHERE project_id = :pid AND chapter_id = :cid "
+            "AND is_current",
+            pid=project_id,
+            cid=chapter_id,
+        )
+        if not version:
+            raise Conflict(
+                "chapter has no current rendered version",
+                details={"chapter_id": chapter_id},
+            )
+        render_params = version.get("render_params") or {}
+        if isinstance(render_params, dict) and render_params.get("degraded"):
+            raise Conflict(
+                "current chapter version contains fallback (fake) prose; re-render before finalizing",
+                details={
+                    "chapter_version_id": str(version["id"]),
+                    "degraded_beats": render_params.get("degraded_beats") or [],
+                },
+            )
+        report = await fetch_one(
+            session,
+            "SELECT * FROM review_reports WHERE project_id = :pid AND chapter_version_id = :vid "
+            "AND passed ORDER BY round DESC LIMIT 1",
+            pid=project_id,
+            vid=version["id"],
+        )
+        if not report:
+            raise Conflict(
+                "finalize requires a passing review for the current chapter version",
+                details={"chapter_version_id": str(version["id"])},
+            )
+        hard_checks = report.get("hard_checks") or {}
+        if hard_checks.get("model_degraded"):
+            raise Conflict(
+                "latest review report was generated via degraded fallback; cannot finalize based on degraded review. Please re-run review with an active model.",
+                details={"chapter_version_id": str(version["id"])},
+            )
+
+        project = await fetch_one(
+            session,
+            "SELECT id, state_version, current_branch, current_plan_version_id "
+            "FROM projects WHERE id = :pid",
+            pid=project_id,
+        )
+        state = await load_state(session, project_id)
+        snapshot = await fetch_one(
+            session,
+            """
+            INSERT INTO state_snapshots
+                (project_id, chapter_id, state_version, branch_no,
+                 snapshot_schema_version, checksum, snapshot, kind, plan_version_id)
+            VALUES
+                (:pid, :cid, :version, :branch, 1, :checksum, CAST(:snapshot AS JSONB),
+                 'chapter_finalize', :plan)
+            ON CONFLICT (project_id, branch_no, state_version) DO NOTHING
+            RETURNING id
+            """,
+            pid=project_id,
+            cid=chapter_id,
+            version=int(project["state_version"]),
+            branch=int(project["current_branch"]),
+            checksum=checksum(state),
+            snapshot=json_dumps(state),
+            plan=project.get("current_plan_version_id"),
+        )
+        if not snapshot:
+            snapshot = await fetch_one(
+                session,
+                "SELECT id FROM state_snapshots WHERE project_id = :pid AND branch_no = :branch "
+                "AND state_version = :version",
+                pid=project_id,
+                branch=int(project["current_branch"]),
+                version=int(project["state_version"]),
+            )
+
+        await session.execute(
+            text(
+                """
+                UPDATE chapters
+                SET status = 'finalized',
+                    state_version_after = :sv,
+                    recap = :recap,
+                    updated_at = now()
+                WHERE project_id = :pid AND id = :cid
+                """
+            ),
+            {
+                "sv": int(project["state_version"]),
+                "recap": (version["content"] or "")[:200],
+                "pid": project_id,
+                "cid": chapter_id,
+            },
+        )
+        await touch_project(session, project_id)
+
+        await record_event(
+            session,
+            event_type="chapter_finalized",
+            user_id=user_id,
+            project_id=project_id,
+            payload={
+                "chapter_id": chapter_id,
+                "chapter_version_id": str(version["id"]),
+                "chapter_version": int(version["version"]),
+                "state_version": int(project["state_version"]),
+                "branch_no": int(project["current_branch"]),
+                "review_round": int(report["round"]),
+                "word_count": int(chapter.get("word_count") or 0),
+            },
+        )
+
+    return {
+        "chapter_id": chapter_id,
+        "status": "finalized",
+        "chapter_version_id": str(version["id"]),
+        "snapshot_id": str(snapshot["id"]) if snapshot else None,
+    }
+
+
+async def _rebuild_chapter_content(
+    session: AsyncSession, project_id: str, chapter_id: str
+) -> tuple[str, int]:
+    """Rebuild chapter text from all current beat_render_runs."""
+    runs = await fetch_all(
+        session,
+        """
+        SELECT r.content, b.seq AS beat_seq, s.seq AS scene_seq
+        FROM beat_render_runs r
+        JOIN beats b ON b.id = r.beat_id
+        JOIN scenes s ON s.id = b.scene_id
+        WHERE r.project_id = :pid AND r.chapter_id = :cid AND r.is_current
+        ORDER BY s.seq, b.seq
+        """,
+        pid=project_id,
+        cid=chapter_id,
+    )
+    pieces = [r["content"].strip() for r in runs if r.get("content")]
+    combined = "\n\n".join(pieces)
+    words = count_words(combined)
+
+    await session.execute(
+        text(
+            """
+            UPDATE chapter_versions
+            SET content = :content, word_count = :words
+            WHERE project_id = :pid AND chapter_id = :cid AND is_current
+            """
+        ),
+        {"content": combined, "words": words, "pid": project_id, "cid": chapter_id},
+    )
+    return combined, words
+
+
+async def _clone_chapter_version(
+    session: AsyncSession,
+    project_id: str,
+    chapter_id: str,
+    *,
+    state_version: int,
+    skip_beat_id: str | None = None,
+    source: str = "rerender",
+    reason: str = "beat_rerender",
+    extra_params: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Fork the current chapter version into a new one, copying current takes.
+
+    A single-Beat re-render still produces a new chapter version: prose history
+    is append-only (versioning.md), so the previous text must stay readable.
+    """
+    current = await fetch_one(
+        session,
+        "SELECT * FROM chapter_versions WHERE project_id = :pid AND chapter_id = :cid "
+        "AND is_current",
+        pid=project_id,
+        cid=chapter_id,
+    )
+    runs = await fetch_all(
+        session,
+        "SELECT * FROM beat_render_runs WHERE project_id = :pid AND chapter_id = :cid "
+        "AND is_current ORDER BY created_at",
+        pid=project_id,
+        cid=chapter_id,
+    )
+    max_version = await fetch_one(
+        session,
+        "SELECT COALESCE(MAX(version), 0) AS v FROM chapter_versions "
+        "WHERE project_id = :pid AND chapter_id = :cid",
+        pid=project_id,
+        cid=chapter_id,
+    )
+    new_no = int((max_version or {}).get("v") or 0) + 1
+
+    if current:
+        await session.execute(
+            text(
+                "UPDATE chapter_versions SET is_current = FALSE "
+                "WHERE project_id = :pid AND chapter_id = :cid AND is_current"
+            ),
+            {"pid": project_id, "cid": chapter_id},
+        )
+        await session.execute(
+            text(
+                "UPDATE beat_render_runs SET is_current = FALSE "
+                "WHERE project_id = :pid AND chapter_id = :cid AND is_current"
+            ),
+            {"pid": project_id, "cid": chapter_id},
+        )
+
+    version = await fetch_one(
+        session,
+        """
+        INSERT INTO chapter_versions
+            (chapter_id, project_id, version, content, word_count, state_version,
+             beat_map, is_current, render_params, plan_version_id, source)
+        VALUES
+            (:cid, :pid, :version, :content, :words, :sv, CAST(:beat_map AS JSONB),
+             TRUE, CAST(:params AS JSONB),
+             (SELECT current_plan_version_id FROM projects WHERE id = :pid), :source)
+        RETURNING *
+        """,
+        cid=chapter_id,
+        pid=project_id,
+        version=new_no,
+        content=(current or {}).get("content") or "",
+        words=int((current or {}).get("word_count") or 0),
+        sv=state_version,
+        beat_map=json_dumps((current or {}).get("beat_map") or {}),
+        source=source,
+        params=json_dumps(
+            {
+                "mode": (
+                    "fake"
+                    if model_config_manager.get_config().provider == "fake"
+                    else "model"
+                ),
+                "parent_version": int(current["version"]) if current else None,
+                "reason": reason,
+                **(extra_params or {}),
+            }
+        ),
+    )
+
+    for run in runs:
+        if skip_beat_id and str(run["beat_id"]) == str(skip_beat_id):
+            continue
+        await session.execute(
+            text(
+                """
+                INSERT INTO beat_render_runs
+                    (render_job_id, project_id, chapter_id, beat_id, spec_id,
+                     spec_version, state_version, content, model, prompt_template,
+                     prompt_version, usage_record_id, is_current, chapter_version_id)
+                VALUES
+                    (:job, :pid, :cid, :bid, :spec, :spec_version, :sv, :content,
+                     :model, :template, :pv, :usage, TRUE, :version)
+                """
+            ),
+            {
+                "job": run["render_job_id"],
+                "pid": project_id,
+                "cid": chapter_id,
+                "bid": run["beat_id"],
+                "spec": run.get("spec_id"),
+                "spec_version": run.get("spec_version"),
+                "sv": int(run.get("state_version") or state_version),
+                "content": run["content"],
+                "model": run.get("model"),
+                "template": run.get("prompt_template"),
+                "pv": run.get("prompt_version"),
+                "usage": run.get("usage_record_id"),
+                "version": version["id"],
+            },
+        )
+    return version
+
+
+async def _assert_rerender_budget(
+    session: AsyncSession, project_id: str, chapter_id: str, beat_id: str
+) -> None:
+    """Cost breaker before spending another Narrator call (PRD cost guardrail).
+
+    Two independent limits:
+
+    * ``settings.max_render_rounds`` — extra takes a single Beat may get. A
+      Beat starts with one run, so ``runs > max_render_rounds`` means the
+      allowance is used up.
+    * ``settings.max_chapter_rerenders`` — re-render rounds for the whole
+      chapter, counted as chapter versions beyond the first.
+    """
+    beat_runs = await fetch_one(
+        session,
+        "SELECT count(*) AS n FROM beat_render_runs "
+        "WHERE project_id = :pid AND beat_id = :bid",
+        pid=project_id,
+        bid=beat_id,
+    )
+    runs = int((beat_runs or {}).get("n") or 0)
+    if runs > settings.max_render_rounds:
+        logger.warning(
+            "beat re-render budget exhausted beat=%s runs=%s limit=%s",
+            beat_id,
+            runs,
+            settings.max_render_rounds,
+        )
+        raise Conflict(
+            "beat re-render budget exhausted; adopt an existing take instead",
+            details={
+                "beat_id": beat_id,
+                "render_runs": runs,
+                "limit": settings.max_render_rounds,
+            },
+        )
+
+    versions = await fetch_one(
+        session,
+        "SELECT count(*) AS n FROM chapter_versions "
+        "WHERE project_id = :pid AND chapter_id = :cid",
+        pid=project_id,
+        cid=chapter_id,
+    )
+    extra_rounds = max(0, int((versions or {}).get("n") or 0) - 1)
+    if extra_rounds >= settings.max_chapter_rerenders:
+        logger.warning(
+            "chapter re-render budget exhausted chapter=%s rounds=%s limit=%s",
+            chapter_id,
+            extra_rounds,
+            settings.max_chapter_rerenders,
+        )
+        raise Conflict(
+            "chapter re-render budget exhausted; roll back or finalize instead",
+            details={
+                "chapter_id": chapter_id,
+                "rerender_rounds": extra_rounds,
+                "limit": settings.max_chapter_rerenders,
+            },
+        )
+
+
+async def rerender_beat(
+    session: AsyncSession,
+    project_id: str,
+    chapter_id: str,
+    beat_id: str,
+    style_preference: str = "standard",
+    custom_instruction: str | None = None,
+    user_id: str | None = None,
+) -> dict[str, Any]:
+    """Generate an alternative take for a single beat."""
+    beat = await fetch_one(
+        session,
+        """
+        SELECT b.*, s.location_name, s.goal_text, s.conflict, s.summary AS scene_summary
+        FROM beats b JOIN scenes s ON s.id = b.scene_id
+        WHERE b.project_id = :pid AND b.chapter_id = :cid AND b.id = :bid
+        """,
+        pid=project_id,
+        cid=chapter_id,
+        bid=beat_id,
+    )
+    if not beat:
+        raise NotFound("beat not found", details={"beat_id": beat_id})
+
+    chapter = await _chapter(session, project_id, chapter_id)
+    if chapter["status"] in {"finalized", "published"}:
+        raise Conflict(
+            "finalized chapter is immutable; roll back before re-rendering a beat",
+            details={"chapter_id": chapter_id, "status": chapter["status"]},
+        )
+    if chapter["status"] == "invalidated":
+        raise Conflict(
+            "chapter was invalidated by rollback; commit a new Delta before re-rendering",
+            details={"chapter_id": chapter_id},
+        )
+
+    await _assert_rerender_budget(session, project_id, chapter_id, beat_id)
+
+    project = await fetch_one(
+        session, "SELECT id, state_version, current_branch FROM projects WHERE id = :pid", pid=project_id
+    )
+
+    spec = await fetch_one(
+        session,
+        """
+        SELECT s.* FROM beat_render_specs s
+        WHERE s.project_id = :pid AND s.beat_id = :bid AND s.is_current
+        """,
+        pid=project_id,
+        bid=beat_id,
+    )
+    if not spec:
+        raise Conflict(
+            "beat has no current render spec; commit a Delta first",
+            details={"beat_id": beat_id},
+        )
+    spec_body = spec.get("spec") or {}
+
+    style_prompts = {
+        "standard": "保持叙事流畅，兼顾环境描写与人物互动。",
+        "more_dramatic": "强化角色内心情绪张力与环境压迫感，渲染极致氛围。",
+        "more_action": "动作与打斗描写强化，短句发力，拳拳到肉，节奏极其凌厉。",
+        "more_dialogue": "以针锋相对的台词对白主导，字里行间交锋试探，突出人物气场。",
+        "faster_pace": "删繁就简，极速推进事件进程，突出即时反转与结果冲击。",
+    }
+    style_guide = style_prompts.get(style_preference, style_prompts["standard"])
+    if custom_instruction:
+        style_guide += f"\n创作者额外要求：{custom_instruction}"
+
+    prev_beat_run = await fetch_one(
+        session,
+        """
+        SELECT r.content
+        FROM beat_render_runs r
+        JOIN beats b ON b.id = r.beat_id
+        WHERE r.project_id = :pid AND r.chapter_id = :cid
+          AND b.seq < :current_seq AND r.is_current
+        ORDER BY b.seq DESC LIMIT 1
+        """,
+        pid=project_id,
+        cid=chapter_id,
+        current_seq=int(beat.get("seq") or 1),
+    )
+    prev_tail = (
+        prev_beat_run["content"].strip()[-300:]
+        if prev_beat_run and prev_beat_run.get("content")
+        else ""
+    )
+    state = await load_state(session, project_id)
+    fingerprints = _format_character_fingerprints(state, spec_body.get("actors"))
+
+    system_prompt = (
+        "你是商业网文共创系统的Narrator节点。\n"
+        "写作铁律：\n"
+        "1. 严格只呈现BeatRenderSpec中指定的facts_to_present，严禁把未安排的情节写出来；\n"
+        f"2. 修辞风格调整：{style_guide}\n"
+        "3. 字数控制在250-500字之间，符合中文商业网文习惯；\n"
+        "4. 严格遵循各出场角色的语言指纹与性格，严禁千人一面或产生OOC；\n"
+        "5. 若提供了【上一拍结尾衔接】，必须顺承其语境、动作与情绪气口，保证段落行云流水。\n"
+        "请直接输出正文段落，不要包含任何前缀或解释。"
+    )
+
+    user_prompt = (
+        f"【场景环境】{beat.get('location_name', '当前场景')}\n"
+        f"【场景目标】{beat.get('goal_text', '')}\n"
+        f"【场景冲突】{beat.get('conflict', '')}\n"
+        f"【本Beat序号与类型】Beat #{beat.get('seq')}, {beat.get('beat_type')}\n"
+        f"【本Beat概要】{beat.get('delta_summary', '')}\n"
+        + (f"【出场角色语言指纹】\n{fingerprints}\n" if fingerprints else "")
+        + (f"【上一拍结尾衔接】\n...{prev_tail}\n（请顺承上一拍语境与动作，自然衔接，严禁产生镜头断层）\n" if prev_tail else "")
+        + f"【BeatRenderSpec】\n{json_dumps(spec_body)}"
+    )
+
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_prompt},
+    ]
+
+    res = await model_gateway.invoke(
+        node="narrator",
+        messages=messages,
+        project_id=project_id,
+        chapter_id=chapter_id,
+        beat_id=beat_id,
+        user_id=user_id or "",
+        session=session,
+        prompt_template="beat_rerender",
+        prompt_version="v1",
+        render_job_id=None,
+        fallback_fn=lambda: fake_llm.render_beat(beat, beat, state, spec_body),
+    )
+
+    content = res.content.strip()
+    if not content:
+        # Never substitute a canned sentence for missing prose: it used to land
+        # in the chapter, pass review and reach the export file unnoticed.
+        raise HardValidationFailed(
+            "model returned empty prose; nothing was written",
+            details={
+                "beat_id": beat_id,
+                "model": res.model,
+                "fallback": bool(res.fallback),
+                "error": res.error,
+            },
+        )
+
+    async with transaction(session):
+        await session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext(:pid))"), {"pid": project_id}
+        )
+        # Re-check inside the lock: the chapter may have been finalized while
+        # the model was generating.
+        locked_chapter = await _chapter(session, project_id, chapter_id)
+        if locked_chapter["status"] in {"finalized", "published", "invalidated"}:
+            raise Conflict(
+                "chapter became immutable while re-rendering; discard this take",
+                details={"chapter_id": chapter_id, "status": locked_chapter["status"]},
+            )
+        # Find active render_job or create a standalone rerender job
+        key = _deterministic_key(
+            "rerender",
+            project_id,
+            chapter_id,
+            beat_id,
+            int(project["state_version"]),
+            style_preference,
+            custom_instruction or "",
+        )
+        existing_job = await fetch_one(
+            session,
+            "SELECT * FROM render_jobs WHERE project_id = :pid AND idempotency_key = :key "
+            "AND status = 'succeeded'",
+            pid=project_id,
+            key=key,
+        )
+        if existing_job:
+            existing_run = await fetch_one(
+                session,
+                "SELECT * FROM beat_render_runs WHERE project_id = :pid AND render_job_id = :jid "
+                "ORDER BY created_at DESC LIMIT 1",
+                pid=project_id,
+                jid=existing_job["id"],
+            )
+            if existing_run:
+                return {
+                    "run_id": str(existing_run["id"]),
+                    "beat_id": beat_id,
+                    "chapter_version_id": str(existing_run.get("chapter_version_id")),
+                    "content": existing_run["content"],
+                    "model": existing_run.get("model"),
+                    "style_preference": style_preference,
+                    "is_current": bool(existing_run.get("is_current")),
+                    "created_at": str(existing_run["created_at"]),
+                    "replay": True,
+                    "degraded": bool(res.fallback),
+                }
+        job = await fetch_one(
+            session,
+            """
+            INSERT INTO render_jobs
+                (project_id, chapter_id, job_type, beat_id, status, attempt, idempotency_key, payload)
+            VALUES
+                (:pid, :cid, 'rerender_beat', :bid, 'succeeded', 1, :key, :payload)
+            RETURNING *
+            """,
+            pid=project_id,
+            cid=chapter_id,
+            bid=beat_id,
+            key=key,
+            payload=json_dumps(
+                {
+                    "style_preference": style_preference,
+                    "custom_instruction": custom_instruction,
+                    "degraded": bool(res.fallback),
+                }
+            ),
+        )
+
+        version = await _clone_chapter_version(
+            session,
+            project_id,
+            chapter_id,
+            state_version=int(project["state_version"]),
+            skip_beat_id=beat_id,
+            extra_params={
+                "degraded": bool(res.fallback),
+                "degraded_beats": [beat_id] if res.fallback else [],
+            },
+        )
+
+        run = await fetch_one(
+            session,
+            """
+            INSERT INTO beat_render_runs
+                (render_job_id, project_id, chapter_id, beat_id, spec_id, spec_version,
+                 state_version, content, model, prompt_template, prompt_version,
+                 usage_record_id, is_current, chapter_version_id)
+            VALUES
+                (:job_id, :pid, :cid, :bid, :spec_id, :spec_version,
+                 :sv, :content, :model, 'rerender_beat', '1.0',
+                 :usage_id, TRUE, :version)
+            RETURNING *
+            """,
+            job_id=job["id"],
+            pid=project_id,
+            cid=chapter_id,
+            bid=beat_id,
+            spec_id=spec.get("id"),
+            spec_version=spec.get("spec_version"),
+            sv=int(project["state_version"]),
+            content=content,
+            model=res.model,
+            usage_id=res.usage_record_id,
+            version=version["id"],
+        )
+
+        # Re-assemble chapter version content
+        await _rebuild_chapter_content(session, project_id, chapter_id)
+
+    return {
+        "run_id": str(run["id"]),
+        "beat_id": beat_id,
+        "chapter_version_id": str(version["id"]),
+        "chapter_version": int(version["version"]),
+        "content": content,
+        "model": res.model,
+        "style_preference": style_preference,
+        "is_current": True,
+        "degraded": bool(res.fallback),
+        "created_at": str(run["created_at"]),
+    }
+
+
+async def list_beat_takes(
+    session: AsyncSession, project_id: str, beat_id: str
+) -> list[dict[str, Any]]:
+    return await fetch_all(
+        session,
+        """
+        SELECT id AS run_id, beat_id, spec_version, content, model, is_current, created_at
+        FROM beat_render_runs
+        WHERE project_id = :pid AND beat_id = :bid
+        ORDER BY created_at DESC
+        """,
+        pid=project_id,
+        bid=beat_id,
+    )
+
+
+async def adopt_beat_take(
+    session: AsyncSession, project_id: str, chapter_id: str, beat_id: str, run_id: str
+) -> dict[str, Any]:
+    run = await fetch_one(
+        session,
+        "SELECT * FROM beat_render_runs WHERE project_id = :pid AND chapter_id = :cid "
+        "AND beat_id = :bid AND id = :rid",
+        pid=project_id,
+        cid=chapter_id,
+        bid=beat_id,
+        rid=run_id,
+    )
+    if not run:
+        raise NotFound("beat render run not found", details={"run_id": run_id})
+
+    async with transaction(session):
+        await session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext(:pid))"), {"pid": project_id}
+        )
+        chapter = await _chapter(session, project_id, chapter_id)
+        if chapter["status"] in {"finalized", "published"}:
+            raise Conflict(
+                "finalized chapter is immutable; roll back before adopting another take",
+                details={"chapter_id": chapter_id, "status": chapter["status"]},
+            )
+        if chapter["status"] == "invalidated":
+            raise Conflict(
+                "chapter was invalidated by rollback; commit a new Delta before adopting a take",
+                details={"chapter_id": chapter_id},
+            )
+        current = await fetch_one(
+            session,
+            "SELECT id FROM chapter_versions WHERE project_id = :pid AND chapter_id = :cid "
+            "AND is_current",
+            pid=project_id,
+            cid=chapter_id,
+        )
+        if not current:
+            raise Conflict(
+                "chapter has no current rendered version; render it before adopting a take",
+                details={"chapter_id": chapter_id},
+            )
+        project = await fetch_one(
+            session, "SELECT state_version FROM projects WHERE id = :pid", pid=project_id
+        )
+        # Fork a new version instead of rewriting the current one in place:
+        # prose history is append-only and the old text must stay reviewable.
+        version = await _clone_chapter_version(
+            session,
+            project_id,
+            chapter_id,
+            state_version=int((project or {}).get("state_version") or 0),
+            skip_beat_id=beat_id,
+            source="rerender",
+            reason="adopt_take",
+            extra_params={"adopted_run_id": run_id},
+        )
+        await session.execute(
+            text(
+                """
+                UPDATE beat_render_runs
+                SET is_current = TRUE, chapter_version_id = :version
+                WHERE project_id = :pid AND chapter_id = :cid AND beat_id = :bid
+                  AND id = :rid
+                """
+            ),
+            {
+                "pid": project_id,
+                "cid": chapter_id,
+                "bid": beat_id,
+                "rid": run_id,
+                "version": version["id"],
+            },
+        )
+        _, words = await _rebuild_chapter_content(session, project_id, chapter_id)
+        # The prose changed, so any existing review no longer describes this
+        # text. Send the chapter back to `rendered` and require a fresh review.
+        await session.execute(
+            text(
+                "UPDATE chapters SET status = 'rendered', word_count = :words, "
+                "updated_at = now() WHERE project_id = :pid AND id = :cid"
+            ),
+            {"words": words, "pid": project_id, "cid": chapter_id},
+        )
+        await touch_project(session, project_id)
+
+    return {
+        "status": "adopted",
+        "run_id": run_id,
+        "beat_id": beat_id,
+        "chapter_version_id": str(version["id"]),
+        "chapter_version": int(version["version"]),
+        "word_count": words,
+    }
+
+
+async def polish_chapter_content(
+    session: AsyncSession,
+    project_id: str,
+    chapter_id: str,
+    new_content: str,
+    reason: str = "manual_polish",
+) -> dict[str, Any]:
+    """Allow author to directly polish prose for unfinalized chapter.
+
+    Creates a new chapter_version (append-only) and runs second-level fact reconcile
+    against the active BeatRenderSpecs. Immutable if chapter is finalized.
+    """
+    clean_content = new_content.strip()
+    if not clean_content:
+        raise HardValidationFailed("content cannot be empty", details={"chapter_id": chapter_id})
+
+    async with transaction(session):
+        await session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext(:pid))"), {"pid": project_id}
+        )
+        chapter = await _chapter(session, project_id, chapter_id)
+        if chapter["status"] in {"finalized", "published"}:
+            raise Conflict(
+                "finalized chapter is immutable; roll back before editing text",
+                details={"chapter_id": chapter_id, "status": chapter["status"]},
+            )
+        if chapter["status"] == "invalidated":
+            raise Conflict(
+                "chapter was invalidated by rollback; commit a new Delta before editing text",
+                details={"chapter_id": chapter_id},
+            )
+
+        current = await fetch_one(
+            session,
+            "SELECT * FROM chapter_versions WHERE project_id = :pid AND chapter_id = :cid AND is_current",
+            pid=project_id,
+            cid=chapter_id,
+        )
+        if not current:
+            raise NotFound("no current chapter version to polish; render first", details={"chapter_id": chapter_id})
+
+        # Second-level Fact Reconcile (第二层事实对账, FR-REN-05).
+        # Facts are objects, and they are checked per Beat: a deleted fact must
+        # be rejected with the Beat it belonged to, not silently saved.
+        runs = await fetch_all(
+            session,
+            """
+            SELECT r.beat_id, r.content, b.seq AS beat_seq, s.seq AS scene_seq
+            FROM beat_render_runs r
+            JOIN beats b ON b.id = r.beat_id
+            JOIN scenes s ON s.id = b.scene_id
+            WHERE r.project_id = :pid AND r.chapter_id = :cid AND r.is_current
+            ORDER BY s.seq, b.seq
+            """,
+            pid=project_id,
+            cid=chapter_id,
+        )
+        specs_by_beat = {
+            str(row["beat_id"]): (row.get("spec") or {})
+            for row in await fetch_all(
+                session,
+                """
+                SELECT beat_id, spec FROM beat_render_specs
+                WHERE project_id = :pid AND chapter_id = :cid AND is_current
+                """,
+                pid=project_id,
+                cid=chapter_id,
+            )
+        }
+
+        # Match against the whole document, not a paragraph slice: an author may
+        # merge/split paragraphs freely, and slicing would then compare a Beat's
+        # facts against the wrong text (false rejections). The violation still
+        # names the Beat that owned the fact, which is what FR-REN-05 asks for.
+        violations: list[dict[str, Any]] = []
+        unverifiable: list[dict[str, Any]] = []
+        checked_facts = 0
+        for run in runs:
+            beat_id = str(run["beat_id"])
+            body = specs_by_beat.get(beat_id) or {}
+            facts = body.get("facts_to_present") or []
+            checked_facts += len(facts)
+            beat_violations, beat_unverifiable = check_facts(clean_content, facts)
+            for item in beat_violations:
+                violations.append(
+                    {
+                        "beat_id": beat_id,
+                        "beat_seq": run.get("beat_seq"),
+                        "scene_seq": run.get("scene_seq"),
+                        **item,
+                    }
+                )
+            for item in beat_unverifiable:
+                unverifiable.append({"beat_id": beat_id, **item})
+
+        if violations:
+            raise HardValidationFailed(
+                "polish would drop planned facts; edit the text without removing them",
+                details={
+                    "chapter_id": chapter_id,
+                    "violations": violations,
+                    "unverifiable": unverifiable,
+                    "scope": "document",
+                },
+            )
+
+        facts_check = {
+            "total_facts": checked_facts,
+            "missing_count": 0,
+            "missing_facts": [],
+            "unverifiable_count": len(unverifiable),
+            "unverifiable": unverifiable[:20],
+            "scope": "document",
+            "passed": True,
+        }
+
+        # Fork new chapter version (append-only, old version preserved)
+        max_v = await fetch_one(
+            session,
+            "SELECT COALESCE(MAX(version), 0) AS v FROM chapter_versions WHERE chapter_id = :cid",
+            cid=chapter_id,
+        )
+        next_v = int(max_v["v"]) + 1
+
+        await session.execute(
+            text(
+                "UPDATE chapter_versions SET is_current = FALSE "
+                "WHERE project_id = :pid AND chapter_id = :cid AND is_current"
+            ),
+            {"pid": project_id, "cid": chapter_id},
+        )
+
+        project = await fetch_one(
+            session, "SELECT current_plan_version_id FROM projects WHERE id = :pid", pid=project_id
+        )
+
+        word_count = count_words(clean_content)
+        new_version = await fetch_one(
+            session,
+            """
+            INSERT INTO chapter_versions
+                (chapter_id, project_id, version, content, word_count, state_version,
+                 beat_map, is_current, render_params, plan_version_id, source)
+            VALUES
+                (:cid, :pid, :v, :content, :words, :sv, CAST(:beat_map AS JSONB),
+                 TRUE, CAST(:params AS JSONB), :plan, 'polish')
+            RETURNING *
+            """,
+            cid=chapter_id,
+            pid=project_id,
+            v=next_v,
+            content=clean_content,
+            words=word_count,
+            sv=int(current["state_version"]),
+            beat_map=json_dumps(current.get("beat_map") or {}),
+            params=json_dumps(
+                {
+                    "source": "manual_edit",
+                    "reason": reason,
+                    "parent_version": int(current["version"]),
+                    "facts_check": facts_check,
+                }
+            ),
+            plan=project.get("current_plan_version_id"),
+        )
+
+        await session.execute(
+            text(
+                "UPDATE chapters SET word_count = :words, updated_at = now() "
+                "WHERE project_id = :pid AND id = :cid"
+            ),
+            {"words": word_count, "pid": project_id, "cid": chapter_id},
+        )
+
+        return {
+            "chapter_version": new_version,
+            "facts_check": facts_check,
+        }
+
+
+async def create_transition_beat(
+    session: AsyncSession,
+    project_id: str,
+    chapter_id: str,
+    scene_id: str | None,
+    summary: str,
+    seq: int | None = None,
+) -> dict[str, Any]:
+    """Add an empty-delta transition beat for atmosphere or bridge (PRD guardrail)."""
+    clean_summary = summary.strip()
+    if not clean_summary:
+        raise HardValidationFailed("summary cannot be empty")
+
+    async with transaction(session):
+        chapter = await _chapter(session, project_id, chapter_id)
+        if chapter["status"] in {"finalized", "published"}:
+            raise Conflict("finalized chapter is immutable", details={"chapter_id": chapter_id})
+        if chapter["status"] == "invalidated":
+            raise Conflict("chapter was invalidated by rollback", details={"chapter_id": chapter_id})
+
+        actual_scene_id = scene_id
+        if not actual_scene_id:
+            first_scene = await fetch_one(
+                session,
+                "SELECT id FROM scenes WHERE project_id = :pid AND chapter_id = :cid ORDER BY seq LIMIT 1",
+                pid=project_id,
+                cid=chapter_id,
+            )
+            if not first_scene:
+                raise HardValidationFailed("chapter has no scenes to attach transition beat", details={"chapter_id": chapter_id})
+            actual_scene_id = str(first_scene["id"])
+
+        if seq is None:
+            max_seq = await fetch_one(
+                session,
+                "SELECT COALESCE(MAX(seq), 0) AS s FROM beats WHERE project_id = :pid AND chapter_id = :cid",
+                pid=project_id,
+                cid=chapter_id,
+            )
+            seq = int(max_seq["s"]) + 1
+
+        beat = await fetch_one(
+            session,
+            """
+            INSERT INTO beats
+                (project_id, chapter_id, scene_id, seq, beat_type, delta_summary)
+            VALUES
+                (:pid, :cid, :sid, :seq, 'transition', :summary)
+            RETURNING *
+            """,
+            pid=project_id,
+            cid=chapter_id,
+            sid=actual_scene_id,
+            seq=seq,
+            summary=clean_summary,
+        )
+
+        await fetch_one(
+            session,
+            """
+            INSERT INTO beat_render_specs
+                (project_id, chapter_id, beat_id, spec_version, spec, is_current)
+            VALUES
+                (:pid, :cid, :bid, 1, CAST(:spec AS JSONB), TRUE)
+            RETURNING *
+            """,
+            pid=project_id,
+            cid=chapter_id,
+            bid=beat["id"],
+            spec=json_dumps(
+                transition_spec(
+                    summary=clean_summary,
+                    beat_id=str(beat["id"]),
+                    chapter_id=chapter_id,
+                    scene_id=actual_scene_id,
+                )
+            ),
+        )
+
+        return beat
+

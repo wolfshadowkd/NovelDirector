@@ -1,0 +1,1276 @@
+from __future__ import annotations
+
+from typing import Any
+
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.errors import Conflict, HardValidationFailed, NotFound
+from app.db.session import fetch_all, fetch_one
+from app.schemas.contracts import ProjectCreate
+from app.services import length
+from app.services.common import checksum, json_dumps, transaction
+from app.services.state.state_view import load_state
+
+
+def _insert(session: AsyncSession, sql: str, **params: Any):
+    return session.execute(text(sql), params)
+
+
+async def _returning_id(session: AsyncSession, sql: str, **params: Any) -> str:
+    result = await session.execute(text(sql), params)
+    row = result.mappings().one()
+    return str(row["id"])
+
+
+# ---- bookshelf (PRD v1.3 §15.4) -------------------------------------------
+
+#: Legal `projects.status` transitions. `archived` is only reachable through
+#: archive/restore so an archived book can never be edited by a stale tab.
+STATUS_TRANSITIONS: dict[str, set[str]] = {
+    "planning": {"archived"},
+    "serializing": {"paused", "finished", "archived"},
+    "paused": {"serializing", "finished", "archived"},
+    "finished": {"serializing", "archived"},
+    "archived": set(),
+}
+
+STATUS_LABEL = {
+    "planning": "立项中",
+    "serializing": "连载中",
+    "paused": "已暂停",
+    "finished": "已完结",
+    "archived": "已归档",
+}
+
+#: Shelf sorts are a whitelist so `sort` can never reach SQL as a fragment.
+SHELF_SORTS = {
+    "updated": "p.updated_at DESC, p.created_at DESC",
+    "created": "p.created_at DESC",
+    "words": "word_count DESC, p.updated_at DESC",
+}
+
+#: The "current chapter" is the first chapter that is not finalized/published
+#: (that is where the author continues writing); when every chapter is done we
+#: fall back to the last chapter so the shelf still shows a position.
+_SHELF_SELECT = """
+    SELECT
+        p.id, p.title, p.seed_idea, p.genre_primary, g.name AS genre_name,
+        p.genre_tags, p.genre_plugin, p.platform_id, pf.name AS platform_name,
+        p.status, p.state_version, p.current_branch, p.current_loop,
+        p.current_plan_version_id, p.setup_state, p.selling_points,
+        p.created_at, p.updated_at, p.archived_at,
+        COALESCE(cur.chapter_no, last_chapter.chapter_no) AS current_chapter_no,
+        COALESCE(cur.title, last_chapter.title) AS current_chapter_title,
+        COALESCE(cur.status, last_chapter.status) AS current_chapter_status,
+        COALESCE(last_chapter.chapter_no, 0) AS last_chapter_no,
+        (SELECT count(*) FROM chapters c WHERE c.project_id = p.id) AS chapter_count,
+        COALESCE(
+            (SELECT SUM(c.word_count) FROM chapters c WHERE c.project_id = p.id), 0
+        ) AS word_count,
+        (SELECT count(*) FROM foreshadows f
+          WHERE f.project_id = p.id
+            AND f.state IN ('planted', 'reinforced', 'misdirected')
+            AND COALESCE(f.reveal_plan_chapter, 2147483647)
+                < COALESCE(last_chapter.chapter_no, 1)
+        ) AS overdue_foreshadows
+    FROM projects p
+    LEFT JOIN genres g ON g.code = p.genre_primary
+    LEFT JOIN platform_profiles pf ON pf.id = p.platform_id
+    LEFT JOIN LATERAL (
+        SELECT c.chapter_no, c.title, c.status
+        FROM chapters c
+        WHERE c.project_id = p.id AND c.status NOT IN ('finalized', 'published')
+        ORDER BY c.chapter_no ASC
+        LIMIT 1
+    ) cur ON TRUE
+    LEFT JOIN LATERAL (
+        SELECT c.chapter_no, c.title, c.status
+        FROM chapters c
+        WHERE c.project_id = p.id
+        ORDER BY c.chapter_no DESC
+        LIMIT 1
+    ) last_chapter ON TRUE
+"""
+
+
+def _decorate(row: dict[str, Any]) -> dict[str, Any]:
+    """Adds the fields the shelf renders but does not store."""
+    setup = row.get("setup_state") or {}
+    if isinstance(setup, str):
+        setup = {}
+    selling = row.get("selling_points") or {}
+    if not isinstance(selling, dict):
+        selling = {}
+    points = selling.get("points") or []
+    one_liner = selling.get("one_liner") or (points[0] if points else None)
+
+    row["status_label"] = STATUS_LABEL.get(str(row.get("status")), str(row.get("status")))
+    row["setup_step"] = int(setup.get("step") or 0)
+    row["setup_total_steps"] = int(setup.get("total_steps") or 4)
+    row["setup_drafts"] = setup.get("drafts") or {}
+    row["one_liner"] = one_liner or row.get("seed_idea") or ""
+    row["word_count"] = int(row.get("word_count") or 0)
+    row["overdue_foreshadows"] = int(row.get("overdue_foreshadows") or 0)
+    return row
+
+
+async def list_shelf(
+    session: AsyncSession,
+    user_id: str,
+    *,
+    status: str | None = None,
+    genre: str | None = None,
+    q: str | None = None,
+    sort: str = "updated",
+    include_archived: bool = False,
+) -> list[dict[str, Any]]:
+    """Bookshelf listing: filters, sort and the derived card fields (§15.4)."""
+    if status and status not in STATUS_LABEL:
+        raise HardValidationFailed("unknown project status", details={"status": status})
+    order = SHELF_SORTS.get(sort)
+    if not order:
+        raise HardValidationFailed("unknown sort key", details={"sort": sort})
+
+    where = ["p.user_id = :uid"]
+    params: dict[str, Any] = {"uid": user_id}
+
+    if status:
+        where.append("p.status = CAST(:status AS project_status)")
+        params["status"] = status
+        # Asking for archived explicitly must show archived rows.
+        if status != "archived":
+            where.append("p.archived_at IS NULL")
+    elif not include_archived:
+        where.append("p.archived_at IS NULL")
+
+    if genre:
+        where.append("p.genre_primary = :genre")
+        params["genre"] = genre
+    if q:
+        where.append("p.title ILIKE '%' || :q || '%'")
+        params["q"] = q
+
+    rows = await fetch_all(
+        session,
+        _SHELF_SELECT + " WHERE " + " AND ".join(where) + " ORDER BY " + order,
+        **params,
+    )
+    return [_decorate(dict(row)) for row in rows]
+
+
+async def get_shelf_row(
+    session: AsyncSession, project_id: str, user_id: str
+) -> dict[str, Any]:
+    """One shelf card, including archived books (the shelf must show them)."""
+    row = await fetch_one(
+        session,
+        _SHELF_SELECT + " WHERE p.id = :pid AND p.user_id = :uid",
+        pid=project_id,
+        uid=user_id,
+    )
+    if not row:
+        raise NotFound("project not found", details={"project_id": project_id})
+    return _decorate(dict(row))
+
+
+async def _current_chapter(
+    session: AsyncSession, project_id: str
+) -> dict[str, Any] | None:
+    return await fetch_one(
+        session,
+        """
+        SELECT c.id, c.chapter_no, c.title, c.status
+        FROM chapters c
+        WHERE c.project_id = :pid
+        ORDER BY (c.status IN ('finalized', 'published')) ASC, c.chapter_no ASC
+        LIMIT 1
+        """,
+        pid=project_id,
+    )
+
+
+async def _active_session(
+    session: AsyncSession, project_id: str, chapter_id: str
+) -> dict[str, Any] | None:
+    return await fetch_one(
+        session,
+        """
+        SELECT * FROM director_sessions
+        WHERE project_id = :pid AND chapter_id = :cid AND status = 'active'
+        ORDER BY started_at DESC
+        LIMIT 1
+        """,
+        pid=project_id,
+        cid=chapter_id,
+    )
+
+
+async def resume_target(
+    session: AsyncSession, project_id: str, user_id: str
+) -> dict[str, Any]:
+    """Where "继续写作" should land for this book (§15.4 主操作).
+
+    Planning books resume inside the wizard at the step they stopped on;
+    everything else resumes in the workspace at the current chapter, with the
+    unfinished Director session attached so the desk can restore it (§15.5).
+    """
+    project = await get_project(session, project_id, user_id)
+
+    if project["status"] == "planning" and not project["current_plan_version_id"]:
+        setup = project.get("setup_state") or {}
+        return {
+            "project_id": project_id,
+            "kind": "wizard",
+            "setup_step": int(setup.get("step") or 1),
+            "setup_total_steps": int(setup.get("total_steps") or 4),
+            "chapter_id": None,
+            "chapter_no": None,
+            "session_id": None,
+        }
+
+    chapter = await _current_chapter(session, project_id)
+    session_row = (
+        await _active_session(session, project_id, str(chapter["id"])) if chapter else None
+    )
+    return {
+        "project_id": project_id,
+        "kind": "workspace",
+        "setup_step": None,
+        "setup_total_steps": None,
+        "chapter_id": str(chapter["id"]) if chapter else None,
+        "chapter_no": int(chapter["chapter_no"]) if chapter else None,
+        "session_id": str(session_row["id"]) if session_row else None,
+    }
+
+
+async def rename_project(
+    session: AsyncSession, project_id: str, user_id: str, title: str
+) -> dict[str, Any]:
+    """Rename only. `projects.title` is the single field this touches."""
+    cleaned = (title or "").strip()
+    if not cleaned:
+        raise HardValidationFailed("title must not be empty")
+    if len(cleaned) > 200:
+        raise HardValidationFailed("title is longer than 200 characters")
+
+    async with transaction(session):
+        result = await session.execute(
+            text(
+                """
+                UPDATE projects SET title = :title, updated_at = now()
+                WHERE id = :pid AND user_id = :uid AND archived_at IS NULL
+                RETURNING id
+                """
+            ),
+            {"title": cleaned, "pid": project_id, "uid": user_id},
+        )
+        if not result.first():
+            raise NotFound("project not found", details={"project_id": project_id})
+    return await get_shelf_row(session, project_id, user_id)
+
+
+async def get_intent(session: AsyncSession, project_id: str) -> dict[str, Any]:
+    """FR-DIR-13：全书作者意图 + 当前焦点（导演台常驻显示）。"""
+    row = await fetch_one(
+        session,
+        "SELECT id, author_intent, current_focus FROM projects WHERE id = :pid",
+        pid=project_id,
+    )
+    if not row:
+        raise NotFound("project not found", details={"project_id": project_id})
+    return {
+        "project_id": str(row["id"]),
+        "author_intent": row.get("author_intent") or "",
+        "current_focus": row.get("current_focus") or "",
+    }
+
+
+async def update_intent(
+    session: AsyncSession,
+    project_id: str,
+    user_id: str,
+    author_intent: str | None,
+    current_focus: str | None,
+) -> dict[str, Any]:
+    """保存即生效：只改 `projects` 两列，不触发圣经/规划升版（FR-DIR-13）。"""
+    updates: dict[str, Any] = {}
+    if author_intent is not None:
+        updates["author_intent"] = author_intent.strip()[:2000]
+    if current_focus is not None:
+        updates["current_focus"] = current_focus.strip()[:500]
+    if not updates:
+        return await get_intent(session, project_id)
+
+    assignments = ", ".join(f"{column} = :{column}" for column in updates)
+    async with transaction(session):
+        result = await session.execute(
+            text(
+                f"""
+                UPDATE projects SET {assignments}, updated_at = now()
+                WHERE id = :pid AND user_id = :uid AND archived_at IS NULL
+                RETURNING id
+                """
+            ),
+            {**updates, "pid": project_id, "uid": user_id},
+        )
+        if not result.first():
+            raise NotFound("project not found", details={"project_id": project_id})
+    return await get_intent(session, project_id)
+
+
+async def set_project_status(
+    session: AsyncSession, project_id: str, user_id: str, target: str
+) -> dict[str, Any]:
+    """Pause / resume / finish / archive with an explicit transition matrix."""
+    if target not in STATUS_LABEL:
+        raise HardValidationFailed("unknown project status", details={"status": target})
+
+    async with transaction(session):
+        current = await fetch_one(
+            session,
+            "SELECT id, status FROM projects WHERE id = :pid AND user_id = :uid "
+            "AND archived_at IS NULL",
+            pid=project_id,
+            uid=user_id,
+        )
+        if not current:
+            raise NotFound("project not found", details={"project_id": project_id})
+
+        source = str(current["status"])
+        if source == target:
+            return await get_shelf_row(session, project_id, user_id)
+        if target not in STATUS_TRANSITIONS.get(source, set()):
+            raise Conflict(
+                f"cannot move project from {source} to {target}",
+                details={"from": source, "to": target},
+            )
+
+        await session.execute(
+            text(
+                """
+                UPDATE projects
+                SET status = CAST(:status AS project_status),
+                    archived_at = CASE WHEN :archive THEN now() ELSE archived_at END,
+                    updated_at = now()
+                WHERE id = :pid
+                """
+            ),
+            {
+                "status": target,
+                "archive": target == "archived",
+                "pid": project_id,
+            },
+        )
+    return await get_shelf_row(session, project_id, user_id)
+
+
+async def restore_project(
+    session: AsyncSession, project_id: str, user_id: str
+) -> dict[str, Any]:
+    """Un-archive. A book with a plan returns to 连载中, a draft returns to 立项中."""
+    async with transaction(session):
+        row = await fetch_one(
+            session,
+            "SELECT id, current_plan_version_id FROM projects "
+            "WHERE id = :pid AND user_id = :uid AND archived_at IS NOT NULL",
+            pid=project_id,
+            uid=user_id,
+        )
+        if not row:
+            raise NotFound("archived project not found", details={"project_id": project_id})
+
+        target = "serializing" if row.get("current_plan_version_id") else "planning"
+        await session.execute(
+            text(
+                """
+                UPDATE projects
+                SET status = CAST(:status AS project_status),
+                    archived_at = NULL,
+                    updated_at = now()
+                WHERE id = :pid
+                """
+            ),
+            {"status": target, "pid": project_id},
+        )
+    return await get_shelf_row(session, project_id, user_id)
+
+
+async def save_setup_state(
+    session: AsyncSession,
+    project_id: str,
+    user_id: str,
+    *,
+    step: int | None = None,
+    drafts: dict[str, Any] | None = None,
+    total_steps: int | None = None,
+) -> dict[str, Any]:
+    """Persist wizard progress so the book can be resumed later (§15.3)."""
+    patch: dict[str, Any] = {}
+    if step is not None:
+        if step < 1:
+            raise HardValidationFailed("step must be >= 1")
+        patch["step"] = step
+    if total_steps is not None:
+        patch["total_steps"] = total_steps
+    if drafts is not None:
+        patch["drafts"] = drafts
+
+    async with transaction(session):
+        row = await fetch_one(
+            session,
+            "SELECT id, status FROM projects WHERE id = :pid AND user_id = :uid "
+            "AND archived_at IS NULL",
+            pid=project_id,
+            uid=user_id,
+        )
+        if not row:
+            raise NotFound("project not found", details={"project_id": project_id})
+        if row["status"] != "planning":
+            raise Conflict(
+                "only a project in planning keeps wizard progress",
+                details={"status": row["status"]},
+            )
+        updated = await fetch_one(
+            session,
+            """
+            UPDATE projects
+            SET setup_state = COALESCE(setup_state, '{}'::jsonb) || CAST(:patch AS JSONB),
+                updated_at = now()
+            WHERE id = :pid
+            RETURNING setup_state
+            """,
+            patch=json_dumps(patch),
+            pid=project_id,
+        )
+    return {"project_id": project_id, "setup_state": updated["setup_state"]}
+
+
+async def create_draft(
+    session: AsyncSession,
+    user_id: str,
+    *,
+    title: str | None = None,
+    seed_idea: str,
+    genre_primary: str | None = None,
+    platform_id: str | None = None,
+    step: int = 1,
+    drafts: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Create the `planning` row the wizard writes drafts into (§15.3).
+
+    The row is what makes "立项中 · 第 N 步" visible on the shelf; without it
+    `projects.setup_state` would never have a home.
+    """
+    seed = (seed_idea or "").strip()
+    if not seed:
+        raise HardValidationFailed("seed_idea must not be empty")
+
+    setup = {"step": step, "total_steps": 4, "drafts": drafts or {}}
+    derived_title = (title or "").strip() or seed[:20]
+
+    async with transaction(session):
+        row = await fetch_one(
+            session,
+            """
+            INSERT INTO projects
+                (user_id, title, seed_idea, genre_primary, platform_id, status,
+                 state_version, current_branch, current_loop, setup_state)
+            VALUES
+                (:uid, :title, :seed, :genre, :platform, 'planning', 0, 1, 1,
+                 CAST(:setup AS JSONB))
+            RETURNING id
+            """,
+            uid=user_id,
+            title=derived_title,
+            seed=seed,
+            genre=genre_primary,
+            platform=platform_id,
+            setup=json_dumps(setup),
+        )
+        project_id = str(row["id"])
+    return await get_shelf_row(session, project_id, user_id)
+
+
+async def discard_draft(session: AsyncSession, project_id: str, user_id: str) -> None:
+    """Archive a draft that was superseded by a freshly completed project."""
+    async with transaction(session):
+        await session.execute(
+            text(
+                """
+                UPDATE projects
+                SET status = 'archived', archived_at = now(), updated_at = now()
+                WHERE id = :pid AND user_id = :uid AND status = 'planning'
+                """
+            ),
+            {"pid": project_id, "uid": user_id},
+        )
+
+
+async def validate_taxonomy(session: AsyncSession, payload: ProjectCreate) -> dict[str, Any]:
+    """Validate genre/platform and return the genre row (for plugin_key)."""
+    genre: dict[str, Any] = {}
+    if payload.genre_primary:
+        row = await fetch_one(
+            session,
+            "SELECT code, name, plugin_key FROM genres WHERE code = :code",
+            code=payload.genre_primary,
+        )
+        if not row:
+            raise HardValidationFailed("unknown genre_primary", details={"genre": payload.genre_primary})
+        genre = row
+    if payload.platform_id:
+        row = await fetch_one(
+            session,
+            "SELECT id FROM platform_profiles WHERE id = :id",
+            id=payload.platform_id,
+        )
+        if not row:
+            raise HardValidationFailed(
+                "unknown platform_id", details={"platform": payload.platform_id}
+            )
+    return genre
+
+
+async def list_projects(session: AsyncSession, user_id: str) -> list[dict[str, Any]]:
+    """Legacy listing kept for callers that only need the raw rows.
+
+    The bookshelf uses `list_shelf`, which adds the derived card fields.
+    """
+    return await fetch_all(
+        session,
+        """
+        SELECT id, title, seed_idea, genre_primary, platform_id, tone, status,
+               state_version, current_branch, current_loop, total_words,
+               current_plan_version_id, setup_state, created_at, updated_at
+        FROM projects
+        WHERE user_id = :uid AND archived_at IS NULL
+        ORDER BY created_at DESC
+        """,
+        uid=user_id,
+    )
+
+
+async def get_project(
+    session: AsyncSession, project_id: str, user_id: str | None = None
+) -> dict[str, Any]:
+    sql = """
+        SELECT p.*, u.nickname AS owner_nickname
+        FROM projects p JOIN users u ON u.id = p.user_id
+        WHERE p.id = :pid AND p.archived_at IS NULL
+    """
+    params: dict[str, Any] = {"pid": project_id}
+    if user_id:
+        sql += " AND p.user_id = :uid"
+        params["uid"] = user_id
+    row = await fetch_one(session, sql, **params)
+    if not row:
+        raise NotFound("project not found", details={"project_id": project_id})
+    return row
+
+
+async def get_bible(session: AsyncSession, project_id: str) -> dict[str, Any]:
+    bible = await fetch_one(
+        session,
+        """
+        SELECT id, project_id, current_version, rules, power_system, geography,
+               factions, plugin_state, loop_policy, hidden_truth, updated_at
+        FROM world_bibles WHERE project_id = :pid
+        """,
+        pid=project_id,
+    )
+    if not bible:
+        raise NotFound("world bible not found", details={"project_id": project_id})
+    versions = await fetch_all(
+        session,
+        """
+        SELECT id, version, change_reason, created_at
+        FROM world_bible_versions WHERE project_id = :pid ORDER BY version DESC
+        """,
+        pid=project_id,
+    )
+    characters = await fetch_all(
+        session,
+        """
+        SELECT id, name, role, core_desire, core_fear, flaw, traits, speech_style,
+               status, current_goal, emotion, power_state
+        FROM characters WHERE project_id = :pid ORDER BY created_at
+        """,
+        pid=project_id,
+    )
+    relationships = await fetch_all(
+        session,
+        """
+        SELECT id, from_character, to_character, relation_type, affinity, trust,
+               stance, secrets, note
+        FROM character_relationships WHERE project_id = :pid ORDER BY from_character, to_character
+        """,
+        pid=project_id,
+    )
+    threads = await fetch_all(
+        session,
+        "SELECT * FROM plot_threads WHERE project_id = :pid ORDER BY created_at",
+        pid=project_id,
+    )
+    foreshadows = await fetch_all(
+        session,
+        "SELECT * FROM foreshadows WHERE project_id = :pid ORDER BY created_at",
+        pid=project_id,
+    )
+    truth = await fetch_all(
+        session,
+        "SELECT * FROM truth_fragments WHERE project_id = :pid ORDER BY seq",
+        pid=project_id,
+    )
+    return {
+        "bible": bible,
+        "versions": versions,
+        "characters": characters,
+        "relationships": relationships,
+        "threads": threads,
+        "foreshadows": foreshadows,
+        "truth_fragments": truth,
+    }
+
+
+async def get_plan(session: AsyncSession, project_id: str) -> dict[str, Any]:
+    plan = await fetch_one(
+        session,
+        """
+        SELECT id, version, kind, plan_snapshot, note, is_current, created_at
+        FROM plan_versions WHERE project_id = :pid AND is_current
+        """,
+        pid=project_id,
+    )
+    if not plan:
+        raise NotFound("current plan version not found", details={"project_id": project_id})
+    goals = await fetch_all(
+        session,
+        """
+        SELECT id, parent_id, level, ref_no, title, status, progress,
+               structural_completion, promised_payoff, hook_type
+        FROM goals WHERE project_id = :pid ORDER BY level, ref_no
+        """,
+        pid=project_id,
+    )
+    chapters = await fetch_all(
+        session,
+        """
+        SELECT id, chapter_no, title, status, goal_id, pov_character,
+               word_count, state_version_before, state_version_after, recap
+        FROM chapters WHERE project_id = :pid ORDER BY chapter_no
+        """,
+        pid=project_id,
+    )
+    scenes = await fetch_all(
+        session,
+        """
+        SELECT id, chapter_id, seq, goal_id, pov_character, location_name,
+               goal_text, conflict, outcome, summary
+        FROM scenes WHERE project_id = :pid ORDER BY chapter_id, seq
+        """,
+        pid=project_id,
+    )
+    beats = await fetch_all(
+        session,
+        """
+        SELECT id, chapter_id, scene_id, seq, beat_type, delta_summary
+        FROM beats WHERE project_id = :pid ORDER BY scene_id, seq
+        """,
+        pid=project_id,
+    )
+    return {
+        "plan_version": plan,
+        "goals": goals,
+        "chapters": chapters,
+        "scenes": scenes,
+        "beats": beats,
+    }
+
+
+async def list_chapters(session: AsyncSession, project_id: str) -> list[dict[str, Any]]:
+    return await fetch_all(
+        session,
+        """
+        SELECT c.id, c.chapter_no, c.title, c.status, c.goal_id, c.pov_character,
+               c.word_count, c.state_version_before, c.state_version_after,
+               c.goal_reached_at, c.recap,
+               (SELECT count(*) FROM chapter_versions v
+                 WHERE v.chapter_id = c.id AND v.is_current) AS current_versions,
+               (SELECT max(v.version) FROM chapter_versions v
+                 WHERE v.chapter_id = c.id) AS latest_version
+        FROM chapters c WHERE c.project_id = :pid ORDER BY c.chapter_no
+        """,
+        pid=project_id,
+    )
+
+
+async def create_project(
+    session: AsyncSession,
+    user_id: str,
+    payload: ProjectCreate,
+) -> dict[str, Any]:
+    """Create a project plus a playable demo baseline.
+
+    The bootstrap is deliberately deterministic: the MVP has to be runnable
+    without a real model. It writes the same artefacts a planning node would
+    write: bible version, plan version, one chapter/scene with beats, runtime
+    entities and a version-0 baseline snapshot.
+    """
+    # Tags and the genre plugin come from the taxonomy, not from a hard-coded
+    # demo list: a 都市 project must not be tagged 时间循环 (review P2-6).
+    genre = await validate_taxonomy(session, payload)
+    tags = list(payload.tags)
+    if not tags and genre.get("name"):
+        tags = [str(genre["name"])]
+    plugin = genre.get("plugin_key")
+
+    async with transaction(session):
+        project = await fetch_one(
+            session,
+            """
+            INSERT INTO projects
+                (user_id, title, seed_idea, genre_primary, genre_tags, genre_plugin,
+                 platform_id, tone, status, state_version, current_branch, current_loop)
+            VALUES
+                (:uid, :title, :seed, :genre, :tags, :plugin, :platform,
+                 CAST(:tone AS JSONB), 'planning', 0, 1, 1)
+            RETURNING *
+            """,
+            uid=user_id,
+            title=payload.title,
+            seed=payload.seed_idea,
+            genre=payload.genre_primary,
+            tags=tags,
+            plugin=plugin,
+            platform=payload.platform_id,
+            tone=json_dumps(payload.tone),
+        )
+        project_id = str(project["id"])
+
+        await _returning_id(
+            session,
+            """
+            INSERT INTO narrative_branches (project_id, branch_no, fork_state_version, reason)
+            VALUES (:pid, 1, 0, 'initial branch')
+            RETURNING id
+            """,
+            pid=project_id,
+        )
+
+        # ---- world bible ---------------------------------------------------
+        world = {
+            "rules": [
+                {"rule_type": "thread_open", "params": {"thread": "main"}, "hard": True},
+                {"rule_type": "character_alive", "params": {}, "hard": True},
+                {"rule_type": "timeline_order", "params": {}, "hard": True},
+            ],
+            "power_system": {
+                "name": "回声",
+                "description": "极少数人能在钟声重置的瞬间保留记忆。",
+                "ceilings": {"time_rewind": 3, "echo_perception": 5},
+            },
+            "geography": [
+                {"name": "雾港", "note": "常年被海雾覆盖的港口城市"},
+                {"name": "第十三钟楼", "note": "全城唯一一座停摆的钟楼"},
+            ],
+            "factions": [
+                {"name": "钟楼守夜人", "stance": "中立"},
+                {"name": "回声会", "stance": "敌对"},
+            ],
+            "plugin_state": {"danger_index": 0.25, "loop_iteration": 1},
+            "loop_policy": {"enabled": True, "reset_signal": "第十三声钟"},
+            "hidden_truth": "每一次钟声重置都会抹去一个人的记忆，而林昭的妹妹正是第一个被抹去的人。",
+        }
+        await _returning_id(
+            session,
+            """
+            INSERT INTO world_bibles
+                (project_id, current_version, rules, power_system, geography, factions,
+                 plugin_state, loop_policy, hidden_truth)
+            VALUES
+                (:pid, 1, CAST(:rules AS JSONB), CAST(:power AS JSONB),
+                 CAST(:geo AS JSONB), CAST(:factions AS JSONB),
+                 CAST(:plugin AS JSONB), CAST(:loop AS JSONB), :truth)
+            RETURNING id
+            """,
+            pid=project_id,
+            rules=json_dumps(world["rules"]),
+            power=json_dumps(world["power_system"]),
+            geo=json_dumps(world["geography"]),
+            factions=json_dumps(world["factions"]),
+            plugin=json_dumps(world["plugin_state"]),
+            loop=json_dumps(world["loop_policy"]),
+            truth=world["hidden_truth"],
+        )
+        await _returning_id(
+            session,
+            """
+            INSERT INTO world_bible_versions
+                (project_id, version, snapshot, change_reason, created_by)
+            VALUES (:pid, 1, CAST(:snapshot AS JSONB), 'MVP bootstrap', :uid)
+            RETURNING id
+            """,
+            pid=project_id,
+            snapshot=json_dumps(world),
+            uid=user_id,
+        )
+
+        # ---- characters ----------------------------------------------------
+        characters: dict[str, dict[str, Any]] = {}
+        character_specs = [
+            {
+                "name": "林昭",
+                "role": "protagonist",
+                "core_desire": "找出钟楼停摆与妹妹失踪的真相",
+                "core_fear": "再次失去重要的人",
+                "flaw": "把一切责任揽在自己身上",
+                "traits": ["克制", "执拗", "对细节敏感"],
+                "speech_style": "句子很短，很少用形容词。",
+                "current_goal": "查明第十三声钟的秘密",
+                "emotion": "警惕",
+                "power_state": {"level": 1, "echo_perception": 2, "time_rewind_used": 0},
+            },
+            {
+                "name": "苏晚",
+                "role": "deuteragonist",
+                "core_desire": "离开雾港并保住自己的记忆",
+                "core_fear": "被钟声抹去过去",
+                "flaw": "习惯用谎言保护别人",
+                "traits": ["敏锐", "嘴硬", "行动力强"],
+                "speech_style": "语速快，喜欢反问。",
+                "current_goal": "确认林昭是否也记得上一次循环",
+                "emotion": "戒备",
+                "power_state": {"level": 2, "echo_perception": 4, "time_rewind_used": 1},
+            },
+            {
+                "name": "陈默",
+                "role": "antagonist",
+                "core_desire": "让雾港永远停在同一天",
+                "core_fear": "钟声停止后自己会消失",
+                "flaw": "相信控制等于安全",
+                "traits": ["温和", "偏执", "擅长操控信息"],
+                "speech_style": "礼貌、缓慢，从不直接回答。",
+                "current_goal": "阻止林昭登上钟楼顶层",
+                "emotion": "平静",
+                "power_state": {"level": 4, "echo_perception": 5, "time_rewind_used": 2},
+            },
+            {
+                "name": "老周",
+                "role": "supporting",
+                "core_desire": "守住钟楼的钥匙直到下一个守夜人出现",
+                "core_fear": "再次听见第十三声钟",
+                "flaw": "酗酒",
+                "traits": ["唠叨", "心软"],
+                "speech_style": "带着酒气的方言。",
+                "current_goal": "劝林昭离开钟楼",
+                "emotion": "疲惫",
+                "power_state": {"level": 0, "echo_perception": 0, "time_rewind_used": 0},
+            },
+        ]
+        for spec in character_specs:
+            cid = await _returning_id(
+                session,
+                """
+                INSERT INTO characters
+                    (project_id, name, role, core_desire, core_fear, flaw, traits,
+                     speech_style, status, first_chapter, current_goal, emotion, power_state)
+                VALUES
+                    (:pid, :name, :role, :desire, :fear, :flaw, :traits, :speech,
+                     'alive', 1, :goal, :emotion, CAST(:power AS JSONB))
+                RETURNING id
+                """,
+                pid=project_id,
+                name=spec["name"],
+                role=spec["role"],
+                desire=spec["core_desire"],
+                fear=spec["core_fear"],
+                flaw=spec["flaw"],
+                traits=spec["traits"],
+                speech=spec["speech_style"],
+                goal=spec["current_goal"],
+                emotion=spec["emotion"],
+                power=json_dumps(spec["power_state"]),
+            )
+            characters[spec["name"]] = {"id": cid, **spec}
+
+        relations = [
+            ("林昭", "苏晚", "盟友", 20, 10, "互相试探", []),
+            ("苏晚", "林昭", "盟友", 15, 5, "有所隐瞒", [{"secret": "她记得上一次循环"}]),
+            ("林昭", "陈默", "敌对", -40, -30, "公开敌意", []),
+            ("陈默", "林昭", "敌对", -50, -40, "视为威胁", [{"secret": "他知道林昭妹妹的下落"}]),
+            ("老周", "林昭", "熟人", 25, 20, "想保护他", []),
+        ]
+        for frm, to, rel, affinity, trust, stance, secrets in relations:
+            await _insert(
+                session,
+                """
+                INSERT INTO character_relationships
+                    (project_id, from_character, to_character, relation_type,
+                     affinity, trust, stance, secrets)
+                VALUES
+                    (:pid, :frm, :to, :rel, :affinity, :trust, :stance,
+                     CAST(:secrets AS JSONB))
+                """,
+                pid=project_id,
+                frm=characters[frm]["id"],
+                to=characters[to]["id"],
+                rel=rel,
+                affinity=affinity,
+                trust=trust,
+                stance=stance,
+                secrets=json_dumps(secrets),
+            )
+
+        knowledge = [
+            ("林昭", "bell_tower_stopped", "第十三钟楼的所有钟都停在十一点五十九分。", 1),
+            ("林昭", "sister_missing", "妹妹林夏在十三年前的同一天失踪。", 1),
+            ("苏晚", "remembers_loop", "苏晚保留了上一次循环的记忆。", 1),
+            ("陈默", "controls_bells", "陈默知道如何让钟声停止。", 1),
+            ("老周", "thirteenth_bell", "老周亲耳听过第十三声钟。", 1),
+        ]
+        for name, key, fact, chapter in knowledge:
+            await _insert(
+                session,
+                """
+                INSERT INTO character_knowledge
+                    (project_id, character_id, fact, fact_key, known_at_chapter,
+                     known_at_loop, retention, source)
+                VALUES
+                    (:pid, :cid, :fact, :key, :chapter, 1, 'persistent_across_loops', 'bootstrap')
+                """,
+                pid=project_id,
+                cid=characters[name]["id"],
+                fact=fact,
+                key=key,
+                chapter=chapter,
+            )
+
+        # ---- items ---------------------------------------------------------
+        item_id = await _returning_id(
+            session,
+            """
+            INSERT INTO items (project_id, name, description, is_key_item, retention)
+            VALUES (:pid, '停摆的怀表', '表盘停在十一点五十九分，背面刻着一个"夏"字。',
+                    TRUE, 'persistent_across_loops')
+            RETURNING id
+            """,
+            pid=project_id,
+        )
+        holding_id = await _returning_id(
+            session,
+            """
+            INSERT INTO item_holdings
+                (project_id, item_id, holder_character, location_note, quantity, since_chapter)
+            VALUES (:pid, :iid, :cid, '林昭的外套内袋', 1, 1)
+            RETURNING id
+            """,
+            pid=project_id,
+            iid=item_id,
+            cid=characters["林昭"]["id"],
+        )
+
+        # ---- threads / foreshadows / truth ---------------------------------
+        thread_ids: dict[str, str] = {}
+        for name, ttype, progress, promised in [
+            ("第十三声钟", "main", 0.10, 12),
+            ("妹妹失踪案", "mystery", 0.05, 30),
+            ("苏晚的隐瞒", "sub", 0.00, 8),
+        ]:
+            thread_ids[name] = await _returning_id(
+                session,
+                """
+                INSERT INTO plot_threads
+                    (project_id, name, type, state, progress, opened_chapter,
+                     promised_payoff_chapter)
+                VALUES (:pid, :name, :type, 'open', :progress, 1, :promised)
+                RETURNING id
+                """,
+                pid=project_id,
+                name=name,
+                type=ttype,
+                progress=progress,
+                promised=promised,
+            )
+
+        await _returning_id(
+            session,
+            """
+            INSERT INTO foreshadows
+                (project_id, content, state, importance, planted_chapter,
+                 reveal_plan_chapter, reveal_window_start, reveal_window_end,
+                 related_thread_id)
+            VALUES
+                (:pid, '钟楼内墙上有十三道深浅不一的划痕。', 'planted', 5, 1, 3, 2, 5, :tid)
+            RETURNING id
+            """,
+            pid=project_id,
+            tid=thread_ids["第十三声钟"],
+        )
+        await _returning_id(
+            session,
+            """
+            INSERT INTO foreshadows
+                (project_id, content, state, importance, planted_chapter,
+                 reveal_plan_chapter, reveal_window_start, reveal_window_end)
+            VALUES
+                (:pid, '苏晚袖口沾着和钟楼墙灰一样的白色粉末。', 'planted', 3, 1, 4, 3, 6)
+            RETURNING id
+            """,
+            pid=project_id,
+        )
+        await _returning_id(
+            session,
+            """
+            INSERT INTO truth_fragments
+                (project_id, seq, content, reveal_window_start, reveal_window_end,
+                 reveal_method, required_foreshadow_ids)
+            VALUES
+                (:pid, 1, '雾港每隔十三年重置一次，只有保留记忆的人能看见第十三声钟。',
+                 5, 12, '钟楼顶层', CAST(:required AS JSONB))
+            RETURNING id
+            """,
+            pid=project_id,
+            required=json_dumps([]),
+        )
+        await _returning_id(
+            session,
+            """
+            INSERT INTO timeline_events
+                (project_id, story_time, story_time_sort, chapter_no, location_name,
+                 summary, loop_iteration)
+            VALUES
+                (:pid, '第一日 23:58', 1000, 1, '第十三钟楼外', '林昭回到停摆的钟楼下。', 1)
+            RETURNING id
+            """,
+            pid=project_id,
+        )
+
+        # ---- plan ----------------------------------------------------------
+        plan_version_id = await _returning_id(
+            session,
+            """
+            INSERT INTO plan_versions
+                (project_id, version, kind, plan_snapshot, note, created_by, is_current)
+            VALUES (:pid, 1, 'initial', '{}'::jsonb, 'MVP bootstrap', :uid, TRUE)
+            RETURNING id
+            """,
+            pid=project_id,
+            uid=user_id,
+        )
+
+        book_goal = await _returning_id(
+            session,
+            """
+            INSERT INTO goals
+                (project_id, level, ref_no, title, description, must_happen,
+                 promised_payoff, structural_completion, status, plan_version_id)
+            VALUES
+                (:pid, 'book', 1, '揭开第十三声钟的真相',
+                 '林昭必须在记忆被彻底抹去前找到钟楼循环的源头。',
+                 CAST(:must AS JSONB), '林昭当着全城的面敲响第十四声钟。', 0, 'active', :plan)
+            RETURNING id
+            """,
+            pid=project_id,
+            must=json_dumps(["林昭发现妹妹失踪与钟楼有关", "苏晚选择坦白", "陈默的循环被打破"]),
+            plan=plan_version_id,
+        )
+        volume_goal = await _returning_id(
+            session,
+            """
+            INSERT INTO goals
+                (project_id, parent_id, level, ref_no, title, description,
+                 must_happen, promised_payoff, structural_completion, status, plan_version_id)
+            VALUES
+                (:pid, :parent, 'volume', 1, '第一卷：停摆的钟',
+                 '林昭第一次登上钟楼，确认时间正在重复。',
+                 CAST(:must AS JSONB), '第十三声钟在没有钟摆的情况下响起。', 0, 'active', :plan)
+            RETURNING id
+            """,
+            pid=project_id,
+            parent=book_goal,
+            must=json_dumps(["林昭进入钟楼", "看到墙上的划痕", "听见第十三声钟"]),
+            plan=plan_version_id,
+        )
+        chapter_goal = await _returning_id(
+            session,
+            """
+            INSERT INTO goals
+                (project_id, parent_id, level, ref_no, title, description,
+                 must_happen, promised_payoff, hook_type, structural_completion,
+                 status, plan_version_id)
+            VALUES
+                (:pid, :parent, 'chapter', 1, '第1章：停摆的钟',
+                 '林昭回到钟楼，守夜人老周试图阻止他上楼。',
+                 CAST(:must AS JSONB), '钟楼在没有钟摆的情况下响起第十三声。',
+                 'mystery', 0, 'active', :plan)
+            RETURNING id
+            """,
+            pid=project_id,
+            parent=volume_goal,
+            must=json_dumps(["林昭抵达钟楼", "与老周交涉", "发现墙上的划痕"]),
+            plan=plan_version_id,
+        )
+
+        profile = await fetch_one(
+            session,
+            "SELECT chapter_word_min, chapter_word_max FROM platform_profiles WHERE id = :pid",
+            pid=payload.platform_id,
+        )
+        length_plan = length.beat_plan(
+            (profile or {}).get("chapter_word_min"),
+            (profile or {}).get("chapter_word_max"),
+            payload.length_preset,
+        )
+
+        chapter_id = await _returning_id(
+            session,
+            """
+            INSERT INTO chapters
+                (project_id, chapter_no, title, goal_id, status, pov_character,
+                 word_count, state_version_before, plan_version_id, length_preset)
+            VALUES (:pid, 1, '停摆的钟', :goal, 'outlined', :pov, 0, 0, :plan, :preset)
+            RETURNING id
+            """,
+            pid=project_id,
+            goal=chapter_goal,
+            pov=characters["林昭"]["id"],
+            plan=plan_version_id,
+            preset=length_plan["preset"],
+        )
+        scene_id = await _returning_id(
+            session,
+            """
+            INSERT INTO scenes
+                (project_id, chapter_id, seq, goal_id, pov_character, location_name,
+                 goal_text, conflict, outcome, emotion_before, emotion_after, summary,
+                 plan_version_id)
+            VALUES
+                (:pid, :chapter, 1, :goal, :pov, '第十三钟楼',
+                 '进入钟楼并确认时间停摆。', '老周挡在楼梯口，拒绝交出钥匙。',
+                 'revelation', 4, 6, '林昭用怀表证明自己来过，老周终于让步。', :plan)
+            RETURNING id
+            """,
+            pid=project_id,
+            chapter=chapter_id,
+            goal=chapter_goal,
+            pov=characters["林昭"]["id"],
+            plan=plan_version_id,
+        )
+
+        # Beat count is derived from the chapter's length preset (FR-ONB-08);
+        # the pool is only a source of beat *content*, not of the count. The last
+        # Beat is always the cliffhanger, otherwise `_chapter_structural_completion`
+        # finds no hook and every chapter loses its 0.1 hook weight.
+        beat_pool = [
+            ("hook", "林昭站在雾里，看见钟楼所有指针都停在十一点五十九分。"),
+            ("action", "老周挡在楼梯口，林昭把停摆的怀表放到他面前。"),
+            ("revelation", "林昭登上钟楼，在墙上数出十三道划痕。"),
+            ("complication", "楼梯尽头传来脚步声，更高处的一盏灯亮了。"),
+            ("climax", "钟摆的位置空空如也，指针却开始倒退。"),
+            ("reflection", "林昭靠在墙上，把今晚听到的每句话重新排了一遍。"),
+            ("cliffhanger", "没有钟摆的钟楼响起第十三声，林昭的手机时间归零。"),
+        ]
+        beat_count = int(length_plan["beat_count"])
+        body = [beat_pool[i % (len(beat_pool) - 1)] for i in range(max(0, beat_count - 1))]
+        beats = [
+            (beat_type, summary, index + 1)
+            for index, (beat_type, summary) in enumerate(body)
+        ]
+        beats.append((beat_pool[-1][0], beat_pool[-1][1], len(beats) + 1))
+        beat_ids = []
+        for beat_type, summary, seq in beats:
+            beat_ids.append(
+                await _returning_id(
+                    session,
+                    """
+                    INSERT INTO beats
+                        (project_id, chapter_id, scene_id, seq, beat_type,
+                         delta_summary, plan_version_id)
+                    VALUES (:pid, :chapter, :scene, :seq, :type, :summary, :plan)
+                    RETURNING id
+                    """,
+                    pid=project_id,
+                    chapter=chapter_id,
+                    scene=scene_id,
+                    seq=seq,
+                    type=beat_type,
+                    summary=summary,
+                    plan=plan_version_id,
+                )
+            )
+
+        plan_snapshot = {
+            "book_goal_id": book_goal,
+            "volume_goal_id": volume_goal,
+            "chapter_goal_id": chapter_goal,
+            "chapter_id": chapter_id,
+            "scene_id": scene_id,
+            "beat_ids": beat_ids,
+            "thread_ids": thread_ids,
+            "character_ids": {name: c["id"] for name, c in characters.items()},
+            "item_id": item_id,
+            "item_holding_id": holding_id,
+        }
+        await _insert(
+            session,
+            "UPDATE plan_versions SET plan_snapshot = CAST(:snapshot AS JSONB) WHERE id = :id",
+            snapshot=json_dumps(plan_snapshot),
+            id=plan_version_id,
+        )
+        await _insert(
+            session,
+            """
+            UPDATE projects
+            SET current_plan_version_id = :plan, status = 'serializing', updated_at = now()
+            WHERE id = :pid
+            """,
+            plan=plan_version_id,
+            pid=project_id,
+        )
+
+        # ---- baseline snapshot ---------------------------------------------
+        state = await load_state(session, project_id)
+        await _insert(
+            session,
+            """
+            INSERT INTO state_snapshots
+                (project_id, chapter_id, state_version, branch_no,
+                 snapshot_schema_version, checksum, snapshot, kind, plan_version_id)
+            VALUES
+                (:pid, NULL, 0, 1, 1, :checksum, CAST(:snapshot AS JSONB), 'baseline', :plan)
+            """,
+            pid=project_id,
+            checksum=checksum(state),
+            snapshot=json_dumps(state),
+            plan=plan_version_id,
+        )
+
+    created = await get_project(session, project_id, user_id)
+    return {
+        "project": created,
+        "plan_version_id": plan_version_id,
+        "chapter_id": chapter_id,
+        "scene_id": scene_id,
+        "beat_ids": beat_ids,
+        "character_ids": {name: c["id"] for name, c in characters.items()},
+        "thread_ids": thread_ids,
+        "item_holding_id": holding_id,
+    }
+
+
+async def delete_project(session: AsyncSession, project_id: str, user_id: str) -> None:
+    """Archive only. PRD policy: projects/users are never hard-deleted."""
+    async with transaction(session):
+        result = await session.execute(
+            text(
+                """
+                UPDATE projects SET status = 'archived', archived_at = now(), updated_at = now()
+                WHERE id = :pid AND user_id = :uid AND archived_at IS NULL
+                RETURNING id
+                """
+            ),
+            {"pid": project_id, "uid": user_id},
+        )
+        if not result.first():
+            raise NotFound("project not found", details={"project_id": project_id})

@@ -1,0 +1,15 @@
+{
+  "name": "noveldirector-root",
+  "private": true,
+  "description": "NovelDirector root workspace — start frontend and backend with a single command",
+  "scripts": {
+    "dev": "bash dev.sh",
+    "dev:backend": "cd backend && .venv/bin/uvicorn app.main:app --reload --host 127.0.0.1 --port 8000",
+    "dev:frontend": "cd frontend && npm run dev",
+    "db:start": "/opt/homebrew/opt/postgresql@16/bin/pg_ctl -D /opt/homebrew/var/postgresql@16 -l /opt/homebrew/var/postgresql@16/server.log -o \"-p 5433 -k /tmp\" start",
+    "db:stop": "/opt/homebrew/opt/postgresql@16/bin/pg_ctl -D /opt/homebrew/var/postgresql@16 stop",
+    "db:migrate": "cd backend && .venv/bin/alembic upgrade head",
+    "build": "cd frontend && npm run build",
+    "test": "cd backend && .venv/bin/python -m pytest -q"
+  }
+}
