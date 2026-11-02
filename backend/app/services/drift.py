@@ -4,8 +4,18 @@
 角色 / 剧情线 / 伏笔的名字出现在规划里，改动后的取值文本出现在规划里，
 或改动理由与规划有足够的字面重合（≥ `drift_match_threshold` 字符二元组覆盖）。
 
-找不到落点的改动就是「偏离点」。命中比例达到 `settings.drift_ratio` 时给提示，
-提示里带上偏离点与规划原文，交给作者判断——`commit_delta` 永不因此抛错。
+判定结果有三种，不是两种：
+
+* `on_plan`：找到落点；
+* `off_plan`：有可读文本，但规划里找不到；
+* `unverifiable`：**取值根本没有可读文本**（`progress` / `affinity` / `trust` 这类
+  数字，`{"level": 3}` 这类只含数字的对象）。数字表示程度，规划原文里不可能出现
+  「0.25」这个落点，拿字面匹配去判它必然是「找不到」——那是量具的问题，不是
+  作者的改动偏离了。这类条目不进分子也不进分母，与 FR-REN-05 的
+  `facts.check_facts` 把它们归入 `unverifiable` 是同一个处置。
+
+只有 `off_plan` 计入比例。比例达到 `settings.drift_ratio` 时给提示，提示里带上
+偏离点与规划原文，交给作者判断——`commit_delta` 永不因此抛错。
 
 留痕走 `analytics_events`：`drift_hint_shown`（提交时）与
 `drift_hint_ignored`（作者点「忽略」时）。这两个事件的比值就是标定阈值的唯一
@@ -104,34 +114,59 @@ async def _entity_label(
     return (row or {}).get("label")
 
 
-async def _is_on_plan(
-    session: AsyncSession,
-    project_id: str,
+ON_PLAN = "on_plan"
+OFF_PLAN = "off_plan"
+UNVERIFIABLE = "unverifiable"
+
+
+def _judge(
     corpus: str,
     item: dict[str, Any],
+    *,
     pov_character: str | None,
-) -> bool:
+    label: str | None,
+) -> str:
+    """一项改动的判定：`on_plan` / `off_plan` / `unverifiable`。
+
+    `label` 是实体自己的名字（角色名、剧情线名、伏笔正文），由调用方预取。
+    """
     if not corpus:
         # 没有任何规划可对照（例如空章节），谈不上偏离
-        return True
+        return ON_PLAN
     # 场景视点角色就是这场戏的主角，改他/她本来就在计划之内
-    if pov_character and item.get("entity_id") == pov_character:
-        return True
-    for needle in fact_needles({"to_value": item.get("to_value")}):
+    if pov_character and str(item.get("entity_id")) == str(pov_character):
+        return ON_PLAN
+
+    needles = fact_needles({"to_value": item.get("to_value")})
+    for needle in needles:
         if covers(corpus, needle, threshold=settings.drift_match_threshold):
-            return True
+            return ON_PLAN
     reason = item.get("reason")
-    if isinstance(reason, str) and reason.strip() and covers(
-        corpus, reason, threshold=settings.drift_match_threshold
+    if (
+        isinstance(reason, str)
+        and reason.strip()
+        and covers(corpus, reason, threshold=settings.drift_match_threshold)
     ):
-        return True
+        return ON_PLAN
+    # 落点也可以是「被改的这个东西本身就在规划里」：本章规划点到名的角色 /
+    # 剧情线 / 伏笔，改它属于计划内。这条一直是本模块文档承诺的判据之一，
+    # 但此前只查了取值与理由，`_entity_label()` 查出来的名字只用于展示。
+    if label and covers(corpus, str(label), threshold=settings.drift_match_threshold):
+        return ON_PLAN
+
     # 新建实体（entity_id 为空）只能靠名字落进规划里才算计划内
     if item.get("entity_id") is None:
-        label = item.get("entity_key")
-        return bool(label) and covers(
-            corpus, str(label), threshold=settings.drift_new_entity_threshold
-        )
-    return False
+        entity_key = item.get("entity_key")
+        if entity_key and covers(
+            corpus, str(entity_key), threshold=settings.drift_new_entity_threshold
+        ):
+            return ON_PLAN
+        return OFF_PLAN
+
+    # 取值里没有可读文本（数字 / 只含数字的对象）：字面匹配判不了，不当作偏离。
+    if not needles:
+        return UNVERIFIABLE
+    return OFF_PLAN
 
 
 async def _scene_pov(
@@ -173,17 +208,31 @@ async def detect_drift(
         return None
     pov_character = await _scene_pov(session, project_id, chapter_id, scene_id)
 
+    # 实体名要参与判定，预取一次按 (entity_type, entity_id) 缓存，避免同一条实体
+    # 在一轮里出现两次就查两次库。
+    labels: dict[tuple[str, str], str | None] = {}
+
     points: list[dict[str, Any]] = []
+    unverifiable: list[dict[str, Any]] = []
     for item in items:
-        if await _is_on_plan(session, project_id, corpus, item, pov_character):
+        cache_key = (item["entity_type"], str(item.get("entity_id") or ""))
+        if cache_key not in labels:
+            labels[cache_key] = await _entity_label(
+                session, project_id, item["entity_type"], item.get("entity_id")
+            )
+        label = labels[cache_key]
+        verdict = _judge(corpus, item, pov_character=pov_character, label=label)
+        if verdict == ON_PLAN:
             continue
-        label = item.get("entity_key") or await _entity_label(
-            session, project_id, item["entity_type"], item.get("entity_id")
-        )
+        if verdict == UNVERIFIABLE:
+            unverifiable.append(
+                {"entity_type": item["entity_type"], "field": item["field"]}
+            )
+            continue
         points.append(
             {
                 "entity_type": item["entity_type"],
-                "entity_label": label,
+                "entity_label": item.get("entity_key") or label,
                 "field": item["field"],
                 "to_value": item.get("to_value"),
                 "reason": item.get("reason"),
@@ -192,17 +241,32 @@ async def detect_drift(
 
     if not points:
         return None
-    ratio = round(len(points) / len(items), 3)
+    # 分母只算「判得了的」条目：数字类取值不进分母，否则每一轮都会被
+    # 一条 `thread.progress` 顶到 1/3、2/3，提示就成了每轮必响的噪音。
+    judged = len(items) - len(unverifiable)
+    ratio = round(len(points) / judged, 3)
     if ratio < settings.drift_ratio:
+        return None
+    # 小分母上比例没有分辨率：2 项里 1 项就是 0.5，刚好压线。除非全部偏离，
+    # 否则要求至少 `drift_min_off_plan` 条，免得「1 条真偏离 + 1 条别的」被
+    # 算成「一半都在规划外」。
+    if (
+        judged < settings.drift_min_items
+        and len(points) < settings.drift_min_off_plan
+        and ratio < 1.0
+    ):
         return None
     return {
         "chapter_id": chapter_id,
         "summary": summary,
         "item_count": len(items),
+        "judged_count": judged,
+        "unverifiable_count": len(unverifiable),
         "off_plan_count": len(points),
         "off_plan_ratio": ratio,
         "threshold": settings.drift_ratio,
         "points": points,
+        "unverifiable": unverifiable,
         "plan_reference": reference,
         "ignorable": True,
     }

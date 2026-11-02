@@ -1,6 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import { ApiError, api } from "../api";
-import type { Chapter, ChapterVersion, RenderGateReport, ReviewBundle } from "../types";
+import { describeDeltaValue } from "../lib/deltaValue";
+import type {
+  Chapter,
+  ChapterVersion,
+  RenderGateReport,
+  RenderJob,
+  ReviewBundle,
+} from "../types";
 import { BeatStudio } from "./BeatStudio";
 import { Badge, Card, Empty, errorText, formatTime, Progress, Spinner, statusTone } from "./ui";
 
@@ -76,6 +83,31 @@ const STATUS_LABEL: Record<string, string> = {
   invalidated: "已失效",
 };
 
+const JOB_STATUS_LABEL: Record<RenderJob["status"], string> = {
+  queued: "排队中",
+  running: "渲染中",
+  succeeded: "已完成",
+  failed: "已失败",
+  cancelled: "已终止",
+};
+
+function jobTone(status: RenderJob["status"]): "neutral" | "good" | "warn" | "bad" | "accent" {
+  if (status === "succeeded") return "good";
+  if (status === "failed") return "bad";
+  if (status === "cancelled") return "neutral";
+  return "accent";
+}
+
+/** 后台任务的 `worker_lost` 之类错误是机读码，得翻译成作者能行动的话。 */
+function jobErrorText(job: RenderJob): string {
+  const raw = job.error ?? "";
+  if (raw.startsWith("worker_lost")) {
+    return "后台渲染进程已退出（多为服务重启或代码热重载），任务被自动回收，本章渲染锁已释放，可以直接重新渲染。";
+  }
+  if (raw === "cancelled_by_author") return "作者手动终止了本次渲染。";
+  return raw || "渲染失败，但没有留下错误信息。";
+}
+
 export function Manuscript({
   projectId,
   chapter,
@@ -117,13 +149,24 @@ export function Manuscript({
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
-  /** 后台渲染的逐拍进度：`render` 一章要几分钟，不给进度等于假死。 */
-  const [renderProgress, setRenderProgress] = useState<{ done: number; total: number } | null>(
-    null,
-  );
+  /**
+   * 当前渲染任务。任务跑在服务端，前端只是观察者：
+   * 刷新页面靠 `latestRenderJob` 找回，逐拍进度也从这里读，不再另开一份状态。
+   */
+  const [renderJob, setRenderJob] = useState<RenderJob | null>(null);
+  /** 心跳显示用的本地时钟：作者要能看出「任务还活着」还是「早就凉了」。 */
+  const [clock, setClock] = useState(() => Date.now());
   /** 钩子代码 → 中文标签（章末钩子是读者留存的第一杠杆，不能只显示代码）。 */
   const [hookLabels, setHookLabels] = useState<Record<string, string>>({});
   const aliveRef = useRef(true);
+  /** 已经接管过的任务 id：StrictMode 双挂载会让恢复逻辑跑两遍，避免双份轮询。 */
+  const resumingRef = useRef<string | null>(null);
+  /**
+   * 当前章节 id。轮询是长跑循环，切章后它还会继续收上一章的数据，
+   * 于是「终止渲染」按钮会指向另一章的 job——必须让循环自己认路退出。
+   */
+  const chapterIdRef = useRef(chapter.id);
+  chapterIdRef.current = chapter.id;
 
   useEffect(() => {
     aliveRef.current = true;
@@ -153,7 +196,50 @@ export function Manuscript({
   useEffect(() => {
     setNotice("");
     setError("");
+    // 上一章的任务不能串到这一章的界面上（进度条/终止按钮都会指错对象）。
+    setRenderJob(null);
+    resumingRef.current = null;
   }, [chapter.id]);
+
+  /**
+   * 找回本章最近一次渲染任务。后台任务活在服务端，刷新页面、切走再切回
+   * 都不能让作者以为「任务凭空消失、渲染锁还锁着」。还在跑就自动接管；
+   * 已经失败的就把原因摆在界面上，作者才知道下一步该做什么。
+   */
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .latestRenderJob(projectId, chapter.id)
+      .then(({ job }) => {
+        if (cancelled || !job || !aliveRef.current) return;
+        setRenderJob(job);
+        if (
+          (job.status === "queued" || job.status === "running") &&
+          resumingRef.current !== job.render_job_id
+        ) {
+          resumingRef.current = job.render_job_id;
+          void resumeRender(job);
+        }
+      })
+      .catch(() => {
+        // 取不到任务状态不影响读正文，静默降级。
+      });
+    return () => {
+      cancelled = true;
+    };
+    // resumeRender 是稳定语义的组件内函数，不需要进依赖（进会每轮重建重跑）。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [projectId, chapter.id]);
+
+  const jobActive = renderJob?.status === "queued" || renderJob?.status === "running";
+
+  /** 任务在跑时每 5 秒重算一次「上次心跳多久前」，让假死可见。 */
+  useEffect(() => {
+    if (!jobActive) return;
+    setClock(Date.now());
+    const timer = window.setInterval(() => setClock(Date.now()), 5000);
+    return () => window.clearInterval(timer);
+  }, [jobActive]);
 
   useEffect(() => {
     let cancelled = false;
@@ -207,20 +293,44 @@ export function Manuscript({
   }
 
   /**
-   * 轮询后台渲染任务，直到成功/失败。pageshow 与标签页切走都不影响：
-   * 任务跑在服务端，前端只是观察者。
+   * 轮询后台渲染任务，直到终态。pageshow 与标签页切走都不影响：
+   * 任务跑在服务端，前端只是观察者。`cancelled` 也算终态——作者主动终止
+   * 不该显示成「渲染失败」。
    */
-  async function waitForRender(jobId: string) {
+  async function waitForRender(jobId: string): Promise<RenderJob | null> {
+    const ownerChapter = chapter.id;
     for (;;) {
-      if (!aliveRef.current) return null;
-      const job = await api.renderJob(projectId, chapter.id, jobId);
-      setRenderProgress({ done: job.beats_done, total: job.beats_total });
-      if (job.status === "succeeded") return job;
-      if (job.status === "failed" || job.status === "cancelled") {
-        throw new Error(job.error ? `渲染失败：${job.error}` : "渲染失败，请重试。");
+      // 组件卸载或作者切了章：这个循环不再拥有界面，安静退出。
+      if (!aliveRef.current || chapterIdRef.current !== ownerChapter) return null;
+      const job = await api.renderJob(projectId, ownerChapter, jobId);
+      if (chapterIdRef.current !== ownerChapter) return null;
+      setRenderJob(job);
+      if (job.status === "succeeded" || job.status === "cancelled") return job;
+      if (job.status === "failed") {
+        throw new Error(job.error ? `渲染失败：${jobErrorText(job)}` : "渲染失败，请重试。");
       }
       await new Promise((resolve) => setTimeout(resolve, 1200));
     }
+  }
+
+  /** 任务收尾：成功就切到新版本，被终止就只提示一句。 */
+  async function settleRender(job: RenderJob | null, mode: "first" | "rerender" | "resume") {
+    if (!job || !aliveRef.current) return;
+    if (job.status === "cancelled") {
+      setNotice("已终止渲染，本章可以重新开始渲染。");
+      onChanged();
+      return;
+    }
+    const target = await showRenderedVersion(job.chapter_version_id);
+    const degraded = job.degraded
+      ? `注意：有 ${job.degraded_beats.length} 拍走了本地降级文案，定稿前必须重新渲染。`
+      : "";
+    if (mode === "rerender") {
+      setNotice(`已生成第 ${target?.version ?? "新"} 版正文，旧版本保留为历史。${degraded}`);
+    } else {
+      setNotice(`已渲染 ${job.word_count ?? target?.word_count ?? 0} 字。${degraded}`);
+    }
+    onChanged();
   }
 
   async function showRenderedVersion(versionId: string | null) {
@@ -234,11 +344,44 @@ export function Manuscript({
     return target;
   }
 
+  /** 接管一个已经在跑的任务（刷新页面、切走再切回来）。 */
+  async function resumeRender(job: RenderJob) {
+    setBusy("render");
+    setRenderJob(job);
+    setNotice(`正在接续上次渲染（第 ${job.beats_done}/${job.beats_total} 拍）…`);
+    try {
+      const finished = await waitForRender(job.render_job_id);
+      await settleRender(finished, "resume");
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setBusy(null);
+      if (resumingRef.current === job.render_job_id) resumingRef.current = null;
+    }
+  }
+
+  /** 作者主动终止：释放本章渲染锁，不需要等后端超时回收。 */
+  async function cancelRender() {
+    const job = renderJob;
+    if (!job) return;
+    setBusy("cancel");
+    setError("");
+    try {
+      await api.cancelRenderJob(projectId, chapter.id, job.render_job_id);
+      setNotice("已终止渲染，本章可以重新开始渲染。");
+      setRenderJob(null);
+      onChanged();
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setBusy(null);
+    }
+  }
+
   async function runRender(mode: "first" | "rerender") {
     setBusy("render");
     setError("");
     setNotice("");
-    setRenderProgress(null);
     try {
       const started = await api.renderInBackground(projectId, chapter.id);
       if (!started.queued) {
@@ -254,22 +397,19 @@ export function Manuscript({
       }
       setNotice(`已开始渲染（共 ${started.beats_total ?? 0} 拍），正在逐拍生成……`);
       const job = await waitForRender(started.render_job_id as string);
-      if (!job || !aliveRef.current) return;
-      const target = await showRenderedVersion(job.chapter_version_id);
-      const degraded = job.degraded
-        ? `注意：有 ${job.degraded_beats.length} 拍走了本地降级文案，定稿前必须重新渲染。`
-        : "";
-      setNotice(
-        mode === "first"
-          ? `已渲染 ${job.word_count ?? target?.word_count ?? 0} 字。${degraded}`
-          : `已生成第 ${target?.version ?? "新"} 版正文，旧版本保留为历史。${degraded}`,
-      );
-      onChanged();
+      await settleRender(job, mode);
     } catch (err) {
       setError(errorText(err));
+      // 失败的任务也要留在界面上，否则作者只看到一句「请求失败」，
+      // 不知道是进程挂了还是内容不合规。
+      await api.latestRenderJob(projectId, chapter.id).then(
+        ({ job }) => {
+          if (job && aliveRef.current) setRenderJob(job);
+        },
+        () => undefined,
+      );
     } finally {
       setBusy(null);
-      setRenderProgress(null);
     }
   }
 
@@ -372,6 +512,12 @@ export function Manuscript({
 
   // 闸门结论以服务端为准：`missing` 是可执行的清单，而不是一句「未达标」。
   const renderBlocked = gate ? !gate.ready : !current && chapter.status === "directing";
+
+  /** 心跳距今秒数：任务假死时作者得能自己看出来，而不是干等。 */
+  const heartbeatAge = renderJob?.updated_at
+    ? Math.max(0, Math.round((clock - new Date(renderJob.updated_at).getTime()) / 1000))
+    : null;
+  const staleAfter = renderJob?.stale_after_seconds ?? 300;
 
   return (
     <div className="manuscript-layout">
@@ -484,13 +630,77 @@ export function Manuscript({
 
           {error && <p className="error-box">{error}</p>}
           {notice && <p className="notice-box">{notice}</p>}
-          {renderProgress && renderProgress.total > 0 && (
-            <div style={{ marginTop: "8px" }}>
-              <Progress value={(renderProgress.done / renderProgress.total) * 100} />
-              <p className="muted small">
-                正在渲染第 {Math.min(renderProgress.done + 1, renderProgress.total)} /{" "}
-                {renderProgress.total} 拍…
-              </p>
+
+          {/* 渲染任务面板：状态、逐拍进度、心跳、失败原因、终止入口，缺一不可。 */}
+          {renderJob && (
+            <div className={`render-job ${jobActive ? "render-job-live" : ""}`}>
+              <div className="render-job-head">
+                <Badge tone={jobTone(renderJob.status)}>
+                  {JOB_STATUS_LABEL[renderJob.status] ?? renderJob.status}
+                </Badge>
+                <span className="small">
+                  第 {renderJob.beats_done}/{renderJob.beats_total} 拍
+                  {renderJob.word_count ? ` · ${renderJob.word_count.toLocaleString()} 字` : ""}
+                </span>
+                <span className="muted small render-job-meta">
+                  {renderJob.updated_at
+                    ? `上次心跳 ${heartbeatAge ?? 0} 秒前`
+                    : `创建于 ${formatTime(renderJob.created_at)}`}
+                </span>
+                {jobActive ? (
+                  // 渲染进行中时 busy === "render"，这里不能跟着禁用，否则永远点不了终止。
+                  <button
+                    className="ghost danger small-btn"
+                    onClick={cancelRender}
+                    disabled={busy === "cancel"}
+                    title="取消后台任务并立刻释放本章渲染锁"
+                  >
+                    {busy === "cancel" ? <Spinner label="终止中…" /> : "终止渲染"}
+                  </button>
+                ) : (
+                  <button
+                    className="ghost small-btn"
+                    onClick={() => setRenderJob(null)}
+                    title="收起这条任务记录"
+                  >
+                    知道了
+                  </button>
+                )}
+              </div>
+
+              {jobActive && renderJob.beats_total > 0 && (
+                <Progress value={(renderJob.beats_done / renderJob.beats_total) * 100} />
+              )}
+
+              {jobActive && (
+                <p className="muted small render-job-note">
+                  正在渲染第 {Math.min(renderJob.beats_done + 1, renderJob.beats_total)} /{" "}
+                  {renderJob.beats_total} 拍…
+                  {heartbeatAge !== null && heartbeatAge > staleAfter / 2
+                    ? ` 已经 ${heartbeatAge} 秒没有心跳；超过 ${staleAfter} 秒会被自动回收并释放渲染锁。`
+                    : ""}
+                </p>
+              )}
+
+              {renderJob.status === "failed" && (
+                <p className="small render-job-error">{jobErrorText(renderJob)}</p>
+              )}
+
+              {renderJob.status === "succeeded" && (
+                <p className="muted small render-job-note">
+                  已生成 {renderJob.word_count?.toLocaleString() ?? "—"} 字
+                  {renderJob.degraded
+                    ? ` · ${renderJob.degraded_beats?.length ?? 0} 拍走了本地降级文案，定稿前需重渲染`
+                    : ""}
+                  {renderJob.finished_at ? ` · ${formatTime(renderJob.finished_at)}` : ""}
+                </p>
+              )}
+
+              {renderJob.status === "cancelled" && (
+                <p className="muted small render-job-note">
+                  本次渲染已终止，本章渲染锁已释放，可以重新开始渲染。
+                </p>
+              )}
             </div>
           )}
 
@@ -555,7 +765,7 @@ export function Manuscript({
                 {polishFactsCheck.missing_facts.map((item, index) => (
                   <li key={index}>
                     第 {item.beat_seq ?? "?"} 拍 · {item.entity_type ?? "?"}.{item.field ?? "?"}：
-                    {String(item.needle ?? item.to_value ?? "")}
+                    {item.needle ?? describeDeltaValue(item.to_value)}
                   </li>
                 ))}
               </ul>

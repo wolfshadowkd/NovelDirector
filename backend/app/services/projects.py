@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from sqlalchemy import text
@@ -11,6 +12,8 @@ from app.schemas.contracts import ProjectCreate
 from app.services import length
 from app.services.common import checksum, json_dumps, transaction
 from app.services.state.state_view import load_state
+
+logger = logging.getLogger("noveldirector.projects")
 
 
 def _insert(session: AsyncSession, sql: str, **params: Any):
@@ -396,6 +399,90 @@ async def restore_project(
     return await get_shelf_row(session, project_id, user_id)
 
 
+#: 彻底删除前统计一下要连带删掉什么，界面据此说清代价。
+_PURGE_COUNTS = """
+    SELECT
+      (SELECT count(*) FROM chapters        WHERE project_id = :pid) AS chapters,
+      (SELECT count(*) FROM scenes          WHERE project_id = :pid) AS scenes,
+      (SELECT count(*) FROM beats           WHERE project_id = :pid) AS beats,
+      (SELECT count(*) FROM chapter_versions WHERE project_id = :pid) AS versions,
+      (SELECT count(*) FROM state_deltas    WHERE project_id = :pid) AS deltas,
+      (SELECT count(*) FROM state_snapshots WHERE project_id = :pid) AS snapshots,
+      (SELECT count(*) FROM characters      WHERE project_id = :pid) AS characters
+"""
+
+
+async def purge_project(
+    session: AsyncSession,
+    project_id: str,
+    user_id: str,
+    confirm_title: str,
+) -> dict[str, Any]:
+    """彻底删除一本**已归档**的小说，连同它的全部状态与正文版本。
+
+    三道闸门，缺一不可：
+
+    1. **必须是已归档**。`archived_at IS NOT NULL` 才算——「先归档再删除」是产品
+       刻意留下的缓冲：归档可逆，删除不可逆，中间必须有一次人为停顿。
+    2. **标题必须原样回填**。不可撤销的操作不该靠一个布尔值放行，作者得把书名
+       打一遍，界面才有资格点亮按钮。
+    3. **append-only 逃生阀只在本事务内打开**。`set_config(..., true)` 是
+       transaction-local，COMMIT/ROLLBACK 后自动失效；见 `purge_guard_0011.sql`。
+
+    删除本身靠外键 `ON DELETE CASCADE` 完成：chapters / scenes / beats /
+    chapter_versions / state_deltas / delta_items / characters / plan_versions /
+    render_jobs 等全部随 project 行一起消失。`analytics_events` 与
+    `usage_records` 是 `ON DELETE SET NULL`——成本和埋点记录保留，但不再指向
+    任何一本书（这是 schema 既有的选择，不是这里加的）。
+
+    刻意**不**写 analytics 事件：既然叫「彻底删除」，就不该留下能反查到这本书的
+    记录；删了什么通过返回值和系统日志告知。
+    """
+    async with transaction(session):
+        row = await fetch_one(
+            session,
+            "SELECT id, title, status, archived_at FROM projects "
+            "WHERE id = :pid AND user_id = :uid",
+            pid=project_id,
+            uid=user_id,
+        )
+        if not row:
+            raise NotFound("project not found", details={"project_id": project_id})
+        if row.get("archived_at") is None or str(row["status"]) != "archived":
+            raise Conflict(
+                "only archived projects can be purged; archive it first",
+                details={"project_id": project_id, "status": str(row["status"])},
+            )
+
+        expected = str(row["title"]).strip()
+        if confirm_title.strip() != expected:
+            raise HardValidationFailed(
+                "confirm_title does not match the project title",
+                details={"project_id": project_id, "expected_title": expected},
+            )
+
+        counts = await fetch_one(session, _PURGE_COUNTS, pid=project_id) or {}
+
+        # transaction-local 的逃生阀：只放行这一次删除里的 append-only 写入。
+        await session.execute(
+            text("SELECT set_config('noveldirector.purge', 'on', true)")
+        )
+        await session.execute(
+            text("DELETE FROM projects WHERE id = :pid AND user_id = :uid"),
+            {"pid": project_id, "uid": user_id},
+        )
+
+    logger.warning(
+        "project purged: id=%s title=%r counts=%s", project_id, expected, counts
+    )
+    return {
+        "purged": True,
+        "project_id": project_id,
+        "title": expected,
+        "deleted": {key: int(value or 0) for key, value in counts.items()},
+    }
+
+
 async def save_setup_state(
     session: AsyncSession,
     project_id: str,
@@ -404,17 +491,24 @@ async def save_setup_state(
     step: int | None = None,
     drafts: dict[str, Any] | None = None,
     total_steps: int | None = None,
+    title: str | None = None,
 ) -> dict[str, Any]:
-    """Persist wizard progress so the book can be resumed later (§15.3)."""
-    patch: dict[str, Any] = {}
+    """Persist wizard progress so the book can be resumed later (§15.3).
+
+    `drafts` is merged key by key, not replaced: the wizard now autosaves single
+    fields (书名、档位、一次生成结果), and a full-object write would let a slow
+    request clobber a newer one. Merging means "I only touched `title`" is
+    expressible, which is what makes field-level autosave safe.
+    """
+    meta: dict[str, Any] = {}
     if step is not None:
         if step < 1:
             raise HardValidationFailed("step must be >= 1")
-        patch["step"] = step
+        meta["step"] = step
     if total_steps is not None:
-        patch["total_steps"] = total_steps
-    if drafts is not None:
-        patch["drafts"] = drafts
+        meta["total_steps"] = total_steps
+
+    clean_title = (title or "").strip() or None
 
     async with transaction(session):
         row = await fetch_one(
@@ -431,18 +525,44 @@ async def save_setup_state(
                 "only a project in planning keeps wizard progress",
                 details={"status": row["status"]},
             )
-        updated = await fetch_one(
-            session,
-            """
-            UPDATE projects
-            SET setup_state = COALESCE(setup_state, '{}'::jsonb) || CAST(:patch AS JSONB),
-                updated_at = now()
-            WHERE id = :pid
-            RETURNING setup_state
-            """,
-            patch=json_dumps(patch),
-            pid=project_id,
-        )
+
+        if drafts is None:
+            updated = await fetch_one(
+                session,
+                """
+                UPDATE projects
+                SET setup_state = COALESCE(setup_state, '{}'::jsonb) || CAST(:meta AS JSONB),
+                    title = COALESCE(:title, title),
+                    updated_at = now()
+                WHERE id = :pid
+                RETURNING setup_state
+                """,
+                meta=json_dumps(meta),
+                title=clean_title,
+                pid=project_id,
+            )
+        else:
+            updated = await fetch_one(
+                session,
+                """
+                UPDATE projects
+                SET setup_state = jsonb_set(
+                        COALESCE(setup_state, '{}'::jsonb) || CAST(:meta AS JSONB),
+                        '{drafts}',
+                        COALESCE(setup_state->'drafts', '{}'::jsonb)
+                            || CAST(:drafts AS JSONB),
+                        true
+                    ),
+                    title = COALESCE(:title, title),
+                    updated_at = now()
+                WHERE id = :pid
+                RETURNING setup_state
+                """,
+                meta=json_dumps(meta),
+                drafts=json_dumps(drafts),
+                title=clean_title,
+                pid=project_id,
+            )
     return {"project_id": project_id, "setup_state": updated["setup_state"]}
 
 
@@ -450,6 +570,7 @@ async def create_draft(
     session: AsyncSession,
     user_id: str,
     *,
+    draft_id: str | None = None,
     title: str | None = None,
     seed_idea: str,
     genre_primary: str | None = None,
@@ -461,6 +582,10 @@ async def create_draft(
 
     The row is what makes "立项中 · 第 N 步" visible on the shelf; without it
     `projects.setup_state` would never have a home.
+
+    `draft_id` is supplied by the client so the call is idempotent: a retry, a
+    double click, or React StrictMode mounting the effect twice all land on the
+    same row instead of leaving two half-empty books on the shelf.
     """
     seed = (seed_idea or "").strip()
     if not seed:
@@ -470,24 +595,64 @@ async def create_draft(
     derived_title = (title or "").strip() or seed[:20]
 
     async with transaction(session):
-        row = await fetch_one(
-            session,
-            """
-            INSERT INTO projects
-                (user_id, title, seed_idea, genre_primary, platform_id, status,
-                 state_version, current_branch, current_loop, setup_state)
-            VALUES
-                (:uid, :title, :seed, :genre, :platform, 'planning', 0, 1, 1,
-                 CAST(:setup AS JSONB))
-            RETURNING id
-            """,
-            uid=user_id,
-            title=derived_title,
-            seed=seed,
-            genre=genre_primary,
-            platform=platform_id,
-            setup=json_dumps(setup),
-        )
+        if draft_id:
+            row = await fetch_one(
+                session,
+                """
+                INSERT INTO projects
+                    (id, user_id, title, seed_idea, genre_primary, platform_id, status,
+                     state_version, current_branch, current_loop, setup_state)
+                VALUES
+                    (CAST(:draft_id AS UUID), :uid, :title, :seed, :genre, :platform,
+                     'planning', 0, 1, 1, CAST(:setup AS JSONB))
+                ON CONFLICT (id) DO NOTHING
+                RETURNING id
+                """,
+                draft_id=draft_id,
+                uid=user_id,
+                title=derived_title,
+                seed=seed,
+                genre=genre_primary,
+                platform=platform_id,
+                setup=json_dumps(setup),
+            )
+            if not row:
+                existing = await fetch_one(
+                    session,
+                    "SELECT id, user_id, status FROM projects WHERE id = CAST(:draft_id AS UUID)",
+                    draft_id=draft_id,
+                )
+                # 别人的 id 与「已经建完的书」都不该被复用；两种情况都只回
+                # 一句冲突，不透露这一行到底属于谁。
+                if (
+                    not existing
+                    or str(existing["user_id"]) != user_id
+                    or existing["status"] != "planning"
+                ):
+                    raise Conflict(
+                        "draft id is not reusable",
+                        details={"draft_id": draft_id},
+                    )
+                return await get_shelf_row(session, str(existing["id"]), user_id)
+        else:
+            row = await fetch_one(
+                session,
+                """
+                INSERT INTO projects
+                    (user_id, title, seed_idea, genre_primary, platform_id, status,
+                     state_version, current_branch, current_loop, setup_state)
+                VALUES
+                    (:uid, :title, :seed, :genre, :platform, 'planning', 0, 1, 1,
+                     CAST(:setup AS JSONB))
+                RETURNING id
+                """,
+                uid=user_id,
+                title=derived_title,
+                seed=seed,
+                genre=genre_primary,
+                platform=platform_id,
+                setup=json_dumps(setup),
+            )
         project_id = str(row["id"])
     return await get_shelf_row(session, project_id, user_id)
 
@@ -689,17 +854,28 @@ async def get_plan(session: AsyncSession, project_id: str) -> dict[str, Any]:
 
 
 async def list_chapters(session: AsyncSession, project_id: str) -> list[dict[str, Any]]:
+    """章节列表 + 所属目标（目标树左栏的数据源）。
+
+    早先只查 `chapters`，`must_happen` / `structural_completion` / `goal_title`
+    全都不在返回里，前端拿到 null 就显示成「结构完成度 0% · 关键事件 0/0」——
+    而渲染闸门读的是 `goals`，同一章在闸门里其实是 45% / 1-2（2026-10-31）。
+    """
     return await fetch_all(
         session,
         """
         SELECT c.id, c.chapter_no, c.title, c.status, c.goal_id, c.pov_character,
-               c.word_count, c.state_version_before, c.state_version_after,
+               c.word_count, c.length_preset,
+               c.state_version_before, c.state_version_after,
                c.goal_reached_at, c.recap,
+               g.title AS goal_title, g.description AS goal_description,
+               g.must_happen, g.structural_completion, g.completion_detail,
+               g.hook_type, g.promised_payoff, g.status AS goal_status,
                (SELECT count(*) FROM chapter_versions v
                  WHERE v.chapter_id = c.id AND v.is_current) AS current_versions,
                (SELECT max(v.version) FROM chapter_versions v
                  WHERE v.chapter_id = c.id) AS latest_version
-        FROM chapters c WHERE c.project_id = :pid ORDER BY c.chapter_no
+        FROM chapters c LEFT JOIN goals g ON g.id = c.goal_id
+        WHERE c.project_id = :pid ORDER BY c.chapter_no
         """,
         pid=project_id,
     )

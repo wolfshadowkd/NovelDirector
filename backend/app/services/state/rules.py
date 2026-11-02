@@ -6,6 +6,7 @@ from sqlalchemy import bindparam, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import fetch_one
+from app.services.common import int_or_none, number_or_none, uuid_or_none
 from app.services.state.field_dictionary import ENTITY_TABLE
 
 RULE_TYPES = {
@@ -32,11 +33,23 @@ def _violation(rule: str, message: str, **details: Any) -> dict[str, Any]:
 async def _fetch_in(
     session: AsyncSession, sql: str, ids: list[str], **params: Any
 ) -> list[dict[str, Any]]:
-    """Run one `IN (:ids)` query instead of one query per id (M1 §7)."""
+    """Run one `IN (:ids)` query instead of one query per id (M1 §7).
+
+    **非 UUID 的 id 在这里被丢掉，不发给 Postgres。** 这些 id 全部来自模型
+    输出，而模型逐字复制 UUID 并不可靠（实测会把两个 id 的前后半段拼起来）。
+    直接绑定会让 asyncpg 在参数校验阶段抛 `invalid UUID ...`，SQLAlchemy 包成
+    `DBAPIError`，整个请求 500——作者只看到「服务内部错误」。
+
+    丢掉之后，调用方原本的「查不到就是违规」逻辑自然生效：这个 id 指向不存在
+    的实体，本来就该判 `not found`，而不是把接口炸掉。
+    """
     if not ids:
         return []
+    valid = [uid for uid in (uuid_or_none(i) for i in ids) if uid]
+    if not valid:
+        return []
     stmt = text(sql).bindparams(bindparam("ids", expanding=True))
-    result = await session.execute(stmt, {"ids": ids, **params})
+    result = await session.execute(stmt, {"ids": valid, **params})
     return [dict(row) for row in result.mappings().all()]
 
 
@@ -197,11 +210,62 @@ async def validate_items(
     for item in items:
         et = item["entity_type"]
         field = item["field"]
-        to_value = item.get("to_value") or {}
+        raw_value = item.get("to_value")
+        # 只有对象才能当「可选参数」读。标量原样留着会在下面的 `.get()` 上抛
+        # AttributeError，表现为提交时 500；形状问题交给各字段自己的显式检查。
+        to_value = raw_value if isinstance(raw_value, dict) else {}
+
+        # 模型边界（`director._normalize_items`）已经把「只给了一句人话」的
+        # knowledge 项补成 `{fact, fact_key}`。走到这里还缺字段，说明形状真的
+        # 不对——在提交前用中文说清楚，而不是等 projector 抛
+        # `knowledge/add requires to_value.fact_key`（2026-11-01 线上）。
+        if (
+            et == "knowledge"
+            and field == "add"
+            and not (to_value.get("fact") and to_value.get("fact_key"))
+        ):
+            violations.append(
+                _violation(
+                    "knowledge_shape",
+                    "knowledge.add 的 to_value 必须是 {fact, fact_key} 对象",
+                    got=type(raw_value).__name__,
+                    value=str(raw_value)[:80],
+                )
+            )
+
+        # `plot_threads.progress` 是 NUMERIC(4,3)+CHECK 0~1，`goals.progress` 是
+        # NUMERIC(5,2)。模型写一句「高」或者一个对象时，asyncpg 报的是
+        # `invalid input syntax for type numeric` → DBAPIError → 500。量纲换算在
+        # 边界与提交处做完了，走到这里还不是数字，说明这一项真的没法落库。
+        if (
+            field == "progress"
+            and et in {"thread", "goal"}
+            and number_or_none(raw_value) is None
+        ):
+            violations.append(
+                _violation(
+                    "progress_shape",
+                    "progress 必须是数字（剧情线 0~1，目标 0~100）",
+                    entity_type=et,
+                    got=type(raw_value).__name__,
+                    value=str(raw_value)[:80],
+                )
+            )
 
         if et == "timeline" and field == "add_event":
             sort = to_value.get("story_time_sort")
-            if sort is not None:
+            sort_int = int_or_none(sort)
+            if sort is not None and sort_int is None:
+                # `int("第9000位")` 会抛 ValueError，被事务包成 500；这里先说清楚。
+                violations.append(
+                    _violation(
+                        "timeline_shape",
+                        "story_time_sort 必须是整数",
+                        got=type(sort).__name__,
+                        value=str(sort)[:80],
+                    )
+                )
+            elif sort_int is not None:
                 row = await fetch_one(
                     session,
                     """
@@ -210,9 +274,9 @@ async def validate_items(
                     WHERE project_id = :pid AND loop_iteration = :loop
                     """,
                     pid=project_id,
-                    loop=int(to_value.get("loop_iteration", 1)),
+                    loop=int_or_none(to_value.get("loop_iteration")) or 1,
                 )
-                if row and row["max_sort"] is not None and int(sort) < int(row["max_sort"]):
+                if row and row["max_sort"] is not None and sort_int < int(row["max_sort"]):
                     violations.append(
                         _violation(
                             "timeline_order",
@@ -224,15 +288,18 @@ async def validate_items(
 
         if et == "item_holding" and field in {"use", "lose", "destroy", "transfer"}:
             entity_id = str(item.get("entity_id"))
-            row = await fetch_one(
-                session,
-                """
-                SELECT id, quantity FROM item_holdings
-                WHERE project_id = :pid AND id = :id
-                """,
-                pid=project_id,
-                id=entity_id,
-            )
+            # 非 UUID 直接判「找不到」，不要绑进 SQL（见 `_fetch_in`）。
+            row = None
+            if uuid_or_none(entity_id):
+                row = await fetch_one(
+                    session,
+                    """
+                    SELECT id, quantity FROM item_holdings
+                    WHERE project_id = :pid AND id = :id
+                    """,
+                    pid=project_id,
+                    id=uuid_or_none(entity_id),
+                )
             if not row:
                 violations.append(
                     _violation("item_available", "holding not found", holding_id=entity_id)
@@ -252,15 +319,17 @@ async def validate_items(
 
         if et == "foreshadow" and field == "reveal":
             entity_id = str(item.get("entity_id"))
-            row = await fetch_one(
-                session,
-                """
-                SELECT id, content, reveal_window_start, reveal_window_end
-                FROM foreshadows WHERE project_id = :pid AND id = :id
-                """,
-                pid=project_id,
-                id=entity_id,
-            )
+            row = None
+            if uuid_or_none(entity_id):
+                row = await fetch_one(
+                    session,
+                    """
+                    SELECT id, content, reveal_window_start, reveal_window_end
+                    FROM foreshadows WHERE project_id = :pid AND id = :id
+                    """,
+                    pid=project_id,
+                    id=uuid_or_none(entity_id),
+                )
             if row:
                 start = row["reveal_window_start"]
                 end = row["reveal_window_end"]

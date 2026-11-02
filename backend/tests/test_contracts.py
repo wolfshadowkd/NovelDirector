@@ -49,7 +49,7 @@ def _enum_values(conn, name: str) -> set[str]:
 def test_migration_head_and_table_count(engine):
     with engine.connect() as conn:
         version = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-        assert version == "0010"
+        assert version == "0011"
         count = conn.execute(
             text("SELECT count(*) FROM pg_tables WHERE schemaname = 'public'")
         ).scalar_one()

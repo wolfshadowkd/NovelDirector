@@ -27,6 +27,10 @@ from app.db.session import fetch_one
 
 configure_logging(settings.log_level, log_dir=settings.log_dir)
 logger = logging.getLogger("noveldirector")
+# 启动时把「日志到底写哪」打进日志本身。这个项目曾经因为 cwd 不同出现过
+# 两套 logs/ 目录（backend/logs 与仓库根 logs），排查时永远只看到一半；
+# 一行绝对路径能省掉这种来回猜。
+logger.info("logging to %s", settings.log_dir)
 
 app = FastAPI(
     title=settings.app_name,

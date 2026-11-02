@@ -424,6 +424,15 @@ button.big {
   border-bottom: 1px solid var(--line-soft);
   margin-bottom: 20px;
   overflow-x: auto;
+  /* 选中态的 2px 下划线落在 bottom:-1px，比按钮高 1px；而 overflow-x:auto 会把
+     overflow-y 也算成 auto，于是这条下划线让标签栏多出 1px 纵向可滚动区域，
+     右侧就长出一条竖滚动条。标签栏本来不该有滚动条，两轴都藏掉，
+     横向溢出时仍可用触控板/Shift+滚轮滑动。 */
+  scrollbar-width: none;
+}
+
+.tabs::-webkit-scrollbar {
+  display: none;
 }
 
 .tab {
@@ -659,6 +668,52 @@ button.big {
 .check-bad {
   border-color: rgba(217, 124, 109, 0.32);
   background: var(--bad-soft);
+}
+
+.check-warn {
+  border-color: rgba(212, 169, 85, 0.36);
+  background: var(--warn-soft);
+}
+
+/* ------------------------------------------------------- render job panel */
+
+/* 渲染任务的实时状态条：作者必须随时能看到「跑到哪、还活着没、怎么停」。 */
+.render-job {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 12px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.render-job-live {
+  border-color: rgba(201, 169, 107, 0.34);
+  background: var(--accent-soft);
+}
+
+.render-job-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.render-job-meta {
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+}
+
+.render-job-note {
+  margin: 0;
+}
+
+.render-job-error {
+  margin: 0;
+  color: #f0b3a8;
+  word-break: break-word;
 }
 
 .callout {
@@ -1252,6 +1307,68 @@ input[type="range"]::-webkit-slider-thumb {
   justify-content: flex-end;
   gap: 8px;
   margin-top: 18px;
+}
+
+/* ------------------------------------------- 彻底删除（不可撤销，必须吓人） */
+
+/* 删除入口只出现在「已归档」卡片里，并且用红色和其余菜单项拉开距离：
+   它旁边就是「从归档恢复」，两者视觉上不能长得一样。 */
+.shelf-menu button.shelf-menu-danger {
+  color: var(--bad);
+}
+
+.shelf-menu button.shelf-menu-danger:hover {
+  background: var(--bad-soft);
+  color: #f0b3a8;
+}
+
+/* 表格视图里的「恢复 / 彻底删除」并排，删除用文字色区分而不是再做一个实心红按钮。 */
+.shelf-row-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+button.ghost.danger-text {
+  color: var(--bad);
+}
+
+button.ghost.danger-text:hover:not(:disabled) {
+  color: #f0b3a8;
+  border-color: rgba(217, 124, 109, 0.4);
+}
+
+.shelf-purge .shelf-impact-keep {
+  color: var(--good);
+}
+
+.shelf-purge-title {
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--bad-soft);
+  color: #f0b3a8;
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+.shelf-purge-hint {
+  margin: 2px 0 0;
+  color: var(--warn);
+}
+
+/* 删除成功后的回执条：check-banner 默认是纵向的，这里要一行文字 + 一个关闭键。 */
+.shelf-notice {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 16px;
+}
+
+.shelf-notice > span {
+  flex: 1;
+  min-width: 0;
 }
 
 /* ---------------------------------------------------------------- director */
@@ -2098,6 +2215,12 @@ tbody tr:last-child td {
   font-variant-numeric: tabular-nums;
 }
 
+/* 模型没给分、按中性分兜底的维度：数字保留但不抢眼，避免把兜底值当成判断。 */
+.score-grid span.is-guessed b {
+  color: var(--muted);
+  border-bottom: 1px dotted var(--line);
+}
+
 .option-card footer {
   display: flex;
   align-items: center;
@@ -2287,6 +2410,23 @@ tbody tr:last-child td {
   padding-left: 9px;
 }
 
+/* 大纲计划 vs 已落账：不区分的话，作者会以为整章故事早就被写死了。 */
+.script-beats > li.script-beat-planned {
+  border-left-color: var(--line);
+}
+
+.script-beats > li.script-beat-planned .beat-type {
+  color: var(--muted);
+}
+
+.script-legend {
+  margin: 0 0 8px;
+}
+
+.script-scene-count {
+  margin-left: auto;
+}
+
 .beat-head {
   display: flex;
   align-items: center;
@@ -2329,9 +2469,10 @@ tbody tr:last-child td {
 
 .fact-value {
   color: var(--text);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  /* 事实文本可能很长（认知 fact 是一整句）：允许换行，别截成省略号。 */
+  white-space: normal;
+  word-break: break-word;
+  min-width: 0;
 }
 
 .gate-missing {
@@ -2444,4 +2585,193 @@ tbody tr:last-child td {
   .prose {
     font-size: 16px;
   }
+}
+
+/* ── 建书页 ────────────────────────────────────────────────────────────────
+   弹窗是"事务"，页面是"地点"。改成页面之后，它可以被刷新、收藏、后退，
+   作者也就能接受"先离开一会儿"。左栏是回看入口，不是向导的进度条。 */
+
+.onboarding-page {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+}
+
+.onboarding-head {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 14px 24px;
+  border-bottom: 1px solid var(--line-soft);
+  background: var(--bg-soft);
+}
+
+.onboarding-head-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.onboarding-head-title h2 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.onboarding-save {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.onboarding-save i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--good);
+}
+
+.onboarding-save.is-saving i {
+  background: var(--warn);
+}
+
+.onboarding-save.is-error {
+  color: var(--bad);
+}
+
+.onboarding-save.is-error i {
+  background: var(--bad);
+}
+
+.onboarding-body {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 220px minmax(0, 1fr);
+}
+
+.onboarding-rail {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 16px 10px;
+  border-right: 1px solid var(--line-soft);
+  background: var(--bg-soft);
+}
+
+.onboarding-step {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid transparent;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--muted);
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.onboarding-step:hover:not(:disabled) {
+  background: var(--panel);
+}
+
+.onboarding-step:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+.onboarding-step.is-current {
+  background: var(--accent-soft);
+  border-color: rgba(201, 169, 107, 0.35);
+  color: var(--text);
+}
+
+.onboarding-step.is-done {
+  color: var(--good);
+}
+
+.onboarding-step-num {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  border: 1px solid currentColor;
+  display: grid;
+  place-items: center;
+  font-size: 11px;
+}
+
+.onboarding-step-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.onboarding-step-text b {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.onboarding-step-text em {
+  font-style: normal;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.onboarding-rail-note {
+  margin: 16px 12px 0;
+  font-size: 11px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+
+.onboarding-main {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.onboarding-content {
+  flex: 1;
+  overflow-y: auto;
+  padding: 20px 24px;
+  font-size: 13px;
+  color: var(--text);
+}
+
+/* 内容区顶部的步骤标题。改成页面布局后步骤名搬到左栏，内容区一进来就是
+   「快速灵感模板」，看起来像少了一截——这里补回完整名字 + 一句说明。 */
+.onboarding-content-head {
+  margin-bottom: 18px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.onboarding-content-head h3 {
+  margin-bottom: 6px;
+  font-size: 16px;
+  color: var(--text);
+}
+
+.onboarding-content-head p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.65;
+  color: var(--muted);
+  /* 这里不要设 ch 单位的 max-width：`ch` 是「0」的宽度，中文一个字约占 2ch，
+     62ch 只相当于 31 个汉字，会在容器还很宽的时候就提前折行。 */
 }

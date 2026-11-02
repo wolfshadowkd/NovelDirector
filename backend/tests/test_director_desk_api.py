@@ -212,3 +212,34 @@ async def test_filtered_options_are_queryable_but_not_delivered(client, project,
     assert rows[0]["id"] == options["options"][0]["id"]
     assert rows[0]["passed_filter"] is False
     assert rows[0]["filter_reason"]
+
+
+@pytest.mark.asyncio
+async def test_recompute_keeps_manual_conclude(client, project, session_factory):
+    """回归：重算结构完成度不得擦掉手动收束。
+
+    `_recompute_goals` 会用 `_chapter_structural_completion` 的结果整体覆盖
+    `completion_detail`，而 `manual_conclude` 只存在于旧 detail 里——不显式继承
+    就会被抹掉，闸门重新锁上（2026-10-31 实测踩到）。
+    """
+    from sqlalchemy import text
+
+    from app.services.state.service import _recompute_goals
+
+    pid = project["project"]["id"]
+    cid = project["chapter_id"]
+    ds = await _open_session(client, project)
+    await client.post(f"/api/projects/{pid}/sessions/{ds['id']}/conclude")
+
+    async with session_factory() as session:
+        chapter = (
+            await session.execute(
+                text("SELECT id, goal_id FROM chapters WHERE id = :cid"), {"cid": cid}
+            )
+        ).mappings().one()
+        await _recompute_goals(session, pid, dict(chapter))
+        await session.commit()
+
+    gate = (await client.get(f"/api/projects/{pid}/chapters/{cid}/render-gate")).json()
+    assert gate["manual_conclude"] is not None
+    assert gate["ready"] is True

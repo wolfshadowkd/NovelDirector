@@ -22,8 +22,15 @@ from app.db.session import SessionLocal, fetch_all, fetch_one
 from app.schemas.contracts import CommitResult, CustomInput, DeltaDraft
 from app.services import director_context, fake_llm
 from app.services.analytics import record_event
-from app.services.common import json_dumps, transaction
+from app.services.common import (
+    clip_text,
+    coerce_progress,
+    json_dumps,
+    normalize_knowledge_value,
+    transaction,
+)
 from app.services.model_gateway import model_gateway
+from app.services.state.enums import enum_item_errors
 from app.services.state.field_dictionary import FIELD_DICTIONARY
 from app.services.state.rules import RULE_TYPES, validate_action_contract
 from app.services.state.service import commit_delta, result_for_delta
@@ -42,6 +49,41 @@ SCORE_WEIGHTS: dict[str, float] = {
 }
 SCORE_MAX = 10.0
 RISK_MAX = 1.0
+
+#: `choice_options.title` 是 VARCHAR(60)。标题来自模型输出，也来自状态里那些
+#: 长度不可控的字符串（`threads.name` 常是模型写的整句），所以每个写入口都
+#: 必须过一道裁剪：一个 61 字的标题会让**整轮选项** 500，而作者只看到一句
+#: 「服务内部错误」。降级可以，但不能把整轮炸掉。
+OPTION_TITLE_LIMIT = 60
+
+
+def _clip(text: Any, limit: int = OPTION_TITLE_LIMIT) -> str:
+    """压到列宽以内；超长时留一个省略号，而不是硬切。"""
+    return clip_text(text, limit)
+
+
+def _short_label(text: Any, limit: int = 14) -> str:
+    """把一整句压成能塞进选项标题的短标签。
+
+    `threads.name` 可能是「主线：林越在末世中利用'时之回溯'反复尝试拯救好友
+    陈默……」这样的整句。直接拼进「推进「…」」会撑爆列宽，而且卡片上也读不出
+    重点。优先取第一个分句（通常就是「主线」「调查钟楼真相」这类短语），
+    实在没有分句才裁剪。
+    """
+    cleaned = " ".join(str(text or "").split())
+    if not cleaned:
+        return ""
+    for sep in ("：", "，", "；", "。", "、", ":", ",", ";", "."):
+        # `split` 在分隔符不存在时返回整串——不先判存在，第一轮就会把带逗号的
+        # 整句当成「第一个分句」返回。
+        if sep not in cleaned:
+            continue
+        head = cleaned.split(sep, 1)[0].strip()
+        if 2 <= len(head) <= limit:
+            return head
+    return _clip(cleaned, limit)
+
+
 #: risk=1 时最多扣掉 2 分（满分的 20%）。PRD 只说「风险惩罚」，量级由实现定。
 RISK_PENALTY_MAX = 2.0
 WEIGHTS_VERSION = "prd-7.3-v1"
@@ -552,7 +594,7 @@ def _option_specs(state: dict[str, Any], chapter: dict[str, Any]) -> list[dict[s
         specs.append(
             {
                 "type": "advance_main",
-                "title": f"推进「{thread_name}」",
+                "title": f"推进「{_short_label(thread_name) or chapter_title}」",
                 "description": (
                     f"{protagonist_name}直接推进「{chapter_title}」的核心目标，"
                     f"把「{thread_name}」往前推一步。"
@@ -738,6 +780,11 @@ def _option_specs(state: dict[str, Any], chapter: dict[str, Any]) -> list[dict[s
             }
         )
 
+    # 落库的 `source` 必须诚实：界面靠它给选项打「模板」角标，统计靠它算降级率。
+    # 之前这里没写，`spec.get("source", "llm")` 兜成 'llm'，于是模板选项在库里
+    # 和模型选项长得一模一样——作者以为自己在选模型给的方案。
+    for spec in specs:
+        spec["source"] = "rule_template"
     return specs
 
 
@@ -752,10 +799,11 @@ _OPTIONS_SYSTEM = (
     "1. 只输出 JSON：{\"options\": [...]}，不要任何解释或 Markdown 围栏。\n"
     "2. 每个方案必须自带 items（真正改变世界状态的明细，1-4 条）与 action_contract"
     "（前置条件契约）。缺 action_contract 的方案会被丢弃。\n"
-    "3. items 的 entity_id 必须逐字取自【实体 ID 白名单】，不得编造；"
+    "3. items 的 entity_id 必须逐字取自【实体白名单】里的短代号（如 c1、t1），"
+    "不得编造，也不要写完整 UUID；"
     "entity_type.field 只能取【允许的组合】。\n"
-    "4. action_contract 结构：{\"actors\":[角色id], \"required_knowledge\":[], "
-    "\"referenced_threads\":[剧情线id], \"target_entities\":[{\"type\":\"...\",\"id\":\"...\"}], "
+    "4. action_contract 结构：{\"actors\":[角色代号], \"required_knowledge\":[], "
+    "\"referenced_threads\":[剧情线代号], \"target_entities\":[{\"type\":\"...\",\"id\":\"代号\"}], "
     "\"rule_refs\":[...]}；rule_refs 只能取："
     + " / ".join(sorted(RULE_TYPES))
     + "。\n"
@@ -766,26 +814,51 @@ _OPTIONS_SYSTEM = (
     "也不要重复上一批的标题。\n"
     "7. 三个方案的类型尽量分散（advance_main / character_growth / "
     "conflict_escalation / reversal / foreshadow / relief_humor）。\n"
-    "8. title 8-16 字，description 40-80 字，risk_warning 一句代价说明。"
+    "8. title 8-16 字，description 40-80 字，risk_warning 一句代价说明。\n"
+    "9. to_value 的量纲：thread.progress 是 0-1 的小数（25% 写 0.25），"
+    "goal.progress 是 0-100 的数（25% 写 25）；timeline.add_event 与 knowledge.add "
+    "的 to_value 是对象，形状见【允许的 entity_type.field 组合】。"
 )
 
 _OPTION_SCHEMA_SAMPLE = (
     '{"options":[{"type":"advance_main","title":"…","description":"…",'
     '"risk_warning":"…","scores":{"narrative_progress":8.0,"emotion":7.0,'
     '"character_arc":6.0,"foreshadow_balance":6.0,"pacing":7.0,"novelty":6.0,'
-    '"risk":0.3},"items":[{"seq":1,"entity_type":"character","entity_id":"<白名单里的 id>",'
+    '"risk":0.3},"items":[{"seq":1,"entity_type":"character","entity_id":"c1",'
     '"field":"current_goal","to_value":"…","reason":"…"}],'
-    '"action_contract":{"actors":["<角色 id>"],"required_knowledge":[],'
-    '"referenced_threads":[],"target_entities":[{"type":"character","id":"<角色 id>"}],'
+    '"action_contract":{"actors":["c1"],"required_knowledge":[],'
+    '"referenced_threads":["t1"],"target_entities":[{"type":"character","id":"c1"}],'
     '"rule_refs":["character_alive"]}}]}'
 )
 
 
-def _normalize_contract(raw: Any) -> tuple[dict[str, Any] | None, list[str]]:
+def _resolve_knowledge(raw: Any, ref) -> list[Any]:
+    """`required_knowledge` 里的 `character_id` 同样要换回真 UUID。
+
+    非字典条目原样透传：`validate_action_contract` 本来就只处理字典条目，
+    在这里改变形状会让「缺 fact_key」的报错变成「条目不是字典」。
+    """
+    if not isinstance(raw, list):
+        return raw or []
+    out: list[Any] = []
+    for req in raw:
+        if not isinstance(req, dict) or not req.get("character_id"):
+            out.append(req)
+            continue
+        out.append({**req, "character_id": ref(req["character_id"], "character")})
+    return out
+
+
+def _normalize_contract(
+    raw: Any, context: director_context.DirectorContext | None = None
+) -> tuple[dict[str, Any] | None, list[str]]:
     """校验模型给的 action_contract。返回 (contract, errors)。
 
     契约是硬过滤的唯一依据（FR-DIR-03「不许仅凭 predicted_delta 反推前置条件」），
     所以这里不接受「缺字段就用默认值补齐」——缺就是缺，选项直接丢弃。
+
+    `context` 用来把短代号（`c1`）换回真 UUID。换不回来的原样保留：硬过滤会把它
+    判成「实体不存在」，这是降级，不是崩溃——绝不能让模型编的 id 直接进 SQL。
     """
     if not isinstance(raw, dict) or not raw:
         return None, ["missing_action_contract"]
@@ -804,13 +877,25 @@ def _normalize_contract(raw: Any) -> tuple[dict[str, Any] | None, list[str]]:
     if unknown_rules:
         # 未知规则名不是「过滤失败」，是契约本身不成立：直接判该选项无效。
         return None, [f"unknown_rule_ref:{r}" for r in unknown_rules]
+
+    def _ref(value: Any, entity_type: str) -> str:
+        raw_ref = str(value)
+        if context is None:
+            return raw_ref
+        return context.resolve(value, entity_type) or raw_ref
+
     return (
         {
-            "actors": [str(a) for a in actors if a],
-            "required_knowledge": raw.get("required_knowledge") or [],
-            "referenced_threads": [str(t) for t in threads if t],
+            "actors": [_ref(a, "character") for a in actors if a],
+            "required_knowledge": _resolve_knowledge(
+                raw.get("required_knowledge"), _ref
+            ),
+            "referenced_threads": [_ref(t, "thread") for t in threads if t],
             "target_entities": [
-                {"type": str(t.get("type")), "id": str(t.get("id"))}
+                {
+                    "type": str(t.get("type")),
+                    "id": _ref(t.get("id"), str(t.get("type"))),
+                }
                 for t in targets
                 if isinstance(t, dict) and t.get("id")
             ],
@@ -820,7 +905,14 @@ def _normalize_contract(raw: Any) -> tuple[dict[str, Any] | None, list[str]]:
     )
 
 
-def _normalize_items(raw_items: Any) -> list[dict[str, Any]] | None:
+def _normalize_items(
+    raw_items: Any, context: director_context.DirectorContext | None = None
+) -> list[dict[str, Any]] | None:
+    """把模型给的 items 收敛成可落库的形状。
+
+    `entity_id` 可能是短代号（`c1`），在这里换回真 UUID。换不回来的原样保留，
+    交给硬过滤判「实体不存在」——模型编的 id 不能直接进 SQL。
+    """
     if not isinstance(raw_items, list) or not raw_items:
         return None
     items: list[dict[str, Any]] = []
@@ -831,15 +923,27 @@ def _normalize_items(raw_items: Any) -> list[dict[str, Any]] | None:
         field = str(item.get("field") or "")
         if field not in FIELD_DICTIONARY.get(entity_type, set()):
             return None
+        entity_id = item.get("entity_id") or None
+        if entity_id and context is not None:
+            entity_id = context.resolve(entity_id, entity_type) or entity_id
+        to_value = item.get("to_value")
+        if entity_type == "knowledge" and field == "add":
+            to_value = normalize_knowledge_value(to_value)
+        elif field == "progress":
+            # 两个同名字段两套量纲：`plot_threads.progress` 是 NUMERIC(4,3)（0~1），
+            # `goals.progress` 是 NUMERIC(5,2)（0~100）。模型一律按百分数写，于是
+            # thread 那条在 UPDATE 时抛 `numeric field overflow` → DBAPIError → 500
+            # （2026-11-01 线上）。量纲在提示词里写清楚，在这里也兜住。
+            to_value = coerce_progress(entity_type, to_value)
         items.append(
             {
                 "seq": int(item.get("seq") or index + 1),
                 "entity_type": entity_type,
-                "entity_id": item.get("entity_id") or None,
+                "entity_id": entity_id,
                 "entity_key": item.get("entity_key") or None,
                 "field": field,
                 "from_value": item.get("from_value"),
-                "to_value": item.get("to_value"),
+                "to_value": to_value,
                 "reason": (str(item.get("reason"))[:60] if item.get("reason") else None),
             }
         )
@@ -913,8 +1017,10 @@ async def _generate_director_options_llm(
             dropped.append({"reason": "option_not_an_object"})
             continue
         title = str(opt.get("title") or "").strip()
-        items = _normalize_items(opt.get("items"))
-        contract, contract_errors = _normalize_contract(opt.get("action_contract"))
+        items = _normalize_items(opt.get("items"), context)
+        contract, contract_errors = _normalize_contract(
+            opt.get("action_contract"), context
+        )
         if not title:
             dropped.append({"reason": "missing_title"})
             continue
@@ -927,7 +1033,7 @@ async def _generate_director_options_llm(
         specs.append(
             {
                 "type": str(opt.get("type") or "advance_main"),
-                "title": title[:60],
+                "title": _clip(title),
                 "description": str(opt.get("description") or "")[:500],
                 "risk_warning": (str(opt.get("risk_warning"))[:200] if opt.get("risk_warning") else None),
                 "scores": compose_scores(opt.get("scores"), source="llm"),
@@ -1125,6 +1231,10 @@ async def generate_options(
             violations = await validate_action_contract(
                 session, project_id, spec["action_contract"]
             )
+            # 枚举字段写错值（如 status="Early-Appearance (提前登场)"）会在提交阶段
+            # 炸在 UPDATE 上（DBAPIError → 500）。这里与契约违规同等对待：选项照样
+            # 落库但 passed_filter=False，作者看不到「选了也推不动」的选项。
+            violations += enum_item_errors(spec["items"])
             passed = not violations
             row = await fetch_one(
                 session,
@@ -1144,7 +1254,7 @@ async def generate_options(
                 tid=turn["id"],
                 scene=str(ds["scene_id"]) if ds.get("scene_id") else None,
                 type=spec["type"],
-                title=spec["title"],
+                title=_clip(spec["title"]),
                 description=spec["description"],
                 predicted=json_dumps(draft),
                 contract=json_dumps(spec["action_contract"]),
@@ -1399,6 +1509,32 @@ async def select_option(
     if option.get("state_delta_id"):
         return await result_for_delta(session, project_id, str(option["state_delta_id"]))
 
+    # 模板选项可以展示，但不能进正典。
+    #
+    # 模板选项（`source='rule_template'`）的文字是按当前状态套出来的通用句
+    # （「X 在 Y 章透露了一条关键信息」），评分是固定常数，不含任何针对本章的
+    # 判断。它一旦提交，就会写成 `state_deltas` / `delta_items`，再被派生进
+    # BeatRenderSpec，最后被 Narrator 的「只呈现 facts_to_present」规则逼着写进
+    # 正文——通用句就这样变成了故事事实。这与 `finalize` 拒绝降级正文是同一条
+    # 原则：降级可以，不可逆的那一步必须拦住。
+    #
+    # `provider=fake` 是显式的模拟模式（测试与离线演示），整条链路都是模拟的，
+    # 不适用这条限制。
+    if (
+        settings.director_block_template_commit
+        and option.get("source") == "rule_template"
+        and model_config_manager.get_config().provider != "fake"
+    ):
+        raise Conflict(
+            "这批选项由状态规则模板兜底生成，不能写入正典。请「换一批」重新生成，"
+            "或改用自定义输入。",
+            details={
+                "option_id": str(option["id"]),
+                "source": "rule_template",
+                "reason": "template_option_not_committable",
+            },
+        )
+
     turn = None
     if option.get("turn_id"):
         turn = await fetch_one(
@@ -1501,14 +1637,15 @@ _CUSTOM_SYSTEM = (
     "指令里的写作要求（「重点突出」「铺垫后续」「幽默悬疑」）不得写成任何状态值。\n"
     "3. character.current_goal 必须是角色此刻的具体目标（≤30 字），"
     "**禁止把作者原话整段搬进这个字段**。\n"
-    "4. entity_id 必须逐字取自【实体 ID 白名单】；entity_type.field 只能取【允许的组合】。\n"
+    "4. entity_id 必须逐字取自【实体白名单】里的短代号（如 c1、t1），"
+    "不得编造，也不要写完整 UUID；entity_type.field 只能取【允许的组合】。\n"
     "5. to_value 是变更后的值：character.emotion 用一个词；thread.progress 是 0-1 小数；"
     "timeline.add_event 的 to_value 是对象 "
     "{\"summary\":\"…\",\"story_time_sort\":<比现有最大值更大的整数>,"
     "\"chapter_no\":<本章号>,\"loop_iteration\":1}。\n"
     "6. 最多 4 条 items。没有真正改变状态的指令，就只给一条 timeline.add_event。\n"
     '输出示例：{"summary":"林寻追查手表刻字的来历","items":['
-    '{"seq":1,"entity_type":"character","entity_id":"<id>","field":"current_goal",'
+    '{"seq":1,"entity_type":"character","entity_id":"c1","field":"current_goal",'
     '"to_value":"查清手表刻字的来历","reason":"作者指定行动"},'
     '{"seq":2,"entity_type":"timeline","field":"add_event","to_value":'
     '{"summary":"林寻在旧货店翻找手表的来历","story_time_sort":9000,'
@@ -1517,7 +1654,11 @@ _CUSTOM_SYSTEM = (
 
 
 def _coerce_custom_payload(
-    raw: Any, *, chapter_id: str, scene_id: str | None
+    raw: Any,
+    *,
+    chapter_id: str,
+    scene_id: str | None,
+    context: director_context.DirectorContext | None = None,
 ) -> dict[str, Any]:
     """把模型输出收敛成 DeltaDraft 能接受的形状。
 
@@ -1543,7 +1684,7 @@ def _coerce_custom_payload(
             "DeltaExtractor 的输出里没有 items",
             details={"raw": raw, "expected": "{items:[...]}"},
         )
-    items = _normalize_items(body.get("items"))
+    items = _normalize_items(body.get("items"), context)
     if items is None:
         raise HardValidationFailed(
             "DeltaExtractor 的 items 结构不合法",
@@ -1709,10 +1850,13 @@ async def draft_custom_input(
         res.parsed_json,
         chapter_id=str(ds["chapter_id"]),
         scene_id=str(ds["scene_id"]) if ds.get("scene_id") else None,
+        context=context,
     )
     draft = DeltaDraft(**draft_data)
     contract = _contract_from_items([item.model_dump() for item in draft.items])
     violations = await validate_action_contract(session, project_id, contract)
+    # 枚举取值不合法同样算硬校验失败：草案阶段就告诉作者，别等到提交时 500。
+    violations += enum_item_errors([item.model_dump() for item in draft.items])
     preview = _human_preview([item.model_dump() for item in draft.items], draft.summary)
 
     async with transaction(session):
@@ -1736,7 +1880,7 @@ async def draft_custom_input(
             sid=session_id,
             tid=turn["id"],
             scene=str(ds["scene_id"]) if ds.get("scene_id") else None,
-            title=("自定义：" + payload.text.strip())[:60],
+            title=_clip("自定义：" + payload.text.strip()),
             description=payload.text.strip()[:500],
             predicted=json_dumps({**draft_data, "option_id": None}),
             contract=json_dumps(contract),

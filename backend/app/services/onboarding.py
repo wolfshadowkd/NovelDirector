@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any
 
+from pydantic import BaseModel, ValidationError
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.errors import NotFound
+from app.core.errors import HardValidationFailed, NotFound
 from app.db.session import fetch_all, fetch_one
 from app.schemas.contracts import (
     OnboardingAnalyzeResponse,
@@ -16,9 +18,72 @@ from app.schemas.contracts import (
     OnboardingPlanResponse,
 )
 from app.services import craft, length
-from app.services.common import checksum, json_dumps, transaction
-from app.services.model_gateway import model_gateway
+from app.services.common import checksum, clip_text, json_dumps, transaction
+from app.services.model_gateway import GatewayResponse, model_gateway
 from app.services.state.state_view import load_state
+
+logger = logging.getLogger("noveldirector.onboarding")
+
+
+def _is_simulated(res: GatewayResponse) -> bool:
+    """`provider=fake` 不是「模型答坏了」，而是根本没有模型——离线演示与测试专用。
+
+    只有这一种情况允许拿手写模板顶上。真实 provider 答坏了必须让作者重试：
+    否则作者会以为自己看到的是模型方案，而那些句子是我们写的。
+    """
+    return res.provider == "fake"
+
+
+def _payload(res: GatewayResponse, key: str) -> dict[str, Any] | None:
+    """取出可用的 JSON 载荷：必须是 dict 且带 `key`，否则当作没给。"""
+    data = res.parsed_json
+    if isinstance(data, dict) and key in data:
+        return data
+    return None
+
+
+def _model_output_error(
+    label: str, problems: list[str] | None = None
+) -> HardValidationFailed:
+    """模型没给出可用结果时的统一出口：422 + 让作者重试，绝不换模板。"""
+    detail = "；".join(problems[:3]) if problems else "返回内容不是合法 JSON，或缺少必需字段"
+    return HardValidationFailed(
+        f"模型没有给出可用的{label}（{detail}）。请重试一次；这次没有写入任何数据。",
+        details={"label": label, "problems": list(problems or [])},
+    )
+
+
+def _validated[ModelT: BaseModel](
+    model: type[ModelT], data: Any, *, label: str
+) -> ModelT:
+    """把模型返回的 dict 收进契约模型；形状不对时给 422，而不是 500。
+
+    裸 `Model(**data)` 在模型少给一个字段时抛的是 pydantic ValidationError，
+    落到全局 handler 就是 500「服务内部错误」——作者等了十几秒，只拿到一句看不懂
+    的话，也分不清该重试还是该改输入。线上真实发生过（`tone` 被写进
+    `protagonist` 里，见 `_repair_analyze_shape`）。
+
+    这一步什么都没写库，属于「可以失败但必须说清楚」，所以用 422 + 缺失清单。
+    """
+    try:
+        return model.model_validate(data)
+    except ValidationError as exc:
+        missing = [
+            ".".join(str(part) for part in err["loc"]) or "(root)"
+            for err in exc.errors()
+        ]
+        logger.warning(
+            "onboarding: %s payload failed validation, missing=%s keys=%s",
+            label,
+            missing,
+            sorted(data) if isinstance(data, dict) else type(data).__name__,
+        )
+        raise HardValidationFailed(
+            f"模型返回的{label}不完整（缺少 "
+            + "、".join(missing)
+            + "），请重试一次；这次没有写入任何数据。",
+            details={"missing_fields": missing, "label": label},
+        ) from exc
 
 BENCHMARK_SEEDS = [
     {
@@ -139,6 +204,34 @@ async def list_benchmarks(
     return await fetch_all(session, sql, **params)
 
 
+#: 模型偶尔会少写一个 `}`，把 `tone` 整个写进 `protagonist` 里面 —— 于是根上
+#: 缺 `tone`，而 `protagonist.tone` 里躺着一份完全正确的四维数值。
+#: 线上真实出现过：`OnboardingAnalyzeResponse(**data)` 直接抛 ValidationError，
+#: 整个「分析想法」变成 500，作者等了 15 秒只拿到一句「服务内部错误」。
+#:
+#: 这不是「模型没答」，只是答错了位置。把值搬回根上是**无损**的——每一个数字
+#: 都来自模型，没有任何一处是我们编的，所以它不属于「降级」，不需要打降级标记。
+_TONE_HOSTS = ("protagonist", "golden_finger", "tone_profile")
+
+
+def _repair_analyze_shape(data: dict[str, Any]) -> dict[str, Any]:
+    """修掉「字段位置错」这一类形状漂移；真的缺字段则原样返回，交给调用方报错。"""
+    if isinstance(data.get("tone"), dict):
+        return data
+    for host in _TONE_HOSTS:
+        nested = data.get(host)
+        if isinstance(nested, dict) and isinstance(nested.get("tone"), dict):
+            repaired = dict(data)
+            repaired["tone"] = nested["tone"]
+            # 同时从原处摘掉，否则前端会把 tone 当成 protagonist 的一个字段渲染出来。
+            repaired[host] = {k: v for k, v in nested.items() if k != "tone"}
+            logger.info(
+                "onboarding: tone was nested under %r, hoisted to root", host
+            )
+            return repaired
+    return data
+
+
 async def analyze_idea(
     session: AsyncSession,
     idea: str,
@@ -205,11 +298,12 @@ async def analyze_idea(
     )
     await _commit_usage(session)
 
-    data: dict[str, Any] = {}
-    if res.parsed_json and isinstance(res.parsed_json, dict) and "titles" in res.parsed_json:
-        data = res.parsed_json
-    else:
-        # Fallback heuristic generator if LLM returned non-JSON
+    data = _payload(res, "titles")
+    if data is None:
+        if not _is_simulated(res):
+            # 真实 provider 没给出可用 JSON：报错让作者重试，不拿模板冒充模型方案。
+            raise _model_output_error("立项分析")
+        # provider=fake：离线演示与测试专用，没有模型，只能用确定性模板。
         target_genre = genre_primary or "apocalypse"
         target_plat = platform_id or "fanqie"
         data = {
@@ -244,7 +338,13 @@ async def analyze_idea(
             "tone": {"humor": 0.3, "suspense": 0.7, "darkness": 0.4, "passion": 0.8},
         }
 
-    return OnboardingAnalyzeResponse(**data)
+    # 校验而不是裸构造：`OnboardingAnalyzeResponse(**data)` 在模型少给一个字段时
+    # 抛的是 pydantic ValidationError，落到全局 handler 就是 500「服务内部错误」。
+    # 此时什么都没写库，属于「可以失败但必须说清楚」的一步，用 422 把缺了哪些
+    # 字段告诉作者，让他重试——而不是把一句「服务内部错误」丢给他。
+    return _validated(
+        OnboardingAnalyzeResponse, _repair_analyze_shape(data), label="立项分析"
+    )
 
 
 #: 曾经写进 market-fit 骨架的「字段说明」。模型会把它们当正文逐字照抄 ——
@@ -457,7 +557,7 @@ async def _market_fit_attempt(
     *,
     session: AsyncSession | None = None,
     user_id: str | None = None,
-) -> dict[str, Any] | None:
+) -> GatewayResponse:
     res = await model_gateway.chat_completion(
         node="onboarding",
         messages=messages,
@@ -470,10 +570,7 @@ async def _market_fit_attempt(
         response_format={"type": "json_object"},
     )
     await _commit_usage(session)
-    data = res.parsed_json
-    if isinstance(data, dict) and "pace_advice" in data:
-        return data
-    return None
+    return res
 
 
 def _market_fit_problems(data: dict[str, Any], *, genre_primary: str) -> list[str]:
@@ -679,7 +776,8 @@ async def evaluate_market_fit(
         {"role": "user", "content": prompt},
     ]
 
-    data = await _market_fit_attempt(messages, session=session, user_id=user_id)
+    res = await _market_fit_attempt(messages, session=session, user_id=user_id)
+    data = _payload(res, "pace_advice")
     problems = (
         _market_fit_problems(data, genre_primary=genre_primary)
         if data
@@ -688,7 +786,7 @@ async def evaluate_market_fit(
 
     if problems:
         # 定向重试：把命中的问题点回灌，比整段重抽一次更可能改对。
-        # 只重试一次 —— 两次都不干净说明这个模型压不住，交给兜底。
+        # 只重试一次 —— 两次都不干净就交给作者重试，不再拿模板顶上。
         messages = messages + [
             {"role": "assistant", "content": json.dumps(data, ensure_ascii=False)},
             {
@@ -697,23 +795,32 @@ async def evaluate_market_fit(
                 + "\n- ".join(problems),
             },
         ]
-        retried = await _market_fit_attempt(messages, session=session, user_id=user_id)
+        retried_res = await _market_fit_attempt(messages, session=session, user_id=user_id)
+        retried = _payload(retried_res, "pace_advice")
         if retried and not _market_fit_problems(retried, genre_primary=genre_primary):
-            data = retried
+            res, data = retried_res, retried
 
     if data and not _market_fit_problems(data, genre_primary=genre_primary):
-        try:
-            payload = dict(data)
-            payload.setdefault("benchmark_title", bench_title)
-            payload.setdefault("suggestions", [])
-            payload["benchmark_match"] = match
-            payload["degraded"] = False
-            return OnboardingMarketFitResponse(**payload)
-        except Exception:  # noqa: BLE001, S110 - 缺字段/类型不对，走兜底而不是 500
-            pass
+        payload = dict(data)
+        payload.setdefault("benchmark_title", bench_title)
+        payload.setdefault("suggestions", [])
+        payload["benchmark_match"] = match
+        payload["degraded"] = False
+        return _validated(
+            OnboardingMarketFitResponse, payload, label="商业对标建议"
+        )
 
-    return _fallback_market_fit(
-        genre_primary=genre_primary, bench_title=bench_title, match=match
+    if _is_simulated(res):
+        # 只有 provider=fake（没有模型）才允许用模板；真实 provider 一律报错重试。
+        return _fallback_market_fit(
+            genre_primary=genre_primary, bench_title=bench_title, match=match
+        )
+
+    raise _model_output_error(
+        "商业对标建议",
+        _market_fit_problems(data, genre_primary=genre_primary)
+        if data
+        else problems,
     )
 
 
@@ -799,7 +906,7 @@ async def _bible_attempt(
     *,
     session: AsyncSession | None = None,
     user_id: str | None = None,
-) -> dict[str, Any] | None:
+) -> GatewayResponse:
     res = await model_gateway.chat_completion(
         node="onboarding",
         messages=messages,
@@ -812,10 +919,7 @@ async def _bible_attempt(
         response_format={"type": "json_object"},
     )
     await _commit_usage(session)
-    data = res.parsed_json
-    if isinstance(data, dict) and "power_system" in data:
-        return data
-    return None
+    return res
 
 
 def _fallback_bible(genre_primary: str, protagonist_name: str | None) -> OnboardingBibleResponse:
@@ -1087,12 +1191,13 @@ async def generate_world_bible(
         {"role": "user", "content": prompt},
     ]
 
-    data = await _bible_attempt(messages, session=session, user_id=user_id)
+    res = await _bible_attempt(messages, session=session, user_id=user_id)
+    data = _payload(res, "power_system")
     problems = _bible_problems(data, genre_primary) if data else []
 
     if problems:
         # 定向重试：把命中的问题点回灌，比整段重抽一次更可能改对。
-        # 只重试一次 —— 两次都不干净就说明这个模型压不住，交给兜底。
+        # 只重试一次 —— 两次都不干净就交给作者重试，不再拿模板顶上。
         messages = messages + [
             {"role": "assistant", "content": json.dumps(data, ensure_ascii=False)},
             {
@@ -1101,17 +1206,22 @@ async def generate_world_bible(
                 + "\n- ".join(problems),
             },
         ]
-        retried = await _bible_attempt(messages, session=session, user_id=user_id)
+        retried_res = await _bible_attempt(messages, session=session, user_id=user_id)
+        retried = _payload(retried_res, "power_system")
         if retried and not _bible_problems(retried, genre_primary):
-            data = retried
+            res, data = retried_res, retried
 
     if data and not _bible_problems(data, genre_primary):
-        try:
-            return OnboardingBibleResponse(**data)
-        except Exception:  # noqa: BLE001, S110 - 缺字段/类型不对，走兜底而不是 500
-            pass
+        return _validated(OnboardingBibleResponse, data, label="世界观圣经")
 
-    return _fallback_bible(genre_primary, protagonist_name)
+    if _is_simulated(res):
+        # 只有 provider=fake（没有模型）才允许用模板；真实 provider 一律报错重试。
+        return _fallback_bible(genre_primary, protagonist_name)
+
+    raise _model_output_error(
+        "世界观圣经",
+        _bible_problems(data, genre_primary) if data else None,
+    )
 
 
 #: Beat 弧线模板。`length.beat_plan()` 给出每章该有几个 Beat，这里按数量
@@ -1460,10 +1570,16 @@ async def generate_story_plan(
     )
     await _commit_usage(session)
 
-    if res.parsed_json and isinstance(res.parsed_json, dict) and "chapters" in res.parsed_json:
-        return OnboardingPlanResponse(**res.parsed_json)
+    plan_payload = _payload(res, "chapters")
+    if plan_payload is not None:
+        # 与 analyze 同一条规则：模型给了 JSON 但缺字段，用 422 说清楚，
+        # 不要静默换成手写模板——那会把一份 90% 可用的细纲换成通用样板。
+        return _validated(OnboardingPlanResponse, plan_payload, label="分章细纲")
 
-    # Fallback plan：模型不可用时走同一份手写模板，Beat 数量同样由 preset 决定，
+    if not _is_simulated(res):
+        raise _model_output_error("分章细纲")
+
+    # provider=fake：没有模型，用同一份手写模板，Beat 数量同样由 preset 决定，
     # 否则兜底大纲会永远只有 3 拍，和字数硬校验打架。手写模板是固定文本，读不
     # 懂作者意图——这里不假装懂：宁可给出可用的结构，也不编造「已按意图改写」。
     sample = _plan_sample(beat_count, p_name, genre_primary)
@@ -1501,7 +1617,14 @@ async def complete_onboarding(
                     genre_tags = :tags, platform_id = :platform,
                     tone = CAST(:tone AS JSONB),
                     selling_points = CAST(:selling AS JSONB),
-                    setup_state = '{}'::jsonb,
+                    -- 立项期的产物（金手指、对标建议、毒点预警）在正式表里没有
+                    -- 归宿，清空就等于永久删除。转成只读的「立项档案」留着，
+                    -- 作者建完书还能回头查当初为什么这么定。
+                    setup_state = jsonb_build_object(
+                        'schema', 2,
+                        'intake', COALESCE(setup_state->'drafts', '{}'::jsonb),
+                        'completed_at', to_jsonb(now())
+                    ),
                     updated_at = now()
                 WHERE id = :pid AND user_id = :uid AND status = 'planning'
                   AND archived_at IS NULL
@@ -1738,7 +1861,14 @@ async def complete_onboarding(
             ),
             {
                 "pid": project_id,
-                "name": f"主线：{plan_data.get('volume_goal') or payload.title}",
+                # `plot_threads.name` 是 VARCHAR(100)，而 `volume_goal` 是模型
+                # 自由发挥的整句（样例里就有 40 字，真实输出更长）。`主线：`
+                # 再占 3 个字，超长时 INSERT 会抛
+                # `value too long for type character varying(100)`，建书在
+                # 最后一步 500——前面生成的圣经/大纲全白做。宁可截断。
+                "name": clip_text(
+                    f"主线：{plan_data.get('volume_goal') or payload.title}", 100
+                ),
                 "payoff_chapter": max(
                     1, len(plan_data.get("chapters", []) or [1])
                 ),
@@ -1776,11 +1906,15 @@ async def complete_onboarding(
         chapter_preset = length.normalize_preset(
             payload.length_preset or length.DEFAULT_PRESET
         )
-        for ch in chapters:
-            ch_no = ch.get("chapter_no", 1)
-            ch_title = ch.get("title", f"第{ch_no}章")
+        for ch_index, ch in enumerate(chapters, start=1):
+            # 章号/场号/拍号一律由位置决定，不信任模型给的 seq：
+            # `chapters(project_id, chapter_no)`、`scenes(chapter_id, seq)`、
+            # `beats(scene_id, seq)` 都是唯一约束，模型漏写或复用同一个 seq
+            # 时整次开书会以 IntegrityError 500 结束（作者只看到「服务内部错误」）。
+            ch_no = ch_index
+            ch_title = ch.get("title") or f"第{ch_no}章"
             ch_status = "directing" if ch_no == 1 else "outlined"
-            scenes = ch.get("scenes", [])
+            scenes = ch.get("scenes") or []
 
             # Chapter-level goal: without it `_recompute_goals` returns early and
             # the chapter can never reach `goal_reached`.
@@ -1852,8 +1986,8 @@ async def complete_onboarding(
             if ch_no == 1:
                 first_chapter_id = ch_id
 
-            for sc in scenes:
-                sc_seq = sc.get("seq", 1)
+            for sc_index, sc in enumerate(scenes, start=1):
+                sc_seq = sc_index
                 sc_res = await session.execute(
                     text(
                         """
@@ -1871,7 +2005,7 @@ async def complete_onboarding(
                         "cid": ch_id,
                         "seq": sc_seq,
                         "pov": protagonist_id,
-                        "loc": sc.get("location_name", "未知地点"),
+                        "loc": sc.get("location_name") or "未知地点",
                         "goal": sc.get("goal_text", ""),
                         "conflict": sc.get("conflict", ""),
                         "sum": sc.get("summary", ""),
@@ -1879,9 +2013,8 @@ async def complete_onboarding(
                 )
                 sc_id = str(sc_res.mappings().one()["id"])
 
-                beats = sc.get("beats", [])
-                for bt in beats:
-                    bt_seq = bt.get("seq", 1)
+                beats = sc.get("beats") or []
+                for bt_index, bt in enumerate(beats, start=1):
                     await session.execute(
                         text(
                             """
@@ -1895,8 +2028,8 @@ async def complete_onboarding(
                             "pid": project_id,
                             "cid": ch_id,
                             "sid": sc_id,
-                            "seq": bt_seq,
-                            "type": bt.get("beat_type", "action"),
+                            "seq": bt_index,
+                            "type": craft.normalize_beat_type(bt.get("beat_type")),
                             "delta": bt.get("summary", ""),
                         },
                     )

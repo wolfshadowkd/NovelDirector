@@ -743,3 +743,62 @@ async def test_review_issues_are_inserted_exactly_once(
             )
         ).scalar_one()
         assert stored == 2
+
+
+@pytest.mark.asyncio
+async def test_scene_without_outcome_still_counts_as_advanced(project, session_factory, client):
+    """回归：onboarding 建的场景 `outcome` 是 NULL，且没有代码会回填它。
+
+    旧公式只看 `scenes.outcome`，于是这类章节 scene_structure 恒为 0、完成度上限
+    只有 0.8 < 闸门阈值 0.9，作者推进多少轮都进不了渲染条件（2026-10-31）。
+    现在「场景的 beat 上落了已提交 delta」也算推进到位。
+    """
+    async with session_factory() as session:
+        await session.execute(
+            text("UPDATE scenes SET outcome = NULL WHERE chapter_id = :cid"),
+            {"cid": project["chapter_id"]},
+        )
+        await session.commit()
+
+    await commit(
+        session_factory,
+        project,
+        [
+            {
+                "entity_type": "character",
+                "entity_id": project["character_ids"]["林昭"],
+                "field": "emotion",
+                "to_value": "警惕",
+                "reason": "林昭抵达钟楼，大门虚掩。",
+            }
+        ],
+        key="scene-no-outcome",
+        expected=0,
+    )
+
+    async with session_factory() as session:
+        row = (
+            await session.execute(
+                text(
+                    "SELECT g.completion_detail FROM goals g "
+                    "JOIN chapters c ON c.goal_id = g.id WHERE c.id = :cid"
+                ),
+                {"cid": project["chapter_id"]},
+            )
+        ).scalar_one()
+    assert row["scene_structure"] == 1.0
+
+
+@pytest.mark.asyncio
+async def test_chapter_list_exposes_goal_fields(project, client):
+    """章节列表必须带上目标字段，否则导演台左栏永远是 0% / 0-0。"""
+    pid = project["project"]["id"]
+    res = await client.get(f"/api/projects/{pid}/chapters")
+    assert res.status_code == 200
+    chapter = next(c for c in res.json() if c["id"] == project["chapter_id"])
+    assert chapter["goal_title"]
+    assert chapter["goal_description"]
+    assert chapter["must_happen"]
+    assert chapter["structural_completion"] is not None
+    # 还没推进过的章节 completion_detail 是 null，字段本身必须在返回体里。
+    assert "completion_detail" in chapter

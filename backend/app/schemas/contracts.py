@@ -147,6 +147,16 @@ class ProjectUpdate(BaseModel):
     status: Literal["paused", "serializing", "finished", "archived"] | None = None
 
 
+class PurgeProjectRequest(BaseModel):
+    """彻底删除已归档小说的确认载荷。
+
+    不可撤销的操作不该靠一个布尔值放行：作者必须把书名原样打一遍，
+    服务端逐字比对，对不上就拒绝（422）。
+    """
+
+    confirm_title: str = Field(min_length=1, max_length=200)
+
+
 class IntentUpdate(BaseModel):
     """FR-DIR-13 作者意图控制面。保存即生效，不触发升版。"""
 
@@ -162,14 +172,26 @@ class DriftIgnoreRequest(BaseModel):
 
 
 class SetupStateUpdate(BaseModel):
-    """Wizard progress for a `planning` project (§15.3 可中断续填)."""
+    """Wizard progress for a `planning` project (§15.3 可中断续填).
+
+    `drafts` is merged **key by key** into what is already stored, so a caller
+    can send only the fields it just changed. Sending the whole object still
+    works and still overwrites every key it contains — that keeps the old
+    full-snapshot callers correct while making field-level autosave cheap.
+    """
 
     step: int | None = Field(default=None, ge=1, le=20)
     total_steps: int | None = Field(default=None, ge=1, le=20)
     drafts: dict[str, Any] | None = None
+    #: 立项期的书名，直接同步到 `projects.title`，否则书架卡片会一直显示
+    #: `seed[:20]` 的占位标题（作者选了书名却看不到）。
+    title: str | None = Field(default=None, max_length=200)
 
 
 class OnboardingDraftRequest(BaseModel):
+    #: 客户端生成的 id。重试、双击、React StrictMode 的双次挂载都会重复调用
+    #: 这个接口，带上 id 就变成幂等写入，不会在书架上多出一本空书。
+    draft_id: UUID | None = None
     seed_idea: str = Field(min_length=1, max_length=5000)
     title: str | None = Field(default=None, max_length=200)
     genre_primary: str | None = None
@@ -236,9 +258,12 @@ class OnboardingMarketFitRequest(BaseModel):
 class OnboardingMarketFitResponse(BaseModel):
     """第 2 步「商业对标与节奏」的产出。
 
-    `degraded=True` 表示模型没能给出可用结果，正文来自按题材的规则兜底 ——
-    前端必须显式标注，不能让它看起来像模型判断（与 ADR-023 一致）。
-    `innovation_score` 因此允许为空：兜底时不做没有依据的打分。
+    `degraded=True` 只出现在 `provider=fake`（没有真实模型，离线演示/测试）时：
+    正文来自按题材的规则模板，前端必须显式标注，不能让它看起来像模型判断。
+    `innovation_score` 因此允许为空——模板不做没有依据的打分。
+
+    真实 provider 答不出可用结果时**不再**退回模板，而是 422 让作者重试；
+    模板句是我们写的，混进「模型给的方案」里会直接误导创作决策。
     """
 
     benchmark_title: str

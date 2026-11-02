@@ -6,6 +6,7 @@ from sqlalchemy import text
 from app.core.errors import (
     HardValidationFailed,
     IdempotencyMismatch,
+    RuleViolation,
     StateDrift,
     VersionConflict,
 )
@@ -364,8 +365,17 @@ async def test_scalar_to_value_is_tolerated_for_text_fields(project, session_fac
 async def test_scalar_to_value_for_structured_field_fails_as_hard_validation(
     project, session_factory
 ):
-    """需要对象形态的字段（knowledge 要 fact_key）仍应硬校验失败，而不是 500。"""
-    with pytest.raises(HardValidationFailed):
+    """需要对象形态的字段（knowledge 要 fact_key）仍应被拦住，而不是 500。
+
+    拦截点从 projector 移到了硬规则层：现在报的是 `RuleViolation`，details 里
+    带一条中文违规（`knowledge_shape`），比 `knowledge/add requires
+    to_value.fact_key` 这种英文短语更好读。两者都是 422。
+
+    注意这里用的是 `42`，不是裸字符串：字符串的语义是明确的（它就是那条事实），
+    会在提交边界被补成 `{fact, fact_key}`（见 `test_knowledge_item_shape.py`）；
+    真正无法解释的形态才判违规。
+    """
+    with pytest.raises(RuleViolation) as exc:
         await commit(
             session_factory,
             project,
@@ -374,8 +384,72 @@ async def test_scalar_to_value_for_structured_field_fails_as_hard_validation(
                     "entity_type": "knowledge",
                     "entity_id": project["character_ids"]["苏晚"],
                     "field": "add",
-                    "to_value": "苏晚知道钟楼会在午夜逆跳",
+                    "to_value": 42,
                 }
             ],
             key="scalar-to-value-knowledge",
         )
+
+    rules = {v["rule"] for v in exc.value.details["violations"]}
+    assert "knowledge_shape" in rules
+
+
+@pytest.mark.asyncio
+async def test_chinese_enum_label_is_normalized(project, session_factory):
+    """模型写「死亡」也要落到 character_status.dead，而不是直接 UPDATE 报错。"""
+    char_id = project["character_ids"]["林昭"]
+    await commit(
+        session_factory,
+        project,
+        [
+            {
+                "entity_type": "character",
+                "entity_id": char_id,
+                "field": "status",
+                "to_value": "死亡",
+            }
+        ],
+        key="enum-synonym",
+    )
+    async with session_factory() as session:
+        status = (
+            await session.execute(
+                text("SELECT status FROM characters WHERE id = :cid"), {"cid": char_id}
+            )
+        ).scalar_one()
+    assert status == "dead"
+
+
+@pytest.mark.asyncio
+async def test_invalid_enum_value_is_hard_validation_not_db_error(project, session_factory):
+    """回归：`Early-Appearance (提前登场)` 不是 character_status 成员。
+
+    早先原样 UPDATE → `invalid input value for enum character_status` →
+    DBAPIError → 作者看到「服务内部错误」（2026-10-30）。现在应当是
+    HardValidationFailed（422），并且整笔事务回滚、状态版本不变。
+    """
+    char_id = project["character_ids"]["林昭"]
+    with pytest.raises(HardValidationFailed) as excinfo:
+        await commit(
+            session_factory,
+            project,
+            [
+                {
+                    "entity_type": "character",
+                    "entity_id": char_id,
+                    "field": "status",
+                    "to_value": "Early-Appearance (提前登场)",
+                }
+            ],
+            key="enum-invalid",
+        )
+    assert "allowed" in (excinfo.value.details or {})
+
+    async with session_factory() as session:
+        version = (
+            await session.execute(
+                text("SELECT state_version FROM projects WHERE id = :pid"),
+                {"pid": project["project"]["id"]},
+            )
+        ).scalar_one()
+    assert version == 0

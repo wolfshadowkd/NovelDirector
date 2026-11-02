@@ -366,11 +366,20 @@
     会让段落与 Beat 错位，产生误杀），违规逐条带 `beat_id/beat_seq/field`，
     命中即 422 拒绝且**不落新版本**。
   - FR-DIR-14：新增 `services/drift.py`。偏离 = 本轮改动在本章规划里找不到
-    落点（取值文本、改动理由都不重合，且实体不是当前场景的视点角色）。
+    落点（实体名、取值文本、改动理由三者都不重合，且实体不是当前场景的视点角色）。
     占比 ≥50% 才提示；提示里带偏离点与规划原文，`ignorable=True`，永不抛错。
     留痕 `drift_hint_shown` / `drift_hint_ignored`。
   - 视点角色豁免是刻意的降噪：一场戏本来就是写视点角色的，改他算计划内，
     否则每一轮都会弹提示，提示就失去意义。
+  - **判定有三种结论，不是两种**（2026-11-02 修订，见下方 ADR-018 补充）：
+    `on_plan` / `off_plan` / `unverifiable`。取值里没有可读文本的条目
+    （`progress` / `affinity` / `trust` 这类数字，或只含数字的对象）判不了，
+    归 `unverifiable`，**不进分子也不进分母**——与 `facts.check_facts`
+    把它们单列而不算违规是同一个处置。数字表示程度，规划原文里不可能出现
+    「0.25」这个落点，拿字面匹配去判它必然「找不到」，那是量具的问题。
+  - 落点包含「实体名出现在规划里」：本章规划点到名的角色 / 剧情线 / 伏笔，
+    改它属于计划内。此前模块文档写了这条，代码只查取值与理由，
+    `_entity_label()` 查出来的名字只用于展示。
 - **后果**：
   - 匹配是字面级的，改写幅度大但语义等价的事实可能被误判为「缺失」。
     缓解：阈值 0.6、对整篇比对、`unverifiable` 单列而不算失败。
@@ -398,11 +407,20 @@
     目标是「多数提示会被作者采纳」，而不是「提示越少越好」。
   - 新建实体用 0.9 的严格阈值单独配置：它没有 entity_id，只能靠名字落进规划，
     放松就会把「随手加的新角色」判成计划内。
+  - **补充（2026-11-02）：小分母改用绝对条数。** 新增 `drift_min_items`（默认 3）
+    与 `drift_min_off_plan`（默认 2）。可判定的条目数少于 `drift_min_items` 时，
+    比例阈值没有分辨率——2 项里 1 项就是 0.5，刚好压线。此时除非全部偏离
+    （`ratio == 1.0`），否则要求至少 `drift_min_off_plan` 条。
 - **后果**：
   - 阈值可以按部署/题材调，不用改代码；调错也只是提示频率变化，不拦截提交。
   - 默认值仍是未标定的启发式数字，这一点写在配置注释里，不假装已经验证。
   - 测试 `tests/test_drift_calibration.py` 锁住「判定读设置」这一事实，防止
     以后有人把阈值又写回代码。
+  - 标定数据现在有两个分母：`item_count` 与 `judged_count`（判得了的条数）。
+    `drift_hint_shown` 同时记录两者与 `unverifiable_count`。**只按 `item_count`
+    算忽略率会把「量具判不了」误读成「作者在偏离」**——2026-11-02 之前的 9 条
+    历史提示全部是 `2/3`，且每条都含一个数值字段（`thread.progress` /
+    `relationship.trust` / `character.status`），就是这种误读。
 - **相关评审**：`docs/review/PRD_V132_REVIEW.md` §11.3。
 
 ---
@@ -631,6 +649,103 @@
 
 ---
 
+## ADR-026 开书向导的章/场/拍序号由服务端重排，模型给的 `seq` 不可信
+
+- **状态**：accepted（2026-10-31，真实故障复盘后落地）
+- **背景**：作者在建书向导最后一步收到「服务内部错误（IntegrityError）」，日志里是
+  `duplicate key value violates unique constraint "beats_scene_id_seq_key"`：模型返回的
+  同一场里多个 Beat 都没写 `seq`（或都写 1），`complete_onboarding` 用
+  `bt.get("seq", 1)` 原样落库，撞上 `beats(scene_id, seq)` 唯一约束，整个事务回滚。
+  同样的写法还存在于 `chapters(project_id, chapter_no)` 与 `scenes(chapter_id, seq)`，
+  只是这次先撞在 Beat 上。
+- **决定**：
+  - 章号 = 数组下标（1..N），场号 = 章内下标，拍号 = 场内下标。位置是唯一可靠的
+    排序来源；模型的 `seq`/`chapter_no` 只当噪音，不参与主键语义。
+  - `beat_type` 统一过 `craft.normalize_beat_type`，近似词（`tension`、`twist` …）
+    落成词表内的值，避免同一本书里出现两套拍子名。
+  - `location_name` 等可空字段用 `or` 兜底，不用 `dict.get(key, default)`：
+    模型显式返回 `null` 时前者才生效。
+- **后果**：
+  - 模型漏写或复用序号不再导致开书失败；重试会复用第 1 步创建的 `planning` 草稿，
+    不会在书架上留下第二本「立项中」。
+  - 顺序完全由模型返回的数组顺序决定：如果模型把高潮写在前、铺垫写在后，
+    落库顺序也会照抄——这属于计划质量问题，由校审与导演台发现，而不是用 seq 掩盖。
+- **相关**：`backend/app/services/onboarding.py`、
+  `backend/tests/test_onboarding_seq_integrity.py`。
+
+---
+
+## ADR-027 模型端点探测必须区分「连不上」与「被拒绝」
+
+- **状态**：accepted（2026-11-01，远程端点 401 被误报为本地服务未启动后落地）
+- **背景**：作者在「模型配置」里填了远程 OpenAI 兼容端点
+  `https://developer.amd.com.cn/radeon/api/v1` 和对应的 Key，探测结果却是
+  `Cannot connect ... Please ensure Ollama or local model server is running`。
+  实测该端点在线，返回 `401 {"detail":"Invalid bearer token"}`：网络通、路径对，
+  被拒的是 Key。旧实现只把 HTTP 200 当成功，其余（401/403/404/5xx/超时/DNS）
+  全部落到同一句本地 Ollama 文案，作者被指引去启动一个和他无关的本地进程。
+- **决定**：
+  - 探测结果带 `error_kind`：`auth`（401/403）、`unreachable`、`dns`、`tls`、
+    `timeout`、`no_models_endpoint`（404/405）、`server_error`（5xx）、`http_error`。
+  - 本地/远程按 **URL 主机** 判定（loopback / `.local` 为本地），不按 `provider`
+    下拉框：`provider=local` 完全可以指向局域网里的另一台机器。这个判定只影响
+    文案该让作者去「启动服务」还是「检查 Key / 网络 / 代理」。
+  - `POST /api/model-config/test` 接收 `provider` 与 `model`：探测只做诊断，不写配置；
+    带上它们才能判断「远程 Key 被拒」还是「本地端口没开」。
+  - `/models` 返回 404/405 时不直接判死：补一次 `max_tokens=1` 的最小生成探测，
+    因为部分自建网关不实现 `/models` 但能正常生成。
+  - 真实调用的错误前缀同样按端点类型写（`远程模型端点 HTTP 401（鉴权失败…）`），
+    不再统一叫 `Local model HTTP`。
+  - 本地与远程**共用同一条 OpenAI 兼容通路是有意的**：协议一致，差异只有
+    「环回地址绕开环境代理」与错误文案；不为两种 provider 写两套客户端。
+- **后果**：
+  - 401 不再被说成「服务没启动」；作者拿到的是状态码 + 服务端原话 + 下一步动作。
+  - 探测成功时会比对「当前填写的模型名」是否在返回列表里，避免存了一个不存在的
+    model id 之后才发现。
+  - 代价：没有 `/models` 的端点会多花 1 个 token；探测仍只读，不改任何配置。
+- **相关**：`backend/app/core/model_config.py`、`backend/app/api/routes_system.py`、
+  `backend/app/services/model_gateway.py`、
+  `backend/tests/test_model_connection_diagnostics.py`、
+  `frontend/src/components/ModelConfigModal.tsx`。
+
+---
+
+## ADR-028 本地模型与远程端点各存一套连接参数
+
+- **状态**：accepted（2026-11-01，作者配置本地与远程模型时互相覆盖后落地）
+- **背景**：旧实现只有一份 `_config`，`provider` 只是贴在它上面的标签。作者先配好
+  本地模型（`127.0.0.1:8888/v1` + 本地 Key），切到「OpenAI 兼容端点」填远程地址时，
+  本地的 `base_url` / `api_key` / `model` 被同一组字段覆盖；切回本地又拿到远程的
+  值。界面上还摆着「确定性模拟 (Fake Demo)」和「模型不可用自动降级」两个不该由
+  作者决定的东西。
+- **决定**：
+  - 新增 `ProviderProfile`，承载 `base_url` / `api_key` / 各节点模型 / 超时 /
+    温度 / `max_tokens`；`ModelConfigSchema.profiles` 按档位（`local`、
+    `openai_compatible`）各存一份。
+  - `PUT /api/model-config` 接受 `profiles`：前端把两个档位的草稿一次性提交，
+    作者配完本地再配远程只需保存一次。切走前 `stashCurrent()` 把当前编辑写回
+    自己的档位，切回来原样恢复。
+  - `provider` 与 `fallback_to_fake` 属于全局选择，**不进档位**：前者决定哪一份
+    生效，后者不再有界面入口。
+  - 界面上只剩两个档位，文案就是「本地模型」「OpenAI 兼容端点」（去掉括号里的
+    实现名，实现名放快捷预设：Ollama / omlx / vLLM / LM Studio）。
+  - `.env` 里的任意 provider 名（`omlx`、`vllm`…）按 `base_url` 主机归到
+    `local` 或 `openai_compatible`；`fake` 保留给测试与离线演示，界面不提供。
+  - 「模型不可用自动降级」从界面移除：降级是服务端的离线兜底能力
+    （`fallback_to_fake` 字段保留、默认 true），不是作者的配置项。降级内容仍会
+    打标记且不能定稿，所以不会伪装成正常生成。
+- **后果**：
+  - 切换档位不再丢配置；远程 Key 不会被本地地址带着走，本地也不会被远程 Key
+    覆盖（Key 在保存与调用前都会规范化为去空白、无重复 `Bearer ` 前缀）。
+  - 界面少两个误导性选项：模拟生成不该是「模型供应商」，静默降级不该是勾选框。
+  - 代价：配置仍是进程内内存态，`uvicorn --reload` 或重启后回到 `.env` 的值。
+- **相关**：`backend/app/core/model_config.py`、
+  `backend/app/api/routes_system.py`、
+  `backend/tests/test_model_profiles.py`、
+  `frontend/src/components/ModelConfigModal.tsx`、`frontend/src/types.ts`。
+
+---
+
 ## 待决事项（v0.1 结论）
 
 | ID | 问题 | 结论 | 状态 |
@@ -687,7 +802,7 @@
 
 ### 验证证据
 
-- 后端：`cd backend && .venv/bin/python -m pytest -q` → **151 passed**（无 warning）。
+- 后端：`cd backend && .venv/bin/python -m pytest -q` → **222 passed**（无 warning）。
 - 静态检查：`make lint` → `ruff check app tests` 与 `npx tsc -b` 均无报错。
 - 前端：`cd frontend && npx tsc -b` → 无错误；`npm run build` 通过。
 - 真实浏览器：创建项目 → 导演选项 → 试演 → 提交 → 渲染 2164 字 →

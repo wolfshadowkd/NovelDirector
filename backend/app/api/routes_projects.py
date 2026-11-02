@@ -9,6 +9,7 @@ from app.schemas.contracts import (
     IntentUpdate,
     NextVolumeRequest,
     ProjectUpdate,
+    PurgeProjectRequest,
     SetupStateUpdate,
 )
 from app.services import craft
@@ -114,6 +115,23 @@ async def restore_project(project_id: str, session: SessionDep, user: UserDep) -
     return await project_service.restore_project(session, project_id, str(user["id"]))
 
 
+@router.post("/projects/{project_id}/purge")
+async def purge_project(
+    project_id: str,
+    payload: PurgeProjectRequest,
+    session: SessionDep,
+    user: UserDep,
+) -> dict:
+    """彻底删除一本**已归档**的小说：章节、状态、正文版本一并消失。
+
+    用 POST 而不是 DELETE：需要携带 `confirm_title` 让作者把书名打一遍，
+    而带 body 的 DELETE 在各层代理里支持得并不一致。
+    """
+    return await project_service.purge_project(
+        session, project_id, str(user["id"]), payload.confirm_title
+    )
+
+
 @router.get("/projects/{project_id}/resume")
 async def resume_project(project_id: str, session: SessionDep, user: UserDep) -> dict:
     """Where "继续写作" lands: wizard step for drafts, chapter+session otherwise."""
@@ -135,6 +153,7 @@ async def save_setup_state(
         step=payload.step,
         total_steps=payload.total_steps,
         drafts=payload.drafts,
+        title=payload.title,
     )
 
 

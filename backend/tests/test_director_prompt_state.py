@@ -100,8 +100,11 @@ async def test_director_prompt_carries_state_and_changes_after_commit(
     # 1) prompt 里有状态，不只是名字。
     assert hero["name"] in text_a
     assert "【主角】" in text_a and "当前目标=" in text_a
-    assert "【实体 ID 白名单】" in text_a
-    assert hero["id"] in text_a
+    assert "【实体白名单】" in text_a
+    # 白名单给的是短代号，不是 UUID：模型逐字复制 36 位 UUID 不可靠，实测会把
+    # 两个 id 的前后半段拼在一起，拼出来的东西进 SQL 就 500（2026-11-01）。
+    assert f"{hero['name']}=c" in text_a
+    assert hero["id"] not in text_a
     # 第一轮还没有提交过任何 delta。
     assert "【最近几轮已提交】" not in text_a
 
@@ -136,7 +139,8 @@ async def test_director_prompt_carries_state_and_changes_after_commit(
     extractor = _last(prompt_spy, "delta_extractor")
     extractor_text = _user_text(extractor)
     assert "【主角】" in extractor_text
-    assert hero["id"] in extractor_text
+    assert f"{hero['name']}=c" in extractor_text
+    assert hero["id"] not in extractor_text
     assert "【允许的 entity_type.field 组合】" in extractor_text
 
 

@@ -43,6 +43,22 @@ export type ShelfStatus = "planning" | "serializing" | "paused" | "finished" | "
 export type ShelfSort = "updated" | "created" | "words";
 export type ShelfView = "cards" | "table";
 
+/** 彻底删除的代价清单：删除前统计，删除后原样返回给界面报数。 */
+export interface PurgeProjectResult {
+  purged: boolean;
+  project_id: string;
+  title: string;
+  deleted: {
+    chapters: number;
+    scenes: number;
+    beats: number;
+    versions: number;
+    deltas: number;
+    snapshots: number;
+    characters: number;
+  };
+}
+
 export interface ShelfQuery {
   status?: ShelfStatus;
   genre?: string;
@@ -243,13 +259,66 @@ export interface DeltaSummary {
   created_at: string;
 }
 
+/**
+ * 选项评分（PRD 7.3）：六维原始分 + risk + total，另带解释性元数据。
+ *
+ * 后端 `compose_scores()` 会把 `scale` / `weights` / `weights_version` /
+ * `source` / `missing` 一起塞进同一个 jsonb，所以这里不能用
+ * `Record<string, number>` —— 否则渲染层会把这些元数据当成分项，嵌套对象
+ * 直接变成 `[object Object]`（2026-10-30 线上问题）。
+ */
+export interface OptionScores {
+  narrative_progress?: number;
+  emotion?: number;
+  character_arc?: number;
+  foreshadow_balance?: number;
+  pacing?: number;
+  novelty?: number;
+  risk?: number;
+  total?: number;
+  /** 评分量纲：维度满分与风险满分。 */
+  scale?: { dimensions?: number; risk?: number };
+  /** 本批评分使用的权重，随选项落库以便解释历史排序。 */
+  weights?: Record<string, number>;
+  weights_version?: string;
+  /** 评分来源：llm / rule_template / custom。 */
+  source?: string;
+  /** 模型未给出、按中性分兜底的维度。 */
+  missing?: string[];
+}
+
+/**
+ * 后台渲染任务。`status` 走到 succeeded/failed/cancelled 才算终态。
+ *
+ * `stale_after_seconds` 是后端的心跳超时：超过这个时长没有进度更新，后端会把
+ * 任务判成 `worker_lost` 并回收（进程重启/崩溃时 task 会凭空消失，行却还停在
+ * running，把整章锁死）。
+ */
+export interface RenderJob {
+  render_job_id: string;
+  status: "queued" | "running" | "succeeded" | "failed" | "cancelled";
+  attempt: number;
+  beats_total: number;
+  beats_done: number;
+  progress: number;
+  chapter_version_id: string | null;
+  word_count: number | null;
+  degraded: boolean;
+  degraded_beats: string[];
+  error: string | null;
+  created_at: string;
+  updated_at?: string | null;
+  finished_at: string | null;
+  stale_after_seconds?: number;
+}
+
 export interface DirectorOption {
   id: string;
   type: string;
   title: string;
   description: string | null;
   risk_warning: string | null;
-  scores: Record<string, number>;
+  scores: OptionScores;
   passed_filter: boolean;
   filter_reason: string | null;
   /** PRD 15.6：选项来自模型、规则模板，还是作者自定义。 */
@@ -452,7 +521,12 @@ export interface CommitResult {
 export interface DriftHint {
   chapter_id: string;
   summary: string;
+  /** 本轮全部改动条数。 */
   item_count: number;
+  /** 参与判定的条数（不含取值无文本、判不了的条目）。 */
+  judged_count: number;
+  /** 取值没有可读文本、字面匹配判不了的条数（progress / affinity 这类数字）。 */
+  unverifiable_count: number;
   off_plan_count: number;
   off_plan_ratio: number;
   /** 本次判定生效的偏离阈值（可标定，见 ADR-018）；历史提示据此可回溯标准。 */
@@ -464,6 +538,8 @@ export interface DriftHint {
     to_value: unknown;
     reason: string | null;
   }>;
+  /** 判不了、因此不计入比例的条目。 */
+  unverifiable: Array<{ entity_type: string; field: string }>;
   plan_reference: {
     must_happen: string[];
     promised_payoff: string | null;
@@ -494,26 +570,35 @@ export interface Platform {
   chapter_word_max: number;
 }
 
-export interface ModelConfig {
-  provider: "fake" | "local" | "openai_compatible";
+export interface ProviderProfile {
   base_url: string;
   api_key: string;
   model: string;
-  director_model?: string;
-  actor_model?: string;
-  narrator_model?: string;
-  reviewer_model?: string;
+  director_model: string;
+  actor_model: string;
+  narrator_model: string;
+  reviewer_model: string;
   timeout: number;
   temperature: number;
   max_tokens: number;
+}
+
+export interface ModelConfig extends ProviderProfile {
+  /** 当前生效档位：local | openai_compatible（fake 只由服务端 env 控制） */
+  provider: string;
   fallback_to_fake: boolean;
+  /** 每个档位已保存的连接参数，切换时互不覆盖 */
+  profiles?: Record<string, ProviderProfile>;
 }
 
 export interface TestConnectionResult {
   ok: boolean;
+  /** 失败分类：auth / unreachable / dns / tls / timeout / server_error / http_error */
+  error_kind?: string;
   status_code?: number;
   latency_ms: number;
   target_url: string;
+  probe_url?: string;
   models: string[];
   message: string;
 }
@@ -555,6 +640,18 @@ export interface SystemLogEntry {
   name: string;
   message: string;
   exception?: string;
+}
+
+/** 一键清理日志的结果：清了什么、释放了多少，都要能报给作者看。 */
+export interface ClearLogsResult {
+  cleared: boolean;
+  cleared_by: string;
+  /** 清理前内存环形缓冲里的条数（文件里可能更多，那是历史）。 */
+  llm_memory_entries: number;
+  system_memory_entries: number;
+  bytes_freed: number;
+  files: Array<{ path: string; action: "truncated" | "failed"; error?: string }>;
+  removed_backups: string[];
 }
 
 export interface BenchmarkWork {

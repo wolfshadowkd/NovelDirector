@@ -67,7 +67,7 @@ NovelDirector/
 │   │       ├── export.py        # 导出预览与下载
 │   │       └── projects.py      # 项目创建 + Demo fixture
 │   ├── migrations/              # Alembic 0001–0010
-│   └── tests/                   # 151 个测试
+│   └── tests/                   # 222 个测试
 ├── frontend/
 │   └── src/                     # App、书架、冷启动、导演台、正文、状态、回滚、导出
 ├── docs/
@@ -186,6 +186,7 @@ npm run dev
 | `MAX_DELTA_ITEMS` | `50` | 单 Delta 上限 |
 | `MAX_RENDER_ROUNDS` | `2` | 预留 |
 | `SNAPSHOT_EVERY_VERSIONS` | `20` | 周期快照间隔；`0` 关闭 |
+| `LOG_DIR` | `<repo>/logs` | 日志目录。相对路径按**仓库根目录**解析，与启动目录无关 |
 | `LLM_PROVIDER` | `local`（`.env.example`） | `fake` / `local` / `openai_compatible`；非 `fake` 走 OpenAI 兼容协议 |
 | `LLM_BASE_URL` | `http://127.0.0.1:11434/v1` | 本地模型端点 |
 | `LLM_MODEL` | `qwen2.5:7b` | 默认模型 |
@@ -233,7 +234,7 @@ cd backend
 .venv/bin/python -m pytest -q
 ```
 
-最近一次运行结果（2026-10-30）：**151 passed, 0 warnings in 13.3s**。
+最近一次运行结果（2026-11-01）：**222 passed, 0 warnings in 17.1s**。
 
 测试使用独立数据库 `noveldirector_test`。fixture 会执行：
 

@@ -103,17 +103,35 @@ export const api = {
     }),
   restoreProject: (id: string) =>
     request<import("./types").ShelfBook>(`/api/projects/${id}/restore`, { method: "POST" }),
+  /**
+   * 彻底删除一本**已归档**的小说。
+   *
+   * 用 POST 而不是 DELETE：要带上 `confirm_title` 让作者把书名打一遍，
+   * 而带 body 的 DELETE 在各层代理里支持得并不一致。书名不匹配时后端返回
+   * 422，状态不对（没归档）时返回 409——两种拒绝都不会删掉任何东西。
+   */
+  purgeProject: (id: string, confirmTitle: string) =>
+    request<import("./types").PurgeProjectResult>(`/api/projects/${id}/purge`, {
+      method: "POST",
+      body: JSON.stringify({ confirm_title: confirmTitle }),
+    }),
   resumeProject: (id: string) =>
     request<import("./types").ResumeTarget>(`/api/projects/${id}/resume`),
   saveSetupState: (
     id: string,
-    payload: { step?: number; total_steps?: number; drafts?: Record<string, unknown> },
+    payload: {
+      step?: number;
+      total_steps?: number;
+      drafts?: Record<string, unknown>;
+      title?: string;
+    },
   ) =>
     request<{ project_id: string; setup_state: Record<string, unknown> }>(
       `/api/projects/${id}/setup`,
       { method: "PUT", body: JSON.stringify(payload) },
     ),
   createOnboardingDraft: (payload: {
+    draft_id?: string;
     seed_idea: string;
     title?: string;
     genre_primary?: string;
@@ -357,21 +375,20 @@ export const api = {
       headers: { "X-Idempotency-Key": idempotency("render") },
     }),
   renderJob: (projectId: string, chapterId: string, jobId: string) =>
-    request<{
-      render_job_id: string;
-      status: "queued" | "running" | "succeeded" | "failed" | "cancelled";
-      attempt: number;
-      beats_total: number;
-      beats_done: number;
-      progress: number;
-      chapter_version_id: string | null;
-      word_count: number | null;
-      degraded: boolean;
-      degraded_beats: string[];
-      error: string | null;
-      created_at: string;
-      finished_at: string | null;
-    }>(`/api/projects/${projectId}/chapters/${chapterId}/render-jobs/${jobId}`),
+    request<import("./types").RenderJob>(
+      `/api/projects/${projectId}/chapters/${chapterId}/render-jobs/${jobId}`,
+    ),
+  /** 本章最近一次渲染任务：刷新页面后靠它把进度/失败原因找回来。 */
+  latestRenderJob: (projectId: string, chapterId: string) =>
+    request<{ job: import("./types").RenderJob | null }>(
+      `/api/projects/${projectId}/chapters/${chapterId}/render-job`,
+    ),
+  /** 作者主动终止渲染：后台 task 会被取消，本章的渲染锁立刻释放。 */
+  cancelRenderJob: (projectId: string, chapterId: string, jobId: string) =>
+    request<import("./types").RenderJob>(
+      `/api/projects/${projectId}/chapters/${chapterId}/render-jobs/${jobId}/cancel`,
+      { method: "POST" },
+    ),
   review: (projectId: string, chapterId: string) =>
     request<import("./types").ReviewBundle>(
       `/api/projects/${projectId}/chapters/${chapterId}/review`,
@@ -404,7 +421,12 @@ export const api = {
       method: "PUT",
       body: JSON.stringify(payload),
     }),
-  testModelConnection: (payload?: { base_url?: string; api_key?: string }) =>
+  testModelConnection: (payload?: {
+    base_url?: string;
+    api_key?: string;
+    provider?: string;
+    model?: string;
+  }) =>
     request<import("./types").TestConnectionResult>("/api/model-config/test", {
       method: "POST",
       body: JSON.stringify(payload ?? {}),
@@ -426,6 +448,14 @@ export const api = {
     const qs = q.toString();
     return request<import("./types").SystemLogEntry[]>(`/api/logs/system${qs ? `?${qs}` : ""}`);
   },
+  /**
+   * 一键清理所有运行日志：内存缓冲 + `logs/*.log` + `logs/llm.jsonl` + 轮转备份。
+   * 不可撤销，所以显式带 `confirm=true`（服务端也会拒绝没有它的请求）。
+   */
+  clearLogs: () =>
+    request<import("./types").ClearLogsResult>("/api/logs?confirm=true", {
+      method: "DELETE",
+    }),
 
   // ---- Onboarding Pipeline -------------------------------------------------
   getBenchmarks: (params?: { platform_id?: string; genre_primary?: string }) => {
@@ -618,3 +648,24 @@ export const api = {
 };
 
 
+/**
+ * 页面正在卸载时的"最后一发"：不能 await，只能 keepalive。
+ *
+ * 浏览器后退、关标签页都会直接销毁组件，来不及等一个普通请求回来。这里只
+ * 发还没落盘的键，失败也不重试——重试没有意义，页面已经走了。
+ */
+export function sendSetupStateBeacon(
+  id: string,
+  payload: { step?: number; drafts?: Record<string, unknown>; title?: string },
+): void {
+  try {
+    void fetch(`${BASE}/api/projects/${id}/setup`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      keepalive: true,
+    });
+  } catch {
+    /* 尽力而为：没有别的办法了 */
+  }
+}

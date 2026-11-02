@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 
 import { api } from "../api";
 import { useDirectorSession } from "../hooks/useDirectorSession";
+import { describeDeltaValue } from "../lib/deltaValue";
 import type { Chapter, FilteredOption, ForeshadowState, StateView } from "../types";
 import { Badge, Card, Empty, errorText, Spinner } from "./ui";
 
@@ -12,6 +13,22 @@ const TYPE_LABEL: Record<string, string> = {
   foreshadow: "伏笔",
   relief_humor: "调节",
   reversal: "反转",
+};
+
+/** 拍子类型是英文代码，作者读「setup / cliffhanger」没有意义。 */
+const BEAT_TYPE_LABEL: Record<string, string> = {
+  setup: "铺垫",
+  action: "行动",
+  dialogue: "对话",
+  reaction: "反应",
+  reveal: "揭示",
+  twist: "反转",
+  climax: "高潮",
+  resolution: "收束",
+  cliffhanger: "悬念",
+  transition: "过渡",
+  aftermath: "余波",
+  reflection: "反思",
 };
 
 const TYPE_TONE: Record<string, "accent" | "good" | "warn" | "bad" | "neutral"> = {
@@ -32,6 +49,23 @@ const SCORE_LABEL: Record<string, string> = {
   risk: "风险",
   total: "总分",
 };
+
+/**
+ * 只渲染这七个维度，且顺序固定。
+ *
+ * `scores` 里还混着 `scale` / `weights` / `weights_version` / `source` /
+ * `missing` 这些解释性元数据（后端为了可追溯一起落库）。早先直接
+ * `Object.entries(scores)` 全量渲染，嵌套对象就显示成 `[object Object]`。
+ */
+const SCORE_ORDER = [
+  "narrative_progress",
+  "emotion",
+  "character_arc",
+  "foreshadow_balance",
+  "pacing",
+  "novelty",
+  "risk",
+] as const;
 
 /** FR-ONB-08 三档篇幅。文案只描述叙事密度，具体字数由平台区间反推。 */
 const PRESET_LABEL: Record<string, string> = {
@@ -93,22 +127,12 @@ function describeItem(item: Record<string, unknown>): string {
   const entity = ENTITY_LABEL[entityType] ?? entityType;
   const action = FIELD_LABEL[field] ?? field;
   const to = item.to_value;
-  const target =
-    entityType === "timeline" && to && typeof to === "object"
-      ? String((to as Record<string, unknown>).summary ?? "")
-      : "";
-  if (target) return `${entity} · ${action}：${target}`;
   if (to === null || to === undefined) return `${entity} · ${action}`;
-  if (typeof to === "object") {
-    const record = to as Record<string, unknown>;
-    const readable = record.fact ?? record.content ?? record.name ?? record.summary;
-    if (readable) return `${entity} · ${action}：${String(readable)}`;
-    return `${entity} · ${action}：${JSON.stringify(to)}`;
-  }
+  const value = describeDeltaValue(to);
   const from = item.from_value;
   return from === null || from === undefined
-    ? `${entity} · ${action} → ${String(to)}`
-    : `${entity} · ${action}：${String(from)} → ${String(to)}`;
+    ? `${entity} · ${action} → ${value}`
+    : `${entity} · ${action}：${String(from)} → ${value}`;
 }
 
 function parseMustHappen(raw: Chapter["must_happen"]): string[] {
@@ -357,13 +381,15 @@ export function DirectorDesk({
             <div className="check-banner check-warn">
               <b>
                 ⚠️ 本轮改动偏离了本章规划（{state.driftHint.off_plan_count}/
-                {state.driftHint.item_count} 项）
+                {state.driftHint.judged_count} 项）
               </b>
               <span>
                 不拦截，你自己判断要不要继续。偏离点：
                 {state.driftHint.points
                   .map((point) => `${point.entity_label ?? point.entity_type}.${point.field}`)
                   .join("、")}
+                {state.driftHint.unverifiable_count > 0 &&
+                  `（另有 ${state.driftHint.unverifiable_count} 项是进度/好感这类数字，规划原文里没有可对照的文本，未计入）`}
               </span>
               <details>
                 <summary>查看规划原文</summary>
@@ -431,9 +457,15 @@ export function DirectorDesk({
           )}
 
           {state.degraded && (
-            <p className="notice-box small">
-              本轮由规则模板兜底生成（模型未返回可用选项），选项数量与质量可能受限。
-            </p>
+            <div className="check-banner check-warn">
+              <b>⚠️ 这一批选项不是模型给的</b>
+              <span>
+                模型这次没有返回可用结果，下面的选项卡由<strong>状态规则模板</strong>机械生成：
+                文字是按当前角色/剧情线套出来的通用句，六维评分也是固定值，不含任何针对本章的判断。
+                提交后会<strong>照常写入正典</strong>（进入状态与正文渲染依据）。
+                建议先点「换一批」重试模型；只有在模型确实不可用时才拿它应急。
+              </span>
+            </div>
           )}
           {state.error && <p className="error-box">{state.error}</p>}
           {notice && <p className="notice-box">{notice}</p>}
@@ -462,6 +494,16 @@ export function DirectorDesk({
                 </button>
               </header>
               <p className="muted small">{state.stagedOption.description}</p>
+
+              {state.stagedOption.source === "rule_template" && (
+                <div className="check-banner check-warn" style={{ margin: "10px 0 0" }}>
+                  <b>⚠️ 这是模板选项，不是模型给的</b>
+                  <span>
+                    文字与评分都由状态规则机械生成，不含针对本章的判断。
+                    提交会被服务端拒绝（模拟模式下除外）——请「换一批」重新生成，或改用自定义输入。
+                  </span>
+                </div>
+              )}
 
               <div className="preview-box">
                 <div className="label">🎬 角色微试演（≤120 字 · 不计入正文）</div>
@@ -571,6 +613,8 @@ export function DirectorDesk({
             {state.options.map((option) => {
               const staged = state.stagedOption?.id === option.id;
               const scores = option.scores ?? {};
+              const missing = new Set(scores.missing ?? []);
+              const dims = SCORE_ORDER.filter((key) => typeof scores[key] === "number");
               return (
                 <article
                   key={option.id}
@@ -589,14 +633,21 @@ export function DirectorDesk({
                     <p className="risk">风险 · {option.risk_warning}</p>
                   )}
                   <div className="score-grid">
-                    {Object.entries(scores)
-                      .filter(([key]) => key !== "total")
-                      .map(([key, value]) => (
-                        <span key={key}>
+                    {dims.map((key) => {
+                      const value = scores[key] ?? 0;
+                      const guessed = missing.has(key);
+                      return (
+                        <span
+                          key={key}
+                          className={guessed ? "is-guessed" : undefined}
+                          title={guessed ? "模型未给出该项，按中性分计入总分" : undefined}
+                        >
                           <em>{SCORE_LABEL[key] ?? key}</em>
-                          <b>{typeof value === "number" ? value.toFixed(1) : String(value)}</b>
+                          <b>{value.toFixed(1)}</b>
                         </span>
-                      ))}
+                      );
+                    })}
+                    {dims.length === 0 && <span className="muted">暂无评分</span>}
                   </div>
                   <footer>
                     <span className="muted small">
@@ -679,52 +730,87 @@ export function DirectorDesk({
             <Empty>本章还没有场景。提交第一轮推进后会逐步长出脚本卡。</Empty>
           ) : (
             <div className="script-cards">
-              {state.scriptCards.scenes.map((scene) => (
-                <section key={scene.id} className="script-scene">
-                  <header>
-                    <Badge tone="accent">场景 {scene.seq}</Badge>
-                    <b>{scene.location_name || "未命名场景"}</b>
-                  </header>
-                  {scene.goal_text && <p className="muted small">目标：{scene.goal_text}</p>}
-                  {scene.beats.length === 0 ? (
-                    <p className="muted small">这场还没有拍子。</p>
-                  ) : (
-                    <ol className="script-beats">
-                      {scene.beats.map((beat) => (
-                        <li key={beat.beat_id}>
-                          <div className="beat-head">
-                            <span className="beat-type">{beat.beat_type}</span>
-                            {beat.spec_version != null && (
-                              <span className="muted small">spec v{beat.spec_version}</span>
-                            )}
-                          </div>
-                          {beat.delta_summary && <p>{beat.delta_summary}</p>}
-                          {beat.facts.length > 0 && (
-                            <ul className="beat-facts">
-                              {beat.facts.map((fact) => (
-                                <li key={fact.delta_item_id}>
-                                  <span className="fact-entity">
-                                    {ENTITY_LABEL[fact.entity_type] ?? fact.entity_type}
-                                  </span>
-                                  <span>{FIELD_LABEL[fact.field] ?? fact.field}</span>
-                                  <span className="fact-value">
-                                    {String(fact.to_value ?? "")}
-                                  </span>
-                                </li>
-                              ))}
-                            </ul>
-                          )}
-                          {beat.must_not_include.length > 0 && (
-                            <p className="muted small">
-                              禁写：{beat.must_not_include.join("、")}
-                            </p>
-                          )}
-                        </li>
-                      ))}
-                    </ol>
-                  )}
-                </section>
-              ))}
+              {/*
+                一张卡里混着两种东西：大纲写好的骨架（灰色「计划」）和推进轮
+                真正落账的状态变化（彩色 facts）。不区分的话，作者会以为故事
+                早就被写死了——其实灰色部分只是待兑现的计划。
+
+                判据用 `facts.length` 而不是 `spec_version`：按架构文档，每个
+                Beat 都有当前 spec（空 spec 只带场景框架），所以「有 spec」并不
+                等于「这一拍被某一轮推进改过」。
+              */}
+              <p className="muted small script-legend">
+                灰色「计划」= 只有大纲骨架，还没落具体状态变化；带彩色事实的拍子才是推进轮改出来的。
+              </p>
+              {state.scriptCards.scenes.map((scene) => {
+                const withFacts = scene.beats.filter((beat) => beat.facts.length > 0).length;
+                return (
+                  <section key={scene.id} className="script-scene">
+                    <header>
+                      <Badge tone="accent">场景 {scene.seq}</Badge>
+                      <b>{scene.location_name || "未命名场景"}</b>
+                      <span className="muted small script-scene-count">
+                        {withFacts}/{scene.beats.length} 拍带状态变化
+                      </span>
+                    </header>
+                    {scene.goal_text && <p className="muted small">目标：{scene.goal_text}</p>}
+                    {scene.beats.length === 0 ? (
+                      <p className="muted small">这场还没有拍子。</p>
+                    ) : (
+                      <ol className="script-beats">
+                        {scene.beats.map((beat) => {
+                          const hasFacts = beat.facts.length > 0;
+                          return (
+                            <li
+                              key={beat.beat_id}
+                              className={hasFacts ? "script-beat-committed" : "script-beat-planned"}
+                            >
+                              <div className="beat-head">
+                                <span className="beat-type">
+                                  {BEAT_TYPE_LABEL[beat.beat_type] ?? beat.beat_type}
+                                </span>
+                                {hasFacts ? (
+                                  <span className="muted small">spec v{beat.spec_version}</span>
+                                ) : (
+                                  <span className="muted small">无状态变化</span>
+                                )}
+                              </div>
+                              {beat.delta_summary &&
+                                (hasFacts ? (
+                                  <p>{beat.delta_summary}</p>
+                                ) : (
+                                  <p className="muted small">计划：{beat.delta_summary}</p>
+                                ))}
+                              {beat.facts.length > 0 && (
+                                <ul className="beat-facts">
+                                  {beat.facts.map((fact) => (
+                                    <li key={fact.delta_item_id}>
+                                      <span className="fact-entity">
+                                        {ENTITY_LABEL[fact.entity_type] ?? fact.entity_type}
+                                      </span>
+                                      <span>{FIELD_LABEL[fact.field] ?? fact.field}</span>
+                                      {/* to_value 是 JSONB：knowledge.add / timeline.add_event
+                                          都是对象，String() 会渲染成 [object Object]。 */}
+                                      <span className="fact-value">
+                                        {describeDeltaValue(fact.to_value)}
+                                      </span>
+                                    </li>
+                                  ))}
+                                </ul>
+                              )}
+                              {beat.must_not_include.length > 0 && (
+                                <p className="muted small">
+                                  禁写：{beat.must_not_include.join("、")}
+                                </p>
+                              )}
+                            </li>
+                          );
+                        })}
+                      </ol>
+                    )}
+                  </section>
+                );
+              })}
             </div>
           )}
         </Card>

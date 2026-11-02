@@ -321,6 +321,12 @@ async def test_model_cost_is_attributed_to_a_director_round(
     from types import SimpleNamespace
 
     import app.services.model_gateway as gateway_module
+    from app.core.config import settings
+
+    # 这个测试用 stub 网关，模型「成功」但输出不可用 → 选项落到规则模板。
+    # 模板选项默认不许进正典（`director_block_template_commit`），但本测试
+    # 只关心成本归属，需要一个能提交的轮次，所以在这里放宽。
+    monkeypatch.setattr(settings, "director_block_template_commit", False)
 
     pid = project["project"]["id"]
 

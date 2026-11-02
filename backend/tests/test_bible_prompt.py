@@ -16,6 +16,19 @@ from __future__ import annotations
 import pytest
 
 from app.services import onboarding
+from app.services.model_gateway import GatewayResponse
+
+
+def _fake_response(payload: dict | None = None, *, provider: str = "omlx") -> GatewayResponse:
+    """`_bible_attempt` 现在返回整个 GatewayResponse（调用方要靠它区分真假模型）。"""
+    return GatewayResponse(
+        content="",
+        parsed_json=payload,
+        node="onboarding",
+        provider=provider,
+        model="stub",
+        latency_ms=1,
+    )
 
 
 def _bible(*, ps_name: str, ps_desc: str, levels: list[dict], deuteragonist: dict) -> dict:
@@ -70,6 +83,7 @@ async def _capture_prompt(monkeypatch, **kwargs) -> str:
 
     async def fake_attempt(messages, **_kwargs):
         seen.append("\n".join(m["content"] for m in messages))
+        return _fake_response(None, provider="fake")
 
     monkeypatch.setattr(onboarding, "_bible_attempt", fake_attempt)
     await onboarding.generate_world_bible(None, **kwargs)  # type: ignore[arg-type]
@@ -136,7 +150,7 @@ async def test_echoed_bible_triggers_one_targeted_retry(monkeypatch):
 
     async def fake_attempt(messages, **_kwargs):
         calls.append(messages)
-        return echoed if len(calls) == 1 else clean
+        return _fake_response(echoed if len(calls) == 1 else clean)
 
     monkeypatch.setattr(onboarding, "_bible_attempt", fake_attempt)
 
@@ -159,36 +173,46 @@ async def test_echoed_bible_triggers_one_targeted_retry(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_dirty_after_retry_falls_back_to_genre_template(monkeypatch):
-    """两次都不干净时不能把脏数据落库，必须换成题材兜底。"""
+async def test_dirty_after_retry_refuses_instead_of_using_dirty_data(monkeypatch):
+    """两次都不干净时不能把脏数据落库，也不能拿模板顶替——报错让作者重试。
+
+    原来的行为是「换成题材兜底」，但兜底句是我们写的，作者会以为那是模型给
+    这本末世书定制的世界观。现在只保留一种自动兜底：provider=fake（没有模型）。
+    """
+    from app.core.errors import HardValidationFailed
 
     async def fake_attempt(messages, **_kwargs):
-        return _bible(
-            ps_name="灵枢境界",
-            ps_desc="以灵枢为核心的修炼体系",
-            levels=[{"level": 1, "name": "淬体期", "feature": "强化骨骼"}],
-            deuteragonist=_ECHOED_CHAR,
+        return _fake_response(
+            _bible(
+                ps_name="灵枢境界",
+                ps_desc="以灵枢为核心的修炼体系",
+                levels=[{"level": 1, "name": "淬体期", "feature": "强化骨骼"}],
+                deuteragonist=_ECHOED_CHAR,
+            )
         )
 
     monkeypatch.setattr(onboarding, "_bible_attempt", fake_attempt)
 
-    result = await onboarding.generate_world_bible(
-        None,  # type: ignore[arg-type]
-        title="我在末世无限读档",
-        seed_idea="末世 + 时间回溯",
-        genre_primary="time_loop",
-        platform_id="qidian",
-        protagonist_name="林寻",
-    )
-    blob = f"{result.power_system['name']}{result.power_system['description']}"
-    assert not [w for w in onboarding._CULTIVATION_WORDS if w in blob]
-    assert all(marker not in str(result.model_dump()) for marker in onboarding._BIBLE_ECHO_MARKERS)
+    with pytest.raises(HardValidationFailed) as excinfo:
+        await onboarding.generate_world_bible(
+            None,  # type: ignore[arg-type]
+            title="我在末世无限读档",
+            seed_idea="末世 + 时间回溯",
+            genre_primary="time_loop",
+            platform_id="qidian",
+            protagonist_name="林寻",
+        )
+
+    assert excinfo.value.details["label"] == "世界观圣经"
+    # 命中的问题点要能说清楚，作者才知道重试时该改什么。
+    assert excinfo.value.details["problems"]
 
 
 @pytest.mark.asyncio
 async def test_fallback_is_genre_aware(monkeypatch):
     async def no_model(messages, **_kwargs):
-        return None
+        # provider="fake"：没有模型时才允许用题材模板，真实模型答坏了要报错重试。
+        return _fake_response(None, provider="fake")
 
     monkeypatch.setattr(onboarding, "_bible_attempt", no_model)
 

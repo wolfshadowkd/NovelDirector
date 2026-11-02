@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -24,18 +25,20 @@ class Settings(BaseSettings):
     database_url_sync: str = "postgresql+psycopg2://sean@127.0.0.1:5433/noveldirector"
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
     log_level: str = "INFO"
-    log_dir: str = str(ROOT.parent / "logs")
+    log_dir: str = str(REPO_ROOT / "logs")
     max_delta_items: int = 50
     # Cost guardrails (PRD cost breaker / SYSTEM_ARCHITECTURE §10).
     max_render_rounds: int = 2  # extra render rounds allowed per Beat
     max_chapter_rerenders: int = 4  # chapter-level re-render rounds before tripping
-    # Failed/cancelled render job rows are diagnostic breadcrumbs, not history:
-    # keep them for two weeks, then drop them when the next render reserves a
-    # job. Succeeded rows are kept -- they *are* the idempotent replay pointer.
-    render_job_retention_days: int = 14
     # FR-DIR-06：每章 5 次、每场 2 次（PRD 原文数字，之前实现写成 4）。
     max_rerolls_per_chapter: int = 5  # chapter-level option re-roll budget
     max_rerolls_per_scene: int = 2  # scene-level option re-roll budget
+    # 降级选项能不能被提交进正典。默认不允许：模板选项可以看（否则模型挂掉时
+    # 界面全空），但不能静默变成故事事实——这与 `finalize` 拒绝降级正文是同一条
+    # 原则（「降级可以，不可逆的那一步必须被拦住」）。
+    # 模型不可用时请「换一批」重试，或走自定义输入。
+    # 设 DIRECTOR_BLOCK_TEMPLATE_COMMIT=0 可放宽（离线演示用）。
+    director_block_template_commit: bool = True
     snapshot_every_versions: int = 20
     # FR-DIR-07：试演超时先降级显示摘要，不阻塞确认流程。
     preview_timeout_seconds: float = 20.0
@@ -52,6 +55,11 @@ class Settings(BaseSettings):
     # 经验分界；新建实体没有名字可对，用 0.9 的严格阈值避免误判为计划内。
     drift_match_threshold: float = 0.6
     drift_new_entity_threshold: float = 0.9
+    # 小分母兜底：可判定的条目数少于 drift_min_items 时，比例阈值没有分辨率
+    # （2 项里 1 项偏离就是 0.5，刚好压线）。此时除非全部偏离，否则要求至少
+    # drift_min_off_plan 条，避免「1 条真偏离 + 1 条其它」被判成「一半在规划外」。
+    drift_min_items: int = 3
+    drift_min_off_plan: int = 2
 
     # --- LLM / Model Gateway Configuration ---
     # Provider: "fake" | "local" | "openai_compatible"
@@ -70,6 +78,21 @@ class Settings(BaseSettings):
     llm_max_tokens: int = 2048
     # When local model is unavailable or encounters error, gracefully fallback to fake
     llm_fallback_to_fake: bool = True
+
+    @field_validator("log_dir", mode="after")
+    @classmethod
+    def _anchor_log_dir(cls, value: str) -> str:
+        """相对路径一律按仓库根目录解析，而不是启动进程的工作目录。
+
+        `LOG_DIR=./logs` 曾经跟着 cwd 走：uvicorn 在 `backend/` 下启动就写
+        `backend/logs/`，在仓库根启动就写 `logs/`，于是同一个项目会出现两套
+        日志目录，日志面板还只读其中一份。日志属于整个仓库，不属于启动目录。
+        需要真正的 cwd 语义时传绝对路径即可。
+        """
+        path = Path(value).expanduser()
+        if not path.is_absolute():
+            path = REPO_ROOT / path
+        return str(path)
 
     @property
     def sync_database_url(self) -> str:

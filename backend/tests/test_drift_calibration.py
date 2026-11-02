@@ -14,10 +14,17 @@ import pytest
 
 from app.core.config import settings
 from app.db.session import fetch_all, fetch_one
-from app.services.drift import detect_drift
+from app.services.drift import _corpus, _plan_reference, detect_drift
+from app.services.facts import covers
 
 
 async def _chapter_context(session_factory, project_id: str, chapter_id: str):
+    """返回（视点角色 id，**名字不在本章规划里**的另一个角色 id）。
+
+    第二个必须是计划外角色：实体名本身出现在规划里时，按 `drift._judge` 的判据
+    「改的东西就在规划里」就算计划内。拿一个规划点到名的角色去构造「计划外改动」，
+    测的就不是偏离判据了。
+    """
     async with session_factory() as session:
         scene = await fetch_one(
             session,
@@ -31,9 +38,13 @@ async def _chapter_context(session_factory, project_id: str, chapter_id: str):
             "SELECT id, name FROM characters WHERE project_id = :pid ORDER BY name",
             pid=project_id,
         )
+        reference = await _plan_reference(session, project_id, chapter_id)
+    corpus = _corpus(reference)
     pov_id = str(scene["pov_character"])
-    other = next(str(row["id"]) for row in characters if str(row["id"]) != pov_id)
-    return pov_id, other
+    for row in characters:
+        if str(row["id"]) != pov_id and not covers(corpus, str(row["name"])):
+            return pov_id, str(row["id"])
+    raise AssertionError("测试项目里需要一个名字不出现在本章规划中的角色")
 
 
 def _item(entity_id: str, field: str, to_value: str, reason: str) -> dict:
@@ -115,7 +126,11 @@ async def test_single_off_plan_item_needs_lower_threshold(
 async def test_match_threshold_comes_from_settings(
     client, project, session_factory, monkeypatch
 ):
-    """字面重合阈值同样来自设置：拉到 1.0 后「换个说法」不再算计划内。"""
+    """字面重合阈值同样来自设置：拉到 1.0 后「换个说法」不再算计划内。
+
+    用 3 项而不是 2 项：小分母（< `drift_min_items`）下即使比例是 0.5 也不提示，
+    那是另一条规则，会把这里的阈值信号盖住。
+    """
     pid = project["project"]["id"]
     cid = project["chapter_id"]
     pov_id, other_id = await _chapter_context(session_factory, pid, cid)
@@ -123,6 +138,7 @@ async def test_match_threshold_comes_from_settings(
     items = [
         _item(pov_id, "current_goal", "绕开正门从侧巷摸进钟楼", "避免正面冲突"),
         _item(other_id, "current_goal", "先查清钟楼门锁是谁换的", "雾中勘察钟楼门锁"),
+        _item(other_id, "emotion", "警觉", "听见石板路另一头有脚步声"),
     ]
 
     monkeypatch.setattr(settings, "drift_match_threshold", 0.0)
@@ -133,4 +149,4 @@ async def test_match_threshold_comes_from_settings(
     monkeypatch.setattr(settings, "drift_match_threshold", 1.0)
     hint = await _detect(session_factory, pid, cid, items)
     assert hint is not None, "阈值 1.0 时只有原文照抄才算计划内"
-    assert hint["off_plan_count"] >= 1
+    assert hint["off_plan_count"] == 2

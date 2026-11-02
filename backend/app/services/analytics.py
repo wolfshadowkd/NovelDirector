@@ -46,6 +46,8 @@ EVENT_TYPES = frozenset(
         "round_started",
         "round_committed",
         "option_previewed",
+        # 后台渲染被作者主动终止：终止率是「渲染体验」的直接指标
+        "render_cancelled",
     }
 )
 

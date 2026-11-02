@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import os
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, ValidationError
@@ -605,15 +606,24 @@ async def _prepare_render(
             if replay:
                 return {"replay": replay, "key": key}
         if job and job["status"] in {"queued", "running"}:
-            # Never start a second render for the same logical request: it
-            # would double the model spend and race the version counter.
-            raise Conflict(
-                "this render is already in progress",
-                details={
-                    "chapter_id": chapter_id,
-                    "render_job_id": str(job["id"]),
-                    "status": job["status"],
-                },
+            # 进程内 task 会因为 reload / 崩溃消失，而 DB 行还停在 running。
+            # 先判定是不是孤儿任务：是就回收并继续，不是才 409。
+            # `commit=False`：这里在 transaction() 内，由外层事务落盘。
+            if not await _reap_stale_job(session, job, commit=False):
+                # Never start a second render for the same logical request: it
+                # would double the model spend and race the version counter.
+                raise Conflict(
+                    "this render is already in progress",
+                    details={
+                        "chapter_id": chapter_id,
+                        "render_job_id": str(job["id"]),
+                        "status": job["status"],
+                    },
+                )
+            job = await fetch_one(
+                session,
+                "SELECT * FROM render_jobs WHERE id = :jid",
+                jid=str(job["id"]),
             )
         # A different key does not make it a different render: the partial
         # unique index only allows one active chapter job, so inserting a new
@@ -631,7 +641,7 @@ async def _prepare_render(
             cid=chapter_id,
             key=key,
         )
-        if active:
+        if active and not await _reap_stale_job(session, active, commit=False):
             raise Conflict(
                 "a render is already in progress for this chapter",
                 details={
@@ -1092,7 +1102,63 @@ async def _run_render_job(
 
 # Strong references to in-flight background renders. asyncio only keeps weak
 # references to tasks, so without this a GC pass can drop a running render.
-_BACKGROUND_RENDERS: set[asyncio.Task[Any]] = set()
+# Keyed by render_job_id so a cancel request can find the task to cancel.
+_BACKGROUND_RENDERS: dict[str, asyncio.Task[Any]] = {}
+
+#: 后台渲染跑在**进程内**的 asyncio task 上：uvicorn --reload、代码热更、进程崩溃
+#: 都会让 task 直接消失，但 render_jobs 行会永远停在 running，把整章锁死
+#: （「a render is already in progress for this chapter」+ 没有 worker 在跑）。
+#: 超过这个时长没有任何进度心跳，就判定 worker 已丢失并回收任务。
+RENDER_JOB_STALE_SECONDS = int(os.getenv("RENDER_JOB_STALE_SECONDS", "300"))
+
+
+async def _reap_stale_job(
+    session: AsyncSession, job: dict[str, Any] | None, *, commit: bool = True
+) -> bool:
+    """把「没有 worker 在跑」的活跃任务标记为失败；返回是否真的回收了。
+
+    只在 `updated_at` 超过 `RENDER_JOB_STALE_SECONDS` 时动手：每渲染完一拍都会
+    更新 payload 心跳，所以正常任务不会被误判。
+
+    `commit=False` 用于调用方已经在 `transaction(session)` 里（`_prepare_render`）：
+    那时由外层事务落盘，这里提前提交会顺手放掉外层的 advisory xact lock。
+    只读路由（轮询 / 读最近任务）必须让它自己提交——请求级 session 关闭时会
+    回滚，否则「回收」只存在于本次请求的未提交事务里，刷新页面又是 running。
+    """
+    if not job or job.get("status") not in {"queued", "running"}:
+        return False
+    reaped = await fetch_one(
+        session,
+        """
+        UPDATE render_jobs
+        SET status = 'failed',
+            finished_at = now(),
+            updated_at = now(),
+            last_error = COALESCE(
+                last_error,
+                'worker_lost: 后台渲染进程已重启或退出，任务被自动回收'
+            )
+        WHERE id = :jid AND status IN ('queued', 'running')
+          AND updated_at < now() - make_interval(secs => :secs)
+        RETURNING id
+        """,
+        jid=str(job["id"]),
+        secs=RENDER_JOB_STALE_SECONDS,
+    )
+    if reaped:
+        task = _BACKGROUND_RENDERS.pop(str(job["id"]), None)
+        if task and not task.done():
+            task.cancel()
+        if commit:
+            await session.commit()
+        logger.warning(
+            "reaped stale render job job=%s chapter=%s (no heartbeat for %ss)",
+            job["id"],
+            job.get("chapter_id"),
+            RENDER_JOB_STALE_SECONDS,
+        )
+    return bool(reaped)
+
 
 
 async def _run_background_render(
@@ -1133,8 +1199,8 @@ async def start_render_background(
     task = asyncio.create_task(
         _run_background_render(project_id, chapter_id, user_id, ctx)
     )
-    _BACKGROUND_RENDERS.add(task)
-    task.add_done_callback(_BACKGROUND_RENDERS.discard)
+    _BACKGROUND_RENDERS[str(job["id"])] = task
+    task.add_done_callback(lambda _t: _BACKGROUND_RENDERS.pop(str(job["id"]), None))
     return {
         "queued": True,
         "render_job_id": str(job["id"]),
@@ -1159,7 +1225,17 @@ async def render_job_status(
     )
     if not job:
         raise NotFound("render job not found", details={"render_job_id": job_id})
+    if await _reap_stale_job(session, job):
+        # 轮询也顺手自愈：作者刷新页面就能看到「任务已失败」而不是永远转圈。
+        job = await fetch_one(
+            session, "SELECT * FROM render_jobs WHERE id = :jid", jid=str(job["id"])
+        )
     payload = job.get("payload") or {}
+    return _job_view(job, payload)
+
+
+def _job_view(job: dict[str, Any], payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    payload = payload if payload is not None else (job.get("payload") or {})
     total = int(payload.get("beats_total") or 0)
     done = int(payload.get("beats_done") or 0)
     return {
@@ -1175,8 +1251,94 @@ async def render_job_status(
         "degraded_beats": payload.get("degraded_beats") or [],
         "error": payload.get("error") or job.get("last_error"),
         "created_at": str(job.get("created_at")),
+        "updated_at": str(job.get("updated_at")) if job.get("updated_at") else None,
         "finished_at": str(job.get("finished_at")) if job.get("finished_at") else None,
+        "stale_after_seconds": RENDER_JOB_STALE_SECONDS,
     }
+
+
+async def latest_render_job(
+    session: AsyncSession, project_id: str, chapter_id: str
+) -> dict[str, Any] | None:
+    """本章最近一次渲染任务。
+
+    前端把 job_id 存在内存里，刷新页面就丢了——于是「无法查看任务状态」。
+    这个接口让 UI 一进页面就能把进度/失败原因捡回来。
+    """
+    job = await fetch_one(
+        session,
+        "SELECT * FROM render_jobs WHERE project_id = :pid AND chapter_id = :cid "
+        "AND beat_id IS NULL ORDER BY created_at DESC LIMIT 1",
+        pid=project_id,
+        cid=chapter_id,
+    )
+    if not job:
+        return None
+    if await _reap_stale_job(session, job):
+        job = await fetch_one(
+            session, "SELECT * FROM render_jobs WHERE id = :jid", jid=str(job["id"])
+        )
+    return _job_view(job)
+
+
+async def cancel_render_job(
+    session: AsyncSession,
+    project_id: str,
+    chapter_id: str,
+    job_id: str,
+    user_id: str,
+) -> dict[str, Any]:
+    """作者主动终止渲染。
+
+    进程内 task 会被真正取消；如果 worker 已经不在了（reload / 崩溃），这里
+    只是把行收尾，效果等同于回收——两种情况下章都不再被锁。
+    """
+    job = await fetch_one(
+        session,
+        "SELECT * FROM render_jobs WHERE project_id = :pid AND chapter_id = :cid "
+        "AND id = :jid",
+        pid=project_id,
+        cid=chapter_id,
+        jid=job_id,
+    )
+    if not job:
+        raise NotFound("render job not found", details={"render_job_id": job_id})
+    if job["status"] not in {"queued", "running"}:
+        raise Conflict(
+            "render job already finished",
+            details={"render_job_id": job_id, "status": job["status"]},
+        )
+
+    # 必须显式提交：请求级 session 关闭时会回滚，否则接口回了 200 但行还是
+    # running，作者以为停了、下一次渲染又被 409 挡住。
+    async with transaction(session):
+        cancelled = await fetch_one(
+            session,
+            """
+            UPDATE render_jobs
+            SET status = 'cancelled', finished_at = now(), updated_at = now(),
+                last_error = 'cancelled_by_author'
+            WHERE id = :jid AND status IN ('queued', 'running')
+            RETURNING *
+            """,
+            jid=job_id,
+        )
+        if not cancelled:
+            raise Conflict(
+                "render job already finished", details={"render_job_id": job_id}
+            )
+        await record_event(
+            session,
+            event_type="render_cancelled",
+            user_id=user_id,
+            project_id=project_id,
+            payload={"chapter_id": chapter_id, "render_job_id": job_id},
+        )
+
+    task = _BACKGROUND_RENDERS.pop(job_id, None)
+    if task and not task.done():
+        task.cancel()
+    return _job_view(cancelled)
 
 
 async def list_versions(

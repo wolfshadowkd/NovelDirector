@@ -7,6 +7,7 @@
 import pytest
 
 from app.services import onboarding
+from app.services.model_gateway import GatewayResponse
 
 WORLD_BIBLE = {
     "power_system": {"name": "解析之眼", "description": "拆解万物词条"},
@@ -18,18 +19,25 @@ CHARACTERS = [
 
 
 class _Gateway:
-    """捕获提示词后返回「解析失败」，让调用方走 fallback 大纲。"""
+    """捕获提示词后返回「没有模型」，让调用方走 fake 模板大纲。
+
+    这些用例只关心提示词里有没有作者意图，不关心大纲内容，所以用一个
+    `provider="fake"` 的空响应：那是「根本没有模型」的语义，模板路径仍然成立。
+    """
 
     def __init__(self) -> None:
         self.prompts: list[str] = []
 
     async def chat_completion(self, **kwargs):
         self.prompts.append(kwargs["messages"][-1]["content"])
-
-        class _Result:
-            parsed_json = None
-
-        return _Result()
+        return GatewayResponse(
+            content="",
+            parsed_json=None,
+            node="onboarding",
+            provider="fake",
+            model="stub",
+            latency_ms=1,
+        )
 
 
 async def _generate_plan(client, project_id: str | None, preset: str = "standard"):

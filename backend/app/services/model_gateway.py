@@ -6,6 +6,7 @@ import time
 import uuid
 from collections.abc import Callable
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 from pydantic import BaseModel
@@ -13,7 +14,24 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.logging import log_llm_interaction
-from app.core.model_config import model_config_manager
+from app.core.model_config import (
+    endpoint_label,
+    http_error_hint,
+    model_config_manager,
+    normalize_api_key,
+)
+
+#: 本机地址不该走环境变量里的代理。
+#: `httpx.AsyncClient` 默认 `trust_env=True`，会读 `HTTP_PROXY` / `ALL_PROXY`；
+#: 于是「本地模型」（LM Studio / Ollama / vLLM，base_url 是 127.0.0.1）的请求
+#: 会被转发到代理，代理再回头连本机时拿到的是 502 而不是连接成功——作者看到的
+#: 是一句毫无线索的「Local model HTTP 502」。环回地址从定义上就不需要代理。
+_LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
+
+
+def _is_loopback(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return host in _LOOPBACK_HOSTS or host.endswith(".localhost")
 
 
 class GatewayResponse(BaseModel):
@@ -221,8 +239,9 @@ class ModelGateway:
         headers = {
             "Content-Type": "application/json",
         }
-        if config.api_key:
-            headers["Authorization"] = f"Bearer {config.api_key}"
+        api_key = normalize_api_key(config.api_key)
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
 
         payload: dict[str, Any] = {
             "model": model_name,
@@ -236,13 +255,20 @@ class ModelGateway:
 
         start_time = time.perf_counter()
         try:
-            async with httpx.AsyncClient(timeout=config.timeout) as client:
+            # 环回地址绕过环境代理：本地模型跑在同一台机器上，走代理只会得到 502。
+            async with httpx.AsyncClient(
+                timeout=config.timeout, trust_env=not _is_loopback(target_url)
+            ) as client:
                 res = await client.post(target_url, headers=headers, json=payload)
                 latency_ms = int((time.perf_counter() - start_time) * 1000)
 
                 if res.status_code != 200:
+                    # 「Local model HTTP 401」会把远程端点的鉴权失败说成本地问题，
+                    # 作者会被指引去启动一个和他无关的本地服务。
                     raise RuntimeError(
-                        f"Local model HTTP {res.status_code}: {res.text[:400]}"
+                        f"{endpoint_label(config.base_url, config.provider)} "
+                        f"HTTP {res.status_code}"
+                        f"{http_error_hint(res.status_code)}：{res.text[:400]}"
                     )
 
                 data = res.json()

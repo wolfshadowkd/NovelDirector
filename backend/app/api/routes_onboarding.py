@@ -114,6 +114,7 @@ async def create_draft(
     return await project_service.create_draft(
         session,
         str(user["id"]),
+        draft_id=str(payload.draft_id) if payload.draft_id else None,
         title=payload.title,
         seed_idea=payload.seed_idea,
         genre_primary=payload.genre_primary,

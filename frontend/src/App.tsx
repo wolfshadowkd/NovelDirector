@@ -16,7 +16,7 @@ import { ForeshadowBoardModal } from "./components/ForeshadowBoardModal";
 import { LogViewerModal } from "./components/LogViewerModal";
 import { Manuscript } from "./components/Manuscript";
 import { ModelConfigModal } from "./components/ModelConfigModal";
-import { OnboardingWizardModal } from "./components/OnboardingWizardModal";
+import { OnboardingPage } from "./components/OnboardingPage";
 import { RollbackPanel } from "./components/RollbackPanel";
 import { StatePanel } from "./components/StatePanel";
 import { Badge, Empty, errorText, Spinner, statusTone } from "./components/ui";
@@ -44,6 +44,20 @@ const CHAPTER_STATUS_LABEL: Record<string, string> = {
 };
 
 const STORAGE_KEY = "noveldirector.project";
+const ACTIVE_DRAFT_KEY = "noveldirector.draft";
+
+type OnboardingRoute = { open: boolean; id: string | null };
+
+/**
+ * 建书向导是一个**页面**而不是弹窗：`#/onboarding/{id}` 可以被刷新、收藏、
+ * 后退，也可以直接发给别人。`new` 表示还没建行，第一次改动时才落库。
+ */
+function readOnboardingRoute(): OnboardingRoute {
+  const hash = window.location.hash.replace(/^#/, "");
+  if (!hash.startsWith("/onboarding")) return { open: false, id: null };
+  const id = hash.split("/")[2]?.split("?")[0] ?? "";
+  return { open: true, id: id && id !== "new" ? id : null };
+}
 
 export default function App() {
   const [health, setHealth] = useState<{ ok: boolean; detail: string } | null>(null);
@@ -65,8 +79,7 @@ export default function App() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [showCreate, setShowCreate] = useState(false);
-  const [showOnboarding, setShowOnboarding] = useState(false);
-  const [wizardProjectId, setWizardProjectId] = useState<string | null>(null);
+  const [onboarding, setOnboarding] = useState<OnboardingRoute>(readOnboardingRoute);
   const [showForeshadowBoard, setShowForeshadowBoard] = useState(false);
   const [showExportModal, setShowExportModal] = useState(false);
   const [showModelConfig, setShowModelConfig] = useState(false);
@@ -86,6 +99,24 @@ export default function App() {
         setProjects(projectRows);
       })
       .catch((err) => setError(errorText(err)));
+  }, []);
+
+  useEffect(() => {
+    const onHashChange = () => setOnboarding(readOnboardingRoute());
+    window.addEventListener("hashchange", onHashChange);
+    return () => window.removeEventListener("hashchange", onHashChange);
+  }, []);
+
+  /** 进 / 出建书页都走 hash，刷新与浏览器后退才成立。 */
+  const openOnboarding = useCallback((id: string | null) => {
+    const hash = id ? `#/onboarding/${id}` : "#/onboarding/new";
+    setOnboarding({ open: true, id });
+    if (window.location.hash !== hash) window.location.hash = hash;
+  }, []);
+
+  const closeOnboarding = useCallback(() => {
+    setOnboarding({ open: false, id: null });
+    if (window.location.hash.startsWith("#/onboarding")) window.location.hash = "#/";
   }, []);
 
   const reloadProjects = useCallback(() => {
@@ -154,8 +185,7 @@ export default function App() {
     try {
       const target = await api.resumeProject(book.id);
       if (target.kind === "wizard") {
-        setWizardProjectId(book.id);
-        setShowOnboarding(true);
+        openOnboarding(book.id);
         return;
       }
       setChapterId(target.chapter_id);
@@ -192,7 +222,7 @@ export default function App() {
         </div>
 
         <div className="topbar-center">
-          {view === "workspace" ? (
+          {onboarding.open ? null : view === "workspace" ? (
             <>
               <button className="ghost" onClick={backToShelf} title="回到书架">
                 ← 书架
@@ -216,11 +246,20 @@ export default function App() {
               <button
                 className="primary"
                 onClick={() => {
-                  setWizardProjectId(null);
-                  setShowOnboarding(true);
+                  // 有没做完的立项时先问一句：静默新建会让人以为上次的
+                  // 进度没了，而这正是以前的默认行为。
+                  const saved = localStorage.getItem(ACTIVE_DRAFT_KEY);
+                  if (
+                    saved &&
+                    window.confirm("有一份没做完的立项，继续上次吗？\n\n选「取消」会新建一份。")
+                  ) {
+                    openOnboarding(saved);
+                  } else {
+                    openOnboarding(null);
+                  }
                 }}
                 style={{ fontSize: 13 }}
-                title="六步向导：创意 → 市场定位 → 圣经 → 规划，可中断续填"
+                title="四步立项：创意 → 对标 → 圣经 → 黄金三章，随时可以离开再回来"
               >
                 ✨ AI建书向导
               </button>
@@ -289,16 +328,30 @@ export default function App() {
         </div>
       )}
 
-      {view === "shelf" || !projectId || !detail ? (
+      {onboarding.open ? (
+        <OnboardingPage
+          key={onboarding.id ?? "new"}
+          projectId={onboarding.id}
+          onClose={() => {
+            closeOnboarding();
+            reloadProjects();
+          }}
+          onCreated={(newProjectId, firstChapterId) => {
+            closeOnboarding();
+            reloadProjects();
+            setChapterId(firstChapterId);
+            setProjectId(newProjectId);
+            setView("workspace");
+            setTab("director");
+          }}
+        />
+      ) : view === "shelf" || !projectId || !detail ? (
         <Bookshelf
           genres={genres}
           onOpen={(book) => openProject(book.id)}
           onContinue={continueBook}
           onCreate={() => setShowCreate(true)}
-          onStartWizard={(book) => {
-            setWizardProjectId(book?.id ?? null);
-            setShowOnboarding(true);
-          }}
+          onStartWizard={(book) => openOnboarding(book?.id ?? null)}
           onExport={(id) => {
             setProjectId(id);
             setShowExportModal(true);
@@ -426,25 +479,6 @@ export default function App() {
           onClose={() => setShowCreate(false)}
         />
       )}
-
-      <OnboardingWizardModal
-        isOpen={showOnboarding}
-        resumeProjectId={wizardProjectId}
-        onClose={() => {
-          setShowOnboarding(false);
-          setWizardProjectId(null);
-          reloadProjects();
-        }}
-        onCreated={(newProjectId, firstChapterId) => {
-          setShowOnboarding(false);
-          setWizardProjectId(null);
-          reloadProjects();
-          setChapterId(firstChapterId);
-          setProjectId(newProjectId);
-          setView("workspace");
-          setTab("director");
-        }}
-      />
 
       {projectId && (
         <>

@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
-import type { ModelConfig, TestConnectionResult } from "../types";
+import type { ModelConfig, ProviderProfile, TestConnectionResult } from "../types";
 import { Badge, errorText, Spinner } from "./ui";
 
 interface Props {
@@ -8,6 +8,39 @@ interface Props {
   onClose: () => void;
   onSaved?: () => void;
 }
+
+/** 从展开的配置里取出属于「当前档位」的那部分。 */
+const pickProfile = (config: ModelConfig): ProviderProfile => ({
+  base_url: config.base_url,
+  api_key: config.api_key,
+  model: config.model,
+  director_model: config.director_model,
+  actor_model: config.actor_model,
+  narrator_model: config.narrator_model,
+  reviewer_model: config.reviewer_model,
+  timeout: config.timeout,
+  temperature: config.temperature,
+  max_tokens: config.max_tokens,
+});
+
+/** 把当前编辑内容写回它自己的档位，再返回整个配置（切换与保存共用）。 */
+const stashCurrent = (config: ModelConfig): ModelConfig => ({
+  ...config,
+  profiles: { ...(config.profiles ?? {}), [config.provider]: pickProfile(config) },
+});
+
+const emptyProfile = (provider: string): ProviderProfile => ({
+  base_url: provider === "local" ? "http://127.0.0.1:11434/v1" : "",
+  api_key: provider === "local" ? "ollama" : "",
+  model: "",
+  director_model: "",
+  actor_model: "",
+  narrator_model: "",
+  reviewer_model: "",
+  timeout: 60,
+  temperature: 0.7,
+  max_tokens: 2048,
+});
 
 export function ModelConfigModal({ open, onClose, onSaved }: Props) {
   const [config, setConfig] = useState<ModelConfig | null>(null);
@@ -33,6 +66,16 @@ export function ModelConfigModal({ open, onClose, onSaved }: Props) {
 
   if (!open) return null;
 
+  const handleProviderChange = (provider: string) => {
+    if (!config || provider === config.provider) return;
+    // 切走之前把当前编辑写回自己的档位，切回来时不会丢。
+    const stashed = stashCurrent(config);
+    const next = stashed.profiles?.[provider] ?? emptyProfile(provider);
+    setConfig({ ...stashed, provider, ...next });
+    setTestResult(null);
+    setSuccessMsg("");
+  };
+
   const handleTest = async () => {
     if (!config) return;
     setTesting(true);
@@ -42,6 +85,8 @@ export function ModelConfigModal({ open, onClose, onSaved }: Props) {
       const res = await api.testModelConnection({
         base_url: config.base_url,
         api_key: config.api_key,
+        provider: config.provider,
+        model: config.model,
       });
       setTestResult(res);
     } catch (err) {
@@ -57,7 +102,7 @@ export function ModelConfigModal({ open, onClose, onSaved }: Props) {
     setError("");
     setSuccessMsg("");
     try {
-      const updated = await api.updateModelConfig(config);
+      const updated = await api.updateModelConfig(stashCurrent(config));
       setConfig(updated);
       setSuccessMsg("模型配置保存成功！系统已生效。");
       if (onSaved) onSaved();
@@ -108,7 +153,7 @@ export function ModelConfigModal({ open, onClose, onSaved }: Props) {
           <div>
             <h3 style={{ margin: 0, fontSize: 16, fontWeight: 600 }}>模型配置（本地与远程大模型）</h3>
             <div style={{ fontSize: 12, color: "#8b949e", marginTop: 4 }}>
-              支持配置本地部署的 Ollama / vLLM / LM Studio / LocalAI 或兼容端点
+              本地模型与 OpenAI 兼容端点各存一套参数，切换即可生效
             </div>
           </div>
           <button
@@ -168,18 +213,22 @@ export function ModelConfigModal({ open, onClose, onSaved }: Props) {
                 </label>
                 <div style={{ display: "flex", gap: 10 }}>
                   {[
-                    { id: "local", name: "本地模型 (Ollama / vLLM / LM Studio)" },
+                    { id: "local", name: "本地模型" },
                     { id: "openai_compatible", name: "OpenAI 兼容端点" },
-                    { id: "fake", name: "确定性模拟 (Fake Demo)" },
                   ].map((p) => (
                     <label
                       key={p.id}
                       style={{
                         flex: 1,
+                        // 卡片在窄侧栏里会缩到 40px 以内，「本地模型」被折成
+                        // 「本地模/型」并挤出边框。不许换行，给一个能容纳文字的底宽。
+                        whiteSpace: "nowrap",
+                        minWidth: 96,
                         padding: "8px 12px",
                         borderRadius: 6,
                         border: `1px solid ${config.provider === p.id ? "#58a6ff" : "#30363d"}`,
-                        backgroundColor: config.provider === p.id ? "rgba(56,139,253,0.15)" : "#0d1117",
+                        backgroundColor:
+                          config.provider === p.id ? "rgba(56,139,253,0.15)" : "#0d1117",
                         cursor: "pointer",
                         fontSize: 12,
                         display: "flex",
@@ -192,12 +241,20 @@ export function ModelConfigModal({ open, onClose, onSaved }: Props) {
                         name="provider"
                         value={p.id}
                         checked={config.provider === p.id}
-                        onChange={() => setConfig({ ...config, provider: p.id as any })}
+                        onChange={() => handleProviderChange(p.id)}
                       />
                       {p.name}
                     </label>
                   ))}
                 </div>
+                <div style={{ fontSize: 11, color: "#8b949e", marginTop: 6 }}>
+                  两个档位各存一套地址 / Key / 模型名，互相切换不会覆盖。
+                </div>
+                {config.provider === "fake" && (
+                  <div style={{ fontSize: 11, color: "#d29922", marginTop: 6 }}>
+                    当前生效：确定性模拟（由服务端 LLM_PROVIDER 控制，界面不可切换）
+                  </div>
+                )}
               </div>
 
               {/* Base URL */}
@@ -209,25 +266,35 @@ export function ModelConfigModal({ open, onClose, onSaved }: Props) {
                         服务接口地址 (Base URL)
                       </label>
                       <div style={{ fontSize: 11, color: "#8b949e", display: "flex", gap: 8 }}>
-                        快捷预设:
-                        <span
-                          style={{ color: "#58a6ff", cursor: "pointer", textDecoration: "underline" }}
-                          onClick={() => setConfig({ ...config, base_url: "http://127.0.0.1:11434/v1" })}
-                        >
-                          Ollama
-                        </span>
-                        <span
-                          style={{ color: "#58a6ff", cursor: "pointer", textDecoration: "underline" }}
-                          onClick={() => setConfig({ ...config, base_url: "http://127.0.0.1:8000/v1" })}
-                        >
-                          vLLM
-                        </span>
-                        <span
-                          style={{ color: "#58a6ff", cursor: "pointer", textDecoration: "underline" }}
-                          onClick={() => setConfig({ ...config, base_url: "http://127.0.0.1:1234/v1" })}
-                        >
-                          LM Studio
-                        </span>
+                        {config.provider === "local" ? "快捷预设:" : null}
+                        {config.provider === "local" && (
+                          <>
+                            <span
+                              style={{ color: "#58a6ff", cursor: "pointer", textDecoration: "underline" }}
+                              onClick={() => setConfig({ ...config, base_url: "http://127.0.0.1:11434/v1" })}
+                            >
+                              Ollama
+                            </span>
+                            <span
+                              style={{ color: "#58a6ff", cursor: "pointer", textDecoration: "underline" }}
+                              onClick={() => setConfig({ ...config, base_url: "http://127.0.0.1:8888/v1" })}
+                            >
+                              omlx
+                            </span>
+                            <span
+                              style={{ color: "#58a6ff", cursor: "pointer", textDecoration: "underline" }}
+                              onClick={() => setConfig({ ...config, base_url: "http://127.0.0.1:8000/v1" })}
+                            >
+                              vLLM
+                            </span>
+                            <span
+                              style={{ color: "#58a6ff", cursor: "pointer", textDecoration: "underline" }}
+                              onClick={() => setConfig({ ...config, base_url: "http://127.0.0.1:1234/v1" })}
+                            >
+                              LM Studio
+                            </span>
+                          </>
+                        )}
                       </div>
                     </div>
                     <input
@@ -250,13 +317,15 @@ export function ModelConfigModal({ open, onClose, onSaved }: Props) {
                   {/* API Key */}
                   <div>
                     <label style={{ display: "block", fontSize: 13, fontWeight: 500, marginBottom: 6 }}>
-                      API Key（本地模型通常可填任意值或留空）
+                      {config.provider === "local"
+                        ? "API Key（本地模型通常可填任意值或留空）"
+                        : "API Key（远程端点必填，注意不要带 Bearer 前缀）"}
                     </label>
                     <input
                       type="password"
                       value={config.api_key}
                       onChange={(e) => setConfig({ ...config, api_key: e.target.value })}
-                      placeholder="ollama"
+                      placeholder={config.provider === "local" ? "ollama" : "sk-..."}
                       style={{
                         width: "100%",
                         padding: "8px 10px",
@@ -304,7 +373,7 @@ export function ModelConfigModal({ open, onClose, onSaved }: Props) {
                   >
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                       <span style={{ fontSize: 12, color: "#8b949e" }}>
-                        检测当前 Base URL 连通性并获取已下载的本地模型
+                        检测当前档位的连通性并列出可用模型
                       </span>
                       <button
                         className="ghost"
@@ -320,7 +389,13 @@ export function ModelConfigModal({ open, onClose, onSaved }: Props) {
                       <div style={{ marginTop: 10, fontSize: 12 }}>
                         <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 6 }}>
                           <Badge tone={testResult.ok ? "good" : "bad"}>
-                            {testResult.ok ? "连接成功" : "连接失败"}
+                            {testResult.ok
+                              ? "连接成功"
+                              : testResult.error_kind === "auth"
+                                ? "鉴权失败"
+                                : testResult.error_kind === "config"
+                                  ? "请先补全配置"
+                                  : "连接失败"}
                           </Badge>
                           <span style={{ color: "#8b949e" }}>耗时 {testResult.latency_ms}ms</span>
                         </div>
@@ -356,26 +431,6 @@ export function ModelConfigModal({ open, onClose, onSaved }: Props) {
                   </div>
                 </>
               )}
-
-              {/* Fallback to fake toggle */}
-              <label
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  gap: 8,
-                  fontSize: 12,
-                  color: "#c9d1d9",
-                  cursor: "pointer",
-                  marginTop: 4,
-                }}
-              >
-                <input
-                  type="checkbox"
-                  checked={config.fallback_to_fake}
-                  onChange={(e) => setConfig({ ...config, fallback_to_fake: e.target.checked })}
-                />
-                若本地模型服务未启动或调用超时，自动优雅降级为模拟生成（保障流程不中断）
-              </label>
 
               {/* Node Overrides (collapsible/advanced) */}
               <details style={{ fontSize: 12, color: "#8b949e", marginTop: 4 }}>

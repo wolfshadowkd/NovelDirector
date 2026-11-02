@@ -60,6 +60,10 @@ export function Bookshelf({
   const [renaming, setRenaming] = useState<ShelfBook | null>(null);
   const [renameValue, setRenameValue] = useState("");
   const [archiving, setArchiving] = useState<ShelfBook | null>(null);
+  const [purging, setPurging] = useState<ShelfBook | null>(null);
+  const [purgeInput, setPurgeInput] = useState("");
+  const [purgeBusy, setPurgeBusy] = useState(false);
+  const [purgeNotice, setPurgeNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
 
   const load = useCallback(async () => {
@@ -145,6 +149,42 @@ export function Bookshelf({
     setArchiving(null);
   }
 
+  function startPurge(book: ShelfBook) {
+    setMenuFor(null);
+    setPurgeNotice(null);
+    setPurgeInput("");
+    setPurging(book);
+  }
+
+  /** 书名必须原样打对，按钮才会亮——这是界面上唯一一道不可撤销的闸门。 */
+  const purgeReady =
+    !!purging && purgeInput.trim() === purging.title.trim() && !purgeBusy;
+
+  async function confirmPurge() {
+    if (!purging || !purgeReady) return;
+    setPurgeBusy(true);
+    try {
+      const result = await api.purgeProject(purging.id, purgeInput.trim());
+      const d = result.deleted;
+      const parts = [
+        `${d.chapters} 章`,
+        `${d.scenes} 场`,
+        `${d.beats} 拍`,
+        `${d.deltas} 条状态变化`,
+        `${d.characters} 个角色`,
+      ];
+      setPurgeNotice(`已彻底删除《${result.title}》：${parts.join(" · ")}。`);
+      setPurging(null);
+      setPurgeInput("");
+      await load();
+    } catch (err) {
+      // 409（没归档）与 422（书名不符）都不会删掉任何东西，原样告诉作者。
+      onError(errorText(err));
+    } finally {
+      setPurgeBusy(false);
+    }
+  }
+
   const totalWords = active.reduce((sum, book) => sum + book.word_count, 0);
 
   return (
@@ -220,6 +260,19 @@ export function Bookshelf({
         </div>
       </div>
 
+      {purgeNotice && (
+        <div className="check-banner check-good shelf-notice">
+          <span>{purgeNotice}</span>
+          <button
+            className="ghost icon-btn"
+            title="关闭"
+            onClick={() => setPurgeNotice(null)}
+          >
+            ×
+          </button>
+        </div>
+      )}
+
       {loading && books.length === 0 ? (
         <Empty>
           <Spinner label="正在加载书架…" />
@@ -266,7 +319,7 @@ export function Bookshelf({
               <div className="shelf-section-head">
                 <h2>已归档</h2>
                 <span className="muted small">
-                  归档可随时恢复；为保证创作审计链完整，本产品不提供彻底删除
+                  归档可随时恢复；确认不再需要时，可在卡片菜单里彻底删除（不可撤销）
                 </span>
               </div>
               <div className="shelf-grid">
@@ -286,6 +339,7 @@ export function Bookshelf({
                     onRestore={() =>
                       act(book, "restore", () => api.restoreProject(book.id))
                     }
+                    onPurge={() => startPurge(book)}
                   />
                 ))}
               </div>
@@ -333,13 +387,21 @@ export function Bookshelf({
                 <td className="muted small">{formatTime(book.updated_at)}</td>
                 <td>
                   {book.status === "archived" ? (
-                    <button
-                      className="ghost"
-                      onClick={() => act(book, "restore", () => api.restoreProject(book.id))}
-                      disabled={busy === `restore:${book.id}`}
-                    >
-                      恢复
-                    </button>
+                    <div className="shelf-row-actions">
+                      <button
+                        className="ghost"
+                        onClick={() => act(book, "restore", () => api.restoreProject(book.id))}
+                        disabled={busy === `restore:${book.id}`}
+                      >
+                        恢复
+                      </button>
+                      <button
+                        className="ghost danger-text"
+                        onClick={() => startPurge(book)}
+                      >
+                        彻底删除
+                      </button>
+                    </div>
                   ) : (
                     <button
                       className="ghost"
@@ -393,7 +455,8 @@ export function Bookshelf({
               <li>可随时「从归档恢复」，恢复到{archiving.current_plan_version_id ? "连载中" : "立项中"}</li>
             </ul>
             <p className="muted small">
-              为保证创作审计链完整，本产品不提供彻底删除。
+              归档只是移出主列表，随时可以恢复。若确认这本书再也不会用到，归档后可在
+              「已归档」分区里彻底删除——那一步不可撤销，需要回填书名确认。
             </p>
             <div className="shelf-dialog-actions">
               <button className="ghost" onClick={() => setArchiving(null)}>
@@ -401,6 +464,76 @@ export function Bookshelf({
               </button>
               <button className="primary" onClick={confirmArchive}>
                 归档
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {purging && (
+        <div
+          className="modal-backdrop"
+          onClick={() => {
+            if (!purgeBusy) setPurging(null);
+          }}
+        >
+          <div
+            className="modal shelf-dialog shelf-purge"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <h3>彻底删除《{purging.title}》</h3>
+
+            <div className="check-banner check-bad">
+              <strong>这一步不可撤销。</strong>
+              <span>
+                没有回收站，也没有二次恢复入口。正文、状态链、版本与全部计划会一起消失。
+              </span>
+            </div>
+
+            <ul className="shelf-impact">
+              <li>
+                {purging.chapter_count} 章正文 · 约 {purging.word_count.toLocaleString()} 字
+              </li>
+              <li>当前状态链 v{purging.state_version}，含全部 Delta 与快照</li>
+              <li>场景与拍的规划、角色、世界圣经、伏笔与时间线</li>
+              <li className="shelf-impact-keep">
+                模型成本账与产品埋点会保留，但不再关联这本书
+              </li>
+            </ul>
+
+            <label className="muted small" htmlFor="purge-confirm">
+              请输入书名确认：
+              <code className="shelf-purge-title">{purging.title}</code>
+            </label>
+            <input
+              id="purge-confirm"
+              autoFocus
+              value={purgeInput}
+              placeholder={purging.title}
+              disabled={purgeBusy}
+              onChange={(event) => setPurgeInput(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") confirmPurge();
+                if (event.key === "Escape" && !purgeBusy) setPurging(null);
+              }}
+            />
+            {purgeInput.trim() !== "" && purgeInput.trim() !== purging.title.trim() && (
+              <p className="muted small shelf-purge-hint">书名不一致，按钮保持禁用。</p>
+            )}
+
+            <div className="shelf-dialog-actions">
+              <button
+                className="ghost"
+                onClick={() => setPurging(null)}
+                disabled={purgeBusy}
+              >
+                取消
+              </button>
+              <button
+                className="primary danger-btn"
+                onClick={confirmPurge}
+                disabled={!purgeReady}
+              >
+                {purgeBusy ? <Spinner label="正在删除…" /> : "确认彻底删除"}
               </button>
             </div>
           </div>
@@ -422,6 +555,7 @@ function BookCard({
   onStatus,
   onArchive,
   onRestore,
+  onPurge,
 }: {
   book: ShelfBook;
   busy: string | null;
@@ -434,6 +568,7 @@ function BookCard({
   onStatus: (next: "paused" | "serializing" | "finished") => void;
   onArchive: () => void;
   onRestore?: () => void;
+  onPurge?: () => void;
 }) {
   const archived = book.status === "archived";
   const planning = book.status === "planning";
@@ -453,7 +588,11 @@ function BookCard({
         </Badge>
       </div>
 
-      <button className="shelf-card-title" onClick={onOpen} title="打开工作台">
+      <button
+        className="shelf-card-title"
+        onClick={planning ? onContinue : onOpen}
+        title={planning ? "继续建书" : "打开工作台"}
+      >
         {book.title}
       </button>
       <p className="shelf-card-line">{book.one_liner}</p>
@@ -495,7 +634,9 @@ function BookCard({
           </button>
           {menuOpen && (
             <div className="shelf-menu">
-              <button onClick={onOpen}>打开</button>
+              <button onClick={planning ? onContinue : onOpen}>
+                {planning ? "继续建书" : "打开"}
+              </button>
               {!archived && <button onClick={onRename}>重命名</button>}
               <button onClick={onExport}>导出</button>
               {!archived && book.status === "serializing" && (
@@ -509,6 +650,11 @@ function BookCard({
               )}
               {!archived && <button onClick={onArchive}>归档</button>}
               {archived && onRestore && <button onClick={onRestore}>从归档恢复</button>}
+              {archived && onPurge && (
+                <button className="shelf-menu-danger" onClick={onPurge}>
+                  彻底删除…
+                </button>
+              )}
             </div>
           )}
         </div>

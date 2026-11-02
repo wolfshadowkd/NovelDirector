@@ -132,6 +132,22 @@ async def render_chapter(
     )
 
 
+@router.get("/render-job")
+async def get_latest_render_job(
+    project_id: str,
+    chapter_id: str,
+    session: SessionDep,
+    user: UserDep,
+) -> dict:
+    """本章最近一次渲染任务（没有则返回 `{"job": null}`）。
+
+    前端把 job_id 放在内存里，刷新就丢；这个接口让页面一进来就能恢复进度。
+    """
+    await project_service.get_project(session, project_id, str(user["id"]))
+    job = await render_service.latest_render_job(session, project_id, chapter_id)
+    return {"job": job}
+
+
 @router.get("/render-jobs/{job_id}")
 async def get_render_job(
     project_id: str,
@@ -144,6 +160,21 @@ async def get_render_job(
     await project_service.get_project(session, project_id, str(user["id"]))
     return await render_service.render_job_status(
         session, project_id, chapter_id, job_id
+    )
+
+
+@router.post("/render-jobs/{job_id}/cancel")
+async def cancel_render_job(
+    project_id: str,
+    chapter_id: str,
+    job_id: str,
+    session: SessionDep,
+    user: UserDep,
+) -> dict:
+    """作者主动终止渲染，立刻释放本章的渲染锁。"""
+    await project_service.get_project(session, project_id, str(user["id"]))
+    return await render_service.cancel_render_job(
+        session, project_id, chapter_id, job_id, str(user["id"])
     )
 
 

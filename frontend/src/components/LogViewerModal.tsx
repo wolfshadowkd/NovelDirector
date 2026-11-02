@@ -1,12 +1,25 @@
 import { useEffect, useMemo, useState } from "react";
 import { api } from "../api";
 import type { LLMLogEntry, SystemLogEntry } from "../types";
-import { Badge, errorText } from "./ui";
+import { Badge, errorText, Spinner } from "./ui";
 
 interface Props {
   open: boolean;
   onClose: () => void;
   projectId?: string | null;
+}
+
+/** 释放了多少字节——用 1.2 MB 比 1258291 好读。 */
+function formatBytes(bytes: number): string {
+  if (bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB"];
+  let value = bytes;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  return `${unit === 0 ? value.toFixed(0) : value.toFixed(1)} ${units[unit]}`;
 }
 
 interface LogGroup {
@@ -48,6 +61,10 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  /** 清理日志是不可撤销操作，必须先在确认弹窗里过一道。 */
+  const [confirmClear, setConfirmClear] = useState(false);
+  const [clearing, setClearing] = useState(false);
+  const [clearNotice, setClearNotice] = useState("");
 
   // Filters
   const [nodeFilter, setNodeFilter] = useState<string>("");
@@ -96,6 +113,45 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
     if (!open) return;
     fetchLogs();
   }, [open, activeTab, nodeFilter, statusFilter, onlyThisProject, systemLevel, systemSearch, projectId]);
+
+  // 关窗后把确认态和提示清掉，下次打开是干净的。
+  useEffect(() => {
+    if (open) return;
+    setConfirmClear(false);
+    setClearNotice("");
+    setError("");
+  }, [open]);
+
+  /**
+   * 一键清理：内存缓冲 + 落盘日志 + 轮转备份。
+   * 清完立刻回读一次——列表里会出现「这次 DELETE 请求」那条系统日志，
+   * 那是真实发生的请求，留着它反而能证明清理成功。
+   */
+  async function runClear() {
+    setClearing(true);
+    setError("");
+    try {
+      const result = await api.clearLogs();
+      const parts = [
+        `已清理 ${result.llm_memory_entries + result.system_memory_entries} 条内存记录`,
+        `${result.files.filter((file) => file.action === "truncated").length} 个日志文件`,
+      ];
+      if (result.removed_backups.length > 0) {
+        parts.push(`${result.removed_backups.length} 个轮转备份`);
+      }
+      setClearNotice(`${parts.join("、")}，释放 ${formatBytes(result.bytes_freed)}。`);
+      setLlmLogs([]);
+      setSystemLogs([]);
+      setSelectedLlmLog(null);
+      setConfirmClear(false);
+      await fetchLogs();
+    } catch (err) {
+      setError(errorText(err));
+      setConfirmClear(false);
+    } finally {
+      setClearing(false);
+    }
+  }
 
   const llmGroups = useMemo(() => groupByRound(llmLogs), [llmLogs]);
   const roundCount = useMemo(
@@ -178,6 +234,21 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
             </div>
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+            <button
+              className="ghost"
+              onClick={() => setConfirmClear(true)}
+              disabled={loading || clearing}
+              title="清空内存缓冲、日志文件与轮转备份（不可撤销）"
+              style={{
+                border: "1px solid rgba(217,124,109,0.45)",
+                borderRadius: 4,
+                padding: "4px 10px",
+                color: "#ff7b72",
+                cursor: "pointer",
+              }}
+            >
+              🗑 一键清理
+            </button>
             <button
               className="ghost"
               onClick={fetchLogs}
@@ -330,6 +401,20 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
             </>
           )}
         </div>
+
+        {clearNotice && (
+          <div
+            style={{
+              padding: "8px 20px",
+              borderBottom: "1px solid #21262d",
+              backgroundColor: "rgba(63,185,80,0.12)",
+              color: "#7ee787",
+              fontSize: 12,
+            }}
+          >
+            {clearNotice}
+          </div>
+        )}
 
         {/* Content Body */}
         <div style={{ flex: 1, display: "flex", overflow: "hidden" }}>
@@ -697,6 +782,40 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
             </div>
           )}
         </div>
+
+        {/* 清理确认：不可撤销，先把「会删掉什么、不会删什么」讲清楚 */}
+        {confirmClear && (
+          <div
+            className="modal-backdrop"
+            style={{ zIndex: 1100 }}
+            onClick={() => !clearing && setConfirmClear(false)}
+          >
+            <div className="modal shelf-dialog" onClick={(event) => event.stopPropagation()}>
+              <h3>🗑 清理所有运行日志</h3>
+              <p className="muted small" style={{ marginTop: 0 }}>
+                这个操作不可撤销，清完就找不回来了。
+              </p>
+              <ul className="shelf-impact">
+                <li>清空内存缓冲中的全部日志记录（LLM 交互 + 系统运行）</li>
+                <li>截断 logs/llm.jsonl、logs/llm.log、logs/noveldirector.log</li>
+                <li>删除上述日志的轮转备份（.1 / .2 …）</li>
+                <li>不影响项目数据、状态版本、正文版本与审计链</li>
+              </ul>
+              <div className="shelf-dialog-actions">
+                <button
+                  className="ghost"
+                  onClick={() => setConfirmClear(false)}
+                  disabled={clearing}
+                >
+                  取消
+                </button>
+                <button className="primary danger-btn" onClick={runClear} disabled={clearing}>
+                  {clearing ? <Spinner label="清理中…" /> : "确认清理"}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

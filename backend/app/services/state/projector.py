@@ -10,6 +10,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import HardValidationFailed, StateDrift
 from app.db.session import execute, fetch_one
+from app.services.common import int_or_none, percent_0_100, ratio_0_1, uuid_or_none
+from app.services.state.enums import normalize_enum
 from app.services.state.row_ids import knowledge_row_id
 from app.services.state.state_view import (
     goal_status_for,
@@ -56,11 +58,20 @@ async def _owned(
     *,
     id_column: str = "id",
 ) -> dict[str, Any]:
+    # 非 UUID 在这里就拒绝，不要绑进 SQL。asyncpg 会在**绑定参数**阶段抛
+    # `invalid UUID ...`，SQLAlchemy 包成 DBAPIError → 500，而这次 500 发生在
+    # 「确认推进此步」的提交链路里，比生成选项时更难解释。模型给的 id 不可信
+    # （见 `director_context._HANDLE_PREFIX`），统一在入口收敛。
+    if uuid_or_none(entity_id) is None:
+        raise HardValidationFailed(
+            f"{table} 的 id 不是合法 UUID",
+            details={"table": table, "entity_id": str(entity_id)},
+        )
     row = await fetch_one(
         session,
         f"SELECT * FROM {table} WHERE project_id = :pid AND {id_column} = :eid",
         pid=project_id,
-        eid=entity_id,
+        eid=uuid_or_none(entity_id),
     )
     if not row:
         raise HardValidationFailed(
@@ -84,6 +95,10 @@ async def project_item(
 
     if et == "character":
         row = await _owned(session, "characters", project_id, entity_id)
+        if field == "status":
+            # characters.status 是原生枚举：模型给的「Early-Appearance (提前登场)」
+            # 之类写法必须先归一化或拒绝，否则 UPDATE 会抛 DBAPIError（500）。
+            to_value = normalize_enum("character", field, to_value)
         if not _same(row.get(field), from_value):
             raise StateDrift(
                 f"CAS failed for character.{field}",
@@ -206,6 +221,16 @@ async def project_item(
 
     if et == "thread":
         row = await _owned(session, "plot_threads", project_id, entity_id)
+        # state / type 都是原生枚举；progress 是数值，normalize_enum 原样放行。
+        to_value = normalize_enum("thread", field, to_value)
+        if field == "progress":
+            # 最后一道防线：`plot_threads.progress` 是 NUMERIC(4,3)（上限 9.999）
+            # 且 CHECK 0~1，绑定 25 会抛 `numeric field overflow` → DBAPIError → 500。
+            # 边界与提交处已经换算过，这里只是不让「漏网的值」变成 500。
+            ratio = ratio_0_1(to_value)
+            if ratio is None:
+                raise HardValidationFailed("thread.progress must be a number")
+            to_value = ratio
         if not _same(row.get(field), from_value):
             raise StateDrift(
                 f"CAS failed for thread.{field}",
@@ -256,7 +281,8 @@ async def project_item(
     if et == "truth_fragment":
         row = await _owned(session, "truth_fragments", project_id, entity_id)
         payload = _payload(to_value)
-        level = int(payload.get("level", 2))
+        level = int_or_none(payload.get("level"))
+        level = 2 if level is None else level
         if level < int(row.get("revealed_level") or 0):
             raise HardValidationFailed("truth fragment reveal level cannot decrease")
         await execute(
@@ -286,7 +312,7 @@ async def project_item(
             id=event_id,
             pid=project_id,
             story_time=payload.get("story_time"),
-            sort=payload.get("story_time_sort"),
+            sort=int_or_none(payload.get("story_time_sort")),
             chapter=payload.get("chapter_no", chapter_no),
             summary=payload.get("summary", "未命名事件"),
             cause=payload.get("cause_event_id"),
@@ -314,7 +340,11 @@ async def project_item(
                 "CAS failed for goal.progress",
                 details={"current": row.get("progress"), "expected": from_value},
             )
-        progress = round(max(0.0, min(100.0, float(to_value or 0))), 2)
+        progress = percent_0_100(to_value)
+        if progress is None:
+            # `float("高")` 会抛 ValueError，被事务包成 500；这里给一句可读的 422。
+            raise HardValidationFailed("goal.progress must be a number")
+        progress = round(progress, 2)
         await execute(
             session,
             """

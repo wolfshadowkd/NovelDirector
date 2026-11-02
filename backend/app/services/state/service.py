@@ -20,7 +20,14 @@ from app.core.errors import (
 from app.db.session import fetch_all, fetch_one
 from app.schemas.contracts import CommitResult, DeltaDraft
 from app.services.analytics import record_event
-from app.services.common import checksum, json_dumps, payload_hash, transaction
+from app.services.common import (
+    checksum,
+    coerce_progress,
+    json_dumps,
+    normalize_knowledge_value,
+    payload_hash,
+    transaction,
+)
 from app.services.drift import detect_drift
 from app.services.state import field_dictionary
 from app.services.state.presentation import assign_presentation
@@ -156,6 +163,19 @@ async def _validate_draft(
         if from_value is None and row is not None:
             from_value = _auto_from_value(item.entity_type, row, item.field)
 
+        to_value = item.to_value
+        if item.entity_type == "knowledge" and item.field == "add":
+            # 兼容补丁：模型边界（`director._normalize_items`）已经会补形状，但
+            # 修复之前生成、此刻正摆在作者眼前的选项里，`to_value` 还是一句裸
+            # 字符串。提交是不可逆的那一步，不能因为服务端升级就让它变得不可提交。
+            # 真正不可用的形态原样返回，由 `validate_items` 的 `knowledge_shape`
+            # 用中文说清楚。
+            to_value = normalize_knowledge_value(to_value)
+        elif item.field == "progress":
+            # 同理：`thread.progress` 是 0~1，`goals.progress` 是 0~100，模型写的
+            # 百分数在修复前就已经落进选项里了。
+            to_value = coerce_progress(item.entity_type, to_value)
+
         items.append(
             {
                 "seq": item.seq,
@@ -164,7 +184,7 @@ async def _validate_draft(
                 "entity_key": item.entity_key,
                 "field": item.field,
                 "from_value": from_value,
-                "to_value": item.to_value,
+                "to_value": to_value,
                 "reason": item.reason,
                 "presentation_requirement": item.presentation_requirement,
             }
@@ -311,16 +331,31 @@ async def _chapter_structural_completion(
         session,
         """
         SELECT count(*) AS total,
-               count(*) FILTER (WHERE outcome IS NOT NULL) AS done
-        FROM scenes WHERE project_id = :pid AND chapter_id = :cid
+               count(*) FILTER (
+                   WHERE s.outcome IS NOT NULL
+                      OR EXISTS (
+                          SELECT 1 FROM beats b
+                          JOIN beat_delta_items bdi ON bdi.beat_id = b.id
+                          JOIN delta_items di ON di.id = bdi.delta_item_id
+                          JOIN state_deltas sd ON sd.id = di.delta_id
+                          WHERE b.scene_id = s.id
+                            AND sd.status = 'committed'
+                            AND sd.branch_no = :branch
+                      )
+               ) AS done
+        FROM scenes s WHERE s.project_id = :pid AND s.chapter_id = :cid
         """,
         pid=project_id,
         cid=str(chapter["id"]),
+        branch=branch_no,
     )
     total_scenes = int((scenes or {}).get("total") or 0)
     done_scenes = int((scenes or {}).get("done") or 0)
-    # No scene planned yet means there is nothing structurally missing; a scene
-    # without an outcome counts as incomplete.
+    # 场景「推进到位」的判定：有显式 outcome，或者它的 beat 上已经落了本分支
+    # 已提交的 delta item。早先只看 outcome，而**没有任何代码写 scenes.outcome**
+    # （onboarding / planning 都插入 NULL），于是 scene_ratio 恒为 0、完成度上限
+    # 只有 0.8 < 闸门阈值 0.9 —— 章节永远进不了渲染条件（2026-10-31）。
+    # 一章还没排场景时不算缺失。
     scene_ratio = (done_scenes / total_scenes) if total_scenes else 1.0
 
     hook = await fetch_one(
@@ -361,7 +396,7 @@ async def _recompute_goals(
 
     goal = await fetch_one(
         session,
-        "SELECT id, parent_id, progress, status FROM goals "
+        "SELECT id, parent_id, progress, status, completion_detail FROM goals "
         "WHERE project_id = :pid AND id = :gid",
         pid=project_id,
         gid=goal_id,
@@ -376,6 +411,12 @@ async def _recompute_goals(
     structural, detail = await _chapter_structural_completion(
         session, project_id, chapter, branch_no
     )
+    # 手动收束是作者的一次显式决定（`conclusion` 记在 completion_detail 里），
+    # 重算完成度时必须原样带过去——否则每次重算都会把它擦掉、闸门重新锁上，
+    # 作者会以为「我明明收束过了」（2026-10-31 实测踩到）。
+    previous = goal.get("completion_detail")
+    if isinstance(previous, dict) and previous.get("manual_conclude"):
+        detail["manual_conclude"] = previous["manual_conclude"]
     await session.execute(
         text(
             "UPDATE goals SET structural_completion = :structural, "
@@ -807,6 +848,10 @@ async def commit_delta(
                     "delta_id": delta_id,
                     "off_plan_count": drift_hint["off_plan_count"],
                     "item_count": drift_hint["item_count"],
+                    # 分母只算判得了的条目：数字类取值（progress 等）单列，
+                    # 否则事后标定会把「量具判不了」误读成「作者在偏离」。
+                    "judged_count": drift_hint["judged_count"],
+                    "unverifiable_count": drift_hint["unverifiable_count"],
                     # 比值与阈值一起留痕：标定阈值时只需要这两个数，
                     # 缺了阈值就无法判断历史提示是按什么标准给的（ADR-018）。
                     "off_plan_ratio": drift_hint["off_plan_ratio"],

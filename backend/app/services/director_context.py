@@ -24,6 +24,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import fetch_all
 from app.services import craft
+from app.services.common import uuid_or_none
+from app.services.state.enums import enum_value_hint
 from app.services.state.field_dictionary import FIELD_DICTIONARY
 
 #: 未回收/未彻底废弃的伏笔状态。与 drift.py 的口径保持一致。
@@ -38,6 +40,26 @@ _LABEL_FIELD: dict[str, str] = {
     "truth_fragment": "content",
     "item_holding": "item_name",
     "goal": "title",
+}
+
+#: prompt 里每种实体的短代号前缀。
+#:
+#: 之前白名单直接给模型 `林越=69c78cbe-304e-402b-946f-539561e0c81c`，并要求
+#: 「逐字取自这里，不得编造」。模型做不到——UUID 是高熵字符串，逐字复制不可靠。
+#: 线上实测（2026-11-01）它交回了
+#: `69c78cbe-304e-402b-8bc5-e9572fa4521c`（前半段取自林越、后半段取自陈默，
+#: 格式合法但指向不存在的人）和 `009c574a-9d43-716971cda1af`（26 字符，连格式
+#: 都不合法，直接让 asyncpg 在绑定参数时抛 invalid UUID → 500）。
+#:
+#: 改成 `c1` / `t1` 这种短代号：模型只需要复制 2-3 个字符，落库前再换回真 id。
+_HANDLE_PREFIX: dict[str, str] = {
+    "character": "c",
+    "relationship": "r",
+    "thread": "t",
+    "foreshadow": "f",
+    "truth_fragment": "x",
+    "item_holding": "i",
+    "goal": "g",
 }
 
 #: prompt 里最多列多少个实体，避免上下文无限膨胀。
@@ -58,13 +80,24 @@ def _num(value: Any) -> str:
     return f"{number:g}"
 
 
-def entity_label(entity_type: str, row: dict[str, Any]) -> str:
+def entity_label(
+    entity_type: str, row: dict[str, Any], names: dict[str, str] | None = None
+) -> str:
+    """给实体取一个「人话标签」，绝不回落到 UUID。
+
+    `relationship` 的 `from_character` / `to_character` 是 UUID，直接拼进 prompt
+    既不可读，又给了模型一串它复制不对的高熵字符——模型把两段 UUID 拼错就是
+    2026-11-01 那次 500 的来源。这里换成角色名。
+    """
     if entity_type == "relationship":
-        return f"{row.get('from_character')}→{row.get('to_character')}"
+        names = names or {}
+        source = names.get(str(row.get("from_character"))) or "?"
+        target = names.get(str(row.get("to_character"))) or "?"
+        return f"{source}→{target}"
     key = _LABEL_FIELD.get(entity_type)
     if not key:
-        return str(row.get("id"))
-    return _clip(row.get(key) or row.get("id"), 32)
+        return "?"
+    return _clip(row.get(key) or "?", 32)
 
 
 @dataclass
@@ -74,17 +107,63 @@ class DirectorContext:
     state_version: int = 0
     #: 逐行文本，最后拼成 prompt 的「当前状态」段。
     lines: list[str] = field(default_factory=list)
-    #: entity_type -> [{id, label}]，模型只能从这里挑 entity_id。
+    #: entity_type -> [{id, handle, label}]，模型只能从这里挑 entity_id。
     whitelist: dict[str, list[dict[str, str]]] = field(default_factory=dict)
     #: must_happen 完成情况，供 D2 判断「还差什么」。
     must_happen: list[dict[str, Any]] = field(default_factory=list)
     recent_summaries: list[str] = field(default_factory=list)
     previous_titles: list[str] = field(default_factory=list)
+    #: 短代号 -> 真 UUID（"c1" -> "69c78cbe-..."）。
+    handles: dict[str, str] = field(default_factory=dict)
+    #: (entity_type, 标签) -> UUID，只登记标签在该类型内唯一的那些。
+    labels: dict[tuple[str, str], str] = field(default_factory=dict)
 
     def block(self) -> str:
         if not self.lines:
             return ""
         return "\n".join(self.lines) + "\n"
+
+    def resolve(self, value: Any, entity_type: str | None = None) -> str | None:
+        """把模型给的引用收敛成真 UUID；认不出来返回 None。
+
+        三种写法都接受，按可靠性排序：
+
+        1. 短代号（`c1`）——prompt 现在只给这个，模型复制 2-3 个字符是可靠的；
+        2. 完整 UUID——模型偶尔会照抄成功，或来自 fake provider / 旧 prompt；
+        3. 标签（`林越`）——模型很擅长抄名字，但名字可能重名，所以只认唯一的。
+
+        认不出来就返回 None，交给调用方保持原值：硬过滤会把它判成「实体不存在」，
+        而不是让整轮 500。
+        """
+        raw = str(value or "").strip()
+        if not raw:
+            return None
+        if raw in self.handles:
+            return self.handles[raw]
+        exact = uuid_or_none(raw)
+        if exact:
+            return exact
+        if entity_type and (entity_type, raw) in self.labels:
+            return self.labels[(entity_type, raw)]
+        return None
+
+
+def _index_handles(ctx: DirectorContext) -> None:
+    """从 `whitelist` 生成短代号与标签索引。"""
+    label_counts: dict[tuple[str, str], int] = {}
+    for entity_type, rows in ctx.whitelist.items():
+        prefix = _HANDLE_PREFIX.get(entity_type, "e")
+        for index, row in enumerate(rows, start=1):
+            handle = f"{prefix}{index}"
+            row["handle"] = handle
+            ctx.handles[handle] = row["id"]
+            key = (entity_type, row["label"])
+            label_counts[key] = label_counts.get(key, 0) + 1
+            ctx.labels[key] = row["id"]
+    # 重名的标签不能用来定位——「林越」有两个就不该猜是哪一个。
+    for key, count in label_counts.items():
+        if count > 1:
+            ctx.labels.pop(key, None)
 
 
 def _open_threads(state: dict[str, Any]) -> list[dict[str, Any]]:
@@ -107,7 +186,17 @@ def _protagonist(state: dict[str, Any]) -> dict[str, Any] | None:
     )
 
 
+def _name_map(state: dict[str, Any]) -> dict[str, str]:
+    """character_id -> 角色名。关系行要靠它把 UUID 换成名字。"""
+    return {
+        str(c["id"]): str(c.get("name") or "?")
+        for c in (state.get("characters") or [])
+        if c.get("id")
+    }
+
+
 def _whitelist(state: dict[str, Any]) -> dict[str, list[dict[str, str]]]:
+    names = _name_map(state)
     rows: dict[str, list[dict[str, str]]] = {}
     for entity_type, key in (
         ("character", "characters"),
@@ -122,7 +211,9 @@ def _whitelist(state: dict[str, Any]) -> dict[str, list[dict[str, str]]]:
         for row in (state.get(key) or [])[:_MAX_ROWS]:
             if not row.get("id"):
                 continue
-            items.append({"id": str(row["id"]), "label": entity_label(entity_type, row)})
+            items.append(
+                {"id": str(row["id"]), "label": entity_label(entity_type, row, names)}
+            )
         if items:
             rows[entity_type] = items
     return rows
@@ -213,6 +304,7 @@ async def build(
     """组装一次调用所需的上下文。只读，不写库。"""
     ctx = DirectorContext(state_version=int(state.get("state_version") or 0))
     ctx.whitelist = _whitelist(state)
+    _index_handles(ctx)
     ctx.must_happen = _must_happen_rows(chapter)
     ctx.recent_summaries = await _recent_summaries(
         session, project_id, str(chapter.get("id")), recent_limit
@@ -249,10 +341,11 @@ async def build(
 
     relationships = state.get("relationships") or []
     if relationships:
+        names = _name_map(state)
         ctx.lines.append(
             "【关系】"
             + "；".join(
-                f"{entity_label('relationship', r)}"
+                f"{entity_label('relationship', r, names)}"
                 f" 信任={_num(r.get('trust'))} 亲近={_num(r.get('affinity'))}"
                 for r in relationships[:6]
             )
@@ -307,6 +400,18 @@ async def build(
                 f"{'✅' if row['covered'] else '⏳'} {row['item']}" for row in ctx.must_happen
             )
         )
+        pending = [row["item"] for row in ctx.must_happen if not row["covered"]]
+        if pending:
+            # 覆盖判定是确定性的：delta item 的 reason/to_value 必须包含该条目的原文
+            # （或足够多字符二元组）。不写清这一点，模型会一直「推进剧情」却永远
+            # 不落账，作者就会看到「走了 5 轮还是 0%」（2026-10-31）。
+            ctx.lines.append(
+                "【收敛要求】结构完成度 = must_happen 覆盖×0.7 + 场景结构×0.2 + 钩子×0.1，"
+                "必须 100% 覆盖才能进入正文渲染。未覆盖："
+                + "；".join(pending)
+                + "。至少有一个选项要正面兑现其中一条，并让该选项某条 item 的 reason "
+                "或 to_value 原样包含这条要求的文字，系统才会记为已覆盖。"
+            )
 
     hook_type = craft.normalize_hook_type(chapter.get("hook_type"))
     if hook_type:
@@ -331,14 +436,29 @@ async def build(
 
 
 def whitelist_block(ctx: DirectorContext) -> str:
-    """实体 ID 白名单。没有它模型只能编名字，落库时才失败。"""
+    """实体白名单。没有它模型只能编名字，落库时才失败。
+
+    只给短代号，不给 UUID——见 `_HANDLE_PREFIX` 的说明。模型复制 `c1` 是可靠的，
+    复制 36 位 UUID 不是。
+    """
     if not ctx.whitelist:
         return ""
-    lines = ["【实体 ID 白名单】（entity_id 必须逐字取自这里，不得编造）"]
+    lines = [
+        (
+            "【实体白名单】（entity_id / actors / referenced_threads 必须逐字取自"
+            "这里的短代号，不得编造，也不要写完整 UUID）"
+        )
+    ]
     for entity_type, rows in ctx.whitelist.items():
         lines.append(
             f"- {entity_type}: "
-            + ", ".join(f"{row['label']}={row['id']}" for row in rows)
+            + ", ".join(
+                # 没有 handle 说明 `_index_handles` 没跑（构造顺序被改过）。这时
+                # 退回真 id 也不要抛 KeyError——一次 prompt 组装失败会把整轮
+                # 生成打进规则模板降级，作者拿到的是通用句。
+                f"{row['label']}={row.get('handle') or row['id']}"
+                for row in rows
+            )
         )
     return "\n".join(lines) + "\n"
 
@@ -347,6 +467,17 @@ def field_block() -> str:
     return (
         "【允许的 entity_type.field 组合】"
         + _field_hint()
-        + "\n【只能新增、不需要 entity_id 的】timeline.add_event（新事件）、"
-        "knowledge.add（entity_id 填角色 id）\n"
+        + "\n【枚举字段只能取这些值】"
+        + enum_value_hint()
+        +         "\n【只能新增、不需要 entity_id 的】timeline.add_event（新事件）、"
+        "knowledge.add（entity_id 填角色代号，如 c1）\n"
+        # 模型很容易把 knowledge.add 的 to_value 写成一句人话；提交时才要求
+        # fact_key，作者就会在「确认推进此步」拿到 422。形状写在这里。
+        "knowledge.add 的 to_value 必须是对象："
+        '{"fact":"这条事实","fact_key":"稳定的短标识","retention":"persistent_across_loops"}'
+        "，不能只写一句话。\n"
+        # 两个同名字段两套量纲，提示词不说清模型必错：thread.progress 按百分数
+        # 写 25 会直接 numeric field overflow（NUMERIC(4,3) 上限 9.999）。
+        "【to_value 的量纲】thread.progress 是 0~1 的小数（25% 写 0.25）；"
+        "goal.progress 是 0~100 的数（25% 写 25）。两者不要混用。\n"
     )
