@@ -769,7 +769,7 @@ export function Manuscript({
            ======================================================== */}
         <div className="workflow-nav-bar" style={{ marginTop: "18px" }}>
           <button
-            className={`workflow-nav-tab ${activeTab === "prose" ? "tab-active" : ""}`}
+            className={`workflow-nav-tab ${activeTab === "prose" ? "workflow-tab-active" : ""}`}
             onClick={() => {
               setActiveTab("prose");
               setEditing(false);
@@ -784,7 +784,7 @@ export function Manuscript({
           </button>
 
           <button
-            className={`workflow-nav-tab ${activeTab === "review" ? "tab-active" : ""}`}
+            className={`workflow-nav-tab ${activeTab === "review" ? "workflow-tab-active" : ""}`}
             onClick={() => setActiveTab("review")}
           >
             <span>🩺 全章质量校审诊断报告</span>
@@ -798,7 +798,7 @@ export function Manuscript({
           </button>
 
           <button
-            className={`workflow-nav-tab ${activeTab === "beat_studio" ? "tab-active" : ""}`}
+            className={`workflow-nav-tab ${activeTab === "beat_studio" ? "workflow-tab-active" : ""}`}
             onClick={() => {
               setActiveTab("beat_studio");
               setEditing(false);

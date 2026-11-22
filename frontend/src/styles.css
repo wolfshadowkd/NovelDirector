@@ -450,11 +450,11 @@ button.big {
   color: var(--text);
 }
 
-.tab-active {
+.tab.tab-active {
   color: var(--accent);
 }
 
-.tab-active::after {
+.tab.tab-active::after {
   content: "";
   position: absolute;
   left: 10px;
@@ -1888,6 +1888,7 @@ tbody tr:last-child td {
 }
 
 .workflow-nav-tab {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -1908,7 +1909,8 @@ tbody tr:last-child td {
   background: rgba(255, 255, 255, 0.03);
 }
 
-.workflow-nav-tab.tab-active {
+.workflow-nav-tab.tab-active,
+.workflow-nav-tab.workflow-tab-active {
   color: var(--accent);
   border-bottom-color: var(--accent);
   background: rgba(201, 169, 107, 0.08);
