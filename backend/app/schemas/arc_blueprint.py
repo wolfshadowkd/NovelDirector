@@ -1,0 +1,137 @@
+"""Arc & Chapter Blueprint v3.0 数据模型定义。
+
+每单元（Arc）为粒度规划，每章包含 2~4 个动态回合（Turns）、2~4 个有序路标（Waypoints）、
+导演自由推演空间（director_freedom_space）与章末收敛钩子（exit_hook）。
+"""
+
+from __future__ import annotations
+
+from typing import Literal, Optional
+from pydantic import BaseModel, Field, model_validator
+
+HookType = Literal[
+    "cliffhanger",
+    "reversal_reveal",
+    "mystery_question",
+    "emotional_punch",
+    "anticipation",
+]
+ForeshadowOpType = Literal["plant", "reinforce", "reveal", "close"]
+
+
+class ForeshadowOp(BaseModel):
+    foreshadow_id: str
+    action: ForeshadowOpType = "plant"
+    note: str = ""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_foreshadow_op(cls, v: Any) -> Any:
+        if isinstance(v, str):
+            v_clean = v.strip()
+            return {"foreshadow_id": v_clean, "action": "plant", "note": v_clean}
+        return v
+
+
+class ChapterWaypoint(BaseModel):
+    waypoint_id: str
+    order: int = Field(ge=1)
+    objective: str = Field(min_length=4, max_length=150)
+    tone_checkpoint: Optional[str] = None
+    unlocks_timeline_guard: Optional[str] = None
+    foreshadow_op: Optional[ForeshadowOp] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_waypoint_fields(cls, v: Any) -> Any:
+        if isinstance(v, dict):
+            fop = v.get("foreshadow_op")
+            if isinstance(fop, str) and fop.strip():
+                v = {
+                    **v,
+                    "foreshadow_op": {
+                        "foreshadow_id": fop.strip(),
+                        "action": "plant",
+                        "note": fop.strip(),
+                    },
+                }
+        return v
+
+
+class GravityPull(BaseModel):
+    advance_thread_ids: list[str] = Field(default_factory=list)
+    target_character_arc_stage_id: Optional[str] = None
+
+
+class ExitHookSpec(BaseModel):
+    hook_type: HookType
+    hook_target: str
+
+
+class ChapterBlueprint(BaseModel):
+    chapter_no: int = Field(ge=1)
+    working_title: str
+    chapter_goal: str
+    entry_premise: str
+    active_conflict_and_pressure: str
+    target_word_count: int = Field(default=2500, ge=1500, le=5000)
+    estimated_turns: int = Field(default=3, ge=2, le=4)  # 动态 2~4 回合，废除固定 7 Beat
+    involved_character_ids: list[str] = Field(default_factory=list)
+    waypoints: list[ChapterWaypoint] = Field(min_length=2, max_length=4)
+    gravity_pull: GravityPull
+    director_freedom_space: str
+    exit_hook: ExitHookSpec
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_chapter_blueprint(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            wps = data.get("waypoints")
+            if isinstance(wps, dict):
+                # 兼容模型输出嵌套字典格式: {"wp_1_1": {...}, ...}
+                data = dict(data)
+                data["waypoints"] = list(wps.values())
+        return data
+
+    @model_validator(mode="after")
+    def validate_waypoint_orders(self):
+        expected = list(range(1, len(self.waypoints) + 1))
+        if [w.order for w in self.waypoints] != expected:
+            raise ValueError(f"第 {self.chapter_no} 章 waypoints 的 order 必须从 1 连续递增")
+        objs = [w.objective for w in self.waypoints]
+        if len(set(objs)) != len(objs):
+            raise ValueError(f"第 {self.chapter_no} 章 waypoints 存在重复条目")
+        return self
+
+
+class ForeshadowWindowSpec(BaseModel):
+    foreshadow_id: str
+    description: str
+    plant_by_chapter: int = Field(ge=1)
+    no_reveal_before_chapter: Optional[int] = None
+    close_by_chapter: Optional[int] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_foreshadow_id(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            data = dict(data)
+            if "foreshadow_id" not in data and "id" in data:
+                data["foreshadow_id"] = data["id"]
+            if data.get("no_reveal_before_chapter") is None:
+                plant = data.get("plant_by_chapter") or 1
+                try:
+                    data["no_reveal_before_chapter"] = int(plant) + 1
+                except (ValueError, TypeError):
+                    data["no_reveal_before_chapter"] = 2
+        return data
+
+
+class ArcBlueprintV3(BaseModel):
+    blueprint_version: Literal["3.0"] = "3.0"
+    lifecycle_status: Literal["draft", "confirmed"] = "draft"
+    target_arc_id: str = "arc_01"
+    volume_no: int = 1
+    arc_summary: str
+    foreshadow_windows: list[ForeshadowWindowSpec] = Field(default_factory=list)
+    chapters: list[ChapterBlueprint] = Field(min_length=1)

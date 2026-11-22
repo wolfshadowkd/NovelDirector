@@ -99,7 +99,7 @@ def test_model_boundary_leaves_goal_progress_alone() -> None:
                 "seq": 1,
                 "entity_type": "goal",
                 "entity_id": "g1",
-                "field": "progress",
+                "field": "structural_progress",
                 "to_value": 50,
             }
         ]

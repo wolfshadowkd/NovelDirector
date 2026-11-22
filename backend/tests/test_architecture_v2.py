@@ -1,0 +1,931 @@
+"""Architecture v2：权威归属、Bible 版本化、校验闸门、伏笔状态机与派生索引。
+
+这一组测试只钉「方案里最容易在实现时走偏」的地方：
+
+1. 模型不能把严重度升级成 blocking（`monotonic_severity`）；
+2. Bible 每次写入都是新版本，确认才推进 `projects.bible_version`；
+3. 确定性校验（状态版本过期 / 章节已定稿 / 重复序号）必须产出 blocking，
+   并且 blocking 只来自代码；
+4. 伏笔没有证据不能推进，非法转移直接拒绝；
+5. 叙事信号是派生看板，永不阻断；
+6. Unknown 是派生索引：同一来源不重复，源消失后自动 resolved。
+"""
+
+from __future__ import annotations
+
+import uuid
+from typing import ClassVar
+
+import pytest
+from sqlalchemy import text
+
+from app.core.errors import Conflict, NotFound
+from app.services.arch_v2 import (
+    authority,
+    documents,
+    foreshadow_manager,
+    narrative,
+    unknown,
+    validation,
+)
+
+
+def _bible_document(**overrides) -> dict:
+    document = {
+        "world": {"era": "现代", "location": "雾港"},
+        "world_rules": [{"rule": "死者不能复生"}],
+        "ability_systems": [],
+        "characters": [
+            {"name": "林澈", "role": "protagonist", "core_desire": "查清父亲失踪"},
+            {"name": "苏晚", "role": "antagonist", "core_desire": "守住钟楼秘密"},
+        ],
+        "relationships": [],
+        "mystery_registry": [],
+        "knowledge_boundaries": {"character_knowledge": [], "reader_knowledge": []},
+        "unresolved_items": [
+            {"field": "钟楼为何停在十一点五十九分", "importance": "high", "reason": "主线谜底"}
+        ],
+    }
+    document.update(overrides)
+    return document
+
+
+async def _project_row(session_factory, project_id: str) -> dict:
+    async with session_factory() as session:
+        row = (
+            await session.execute(
+                text("SELECT * FROM projects WHERE id = :pid"), {"pid": project_id}
+            )
+        ).mappings().one()
+        return dict(row)
+
+
+# ---------------------------------------------------------------------------
+# 权威与严重度
+# ---------------------------------------------------------------------------
+
+
+def test_severity_is_monotonic_downwards_only():
+    assert authority.monotonic_severity("blocking") == "warning"
+    assert authority.monotonic_severity("warning") == "warning"
+    assert authority.monotonic_severity("advisory") == "advisory"
+    assert authority.monotonic_severity("nonsense") == "advisory"
+    assert authority.monotonic_severity("blocking", ceiling="advisory") == "advisory"
+
+
+def test_conflict_matrix_separates_belief_from_fact():
+    belief = authority.resolve_conflict("character_belief_vs_truth")
+    assert belief["blocking"] is False
+    assert belief["action"] == "not_an_error"
+
+    canon = authority.resolve_conflict("canon_vs_bible_hard")
+    assert canon["blocking"] is True
+    assert canon["authoritative"] == "author"
+
+    planning = authority.resolve_conflict("canon_vs_planning")
+    assert planning["blocking"] is False
+    assert planning["action"] == "planning_stale"
+
+
+# ---------------------------------------------------------------------------
+# Bible 版本化
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_bible_writes_new_version_and_confirms(project, session_factory):
+    project_id = project["project"]["id"]
+    async with session_factory() as session:
+        first = await documents.write_bible_document(
+            session, project_id, _bible_document(), change_reason="v0"
+        )
+        second = await documents.write_bible_document(
+            session, project_id, _bible_document(world={"era": "近未来"}), change_reason="v1"
+        )
+        assert first["version"] == 1
+        assert second["version"] == 2
+
+        confirmed = await documents.confirm_bible_document(session, project_id)
+        assert confirmed["version"] == 2
+        assert confirmed["status"] == "confirmed"
+
+        current = await documents.current_bible(session, project_id, confirmed_only=True)
+        assert current["version"] == 2
+        assert current["document"]["world"]["era"] == "近未来"
+
+    row = await _project_row(session_factory, project_id)
+    assert row["bible_version"] == 2
+
+
+@pytest.mark.asyncio
+async def test_bible_confirm_rejects_missing_document(project, session_factory):
+    project_id = project["project"]["id"]
+    async with session_factory() as session:
+        with pytest.raises(NotFound):
+            await documents.confirm_bible_document(session, project_id)
+
+
+# ---------------------------------------------------------------------------
+# 确定性校验
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_validation_blocks_stale_state_version(project, session_factory):
+    project_id = project["project"]["id"]
+    async with session_factory() as session:
+        result = await validation.validate_delta_draft(
+            session,
+            project_id,
+            draft_id=None,
+            chapter_id=project["chapter_id"],
+            expected_state_version=999,
+            items=[],
+            chapter_text=None,
+        )
+    assert result["overall_status"] == "blocked"
+    assert "state_version_conflict" in result["blocking_issue_ids"]
+    assert result["commit_eligible"] is False
+
+
+@pytest.mark.asyncio
+async def test_validation_blocks_duplicate_seq(project, session_factory):
+    project_id = project["project"]["id"]
+    async with session_factory() as session:
+        state_version = (
+            await session.execute(
+                text("SELECT state_version FROM projects WHERE id = :pid"),
+                {"pid": project_id},
+            )
+        ).scalar_one()
+        result = await validation.validate_delta_draft(
+            session,
+            project_id,
+            draft_id=None,
+            chapter_id=project["chapter_id"],
+            expected_state_version=int(state_version),
+            items=[
+                {"seq": 1, "state_domain": "world", "state_path": "weather"},
+                {"seq": 1, "state_domain": "world", "state_path": "weather"},
+            ],
+        )
+    assert "dup_seq_1" in result["blocking_issue_ids"]
+
+
+# ---------------------------------------------------------------------------
+# 伏笔状态机
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_foreshadow_requires_evidence_and_valid_transition(project, session_factory):
+    project_id = project["project"]["id"]
+    chapter_id = project["chapter_id"]
+    async with session_factory() as session:
+        planned = await foreshadow_manager.plan_foreshadow(
+            session, project_id, content="钟楼指针倒转", importance=5
+        )
+        assert planned["state"] == "planned"
+
+        with pytest.raises(Conflict):
+            await foreshadow_manager.advance(
+                session,
+                project_id,
+                foreshadow_id=planned["id"],
+                event_type="setup",
+                description="没有证据",
+            )
+
+        planted = await foreshadow_manager.advance(
+            session,
+            project_id,
+            foreshadow_id=planned["id"],
+            event_type="setup",
+            chapter_id=chapter_id,
+            evidence_ref="chapter:1",
+        )
+        assert planted["state"] == "planted"
+
+        with pytest.raises(Conflict):
+            await foreshadow_manager.advance(
+                session,
+                project_id,
+                foreshadow_id=planned["id"],
+                event_type="setup",
+                chapter_id=chapter_id,
+                evidence_ref="chapter:1",
+            )
+
+        revealed = await foreshadow_manager.advance(
+            session,
+            project_id,
+            foreshadow_id=planned["id"],
+            event_type="reveal",
+            chapter_id=chapter_id,
+            evidence_ref="chapter:1",
+        )
+        assert revealed["state"] == "revealed"
+
+        events = await foreshadow_manager.evidence(session, project_id, planned["id"])
+        assert [event["event_type"] for event in events] == ["setup", "reveal"]
+
+
+# ---------------------------------------------------------------------------
+# 叙事信号
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_narrative_snapshot_is_never_blocking(project, session_factory):
+    project_id = project["project"]["id"]
+    async with session_factory() as session:
+        await narrative.recompute(session, project_id)
+        snapshot = await narrative.snapshot(session, project_id)
+    assert snapshot["blocking"] is False
+    assert snapshot["state_version"] >= 0
+
+
+# ---------------------------------------------------------------------------
+# Unknown Registry
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_unknown_refresh_is_idempotent_and_resolves(project, session_factory):
+    project_id = project["project"]["id"]
+    async with session_factory() as session:
+        await documents.write_bible_document(session, project_id, _bible_document())
+        await documents.confirm_bible_document(session, project_id)
+
+        first = await unknown.refresh(session, project_id)
+        assert first["open"] >= 1
+        items = await unknown.list_items(session, project_id)
+        assert len(items) == 1
+        assert items[0]["decision_priority"] == "high"
+
+        second = await unknown.refresh(session, project_id)
+        assert second["open"] == first["open"]
+        again = await unknown.list_items(session, project_id)
+        assert len(again) == 1, "同一来源不应重复派生"
+
+        # 源文档不再包含这条未知 → 派生条目关闭，源文档本身不被修改。
+        await documents.write_bible_document(
+            session, project_id, _bible_document(unresolved_items=[])
+        )
+        await documents.confirm_bible_document(session, project_id)
+        await unknown.refresh(session, project_id)
+        assert await unknown.list_items(session, project_id) == []
+
+
+# ---------------------------------------------------------------------------
+# API 冒烟
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_architecture_api_smoke(client, project):
+    project_id = project["project"]["id"]
+    base = f"/api/projects/{project_id}/architecture"
+
+    authority_response = await client.get(f"{base}/authority")
+    assert authority_response.status_code == 200, authority_response.text
+    assert "authority" in authority_response.json()
+
+    state_response = await client.get(f"{base}/onboarding")
+    assert state_response.status_code == 200, state_response.text
+    assert state_response.json()["next_step"] == "kernel"
+
+    bible_response = await client.get(f"{base}/bible")
+    assert bible_response.status_code == 200
+    assert bible_response.json()["current"] is None
+
+    unknown_response = await client.get(f"{base}/unknown")
+    assert unknown_response.status_code == 200
+    assert unknown_response.json()["items"] == []
+
+    narrative_response = await client.get(f"{base}/narrative")
+    assert narrative_response.status_code == 200
+    assert narrative_response.json()["blocking"] is False
+
+    foreshadow_response = await client.get(f"{base}/foreshadows")
+    assert foreshadow_response.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_architecture_generate_in_flight_lock(client, project):
+    from app.api.routes_projects import _IN_FLIGHT_PROJECT_TASKS
+    project_id = project["project"]["id"]
+    task_key = f"architecture:{project_id}"
+    _IN_FLIGHT_PROJECT_TASKS.add(task_key)
+    try:
+        res = await client.post(f"/api/projects/{project_id}/architecture/generate", json={})
+        assert res.status_code == 422
+        assert "正在设计生成中" in res.text
+    finally:
+        _IN_FLIGHT_PROJECT_TASKS.discard(task_key)
+
+
+@pytest.mark.asyncio
+async def test_bible_api_write_and_confirm(client, project):
+    project_id = project["project"]["id"]
+    base = f"/api/projects/{project_id}/architecture"
+    created = await client.put(f"{base}/bible", json={"document": _bible_document()})
+    assert created.status_code == 200, created.text
+    assert created.json()["version"] == 1
+
+    confirmed = await client.post(f"{base}/bible/confirm")
+    assert confirmed.status_code == 200, confirmed.text
+    assert confirmed.json()["status"] == "confirmed"
+
+    listed = await client.get(f"{base}/unknown")
+    assert listed.json()["items"], "确认 Bible 后应派生未决项"
+
+
+@pytest.mark.asyncio
+async def test_delta_commit_requires_approval(client, project, session_factory):
+    """草案没批准就提交必须 409，而不是悄悄落事实。"""
+    from app.services.arch_v2 import delta
+
+    project_id = project["project"]["id"]
+    chapter_id = project["chapter_id"]
+    async with session_factory() as session:
+        draft = await delta.extract_draft(
+            session,
+            project_id,
+            chapter_id=chapter_id,
+            chapter_text="第一章正文",
+            spec={"id": None, "scenes": []},
+        )
+    draft_id = draft["draft"]["id"]
+
+    base = f"/api/projects/{project_id}/architecture"
+    response = await client.post(f"{base}/drafts/{draft_id}/commit", json={})
+    assert response.status_code in {409, 422}, response.text
+
+    approved = await client.post(f"{base}/drafts/{draft_id}/approve")
+    assert approved.status_code == 200, approved.text
+    assert approved.json()["status"] == "approved"
+
+    empty_commit = await client.post(f"{base}/drafts/{draft_id}/commit", json={})
+    # fallback 草案没有明细：批准后提交应为 422（没有可提交的明细），
+    # 而不是 500，也不能凭空造一条事实。
+    assert empty_commit.status_code == 422, empty_commit.text
+
+
+# ---------------------------------------------------------------------------
+# 开书四步：确认门由服务端把住
+# ---------------------------------------------------------------------------
+
+
+def _field(value: str, status: str = "confirmed", source: str = "user_input") -> dict:
+    return {"value": value, "status": status, "source": source}
+
+
+def _kernel() -> dict:
+    """一份能通过确认门槛的纯值内核（§6.1）。"""
+    return {
+        "kernel_version": "1.0",
+        "lifecycle_status": "draft",
+        "story_identity": {
+            "title": "停摆怀表",
+            "primary_genre": "末世",
+            "secondary_genres": ["时间循环"],
+            "narrative_tone": ["冷峻"],
+            "tone_execution": "情绪越重，句子越短；用钟声切断每轮回忆。",
+        },
+        "story_premise": "守夜人想用停摆的怀表找回妹妹，钟楼每夜把时间拨回原点。",
+        "protagonist_core": {
+            "role": "钟楼守夜人",
+            "temperament": "沉默、执拗，习惯把恐惧压成一句短话",
+            "primary_goal": "找回妹妹",
+            "core_motivation": "不肯接受妹妹已死",
+            "stakes": "失败则连妹妹的名字都记不起",
+        },
+        "central_conflict": "守夜人 vs 维持循环的钟楼。",
+        "dramatic_question": "妹妹为什么死在第一轮之前？",
+        "narrative_engine": {
+            "core_mechanism": "每轮循环他都差一步救下她。",
+            "progression_mechanism": "他的记忆每轮少一点。",
+            "escalation_mechanism": "能改写的结果越来越少。",
+        },
+        "commercial_positioning": {
+            "platform_fit": "强钩子开篇，每章一次可验证的翻盘。",
+            "target_audience": "喜欢规则解谜与亲情线的读者。",
+            "selling_points": ["时间循环规则可推理", "每轮翻盘都有代价"],
+            "execution_risks": ["循环机制疲劳"],
+        },
+        "reader_promise": {
+            "core_experience": "看一个人用有限的十二小时反复试错。",
+            "emotional_arc": "明知不可为仍要试的执拗，到学会告别。",
+            "core_payoffs": [
+                {
+                    "payoff": "信息差翻盘：靠上一轮记住的细节先手拿回主动。",
+                    "category": "dramatic",
+                }
+            ],
+        },
+        "ending_direction": "主角学会与妹妹的死相处。",
+        "creative_boundaries": {
+            "must_preserve": ["妹妹始终不知道自己在循环里"],
+            "must_avoid": [],
+        },
+        "pending_decisions": [],
+    }
+
+
+def _genesis_document() -> dict:
+    def item(value: str) -> dict:
+        return {
+            "value": value,
+            "status": "confirmed",
+            "source": "user_input",
+            "source_refs": [],
+        }
+    return {
+        "genesis_version": "1.0",
+        "lifecycle_status": "draft",
+        "metadata": {"story_id": "story_001", "opening_anchor": "", "source_versions": {}},
+        "world_state": {"conditions": [item("末世已经发生。")]},
+        "entity_states": [],
+        "relationship_states": [],
+        "inventory_states": [],
+        "knowledge_states": [],
+        "active_conditions": [],
+        "initialization_manifest": [{"domain": "world_conditions", "status": "initialized"}],
+        "unresolved_items": [],
+    }
+
+
+@pytest.mark.asyncio
+async def test_onboarding_kernel_confirm_advances_gate(client, project):
+    project_id = project["project"]["id"]
+    base = f"/api/projects/{project_id}/architecture"
+
+    response = await client.post(f"{base}/onboarding/kernel/confirm", json={"kernel": _kernel()})
+    assert response.status_code == 200, response.text
+    assert response.json()["step"] == "kernel"
+
+    state = (await client.get(f"{base}/onboarding")).json()
+    assert state["steps"]["kernel"]["done"] is True
+    assert state["next_step"] == "bible"
+
+
+@pytest.mark.asyncio
+async def test_onboarding_genesis_confirm_accepts_draft(project, session_factory):
+    """作者按下确认时传的是草案：服务端必须自己跑校验再标 confirmed。"""
+    from app.services.arch_v2 import onboarding
+
+    project_id = project["project"]["id"]
+    async with session_factory() as session:
+        first = await onboarding.confirm_genesis(
+            session, project_id, genesis=_genesis_document()
+        )
+    assert first["genesis"]["lifecycle_status"] == "confirmed"
+
+    # 幂等：同一份内容再确认一次不报错，也不产生第二个版本。
+    async with session_factory() as session:
+        second = await onboarding.confirm_genesis(
+            session, project_id, genesis=_genesis_document()
+        )
+    assert second["genesis"]["lifecycle_status"] == "confirmed"
+
+
+@pytest.mark.asyncio
+async def test_onboarding_opening_draft_does_not_persist(
+    client, project, session_factory
+):
+    """第三步上半只出草案：不写库，换锚点可以重来。"""
+    from app.db.session import fetch_one
+    project_id = project["project"]["id"]
+    base = f"/api/projects/{project_id}/architecture"
+
+    await client.post(f"{base}/onboarding/kernel/confirm", json={"kernel": _kernel()})
+    response = await client.post(f"{base}/onboarding/opening/draft", json={})
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["source"] in {"model", "fallback"}
+    assert "opening_anchor" in body["document"]
+
+    async with session_factory() as session:
+        stored = await fetch_one(
+            session,
+            "SELECT opening_conditions FROM projects WHERE id = :pid",
+            pid=project_id,
+        )
+    assert not stored["opening_conditions"]
+
+
+@pytest.mark.asyncio
+async def test_onboarding_finalize_tolerates_blank_genre(client, session_factory):
+    """作者选「由系统判断」时前端发的是空串：不能写进 `genres.code` 外键列。
+
+    回归：`projects.genre_primary` 有外键，空串会把整次建书事务打成 500
+    （ForeignKeyViolationError: projects_genre_primary_fkey）。
+    """
+    from app.services.arch_v2 import onboarding
+
+    # 立项行（status='planning'）是建书的写入目标；开书页从第 1 步起就写它。
+    draft = await client.post(
+        "/api/onboarding/drafts",
+        json={
+            "draft_id": str(uuid.uuid4()),
+            "seed_idea": "一个停在十一点五十九分的钟楼。",
+            "title": "雾港",
+        },
+    )
+    assert draft.status_code == 201, draft.text
+    project_id = draft.json()["id"]
+    user_id = "00000000-0000-0000-0000-000000000001"
+    async with session_factory() as session:
+        await onboarding.confirm_kernel(
+            session, project_id, user_id=user_id, kernel=_kernel()
+        )
+        await onboarding.confirm_bible(
+            session, project_id, user_id=user_id, document=_bible_document()
+        )
+        await onboarding.confirm_genesis(session, project_id, genesis=_genesis_document())
+
+        result = await onboarding.finalize(
+            session,
+            project_id,
+            user_id=user_id,
+            payload={
+                "title": "雾港",
+                "seed_idea": "一个停在十一点五十九分的钟楼。",
+                "genre_primary": "",
+                "platform_id": "",
+                "plan": {
+                    "volume_goal": "查清钟楼为什么停在十一点五十九分。",
+                    "chapters": [
+                        {
+                            "title": "第一章 停摆",
+                            "goal_text": "拿到第一份线索",
+                            "scenes": [{"goal_text": "撬开钟楼侧门"}],
+                        }
+                    ],
+                },
+            },
+        )
+
+    assert result["project_id"] == project_id
+    row = await _project_row(session_factory, project_id)
+    # 空串不落库：题材从内核的「末世」回落到 genres.code，平台保持 NULL。
+    assert row["genre_primary"] == "apocalypse"
+    assert row["platform_id"] is None
+    assert row["status"] == "serializing"
+
+    # 契约文档与闸门条款必须来自同一次编译，且建书即确认。
+    async with session_factory() as session:
+        stored = (
+            await session.execute(
+                text(
+                    "SELECT contract, rules FROM world_bibles WHERE project_id = :pid"
+                ),
+                {"pid": project_id},
+            )
+        ).mappings().one()
+    contract = stored["contract"]
+    assert contract["rules"], "建书必须落一份非空契约"
+    assert all(rule["status"] == "confirmed" for rule in contract["rules"])
+    assert all(rule["statement"].strip() for rule in contract["rules"])
+    assert all(isinstance(rule["scope"], str) for rule in contract["rules"])
+    # 闸门条款 = 立项时写入的平台不变量 + 这次编译的规则：编译出来的每条
+    # 都必须在（文档与条款是同一批规则的两种投影），平台不变量另行保留。
+    assert {rule["rule_id"] for rule in contract["rules"]} <= {
+        clause["id"] for clause in stored["rules"]
+    }
+
+
+@pytest.mark.asyncio
+async def test_onboarding_finalize_handles_dict_genesis_and_architecture(client, session_factory):
+    """验证当前端传入 dict 格式的 genesis 与 architecture 时，finalize 不会抛出
+    'dict' object has no attribute 'model_dump' 异常。
+    """
+    from app.services.arch_v2 import onboarding
+
+    draft = await client.post(
+        "/api/onboarding/drafts",
+        json={
+            "draft_id": str(uuid.uuid4()),
+            "seed_idea": "一个停在十一点五十九分的钟楼。",
+            "title": "雾港",
+        },
+    )
+    assert draft.status_code == 201, draft.text
+    project_id = draft.json()["id"]
+    user_id = "00000000-0000-0000-0000-000000000001"
+    async with session_factory() as session:
+        await onboarding.confirm_kernel(
+            session, project_id, user_id=user_id, kernel=_kernel()
+        )
+        await onboarding.confirm_bible(
+            session, project_id, user_id=user_id, document=_bible_document()
+        )
+        await onboarding.confirm_genesis(session, project_id, genesis=_genesis_document())
+
+        result = await onboarding.finalize(
+            session,
+            project_id,
+            user_id=user_id,
+            payload={
+                "title": "雾港",
+                "seed_idea": "一个停在十一点五十九分的钟楼。",
+                "genre_primary": "apocalypse",
+                "platform_id": "fanqie",
+                "genesis": _genesis_document(),
+                "plan": {
+                    "volume_goal": "查清钟楼为什么停在十一点五十九分。",
+                    "chapters": [
+                        {
+                            "title": "第一章 停摆",
+                            "goal_text": "拿到第一份线索",
+                            "scenes": [{"goal_text": "撬开钟楼侧门"}],
+                        }
+                    ],
+                },
+            },
+        )
+
+    assert result["project_id"] == project_id
+    assert result["status"] == "ready"
+
+
+@pytest.mark.asyncio
+async def test_contract_compile_falls_back_when_model_returns_no_rules(
+    monkeypatch, project, session_factory
+):
+    """模型给出 `{"rules": []}` 时不能把空契约当成编译结果。
+
+    空契约在 `enforce_compiled` 那关会把整次建书打回（作者已经等了两轮模型
+    调用），而且它拦不住任何东西。可用的确定性基线才是正确产物。
+    """
+    from app.services.arch_v2 import contract_constitution
+    from app.services.model_gateway import model_gateway
+
+    class _EmptyResponse:
+        parsed_json: ClassVar[dict[str, list[object]]] = {"rules": []}
+        provider = "openai"
+
+    async def _empty_chat(**_kwargs):
+        return _EmptyResponse()
+
+    monkeypatch.setattr(model_gateway, "chat_completion", _empty_chat)
+
+    project_id = project["project"]["id"]
+    async with session_factory() as session:
+        result = await contract_constitution.compile_contract(
+            session,
+            project_id,
+            contract_type="structural",
+            persist=False,
+            kernel=_kernel(),
+            bible=_bible_document(),
+        )
+
+    rules = result["contract"]["rules"]
+    assert rules, "空契约必须被确定性基线替换"
+    assert any("确定性基线" in problem for problem in result["problems"])
+
+
+def test_fallback_contract_unwraps_bible_field_values():
+    """Bible v2 的 `world_rules[].rule` 是 `{value,status,source}`：条款要取正文。"""
+    from app.services.arch_v2 import contract_constitution
+
+    document = contract_constitution._fallback_document(
+        contract_type="structural",
+        kernel={
+            "story_premise": {"value": "一个人反复回到同一天。"},
+            "creative_boundaries": {
+                "must_preserve": [{"value": "时间循环"}],
+                "must_avoid": [{"value": "机械降神"}],
+            },
+            "ending_direction": {"value": "接受不可逆"},
+        },
+        bible={
+            "world_rules": [
+                {"rule": {"value": "信息增量推动剧情", "status": "proposed", "source": None}}
+            ]
+        },
+        planning=None,
+    )
+
+    descriptions = {rule["rule_id"]: rule["rule_description"] for rule in document["rules"]}
+    assert descriptions["rule_world_1"] == "信息增量推动剧情"
+    assert "{" not in descriptions["rule_world_1"]
+    assert "时间循环" in descriptions["rule_boundaries"]
+    assert "{" not in descriptions["rule_boundaries"]
+
+
+def test_compiled_contract_is_projected_to_document_shape():
+    """编译产物必须能原样被 `ContractDocument` 收下。
+
+    回归两件事：
+    - 编译期规则用 `rule_description` + 结构化 `scope`，直接交给
+      `contract_document.validate_document` 只会把 `statement` 写成空串，
+      落库后就是一份「已确认但每条都没有正文」的契约；
+    - 前端按文档形状渲染，`scope` 是对象时会抛
+      “Objects are not valid as a React child”，整页黑屏。
+    """
+    from app.services import contract_document as document_service
+    from app.services.arch_v2 import contract_constitution
+
+    compiled, _ = contract_constitution.normalize_contract(
+        contract_constitution._fallback_document(
+            contract_type="structural",
+            kernel=_kernel(),
+            bible=_bible_document(),
+            planning=None,
+        ),
+        contract_type="structural",
+        kernel=_kernel(),
+        bible=_bible_document(),
+    )
+    document = contract_constitution.as_contract_document(compiled)
+
+    assert document["rules"], "基线必须产出规则"
+    for rule in document["rules"]:
+        assert isinstance(rule["scope"], str), "文档的 scope 是一句范围描述，不是对象"
+        assert rule["statement"].strip(), "文档的正文在 statement 里"
+        assert "rule_description" not in rule
+        assert "judge" not in rule
+
+    model, problems = document_service.validate_document(document)
+    assert problems == []
+    assert [rule.statement for rule in model.rules] == [
+        rule["statement"] for rule in document["rules"]
+    ]
+    assert all(rule.statement.strip() for rule in model.rules)
+    assert model.change_policy.confirmed_rule_change
+
+
+def test_contract_document_strength_matches_what_the_gate_can_do():
+    """预览的强度/判定方式必须等于闸门的能力，也等于落库后的结果。
+
+    模型爱写 `hard + blocking + semantic`（听起来很硬，其实没人能判）。
+    文档若照抄，会出现三种说法：
+    - 卡片上「阻断」配「不阻断」；
+    - 落库经文档规整器时被降成 `warning`；
+    - 闸门实际只把它记成 unverifiable。
+    """
+    from app.services import contract_document as document_service
+    from app.services.arch_v2 import contract_constitution
+
+    compiled, _ = contract_constitution.normalize_contract(
+        {
+            "rules": [
+                {
+                    "rule_id": "rule_unchecked",
+                    "rule_name": "角色不能背叛",
+                    "rule_description": "角色的立场转变必须有前置事件",
+                    "rule_type": "hard",
+                    "severity": "blocking",
+                    "validation": {"method": "semantic", "validation_description": "语义复核"},
+                    "source_refs": ["kernel.story_premise"],
+                    "status": "confirmed",
+                },
+                {
+                    "rule_id": "rule_checked",
+                    "rule_name": "死者不能复生",
+                    "rule_description": "角色死亡状态不得回退",
+                    "rule_type": "hard",
+                    "severity": "warning",
+                    "validation": {"method": "deterministic", "validation_description": "人物状态"},
+                    "source_refs": ["kernel.story_premise"],
+                    "status": "confirmed",
+                },
+            ]
+        },
+        contract_type="structural",
+        kernel=_kernel(),
+        bible=_bible_document(),
+    )
+    document = contract_constitution.as_contract_document(compiled)
+    rules = {rule["rule_id"]: rule for rule in document["rules"]}
+
+    # 没有判定器的硬约束不能自称阻断，也不能自称机器可判。
+    assert rules["rule_unchecked"]["severity"] == "warning"
+    assert rules["rule_unchecked"]["validation"]["method"] == "semantic"
+    # 绑上判定器的（「死亡」→ character_alive）才是真阻断。
+    assert rules["rule_checked"]["severity"] == "blocking"
+    assert rules["rule_checked"]["validation"]["method"] == "deterministic"
+
+    # 文档规整器不该再改动这些值：预览、落库、闸门三方一致。
+    persisted, problems = document_service.validate_document(document)
+    assert problems == []
+    assert {rule.rule_id: rule.severity for rule in persisted.rules} == {
+        "rule_unchecked": "warning",
+        "rule_checked": "blocking",
+    }
+
+
+@pytest.mark.asyncio
+async def test_contract_compile_endpoint_returns_document_shape(
+    client, project, monkeypatch
+):
+    """`POST /contract/compile` 的返回体必须是**文档形状**。
+
+    回归黑屏：接口曾把编译期的规则直接返回（`rule_description` + 结构化
+    `scope`），前端按文档形状渲染，`{rule.scope || "全书"}` 拿到对象就抛
+    “Objects are not valid as a React child”，整页卸载。
+    """
+    from app.services.model_gateway import model_gateway
+
+    class _Response:
+        parsed_json: ClassVar[dict[str, object]] = {
+            "rules": [
+                {
+                    "rule_id": "rule_state",
+                    "rule_name": "死者不能复生",
+                    "rule_description": "角色的死亡状态一经确认不得回退",
+                    "rule_type": "hard",
+                    "severity": "blocking",
+                    "scope": {
+                        "object_types": ["character"],
+                        "entity_ids": ["a", "b"],
+                        "plan_node_ids": [],
+                    },
+                    "validation": {
+                        "method": "semantic",
+                        "validation_description": "人物状态复核",
+                    },
+                    "source_refs": ["kernel.story_premise"],
+                    "status": "confirmed",
+                }
+            ]
+        }
+        provider = "openai"
+
+    async def _chat(**_kwargs):
+        return _Response()
+
+    monkeypatch.setattr(model_gateway, "chat_completion", _chat)
+
+    project_id = project["project"]["id"]
+    response = await client.post(
+        f"/api/projects/{project_id}/architecture/contract/compile",
+        json={"contract_type": "structural", "persist": False},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+
+    contract = body["contract"]
+    assert [rule["rule_id"] for rule in contract["rules"]] == ["rule_state"]
+    rule = contract["rules"][0]
+    assert rule["statement"] == "角色的死亡状态一经确认不得回退"
+    # 文档的 scope 是一句范围描述，不是对象——这正是黑屏的直接原因。
+    assert rule["scope"] == "character；2 个实体"
+    assert rule["validation"]["method"] == "semantic"
+    assert "judge" not in rule and "enforceable" not in rule
+    assert contract["change_policy"]["confirmed_rule_change"]
+
+    # 同一批规则的闸门投影仍然带判定器字段，二者来自同一次编译。
+    assert body["clauses"][0]["id"] == "rule_state"
+    assert "judge" in body["clauses"][0]
+
+
+@pytest.mark.asyncio
+async def test_contract_compile_rejects_tool_call_artifact_as_rules(
+    client, project, monkeypatch
+):
+    """模型退化成工具调用痕迹时不能当成契约规则。
+
+    本地模型在长提示下会返回 `[{"name": "compile_structural_contract",
+    "input": {...}, "output": "JSON"}]`。这是它自言自语地「调用」编译工具，
+    不是规则。曾把顶层数组无条件当规则列表收下，页面于是多出一条叫
+    `compile_structural_contractIncident` 的「约束」，正文与来源都在编造。
+    """
+    from app.services.model_gateway import model_gateway
+
+    class _Response:
+        parsed_json: ClassVar[list[dict[str, object]]] = [
+            {
+                "name": "compile_structural_contract",
+                "input": {"kernel": "...", "bible": "...", "planning": "{}"},
+                "output": "JSON",
+            },
+            {"name": "other_tool", "input": {}, "output": "JSON"},
+        ]
+        provider = "openai"
+
+    async def _chat(**_kwargs):
+        return _Response()
+
+    monkeypatch.setattr(model_gateway, "chat_completion", _chat)
+
+    project_id = project["project"]["id"]
+    response = await client.post(
+        f"/api/projects/{project_id}/architecture/contract/compile",
+        json={"contract_type": "structural", "persist": False},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+
+    # 不能把工具调用读成规则：一条都不该来自那段痕迹。
+    rule_ids = {rule["rule_id"] for rule in body["contract"]["rules"]}
+    assert "rule_1" not in rule_ids
+    assert all("compile_structural_contract" not in rule["statement"] for rule in body["contract"]["rules"])
+    assert all("name" not in rule for rule in body["contract"]["rules"])
+
+    # 回落时来源必须是 fallback，且要在 problems 里说明。
+    assert body["source"] == "fallback"
+    assert any("工具调用" in problem or "基线" in problem for problem in body["problems"])

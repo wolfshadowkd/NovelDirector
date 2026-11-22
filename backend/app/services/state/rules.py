@@ -7,7 +7,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import fetch_one
 from app.services.common import int_or_none, number_or_none, uuid_or_none
-from app.services.state.field_dictionary import ENTITY_TABLE
+from app.services.state.field_dictionary import ENTITY_TABLE, PROJECT_KEYED_ENTITIES
+from app.services.state.value_shape import coerce_value
 
 RULE_TYPES = {
     "character_alive",
@@ -152,7 +153,7 @@ async def validate_action_contract(
     by_type: dict[str, list[str]] = {}
     for target in contract.get("target_entities") or []:
         raw_type = str((target or {}).get("type"))
-        if raw_type not in CONTRACT_ENTITY_TABLES or not target.get("id"):
+        if raw_type not in CONTRACT_ENTITY_TABLES:
             violations.append(
                 _violation(
                     "entity_ref",
@@ -162,10 +163,42 @@ async def validate_action_contract(
                 )
             )
             continue
+        if raw_type in PROJECT_KEYED_ENTITIES:
+            # 单例实体（`world`）按 project_id 定位，压根没有「某一个 id」可引用。
+            # 模型写 `{"type":"world","id":"g3"}` 时，那个 id 是它猜的代号；拿它
+            # 去查 world_bibles 必然查不到，于是一个「让世界威胁等级上升」这种
+            # 完全合法的选项会被判成实体不存在。存在性在项目层面判一次就够。
+            by_type.setdefault(raw_type, [])
+            continue
+        if not (target or {}).get("id"):
+            violations.append(
+                _violation(
+                    "entity_ref",
+                    "target entity is missing id",
+                    target=target,
+                    entity_type=raw_type,
+                )
+            )
+            continue
         by_type.setdefault(raw_type, []).append(str(target["id"]))
 
     for entity_type, entity_ids in by_type.items():
         table = CONTRACT_ENTITY_TABLES[entity_type]
+        if entity_type in PROJECT_KEYED_ENTITIES:
+            exists = await fetch_one(
+                session,
+                f"SELECT 1 AS ok FROM {table} WHERE project_id = :pid LIMIT 1",
+                pid=project_id,
+            )
+            if not exists:
+                violations.append(
+                    _violation(
+                        "entity_ref",
+                        f"project has no {entity_type}",
+                        entity_type=entity_type,
+                    )
+                )
+            continue
         rows = await _fetch_in(
             session,
             f"SELECT id FROM {table} WHERE project_id = :pid AND id IN :ids",
@@ -238,7 +271,7 @@ async def validate_items(
         # `invalid input syntax for type numeric` → DBAPIError → 500。量纲换算在
         # 边界与提交处做完了，走到这里还不是数字，说明这一项真的没法落库。
         if (
-            field == "progress"
+            field in {"progress", "structural_progress"}
             and et in {"thread", "goal"}
             and number_or_none(raw_value) is None
         ):
@@ -249,6 +282,22 @@ async def validate_items(
                     entity_type=et,
                     got=type(raw_value).__name__,
                     value=str(raw_value)[:80],
+                )
+            )
+
+        # 值形状契约（`state/value_shape.py`）：列长度、整数范围。
+        # 提交边界（`_validate_draft`）已经收敛过一次；这里再查一遍，是为了
+        # 让「绕过 `_validate_draft` 的调用方」（重放、修复脚本、测试）也拿到
+        # 同一条可读的中文 422，而不是让 asyncpg 把 `value too long` 包成 500。
+        _, shape_problems = coerce_value(et, field, raw_value)
+        for problem in shape_problems:
+            violations.append(
+                _violation(
+                    "value_shape",
+                    str(problem["message"]),
+                    entity_type=et,
+                    field=field,
+                    value=problem.get("value"),
                 )
             )
 
@@ -354,12 +403,15 @@ async def validate_items(
                         )
                     )
 
-        if (
-            et == "character"
-            and field == "power_state"
-            and isinstance(to_value, dict)
-            and "time_rewind_used" in to_value
-        ):
+        # 能力上限：`time_rewind_used` 从角色级插件状态里读。文档口径是
+        # `character.plugin_data.*`，旧明细写的是 `character.power_state`。
+        rewinds = None
+        if et == "character":
+            if field == "plugin_data.time_rewind_used":
+                rewinds = raw_value
+            elif field == "power_state" and isinstance(raw_value, dict):
+                rewinds = raw_value.get("time_rewind_used")
+        if rewinds is not None:
             world = await fetch_one(
                 session,
                 "SELECT power_system FROM world_bibles WHERE project_id = :pid",
@@ -368,12 +420,12 @@ async def validate_items(
             ceiling = ((world or {}).get("power_system") or {}).get("ceilings", {}).get(
                 "time_rewind", 3
             )
-            if int(to_value["time_rewind_used"]) > int(ceiling):
+            if int(rewinds) > int(ceiling):
                 violations.append(
                     _violation(
                         "ability_ceiling",
                         "time rewind exceeds ceiling",
-                        used=to_value["time_rewind_used"],
+                        used=rewinds,
                         ceiling=ceiling,
                     )
                 )

@@ -99,7 +99,7 @@ async def test_director_prompt_carries_state_and_changes_after_commit(
 
     # 1) prompt 里有状态，不只是名字。
     assert hero["name"] in text_a
-    assert "【主角】" in text_a and "当前目标=" in text_a
+    assert "【主角】" in text_a and "核心欲望=" in text_a
     assert "【实体白名单】" in text_a
     # 白名单给的是短代号，不是 UUID：模型逐字复制 36 位 UUID 不可靠，实测会把
     # 两个 id 的前后半段拼在一起，拼出来的东西进 SQL 就 500（2026-11-01）。
@@ -161,7 +161,9 @@ async def test_replaying_the_same_round_does_not_rebuild_the_prompt(
     )
     assert first.status_code == 200, first.text
     calls_after_first = len([c for c in prompt_spy if c["node"] == "director"])
-    assert calls_after_first == 1
+    # stub 交回 `{"options": []}` → 零可用选项会触发一次「只要 1 个方案」的重试，
+    # 所以第一轮可能是 2 次调用。这条测试关心的是**重放不再调用**，不是次数。
+    assert calls_after_first >= 1
 
     replay = await client.post(
         f"/api/projects/{pid}/sessions/{ds['id']}/options",

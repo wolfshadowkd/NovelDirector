@@ -9,6 +9,35 @@ interface Props {
   projectId?: string | null;
 }
 
+const NODE_DEFAULT_TASK_NAMES: Record<string, string> = {
+  onboarding: "建书阶段分析",
+  kernel: "构建故事核心 (Kernel)",
+  bible: "提炼世界设定 (Bible)",
+  genesis: "生成开篇基线 (Genesis)",
+  opening_conditions: "设计破局条件 (Opening)",
+  architecture: "构建叙事架构 (Architecture)",
+  contract: "立约叙事契约 (Contract)",
+  director: "构思剧情走向 (Director)",
+  actor: "剧情走向试演 (Actor)",
+  delta_extractor: "自定义剧情抽取",
+  narrator: "正文分段渲染 (Narrator)",
+  reviewer: "正文质量校审 (Reviewer)",
+  render: "正文渲染生成",
+  chapter_direction: "章级走向设计",
+  scene_design: "场次设计",
+  beat_design: "节拍设计",
+  delta: "状态增量分析",
+  validation: "一致性校验",
+};
+
+export function formatTaskName(entry: LLMLogEntry): string {
+  if (entry.task_name && entry.task_name.trim()) {
+    return entry.task_name;
+  }
+  const key = entry.node ? entry.node.toLowerCase() : "";
+  return NODE_DEFAULT_TASK_NAMES[key] || entry.node.toUpperCase();
+}
+
 /** 释放了多少字节——用 1.2 MB 比 1258291 好读。 */
 function formatBytes(bytes: number): string {
   if (bytes <= 0) return "0 B";
@@ -53,6 +82,40 @@ function groupByRound(entries: LLMLogEntry[]): LogGroup[] {
   return groups;
 }
 
+function renderResponseFormat(rf: unknown): string {
+  if (!rf || rf === "none") return "无 (自由思考/文本模式)";
+  if (rf === "json_object") return "json_object (JSON模式)";
+  if (typeof rf === "object" && rf !== null) {
+    const obj = rf as Record<string, unknown>;
+    if (obj.type === "json_schema") {
+      const name = (obj.json_schema as { name?: string } | undefined)?.name;
+      return name ? `json_schema (${name})` : "json_schema (严格结构化)";
+    }
+    if (obj.type === "json_object") return "json_object (JSON模式)";
+    return JSON.stringify(rf);
+  }
+  return String(rf);
+}
+
+function renderThinkingBadge(entry: LLMLogEntry) {
+  const p = entry.input.parameters || {};
+  const isThinkingExplicitlyFalse =
+    p.enable_thinking === false ||
+    (p.chat_template_kwargs as { enable_thinking?: boolean } | undefined)?.enable_thinking === false;
+  const isThinkingExplicitlyTrue = p.enable_thinking === true;
+  const isReasoning =
+    Boolean(p.is_reasoning_model) ||
+    /inkling|deepseek-r1|qwq|reasoner|o1|o3/i.test(entry.model);
+
+  if (isThinkingExplicitlyFalse) {
+    return <span style={{ color: "#f85149", fontWeight: 600 }}>❌ 禁用 (no_think)</span>;
+  }
+  if (isThinkingExplicitlyTrue || isReasoning) {
+    return <span style={{ color: "#a371f7", fontWeight: 600 }}>🧠 开启 (Thinking/深度思考)</span>;
+  }
+  return <span style={{ color: "#8b949e" }}>默认 / 未启用</span>;
+}
+
 export function LogViewerModal({ open, onClose, projectId }: Props) {
   const [activeTab, setActiveTab] = useState<"llm" | "system">("llm");
   const [llmLogs, setLlmLogs] = useState<LLMLogEntry[]>([]);
@@ -76,9 +139,13 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
   const [systemLevel, setSystemLevel] = useState<string>("");
   const [systemSearch, setSystemSearch] = useState<string>("");
 
-  const fetchLogs = async () => {
-    setLoading(true);
-    setError("");
+  const fetchLogs = async ({ silent = false }: { silent?: boolean } = {}) => {
+    // 轮询走 silent：只有作者真的点了「刷新」才显示 loading 与错误，否则每 2 秒
+    // 一次的自动刷新会让按钮一直停在「刷新中…」，失败时还会反复弹同一个错误。
+    if (!silent) {
+      setLoading(true);
+      setError("");
+    }
     try {
       if (activeTab === "llm") {
         const rows = await api.getLLMLogs({
@@ -90,10 +157,15 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
         setLlmLogs(rows);
         // Re-resolve the selection by id: a refresh replaces the array, so the
         // previously captured object would keep rendering stale content.
-        setSelectedLlmLog((prev) => {
-          if (!prev) return rows[0] ?? null;
-          return rows.find((row) => row.id === prev.id) ?? rows[0] ?? null;
-        });
+        // 轮询不改选中项：作者正在看某一条，不该每 2 秒被拽回第一条。
+        if (!silent) {
+          setSelectedLlmLog((prev) => {
+            if (!prev) return rows[0] ?? null;
+            return rows.find((row) => row.id === prev.id) ?? rows[0] ?? null;
+          });
+        } else {
+          setSelectedLlmLog((prev) => (prev ? rows.find((row) => row.id === prev.id) ?? prev : prev));
+        }
       } else {
         const rows = await api.getSystemLogs({
           limit: 150,
@@ -103,15 +175,27 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
         setSystemLogs(rows);
       }
     } catch (err) {
-      setError(errorText(err));
+      if (!silent) setError(errorText(err));
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
 
   useEffect(() => {
     if (!open) return;
     fetchLogs();
+  }, [open, activeTab, nodeFilter, statusFilter, onlyThisProject, systemLevel, systemSearch, projectId]);
+
+  /**
+   * 自动刷新：一次模型调用可能几十秒（实测有 129 秒才超时的一轮），面板必须
+   * 自己长出「进行中」再翻成结果，而不是要求作者每隔一会儿手点一次刷新。
+   */
+  useEffect(() => {
+    if (!open) return;
+    const timer = window.setInterval(() => {
+      void fetchLogs({ silent: true });
+    }, 2000);
+    return () => window.clearInterval(timer);
   }, [open, activeTab, nodeFilter, statusFilter, onlyThisProject, systemLevel, systemSearch, projectId]);
 
   // 关窗后把确认态和提示清掉，下次打开是干净的。
@@ -251,7 +335,7 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
             </button>
             <button
               className="ghost"
-              onClick={fetchLogs}
+              onClick={() => fetchLogs()}
               disabled={loading}
               style={{ border: "1px solid #30363d", borderRadius: 4, padding: "4px 10px", cursor: "pointer" }}
             >
@@ -289,7 +373,7 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
         >
           {activeTab === "llm" ? (
             <>
-              <span style={{ color: "#8b949e", whiteSpace: "nowrap" }}>筛选节点:</span>
+              <span style={{ color: "#8b949e", whiteSpace: "nowrap" }}>筛选任务/节点:</span>
               <select
                 value={nodeFilter}
                 onChange={(e) => setNodeFilter(e.target.value)}
@@ -300,15 +384,22 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                   color: "#c9d1d9",
                   borderRadius: 4,
                   fontSize: 12,
-                  maxWidth: 200,
+                  maxWidth: 220,
                 }}
               >
-                <option value="">全部节点</option>
-                <option value="director">Director (导演选项)</option>
-                <option value="actor">Actor (角色试演)</option>
-                <option value="narrator">Narrator (正文渲染)</option>
-                <option value="reviewer">Reviewer (商业校审)</option>
-                <option value="delta_extractor">DeltaExtractor (自定义输入)</option>
+                <option value="">全部任务 / 节点</option>
+                <option value="kernel">Kernel (构建故事核心)</option>
+                <option value="bible">Bible (提炼世界设定)</option>
+                <option value="genesis">Genesis (生成开篇基线)</option>
+                <option value="opening_conditions">Opening (设计破局条件)</option>
+                <option value="architecture">Architecture (构建叙事架构)</option>
+                <option value="contract">Contract (立约叙事契约)</option>
+                <option value="onboarding">Onboarding (建书分析)</option>
+                <option value="director">Director (构思剧情走向)</option>
+                <option value="actor">Actor (剧情走向试演)</option>
+                <option value="delta_extractor">DeltaExtractor (自定义抽取)</option>
+                <option value="narrator">Narrator (正文分段渲染)</option>
+                <option value="reviewer">Reviewer (正文质量校审)</option>
               </select>
 
               <span style={{ color: "#8b949e", whiteSpace: "nowrap" }}>状态:</span>
@@ -326,10 +417,12 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                 }}
               >
                 <option value="">全部状态</option>
+                <option value="PENDING">进行中 (PENDING)</option>
                 <option value="SUCCESS">成功 (SUCCESS)</option>
                 <option value="FALLBACK">降级 (FALLBACK)</option>
                 <option value="ERROR">错误 (ERROR)</option>
                 <option value="EMPTY">空输出 (EMPTY)</option>
+                <option value="ABANDONED">未收到回应 (ABANDONED)</option>
               </select>
 
               {projectId && (
@@ -471,10 +564,13 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                       </div>
                       {group.entries.map((entry) => {
                         const isSelected = selectedLlmLog?.id === entry.id;
+                        const isPending = entry.status === "PENDING";
+                        // 等待中是「还没结论」，不是失败：用 warn 而不是 bad，
+                        // 否则几十秒的正常等待看起来像一次事故。
                         const tone: "good" | "warn" | "bad" =
                           entry.status === "SUCCESS"
                             ? "good"
-                            : entry.status === "FALLBACK"
+                            : entry.status === "PENDING" || entry.status === "FALLBACK"
                             ? "warn"
                             : "bad";
                         return (
@@ -491,17 +587,36 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                           >
                             <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 4 }}>
                               <span style={{ fontWeight: 600, fontSize: 13, color: "#e6edf3" }}>
-                                {entry.node.toUpperCase()}
+                                {formatTaskName(entry)}
                               </span>
-                              <Badge tone={tone}>{entry.status}</Badge>
+                              <Badge tone={tone}>{isPending ? "⏳ 进行中" : entry.status}</Badge>
                             </div>
                             <div style={{ fontSize: 11, color: "#8b949e", marginBottom: 4 }}>
-                              {entry.timestamp} | {entry.model} ({entry.provider})
+                              [{entry.node}] {entry.timestamp} | {entry.model} ({entry.provider})
                             </div>
-                            <div style={{ display: "flex", gap: 10, fontSize: 11, color: "#7d8590" }}>
-                              <span>耗时: {entry.metrics.latency_ms}ms</span>
+                            <div style={{ display: "flex", gap: 10, fontSize: 11, color: "#7d8590", alignItems: "center" }}>
+                              <span>
+                                {isPending ? "已等待" : "耗时"}:{" "}
+                                {isPending
+                                  ? `${(entry.metrics.latency_ms / 1000).toFixed(1)}s`
+                                  : `${entry.metrics.latency_ms}ms`}
+                              </span>
                               <span>In: {entry.metrics.input_tokens}</span>
-                              <span>Out: {entry.metrics.output_tokens}</span>
+                              <span>
+                                Out: {entry.metrics.output_tokens}
+                                {typeof entry.metrics.reasoning_tokens === "number" &&
+                                  entry.metrics.reasoning_tokens > 0 && (
+                                    <span style={{ color: "#a371f7", marginLeft: 4 }}>
+                                      (🧠{entry.metrics.reasoning_tokens}/📝{entry.metrics.content_tokens ?? Math.max(0, entry.metrics.output_tokens - entry.metrics.reasoning_tokens)})
+                                    </span>
+                                  )}
+                              </span>
+                              {(entry.input?.parameters?.enable_thinking === true ||
+                                (entry.input?.parameters?.enable_thinking !== false &&
+                                  (entry.input?.parameters?.is_reasoning_model ||
+                                    /inkling|deepseek-r1|qwq|reasoner/i.test(entry.model)))) && (
+                                <span style={{ color: "#a371f7", fontWeight: 600 }}>🧠 思考</span>
+                              )}
                             </div>
                           </div>
                         );
@@ -538,7 +653,10 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                     >
                       <div>
                         <div style={{ fontSize: 14, fontWeight: 600 }}>
-                          [{selectedLlmLog.node.toUpperCase()}] 调用详情
+                          [{formatTaskName(selectedLlmLog)}] 调用详情
+                          <span style={{ fontSize: 12, fontWeight: 400, color: "#8b949e", marginLeft: 8 }}>
+                            (node: {selectedLlmLog.node})
+                          </span>
                         </div>
                         <div style={{ fontSize: 11, color: "#8b949e", marginTop: 2 }}>
                           模型: {selectedLlmLog.model} | 提供商: {selectedLlmLog.provider} | 时间:{" "}
@@ -547,25 +665,67 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                       </div>
                       <div style={{ display: "flex", gap: 12, alignItems: "center", fontSize: 12 }}>
                         <span>
-                          延迟: <strong>{selectedLlmLog.metrics.latency_ms}ms</strong>
+                          {selectedLlmLog.status === "PENDING" ? "已等待" : "延迟"}:{" "}
+                          <strong>
+                            {selectedLlmLog.status === "PENDING"
+                              ? `${(selectedLlmLog.metrics.latency_ms / 1000).toFixed(1)}s`
+                              : `${selectedLlmLog.metrics.latency_ms}ms`}
+                          </strong>
                         </span>
                         <span>
                           Tokens: <strong>{selectedLlmLog.metrics.input_tokens}</strong> in /{" "}
                           <strong>{selectedLlmLog.metrics.output_tokens}</strong> out
+                          {typeof selectedLlmLog.metrics.reasoning_tokens === "number" &&
+                            selectedLlmLog.metrics.reasoning_tokens > 0 && (
+                              <span style={{ marginLeft: 6, color: "#a371f7", fontWeight: 500 }}>
+                                (🧠 思考: <strong>{selectedLlmLog.metrics.reasoning_tokens}</strong> / 📝 正文:{" "}
+                                <strong>
+                                  {selectedLlmLog.metrics.content_tokens ??
+                                    Math.max(
+                                      0,
+                                      selectedLlmLog.metrics.output_tokens -
+                                        selectedLlmLog.metrics.reasoning_tokens
+                                    )}
+                                </strong>)
+                              </span>
+                            )}
                         </span>
                         <Badge
                           tone={
                             selectedLlmLog.status === "SUCCESS"
                               ? "good"
-                              : selectedLlmLog.status === "FALLBACK"
+                              : selectedLlmLog.status === "PENDING" ||
+                                selectedLlmLog.status === "FALLBACK"
                               ? "warn"
                               : "bad"
                           }
                         >
-                          {selectedLlmLog.status}
+                          {selectedLlmLog.status === "PENDING"
+                            ? "⏳ 进行中"
+                            : selectedLlmLog.status}
                         </Badge>
                       </div>
                     </div>
+
+                    {selectedLlmLog.status === "PENDING" && (
+                      <div
+                        style={{
+                          padding: "10px 12px",
+                          backgroundColor: "rgba(187,128,9,0.15)",
+                          border: "1px solid #bb8009",
+                          borderRadius: 6,
+                          color: "#e3b341",
+                          fontSize: 12,
+                        }}
+                      >
+                        <strong>请求已发出，正在等模型回应。</strong>
+                        <div>
+                          已经等了 {(selectedLlmLog.metrics.latency_ms / 1000).toFixed(1)} 秒。
+                          上面的输入就是<strong>已经发出去</strong>的那一份，不是预览；面板每 2 秒
+                          自动刷新，回应到达后这一条会原地变成结果，不会多出一条。
+                        </div>
+                      </div>
+                    )}
 
                     {selectedLlmLog.error && (
                       <div
@@ -582,6 +742,273 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                         <div>{selectedLlmLog.error}</div>
                       </div>
                     )}
+
+                    {/* PARAMETERS Section */}
+                    <div
+                      style={{
+                        padding: "10px 14px",
+                        backgroundColor: "#0d1117",
+                        borderRadius: 6,
+                        border: "1px solid #21262d",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 10,
+                      }}
+                    >
+                      <div
+                        style={{
+                          fontSize: 12,
+                          fontWeight: 600,
+                          color: "#c9d1d9",
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                        }}
+                      >
+                        <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                          <span>⚙️ 参数配置与网关诊断 (Parameters & Diagnostics)</span>
+                        </span>
+                      </div>
+
+                      <div
+                        style={{
+                          display: "grid",
+                          gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))",
+                          gap: "8px 14px",
+                          fontSize: 12,
+                        }}
+                      >
+                        {/* Temperature */}
+                        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                          <span style={{ color: "#8b949e" }}>Temperature:</span>
+                          <span style={{ fontFamily: "monospace", color: "#58a6ff", fontWeight: 600 }}>
+                            {selectedLlmLog.input.parameters?.temperature !== undefined
+                              ? String(selectedLlmLog.input.parameters.temperature)
+                              : "默认"}
+                          </span>
+                        </div>
+
+                        {/* Max Tokens */}
+                        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                          <span style={{ color: "#8b949e" }}>Max Tokens:</span>
+                          <span style={{ fontFamily: "monospace", color: "#58a6ff", fontWeight: 600 }}>
+                            {selectedLlmLog.input.parameters?.max_tokens !== undefined
+                              ? String(selectedLlmLog.input.parameters.max_tokens)
+                              : "未限 / 默认"}
+                          </span>
+                        </div>
+
+                        {/* Response Format */}
+                        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                          <span style={{ color: "#8b949e" }}>Response Format:</span>
+                          <span
+                            style={{
+                              fontFamily: "monospace",
+                              color:
+                                selectedLlmLog.input.parameters?.response_format &&
+                                selectedLlmLog.input.parameters.response_format !== "none"
+                                  ? "#7ee787"
+                                  : "#8b949e",
+                              fontWeight: 600,
+                            }}
+                          >
+                            {renderResponseFormat(selectedLlmLog.input.parameters?.response_format)}
+                          </span>
+                        </div>
+
+                        {/* Thinking Mode */}
+                        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                          <span style={{ color: "#8b949e" }}>思考机制 (Thinking):</span>
+                          {renderThinkingBadge(selectedLlmLog)}
+                        </div>
+                      </div>
+
+                      {/* Detailed Payload & Diagnostics Split */}
+                      <div
+                        style={{
+                          marginTop: 4,
+                          display: "grid",
+                          gridTemplateColumns: "1fr 1fr",
+                          gap: 10,
+                          fontSize: 11,
+                        }}
+                      >
+                        {/* True HTTP Payload */}
+                        <div
+                          style={{
+                            padding: "8px 10px",
+                            backgroundColor: "#161b22",
+                            border: "1px solid #30363d",
+                            borderRadius: 4,
+                          }}
+                        >
+                          <div
+                            style={{
+                              fontWeight: 600,
+                              color: "#7ee787",
+                              marginBottom: 6,
+                              display: "flex",
+                              alignItems: "center",
+                              gap: 4,
+                            }}
+                          >
+                            <span>🌐 真实下发的 HTTP Payload (POST Body)</span>
+                          </div>
+                          <pre
+                            style={{
+                              margin: 0,
+                              padding: 6,
+                              backgroundColor: "#0d1117",
+                              borderRadius: 4,
+                              color: "#c9d1d9",
+                              fontSize: 11,
+                              whiteSpace: "pre-wrap",
+                              wordBreak: "break-all",
+                              maxHeight: 180,
+                              overflowY: "auto",
+                            }}
+                          >
+                            {JSON.stringify(
+                              selectedLlmLog.input.parameters?.http_payload ||
+                                Object.fromEntries(
+                                  Object.entries(selectedLlmLog.input.parameters || {}).filter(
+                                    ([k]) =>
+                                      ![
+                                        "http_payload",
+                                        "diagnostics",
+                                        "is_reasoning_model",
+                                        "enable_thinking",
+                                        "messages",
+                                      ].includes(k)
+                                  )
+                                ),
+                              null,
+                              2
+                            )}
+                          </pre>
+                        </div>
+
+                        {/* Diagnostics */}
+                        <div
+                          style={{
+                            padding: "8px 10px",
+                            backgroundColor: "#161b22",
+                            border: "1px solid #30363d",
+                            borderRadius: 4,
+                          }}
+                        >
+                          <div
+                            style={{
+                              fontWeight: 600,
+                              color: "#d2a8ff",
+                              marginBottom: 6,
+                              display: "flex",
+                              alignItems: "center",
+                              gap: 4,
+                            }}
+                          >
+                            <span>🔍 网关运行时诊断注解 (Diagnostics)</span>
+                          </div>
+                          <div style={{ display: "flex", flexDirection: "column", gap: 4, color: "#8b949e" }}>
+                            <div>
+                              <span>思考模型探测: </span>
+                              <strong
+                                style={{
+                                  color:
+                                    (selectedLlmLog.input.parameters?.diagnostics as Record<string, unknown>)
+                                      ?.is_reasoning_model ?? selectedLlmLog.input.parameters?.is_reasoning_model
+                                      ? "#d2a8ff"
+                                      : "#8b949e",
+                                }}
+                              >
+                                {String(
+                                  (selectedLlmLog.input.parameters?.diagnostics as Record<string, unknown>)
+                                    ?.is_reasoning_model ??
+                                    selectedLlmLog.input.parameters?.is_reasoning_model ??
+                                    /inkling|deepseek-r1|qwq|reasoner/i.test(selectedLlmLog.model)
+                                )}
+                              </strong>
+                            </div>
+                            <div>
+                              <span>思考模式策略: </span>
+                              <strong style={{ color: "#c9d1d9" }}>
+                                {String(
+                                  (selectedLlmLog.input.parameters?.diagnostics as Record<string, unknown>)
+                                    ?.thinking_mode ??
+                                    (selectedLlmLog.input.parameters?.enable_thinking === false
+                                      ? "disabled_via_no_think"
+                                      : "model_default")
+                                )}
+                              </strong>
+                            </div>
+                            <div>
+                              <span>语法锁掩码策略: </span>
+                              <strong style={{ color: "#c9d1d9" }}>
+                                {String(
+                                  (selectedLlmLog.input.parameters?.diagnostics as Record<string, unknown>)
+                                    ?.grammar_mask ??
+                                    (selectedLlmLog.input.parameters?.response_format !== "none"
+                                      ? "applied"
+                                      : "skipped_or_none")
+                                )}
+                              </strong>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Optional raw parameters inspection */}
+                      {selectedLlmLog.input.parameters &&
+                        Object.keys(selectedLlmLog.input.parameters).length > 0 && (
+                          <details style={{ marginTop: 4, fontSize: 11, color: "#8b949e" }}>
+                            <summary style={{ cursor: "pointer", userSelect: "none" }}>
+                              查看完整底层结构 JSON (HTTP Payload & Diagnostics)
+                            </summary>
+                            <pre
+                              style={{
+                                marginTop: 6,
+                                padding: 8,
+                                backgroundColor: "#161b22",
+                                borderRadius: 4,
+                                border: "1px solid #30363d",
+                                fontSize: 11,
+                                color: "#c9d1d9",
+                                whiteSpace: "pre-wrap",
+                                wordBreak: "break-all",
+                              }}
+                            >
+                              {JSON.stringify(
+                                {
+                                  http_payload:
+                                    selectedLlmLog.input.parameters.http_payload ??
+                                    Object.fromEntries(
+                                      Object.entries(selectedLlmLog.input.parameters).filter(
+                                        ([k]) =>
+                                          ![
+                                            "http_payload",
+                                            "diagnostics",
+                                            "is_reasoning_model",
+                                            "response_format",
+                                            "messages",
+                                          ].includes(k)
+                                      )
+                                    ),
+                                  diagnostics:
+                                    selectedLlmLog.input.parameters.diagnostics ?? {
+                                      is_reasoning_model:
+                                        selectedLlmLog.input.parameters.is_reasoning_model ??
+                                        /inkling|deepseek-r1|qwq|reasoner/i.test(
+                                          selectedLlmLog.model
+                                        ),
+                                    },
+                                },
+                                null,
+                                2
+                              )}
+                            </pre>
+                          </details>
+                        )}
+                    </div>
 
                     {/* INPUT Section */}
                     <div>
@@ -684,7 +1111,11 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                       {!selectedLlmLog.output.raw_content &&
                         !selectedLlmLog.output.parsed_json && (
                           <div style={{ fontSize: 12, color: "#d29922", marginTop: 6 }}>
-                            {selectedLlmLog.status === "EMPTY"
+                            {selectedLlmLog.status === "PENDING"
+                              ? "模型还没有返回，所以这里暂时是空的。「输入」一栏已经是真实发出的请求。"
+                              : selectedLlmLog.status === "ABANDONED"
+                              ? "请求发出后没有等到回应（连接中断，或后端在等待期间重启），因此没有输出。"
+                              : selectedLlmLog.status === "EMPTY"
                               ? "这条调用没有返回内容：fake provider 缺少 fallback_fn，或上游模型返回空。"
                               : "这条调用没有输出内容。旧版本把空输出记成 SUCCESS，修复后新记录会标为 EMPTY。"}
                           </div>

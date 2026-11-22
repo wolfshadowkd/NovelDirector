@@ -120,6 +120,46 @@ def test_resolve_accepts_handle_uuid_and_unique_label():
     assert ctx.resolve("") is None
 
 
+#: 真实故障（2026-11-14 turn 7）：模型写 `{"type":"world","id":"g3"}`。`g3` 是
+#: **目标**的代号，解析器当时只看全局代号表，换出了 goal 的 UUID，硬过滤拿它
+#: 去 `world_bibles` 查不到 → 一个「让世界威胁等级上升」的合法选项被判死。
+GOAL = "99999999-9999-9999-9999-999999999999"
+
+
+def test_resolve_is_type_aware_and_never_crosses_entity_types():
+    ctx = director_context.DirectorContext()
+    ctx.whitelist = {
+        "character": [{"id": HERO, "label": "林越"}],
+        "goal": [{"id": GOAL, "label": "第1章：灰色的告别"}],
+    }
+    director_context._index_handles(ctx)
+
+    assert ctx.resolve("g1", "goal") == GOAL
+    # 同一个代号，换一个实体类型就认不出——这是「跨界」，不是「写错大小写」。
+    assert ctx.resolve("g1", "world") is None
+    assert ctx.resolve("g1", "character") is None
+    # knowledge.add 的 entity_id 就是角色 id（ENTITY_TABLE: knowledge -> characters）。
+    assert ctx.resolve("c1", "knowledge") == HERO
+    # 不给类型的老调用点仍走全局表。
+    assert ctx.resolve("g1") == GOAL
+
+
+def test_normalize_contract_keeps_world_target_without_id():
+    """单例实体本来就没有 id，`{type: world}` 不能被「缺 id」过滤掉。"""
+    ctx = _context()
+    contract, errors = director_service._normalize_contract(
+        {
+            "actors": [],
+            "required_knowledge": [],
+            "referenced_threads": [],
+            "target_entities": [{"type": "world", "id": "g3"}],
+            "rule_refs": [],
+        },
+        ctx,
+    )
+
+    assert errors == []
+    assert contract["target_entities"] == [{"type": "world", "id": ""}]
 def test_normalize_contract_resolves_handles_to_real_ids():
     ctx = _context()
     contract, errors = director_service._normalize_contract(
@@ -146,7 +186,7 @@ def test_normalize_items_resolves_entity_id_by_type():
     items = director_service._normalize_items(
         [
             {"seq": 1, "entity_type": "character", "entity_id": "c2",
-             "field": "current_goal", "to_value": "离开钟楼"},
+             "field": "core_desire", "to_value": "离开钟楼"},
             {"seq": 2, "entity_type": "thread", "entity_id": "t1",
              "field": "progress", "to_value": 0.4},
         ],
@@ -166,6 +206,36 @@ def test_unresolvable_id_is_kept_so_the_filter_can_reject_it():
         ctx,
     )
     assert contract["actors"] == [MALFORMED]
+
+
+def test_item_with_non_row_id_is_dropped_instead_of_reaching_sql():
+    """`relationship.affinity` 的 entity_id 写成角色代号，提交时会 500。
+
+    真实输出（2026-11-14 turn 7）：`{"entity_type":"relationship","entity_id":"c1",
+    "field":"affinity","to_value":-5}`。关系行按自己的 id 定位，提交路径也没有
+    「按名字找回」的兜底，`WHERE id = 'c1'` 会被 asyncpg 判
+    `invalid input syntax for type uuid`。丢这一条明细，别丢整次提交。
+    """
+    ctx = _context()
+    items = director_service._normalize_items(
+        [
+            {"seq": 1, "entity_type": "relationship", "entity_id": "c1",
+             "field": "affinity", "to_value": -5},
+            {"seq": 2, "entity_type": "character", "entity_id": "c2",
+             "field": "current_emotion", "to_value": {"label": "紧绷"}},
+        ],
+        ctx,
+    )
+
+    assert items is not None
+    assert [item["entity_type"] for item in items] == ["character"]
+    # 角色仍然允许「按名字找回」：标签命中的照常解析成 UUID，不会被这里丢掉。
+    named = director_service._normalize_items(
+        [{"seq": 1, "entity_type": "character", "entity_id": "林越",
+          "field": "current_emotion", "to_value": {"label": "冷静"}}],
+        ctx,
+    )
+    assert named and named[0]["entity_id"] == HERO
 
 
 # ---------------------------------------------------------------------------
@@ -197,6 +267,58 @@ async def test_malformed_actor_id_is_a_violation_not_a_crash(client, project, se
     assert "entity_ref" in rules
     # 报错里保留模型原本写的东西，方便排查。
     assert any(v.get("details", {}).get("actor") == MALFORMED for v in violations)
+
+
+@pytest.mark.asyncio
+async def test_world_target_is_project_keyed_and_needs_no_id(client, project, session_factory):
+    """`{"type":"world","id":"g3"}` 不该判「实体不存在」：world 是项目级单例。
+
+    真实故障（2026-11-14 turn 7）：模型想让世界威胁等级上升，target_entities
+    写了 world + 一个猜的代号，整条选项被 entity_ref 拦下，作者只看到 2 个选项。
+    """
+    pid = project["project"]["id"]
+
+    async with session_factory() as session:
+        violations = await validate_action_contract(
+            session,
+            pid,
+            {
+                "actors": [],
+                "required_knowledge": [],
+                "referenced_threads": [],
+                "target_entities": [
+                    {"type": "world", "id": "g3"},
+                    {"type": "world"},
+                ],
+                "rule_refs": [],
+            },
+        )
+
+    assert [v for v in violations if v["rule"] == "entity_ref"] == []
+
+
+@pytest.mark.asyncio
+async def test_non_singleton_target_without_id_is_still_a_violation(
+    client, project, session_factory
+):
+    """放宽只针对单例：角色/线程没有 id 仍然是坏契约。"""
+    pid = project["project"]["id"]
+
+    async with session_factory() as session:
+        violations = await validate_action_contract(
+            session,
+            pid,
+            {
+                "actors": [],
+                "required_knowledge": [],
+                "referenced_threads": [],
+                "target_entities": [{"type": "character"}],
+                "rule_refs": [],
+            },
+        )
+
+    refs = [v for v in violations if v["rule"] == "entity_ref"]
+    assert refs and refs[0]["message"] == "target entity is missing id"
 
 
 @pytest.mark.asyncio
@@ -295,7 +417,7 @@ def _llm_payload(entity_ref: str) -> dict:
                 "scores": {"narrative_progress": 8},
                 "items": [
                     {"seq": 1, "entity_type": "character", "entity_id": entity_ref,
-                     "field": "current_goal", "to_value": "再上一次钟楼"}
+                     "field": "core_desire", "to_value": "再上一次钟楼"}
                 ],
                 "action_contract": {
                     "actors": [entity_ref],

@@ -1,22 +1,12 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
 from typing import get_args
 
 import pytest
-import yaml
 from sqlalchemy import create_engine, text
 
-from app.schemas.contracts import DeltaSource, EntityType, PresentationRequirement
-from app.services.state.field_dictionary import FIELD_DICTIONARY
-
-CONTRACT_PATH = (
-    Path(__file__).resolve().parents[2]
-    / "docs"
-    / "contracts"
-    / "delta_field_dictionary.yaml"
-)
+from app.schemas.contracts import DeltaSource, EntityType
 
 _ASYNC_URL = os.getenv(
     "TEST_DATABASE_URL",
@@ -49,29 +39,91 @@ def _enum_values(conn, name: str) -> set[str]:
 def test_migration_head_and_table_count(engine):
     with engine.connect() as conn:
         version = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-        assert version == "0011"
+        # 0027：Architecture v2（Canon / Delta Draft / Chapter Spec / Provenance /
+        # Unknown / 伏笔证据链）。
+        # 0028：`director_turns.degrade_reason`——降级要说出「为什么」，否则
+        # 超时、写坏 JSON、全被状态规则拦下在页面上是同一句「模型没有返回可用结果」。
+        # 0029：清掉 `projects.setup_state.intake.analysis`——「创意解析」节点已下线，
+        # 老书的解析产物不能再留一个能读回去的入口（不增删表，只改数据）。
+        # 0030：Story Kernel 去掉三段式 `{value,status,source}`，改为纯值文档 + 文档级
+        # `lifecycle_status`（不增删表，只转换 `projects.kernel` 与 kernel 快照的 JSON）。
+        # 0031：项目级创作配置字段 (pov_mode, story_scale, chapter_word_target, opening_style)。
+        # 0032：文档信封、双版本指针与AI修订预览表 (project_document_versions, project_doc_pointers, revision_previews)。
+        # 0033：拓宽创作配置字段 (pov_mode, story_scale, opening_style) 以支持定稿版枚举。
+        # 每次新增迁移都要改这里——它钉的是「库到底跑到了哪一版」，
+        # 不改就会出现「代码以为有这一列、库其实没有」的静默 500。
+        assert version == "0033"
         count = conn.execute(
             text("SELECT count(*) FROM pg_tables WHERE schemaname = 'public'")
         ).scalar_one()
-        # 41 design tables + narrative_branches + alembic_version
-        assert count >= 43
+        # 41 design tables + narrative_branches + 0012 的四张 + gate_results/gate_waivers
+        # + 0016 的六张（project_snapshots / plugin_registry / character_goals /
+        #   narrative_state_entries / beat_performances / actor_proposals）
+        # + alembic_version；0017 下线了 story_kernels（Kernel 回到 projects 列），
+        # 0018 下线了 narrative_contracts（Contract 回到 world_bibles.rules）；
+        # 0027 新增十张（story_bibles / canon_events / delta_drafts /
+        #   delta_draft_items / chapter_specs / validation_runs / dependency_edges /
+        #   unknown_items / foreshadow_events / canon_commits）。
+        assert count >= 67
 
 
-def test_enum_contracts_match_pydantic(engine):
+def test_story_kernels_table_is_gone(engine):
+    """§6.1：当前 Kernel 就在 projects 行上，专表已下线。
+
+    留着专表意味着同一份身份有两个真相源——`projects.premise` 和
+    `story_kernels.premise`，改了一个忘另一个就是静默的脏读。
+    """
     with engine.connect() as conn:
-        assert _enum_values(conn, "delta_source") >= set(get_args(DeltaSource))
-        assert _enum_values(conn, "delta_item_entity") == set(get_args(EntityType))
-        assert _enum_values(conn, "presentation_requirement") == set(
-            get_args(PresentationRequirement)
+        assert conn.execute(text("SELECT to_regclass('public.story_kernels')")).scalar() is None
+
+
+def test_narrative_contracts_table_is_gone(engine):
+    """§6.2：Contract 不是一张表，是平台规则包 + 圣经里的规则条目。
+
+    留着专表就会出现「规则在契约表里、圣经 rules 里也有一份」的双真相源，
+    闸门读哪一份都能说得通，于是两边不一致时没人发现。
+    """
+    with engine.connect() as conn:
+        assert (
+            conn.execute(text("SELECT to_regclass('public.narrative_contracts')")).scalar()
+            is None
         )
 
 
-def test_field_dictionary_matches_contract():
-    contract = yaml.safe_load(CONTRACT_PATH.read_text(encoding="utf-8"))
-    entities = contract["entities"]
-    assert set(entities) == set(FIELD_DICTIONARY)
-    for entity_type, spec in entities.items():
-        assert set(spec["fields"]) == FIELD_DICTIONARY[entity_type], entity_type
+def test_enum_contracts_match_pydantic(engine):
+    # `character_goal` 已经端到端接上（projector + FIELD_DICTIONARY + StateView），
+    # 所以这里必须是等号：DB 枚举与 Pydantic 的 EntityType 一一对应。
+    # 早先它只到 schema 层时，这里故意留着差集，接上后自动收紧。
+    with engine.connect() as conn:
+        assert _enum_values(conn, "delta_source") >= set(get_args(DeltaSource))
+        assert _enum_values(conn, "delta_item_entity") == set(get_args(EntityType))
+        # 呈现方式只记在 beat_delta_items.mode 一处；delta_items 上不再有
+        # presentation_requirement / presentation_state 两份派生真值（0020）。
+        assert _enum_values(conn, "presentation_mode") == {
+            "enact",
+            "mention",
+            "consequence",
+            "offstage",
+        }
+        assert _enum_values(conn, "presentation_requirement") == set()
+        assert _enum_values(conn, "presentation_state") == set()
+
+
+def test_delta_items_has_only_must_present(engine):
+    """§6.7：呈现义务就是一个布尔，方式由 beat_delta_items.mode 记录。"""
+    with engine.connect() as conn:
+        columns = {
+            row[0]
+            for row in conn.execute(
+                text(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_name = 'delta_items'"
+                )
+            )
+        }
+        assert "must_present" in columns
+        assert "presentation_requirement" not in columns
+        assert "presentation_state" not in columns
 
 
 def test_seed_taxonomy(engine):

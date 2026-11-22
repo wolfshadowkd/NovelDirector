@@ -196,3 +196,70 @@ async def test_log_endpoint_still_serves_after_buffer_is_cleared(
     assert rows, "log endpoint returned nothing although llm.jsonl has the call"
     assert rows[0]["output"]["raw_content"] == preview_text
     assert rows[0]["input"]["messages"], "input messages must not be empty"
+
+
+def test_task_name_preservation_and_fallback(isolated_llm_log: Path):
+    """LLM logs must include human-readable task_name, with sensible fallback."""
+    # 1. Explicit task_name
+    _log(node="kernel", task_name="构建故事核心 (Kernel)", content="核心设定")
+    # 2. Implicit task_name from known node
+    _log(node="onboarding", content="建书分析")
+    # 3. Legacy entry with no task_name on disk
+    legacy_entry = {
+        "id": "legacy-entry-123",
+        "timestamp": "2026-11-15T12:00:00",
+        "node": "narrator",
+        "provider": "local",
+        "model": "qwen2.5:7b",
+        "metrics": {"latency_ms": 100, "input_tokens": 10, "output_tokens": 10},
+        "status": "SUCCESS",
+        "input": {"messages": [], "parameters": {}},
+        "output": {"raw_content": "历史记录", "parsed_json": None},
+    }
+    with isolated_llm_log.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(legacy_entry, ensure_ascii=False) + "\n")
+
+    log_module._llm_buffer.clear()
+    rows = get_recent_llm_logs(limit=10)
+
+    by_node = {r["node"]: r for r in rows}
+    assert by_node["kernel"]["task_name"] == "构建故事核心 (Kernel)"
+    assert by_node["onboarding"]["task_name"] == "建书阶段分析"
+    assert by_node["narrator"]["task_name"] == "正文分段渲染"
+
+
+@pytest.mark.asyncio
+async def test_gateway_invoke_records_task_name(isolated_llm_log: Path):
+    gateway = ModelGateway()
+    await gateway.invoke(
+        node="director",
+        task_name="构思剧情走向 (Director)",
+        messages=[{"role": "user", "content": "发散走向"}],
+        fallback_fn=lambda: "走向预演",
+    )
+    rows = get_recent_llm_logs(limit=5)
+    assert len(rows) == 1
+    assert rows[0]["node"] == "director"
+    assert rows[0]["task_name"] == "构思剧情走向 (Director)"
+
+
+@pytest.mark.asyncio
+async def test_gateway_invoke_records_parameters(isolated_llm_log: Path):
+    gateway = ModelGateway()
+    await gateway.invoke(
+        node="director",
+        task_name="构思剧情走向 (Director)",
+        messages=[{"role": "user", "content": "发散走向"}],
+        temperature=0.7,
+        max_tokens=4096,
+        response_format="json_object",
+        fallback_fn=lambda: "走向预演",
+    )
+    rows = get_recent_llm_logs(limit=5)
+    assert len(rows) == 1
+    params = rows[0]["input"]["parameters"]
+    assert params["temperature"] == 0.7
+    assert params["max_tokens"] == 4096
+    assert "response_format" in params
+    assert "enable_thinking" in params
+

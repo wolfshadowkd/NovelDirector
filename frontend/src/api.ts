@@ -115,6 +115,19 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ confirm_title: confirmTitle }),
     }),
+  /**
+   * 一键彻底清除全部**已归档**的小说。
+   *
+   * 用户必须手动输入「确认删除全部书籍」放行。
+   */
+  purgeAllArchivedProjects: (confirmText: string) =>
+    request<import("./types").PurgeAllArchivedResult>(
+      `/api/projects/archived/purge-all`,
+      {
+        method: "POST",
+        body: JSON.stringify({ confirm_text: confirmText }),
+      },
+    ),
   resumeProject: (id: string) =>
     request<import("./types").ResumeTarget>(`/api/projects/${id}/resume`),
   saveSetupState: (
@@ -138,10 +151,42 @@ export const api = {
     platform_id?: string;
     step?: number;
     drafts?: Record<string, unknown>;
+    pov_mode?: import("./types").POVMode;
+    story_scale?: import("./types").StoryScale;
+    chapter_word_target?: number;
+    word_count_target?: number;
+    opening_style?: import("./types").OpeningStyle;
   }) =>
     request<import("./types").ShelfBook>("/api/onboarding/drafts", {
       method: "POST",
       body: JSON.stringify(payload),
+    }),
+
+  /**
+   * 第 1 步的产物：主角最小人物行（设计文档 §4.1）。
+   *
+   * 先落库是因为第 2 步内核的 `protagonist_id` 是必填 UUID——内核排在建圣经
+   * 之前，不能等到有完整人物卡才定身份。
+   */
+  saveProtagonist: (
+    id: string,
+    payload: { name: string; positioning?: string },
+  ) =>
+    request<{ id: string; name: string; role: string; positioning: string }>(
+      `/api/projects/${id}/setup/protagonist`,
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+
+  /**
+   * 补写运行时的初始快照（`POST /genesis`，幂等）。
+   *
+   * 与第 6 步的 `generateGenesis` 不是一件事：这个接口不生成文档，它只是把
+   * 「现在」写成 `state_snapshots(kind='initial')`，给「书建好了但原点缺失」的
+   * 老项目补一张底片。新流程在建书事务里已经写过了。
+   */
+  ensureGenesis: (id: string) =>
+    request<Record<string, unknown>>(`/api/projects/${id}/genesis`, {
+      method: "POST",
     }),
 
   getState: (id: string) => request<import("./types").StateView>(`/api/projects/${id}/state`),
@@ -458,40 +503,25 @@ export const api = {
     }),
 
   // ---- Onboarding Pipeline -------------------------------------------------
-  getBenchmarks: (params?: { platform_id?: string; genre_primary?: string }) => {
-    const q = new URLSearchParams();
-    if (params?.platform_id) q.set("platform_id", params.platform_id);
-    if (params?.genre_primary) q.set("genre_primary", params.genre_primary);
-    const qs = q.toString();
-    return request<import("./types").BenchmarkWork[]>(`/api/onboarding/benchmarks${qs ? `?${qs}` : ""}`);
-  },
-  analyzeIdea: (payload: { idea: string; genre_primary?: string; platform_id?: string }) =>
-    request<import("./types").OnboardingAnalyzeResult>("/api/onboarding/analyze", {
-      method: "POST",
-      body: JSON.stringify(payload),
-    }),
-  evaluateMarketFit: (payload: {
-    idea_summary: string;
-    genre_primary: string;
-    platform_id: string;
-    benchmark_work_id?: string;
-  }) =>
-    request<import("./types").OnboardingMarketFitResult>("/api/onboarding/market-fit", {
-      method: "POST",
-      body: JSON.stringify(payload),
-    }),
-  generateWorldBible: (payload: {
-    title: string;
-    seed_idea: string;
-    genre_primary: string;
-    platform_id: string;
-    golden_finger?: unknown;
-    protagonist_name?: string;
-  }) =>
-    request<import("./types").OnboardingBibleResult>("/api/onboarding/generate-bible", {
-      method: "POST",
-      body: JSON.stringify(payload),
-    }),
+  /**
+   * 第 3 步（Stage 3 方案）：按**已确认的内核**生成 Novel Bible v0。不落库。
+   *
+   * 不传金手指：它属于第 2 步的身份，不在这一步重新创作。
+   * 不传 seed_idea / 书名：圣经按内核长出来，冲突时改设定不改内核。
+   */
+  proposeBible: (
+    projectId: string,
+    payload: {
+      kernel?: Record<string, unknown> | null;
+      user_confirmed_decisions?: string[];
+      additional_user_settings?: string;
+    } = {},
+  ) =>
+    request<import("./types").BibleProposalResponse>(
+      `/api/onboarding/bible?project_id=${projectId}`,
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+
   generateStoryPlan: (payload: {
     title: string;
     genre_primary: string;
@@ -502,13 +532,33 @@ export const api = {
     length_preset?: "compact" | "standard" | "rich";
     /** FR-DIR-13: draft project whose author intent is injected into the plan. */
     project_id?: string | null;
+    /**
+     * 第 5 步选定的开局。给了就把选中的方案压成规划约束
+     * （时间起点 / 读者第一幕 / 禁止提前揭露），否则细纲会按模型自己的直觉写，
+     * 和作者刚选的开局打架。
+     */
+    opening_conditions?: Record<string, unknown> | null;
+    /**
+     * 第 6 步已确认的 Genesis。给了就把初始状态压成规划约束
+     * （谁在哪、有什么、知道什么、哪些域还没初始化）——不喂给规划师，
+     * 前三章会写出「开局不存在的人」和「开局就有的装备」。
+     */
+    genesis?: Record<string, unknown> | null;
+    /**
+     * 第 7 步已确认的叙事架构。给了就把宏观结构压成规划约束
+     * （主线各自的目标与完成条件、必须回答的问题、尚未定的决定）——
+     * 不喂给规划师，细纲会自己发明一条主线，并把结局方向定下来。
+     */
+    architecture?: Record<string, unknown> | null;
+    contract?: Record<string, unknown> | null;
   }) =>
     request<import("./types").OnboardingPlanResult>("/api/onboarding/generate-plan", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
   completeOnboarding: (payload: {
-    title: string;
+    /** 书名。可有可无：第 1 步不再让作者确认书名，缺省时服务端用「未命名」占位。 */
+    title?: string;
     seed_idea: string;
     genre_primary: string;
     platform_id: string;
@@ -522,6 +572,42 @@ export const api = {
     selling_points?: string[];
     /** FR-ONB-08: persisted on every created chapter. */
     length_preset?: "compact" | "standard" | "rich";
+    /** 故事内核：给了就按它派生契约，契约与章节在同一事务里落库。 */
+    kernel?: import("./types").StoryKernel | null;
+    /**
+     * 第 4 步作者确认过的 Baseline Contract v0 文档。
+     *
+     * 不给就是「这本书没编译过契约」——服务端把 `world_bibles.contract`
+     * 留 NULL，而不是写一份空文档：空文档和没文档在读取方看来完全一样，
+     * 却会让作者以为这一步做过了。
+     */
+    contract?: import("./types").ContractDocument | null;
+    /**
+     * 第 5 步确认过的 OpeningConditions 文档。
+     *
+     * 时间锚点必须是 `confirmed`——服务端会用 `enforce_anchor_confirmed` 挡下来：
+     * Genesis 不可重写，不能在「不知道从哪一刻开始」的情况下冻结它。
+     */
+    opening_conditions?: import("./types").OpeningConditionsDocument | null;
+    /**
+     * 第 6 步确认过的 Genesis 文档。
+     *
+     * `lifecycle_status` 必须是 `confirmed`——服务端会用 `enforce_confirmed`
+     * 挡下来：它是 L0 资产，写进快照就冻结，不能拿一份没人看过的初始状态开书。
+     */
+    genesis?: import("./types").GenesisDocument | null;
+    /**
+     * 第 7 步确认过的叙事架构文档。
+     *
+     * `design_status` 必须是 `confirmed`——服务端会用 `enforce_confirmed`
+     * 挡下来：细纲是照着它写的，不能拿一份没人看过的设计当既定事实。
+     */
+    architecture?: import("./types").ArchitectureDocument | null;
+    pov_mode?: import("./types").POVMode;
+    story_scale?: import("./types").StoryScale;
+    chapter_word_target?: number;
+    word_count_target?: number;
+    opening_style?: import("./types").OpeningStyle;
   }) =>
     request<{ project_id: string; title: string; first_chapter_id: string; status: string }>(
       "/api/onboarding/complete",
@@ -632,6 +718,263 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  // ---- Story Kernel (故事身份；契约由它派生) --------------------------------
+  getKernel: (projectId: string) =>
+    request<import("./types").KernelView>(`/api/projects/${projectId}/kernel`),
+
+  /**
+   * 让模型生成 Story Kernel（Stage 1 方案）。不落库，作者改完再 saveKernel。
+   *
+   * 原始创意直接进内核，中间不再有独立的「创意解析」节点。三个入参就是方案
+   * USER PROMPT 的三个占位符。缺省时服务端从项目本身补：
+   * `original_idea` ← `seed_idea`，`user_preferences` ← 题材/平台，
+   * `user_constraints` ← 创作约束。
+   */
+  proposeKernel: (
+    projectId: string,
+    payload: {
+      original_idea?: string;
+      user_preferences?: unknown;
+      user_constraints?: string;
+      /** 兼容旧调用方：等价于 original_idea。 */
+      seed_idea?: string;
+    } = {},
+  ) =>
+    request<import("./types").KernelProposal>(
+      `/api/projects/${projectId}/kernel/propose`,
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+
+  /**
+   * 第 4 步：把 Kernel + Bible 编译成 Baseline Contract v0（走模型）。
+   *
+   * 这里**没有**对应的「本地派生」版本可选：`/kernel/derive` 是纯函数把内核
+   * 字段翻译成条款，模型没有参与，产出的不是契约而是内核的影子。第 4 步要的
+   * 是「哪条设定值得变成硬约束」这个判断，只能由模型给。不落库——产物是草案。
+   */
+  compileContract: (
+    projectId: string,
+    payload: {
+      kernel?: Record<string, unknown> | null;
+      bible?: Record<string, unknown> | null;
+      confirmed_decisions?: string[];
+    },
+  ) =>
+    request<import("./types").ContractCompileResult>(
+      `/api/projects/${projectId}/contract/baseline`,
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+
+  /**
+   * 读这本书**已确认**的契约文档（作者视角的那一份）。
+   *
+   * 与 `/contract/baseline` 的区别不是新旧，而是「草案 / 已落库」：
+   * 编译接口每次都会重跑模型、不写库；这里读的是建书时随事务写进去的那一份。
+   * 所以建书后作者回来看到的，和他在第 4 步点头的是同一份东西。
+   */
+  getContractDocument: (projectId: string) =>
+    request<import("./types").ContractDocumentView>(
+      `/api/projects/${projectId}/contract/document`,
+    ),
+
+  /**
+   * 第 5 步：生成一份开局条件（OpeningConditions，Stage 5 方案）。
+   *
+   * 这一步**必须走模型**：判断「故事从哪一刻开始最有力」是创作判断，
+   * 没有任何本地函数能推出来。服务端不落库——产物是作者要确认的草案。
+   *
+   * 产出是「一份文档 + 一个待确认的时间锚点」：文档按推荐锚点算好，锚点标
+   * `proposed`（模型不得替作者锁定）。作者确认走 `confirmOpeningAnchor`；
+   * 换锚点则带上 `anchor_choice` 再调一次这个接口——换锚点会改变哪些事
+   * 已经发生，必须整份重算。
+   *
+   * 刻意不传 Plan：顺序是「先定从哪一刻开始，再排前三章」。反过来会让模型
+   * 拿已经写死的细纲倒推时间起点，两者必然对不上。
+   */
+  proposeOpeningConditions: (
+    projectId: string,
+    payload: {
+      kernel?: Record<string, unknown> | null;
+      bible?: Record<string, unknown> | null;
+      contract?: Record<string, unknown> | null;
+      /** 作者补充的开局要求，逐条。 */
+      opening_preferences?: string[];
+      /** 作者已选定的时间锚点：给了就按这一刻整份重算，并直接标 confirmed。 */
+      anchor_choice?: string | null;
+    },
+  ) =>
+    request<import("./types").OpeningConditionsResult>(
+      `/api/projects/${projectId}/opening-conditions`,
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+
+  /**
+   * 确认开局时间锚点（不改其余内容）。
+   *
+   * 立项期文档还在前端草案里，所以把当前草案原样回传。换锚点（`label` 与
+   * 当前值不同）会被服务端拒绝——那一刻哪些事已经发生全变了，必须改用
+   * `proposeOpeningConditions({anchor_choice})` 重新生成。
+   */
+  confirmOpeningAnchor: (
+    projectId: string,
+    payload: { document: import("./types").OpeningConditionsDocument; label?: string | null },
+  ) =>
+    request<import("./types").OpeningConditionsResult>(
+      `/api/projects/${projectId}/opening-conditions/confirm`,
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+
+  /**
+   * 读这本书**已确认**的开局条件。
+   *
+   * 与 `proposeOpeningConditions` 的区别不是新旧，而是「草案 / 已落库」：
+   * 生成接口每次重跑模型、不写库；这里读的是建书时随事务写进去的那一份。
+   */
+  getOpeningConditions: (projectId: string) =>
+    request<import("./types").OpeningConditionsView>(
+      `/api/projects/${projectId}/opening-conditions`,
+    ),
+
+  /**
+   * v2 开书第三步（上半）：按已确认的 Bible 推一份开局条件草案。
+   *
+   * **不落库**——作者换锚点可以重来；冻结发生在本步确认 Genesis 时。
+   */
+  draftArchitectureOpening: (
+    projectId: string,
+    payload: {
+      kernel?: Record<string, unknown> | null;
+      bible?: Record<string, unknown> | null;
+      contract?: Record<string, unknown> | null;
+      opening_preferences?: string[];
+      anchor_choice?: string | null;
+    },
+  ) =>
+    request<import("./types").OpeningConditionsResult>(
+      `/api/projects/${projectId}/architecture/onboarding/opening/draft`,
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+
+  /**
+   * 第 6 步：生成 Genesis 初始世界状态（Stage 6）。
+   *
+   * 这一步**必须走模型**：从已确认的内核/设定/契约/开局条件推出「那一刻世界
+   * 客观上是什么样」，是判断，不是模板能填的。
+   *
+   * 服务端不落库——产物是作者要确认的草案。确认走 `confirmGenesis`，建书时
+   * 再带 `genesis` 一起落库并随快照冻结。
+   *
+   * 刻意不传 Plan：Plan 要建立在 Genesis 之上（这一刻之后怎么演），反过来
+   * 会让模型拿一份已经写死的细纲倒推初始状态。
+   */
+  generateGenesis: (
+    projectId: string,
+    payload: {
+      kernel?: Record<string, unknown> | null;
+      bible?: Record<string, unknown> | null;
+      contract?: Record<string, unknown> | null;
+      opening_conditions?: Record<string, unknown> | null;
+      selected_anchor?: Record<string, unknown> | null;
+    },
+  ) =>
+    request<import("./types").GenesisGenerateResult>(
+      `/api/projects/${projectId}/genesis/generate`,
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+
+  /**
+   * 确认 Genesis：草案 → 已确认，并落库。
+   *
+   * 确认之后不可覆盖：要改初始状态只能开修订版本并重放。所以这里必须把
+   * **作者眼前那一份**原样回传，不能让服务端另算一份。
+   */
+  confirmGenesis: (
+    projectId: string,
+    payload: {
+      document: import("./types").GenesisDocument;
+      opening_conditions?: Record<string, unknown> | null;
+    },
+  ) =>
+    request<import("./types").GenesisView>(`/api/projects/${projectId}/genesis/confirm`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  /** 读这本书已落库的 Genesis（成书后的只读页）。 */
+  getGenesis: (projectId: string) =>
+    request<import("./types").GenesisView>(`/api/projects/${projectId}/genesis`),
+
+  /**
+   * 第 7 步：生成 Narrative Architecture（Stage 7）。
+   *
+   * 五份输入全是已确认的上游。服务端不落库——产物是作者要确认的设计草案。
+   * 确认走 `confirmArchitecture`，建书时再带 `architecture` 一起落库。
+   *
+   * 刻意不传 Plan：架构要回答「故事怎么走完」，细纲是照着它写的。反过来拿
+   * 一份已经写死的三章细纲倒推全书结构，等于让局部决定整体。
+   */
+  generateArchitecture: (
+    projectId: string,
+    payload: {
+      kernel?: Record<string, unknown> | null;
+      bible?: Record<string, unknown> | null;
+      contract?: Record<string, unknown> | null;
+      opening_conditions?: Record<string, unknown> | null;
+      genesis?: Record<string, unknown> | null;
+    },
+  ) =>
+    request<import("./types").ArchitectureGenerateResult>(
+      `/api/projects/${projectId}/architecture/generate`,
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+
+  /**
+   * 确认叙事架构：草案 → 已确认，并落库。
+   *
+   * 确认之后不可被草案覆盖：下游 Planning 已经照着它写了细纲。所以这里必须
+   * 把**作者眼前那一份**原样回传，不能让服务端另算一份。
+   */
+  confirmArchitecture: (
+    projectId: string,
+    payload: {
+      document: import("./types").ArchitectureDocument;
+      bible?: Record<string, unknown> | null;
+      contract?: Record<string, unknown> | null;
+      opening_conditions?: Record<string, unknown> | null;
+    },
+  ) =>
+    request<import("./types").ArchitectureView>(
+      `/api/projects/${projectId}/architecture/confirm`,
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+
+  /** 读这本书已落库的叙事架构（成书后的只读页）。 */
+  getArchitecture: (projectId: string) =>
+    request<import("./types").ArchitectureView>(`/api/projects/${projectId}/architecture`),
+
+  saveKernel: (
+    projectId: string,
+    kernel: import("./types").StoryKernel,
+    protagonistId?: string | null,
+  ) =>
+    request<import("./types").KernelDerivation & {
+      kernel: import("./types").StoryKernel;
+    }>(`/api/projects/${projectId}/kernel`, {
+      method: "POST",
+      body: JSON.stringify({ kernel, protagonist_id: protagonistId }),
+    }),
+
+  /** 确认内核 = 同时落一份由它派生的契约（同一事务）。 */
+  confirmKernel: (projectId: string, version: number, confirmContract = true) =>
+    request<{
+      kernel: import("./types").StoryKernel;
+      contract: Record<string, unknown>;
+      clauses: import("./types").KernelClause[];
+    }>(
+      `/api/projects/${projectId}/kernel/${version}/confirm?confirm_contract=${confirmContract}`,
+      { method: "POST" },
+    ),
+
   // ---- Transition Beat (Empty-delta Atmosphere Bridge) ----------------------
   createTransitionBeat: (
     projectId: string,
@@ -644,6 +987,625 @@ export const api = {
         method: "POST",
         body: JSON.stringify(payload),
       }
+    ),
+
+  // ---- Dual-Track & Working State & Narrative Arcs ---------------------------
+  getWorkingState: (projectId: string, chapterId: string) =>
+    request<import("./types").WorkingStateResponse>(
+      `/api/projects/${projectId}/chapters/${chapterId}/working-state`
+    ),
+
+  finalizeChapterAtomic: (
+    projectId: string,
+    chapterId: string,
+    payload?: { prose?: string; note?: string }
+  ) =>
+    request<{
+      finalized: boolean;
+      chapter_id: string;
+      committed_deltas: unknown[];
+    }>(`/api/projects/${projectId}/chapters/${chapterId}/finalize-atomic`, {
+      method: "POST",
+      body: JSON.stringify(payload ?? {}),
+    }),
+
+  listArcs: (projectId: string, status?: string) =>
+    request<import("./types").NarrativeArc[]>(
+      `/api/projects/${projectId}/arcs${status ? `?status=${encodeURIComponent(status)}` : ""}`
+    ),
+
+  createArc: (
+    projectId: string,
+    payload: {
+      name: string;
+      core_promise: string;
+      arc_type?: string;
+      target_chapters?: number[];
+      milestones?: Array<{ id: string; name: string; target_chapter?: number }>;
+    }
+  ) =>
+    request<import("./types").NarrativeArc>(`/api/projects/${projectId}/arcs`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  getRollingPlan: (projectId: string, currentChapterNo: number, horizon = 3) =>
+    request<import("./types").RollingPlan>(
+      `/api/projects/${projectId}/rolling-plan?current_chapter_no=${currentChapterNo}&horizon=${horizon}`
+    ),
+
+  replanHorizon: (
+    projectId: string,
+    fromChapterNo: number,
+    horizon: number,
+    chapterUpdates: unknown[]
+  ) =>
+    request<{
+      project_id: string;
+      replanned_horizon: number;
+      updated_chapters: number;
+    }>(`/api/projects/${projectId}/rolling-plan/replan`, {
+      method: "POST",
+      body: JSON.stringify({
+        from_chapter_no: fromChapterNo,
+        horizon,
+        chapter_updates: chapterUpdates,
+      }),
+    }),
+
+  getBaselineContractV0: (projectId: string) =>
+    request<Record<string, unknown>>(`/api/projects/${projectId}/contract/baseline-v0`),
+
+  getCompiledContractV1: (projectId: string) =>
+    request<Record<string, unknown>>(`/api/projects/${projectId}/contract/compiled-v1`),
+
+  // -------------------------------------------------------------------------
+  // Architecture v2：四道开书门 + 章节流水线 + 事实/派生层
+  // -------------------------------------------------------------------------
+  // 全部挂在 `/api/projects/{id}/architecture` 下：这些对象都属于「这本书」，
+  // 前端不需要记第二个前缀。
+
+  getAuthorityMap: (projectId: string) =>
+    request<import("./types").AuthorityMap>(
+      `/api/projects/${projectId}/architecture/authority`,
+    ),
+
+  getConflictMatrix: (projectId: string) =>
+    request<import("./types").ConflictMatrix>(
+      `/api/projects/${projectId}/architecture/conflicts`,
+    ),
+
+  getArchitectureOnboarding: (projectId: string) =>
+    request<import("./types").ArchitectureOnboardingState>(
+      `/api/projects/${projectId}/architecture/onboarding`,
+    ),
+
+  confirmArchitectureKernel: (
+    projectId: string,
+    payload: { kernel?: Record<string, unknown> | null; version?: number | null } = {},
+  ) =>
+    request<Record<string, unknown>>(
+      `/api/projects/${projectId}/architecture/onboarding/kernel/confirm`,
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+
+  confirmArchitectureBible: (
+    projectId: string,
+    document: Record<string, unknown>,
+    changeReason?: string,
+  ) =>
+    request<Record<string, unknown>>(
+      `/api/projects/${projectId}/architecture/onboarding/bible/confirm`,
+      {
+        method: "POST",
+        body: JSON.stringify({ document, change_reason: changeReason }),
+      },
+    ),
+
+  confirmArchitectureGenesis: (
+    projectId: string,
+    genesis: Record<string, unknown>,
+    openingConditions?: Record<string, unknown> | null,
+  ) =>
+    request<Record<string, unknown>>(
+      `/api/projects/${projectId}/architecture/onboarding/genesis/confirm`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          genesis,
+          opening_conditions: openingConditions ?? null,
+        }),
+      },
+    ),
+
+  finalizeArchitectureOnboarding: (projectId: string, payload: Record<string, unknown>) =>
+    request<{ project_id: string; first_chapter_id: string } & Record<string, unknown>>(
+      `/api/projects/${projectId}/architecture/onboarding/finalize`,
+      { method: "POST", body: JSON.stringify({ payload }) },
+    ),
+
+  compileArchitectureContract: (
+    projectId: string,
+    contractType: "baseline" | "structural" = "baseline",
+  ) =>
+    request<{ contract: import("./types").ContractDocument; problems: unknown[] }>(
+      `/api/projects/${projectId}/architecture/contract/compile`,
+      { method: "POST", body: JSON.stringify({ contract_type: contractType, persist: false }) },
+    ),
+
+  getArchitectureBible: (projectId: string) =>
+    request<import("./types").BibleView>(
+      `/api/projects/${projectId}/architecture/bible`,
+    ),
+
+  writeArchitectureBible: (
+    projectId: string,
+    document: Record<string, unknown>,
+    changeReason?: string,
+  ) =>
+    request<import("./types").BibleVersionView>(
+      `/api/projects/${projectId}/architecture/bible`,
+      {
+        method: "PUT",
+        body: JSON.stringify({ document, change_reason: changeReason }),
+      },
+    ),
+
+  confirmArchitectureBibleVersion: (projectId: string) =>
+    request<{ id: string; version: number; status: string }>(
+      `/api/projects/${projectId}/architecture/bible/confirm`,
+      { method: "POST" },
+    ),
+
+  listSpecs: (projectId: string) =>
+    request<{ items: Array<Record<string, unknown>> }>(
+      `/api/projects/${projectId}/architecture/specs`,
+    ),
+
+  getSpec: (projectId: string, chapterId: string) =>
+    request<import("./types").ChapterSpec>(
+      `/api/projects/${projectId}/architecture/specs/${chapterId}`,
+    ),
+
+  compileSpec: (projectId: string, chapterId: string) =>
+    request<import("./types").ChapterSpec>(
+      `/api/projects/${projectId}/architecture/specs/${chapterId}/compile`,
+      { method: "POST" },
+    ),
+
+  approveSpec: (projectId: string, chapterId: string) =>
+    request<import("./types").ChapterSpec>(
+      `/api/projects/${projectId}/architecture/specs/${chapterId}/approve`,
+      { method: "POST" },
+    ),
+
+  getDeltaDraft: (projectId: string, draftId: string) =>
+    request<import("./types").DeltaDraftView>(
+      `/api/projects/${projectId}/architecture/drafts/${draftId}`,
+    ),
+
+  updateDeltaDraftItems: (
+    projectId: string,
+    draftId: string,
+    items: Array<Record<string, unknown>>,
+  ) =>
+    request<import("./types").DeltaDraftView>(
+      `/api/projects/${projectId}/architecture/drafts/${draftId}/items`,
+      { method: "PUT", body: JSON.stringify({ items }) },
+    ),
+
+  approveDeltaDraft: (projectId: string, draftId: string) =>
+    request<import("./types").DeltaDraftView>(
+      `/api/projects/${projectId}/architecture/drafts/${draftId}/approve`,
+      { method: "POST" },
+    ),
+
+  commitDeltaDraft: (
+    projectId: string,
+    draftId: string,
+    idempotencyKey?: string,
+  ) =>
+    request<Record<string, unknown>>(
+      `/api/projects/${projectId}/architecture/drafts/${draftId}/commit`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          idempotency_key: idempotencyKey ?? idempotency("delta-commit"),
+        }),
+      },
+    ),
+
+  listValidations: (projectId: string, limit = 20) =>
+    request<{ items: import("./types").ValidationSummary[] }>(
+      `/api/projects/${projectId}/architecture/validations?limit=${limit}`,
+    ),
+
+  getValidation: (projectId: string, runId: string) =>
+    request<import("./types").ValidationRun>(
+      `/api/projects/${projectId}/architecture/validations/${runId}`,
+    ),
+
+  getPendingChapters: (projectId: string) =>
+    request<{ items: import("./types").PendingChapter[] }>(
+      `/api/projects/${projectId}/architecture/pipeline/pending`,
+    ),
+
+  getPipelineStatus: (projectId: string, chapterId: string) =>
+    request<import("./types").PipelineStatus>(
+      `/api/projects/${projectId}/architecture/pipeline/${chapterId}`,
+    ),
+
+  runPipeline: (
+    projectId: string,
+    payload: {
+      chapter_id: string;
+      stop_after?: "spec" | "draft" | "render" | "commit";
+      idempotency_key?: string;
+    },
+  ) =>
+    request<import("./types").PipelineRunResult>(
+      `/api/projects/${projectId}/architecture/pipeline/run`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          ...payload,
+          idempotency_key: payload.idempotency_key ?? idempotency("pipeline"),
+        }),
+      },
+    ),
+
+  listCanonEvents: (projectId: string, limit = 100) =>
+    request<{ items: import("./types").CanonEvent[]; count: number }>(
+      `/api/projects/${projectId}/architecture/canon/events?limit=${limit}`,
+    ),
+
+  getProvenance: (projectId: string, status = "stale") =>
+    request<{
+      edges: import("./types").DependencyEdge[];
+      stale: import("./types").StaleTarget[];
+    }>(`/api/projects/${projectId}/architecture/provenance?status=${status}`),
+
+  listUnknown: (projectId: string, status: string | null = "open") =>
+    request<{ items: import("./types").UnknownItem[] }>(
+      `/api/projects/${projectId}/architecture/unknown${
+        status ? `?status=${status}` : ""
+      }`,
+    ),
+
+  refreshUnknown: (projectId: string) =>
+    request<{ open: number; resolved: number }>(
+      `/api/projects/${projectId}/architecture/unknown/refresh`,
+      { method: "POST" },
+    ),
+
+  resolveUnknown: (
+    projectId: string,
+    unknownId: string,
+    payload: { status: "open" | "resolved" | "deferred" | "rejected"; resolved_by_object_id?: string },
+  ) =>
+    request<Record<string, unknown>>(
+      `/api/projects/${projectId}/architecture/unknown/${unknownId}/resolve`,
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+
+  getNarrativeSnapshot: (projectId: string) =>
+    request<import("./types").NarrativeSnapshot>(
+      `/api/projects/${projectId}/architecture/narrative`,
+    ),
+
+  recomputeNarrative: (projectId: string) =>
+    request<{ signals: Record<string, import("./types").NarrativeSignal[]> }>(
+      `/api/projects/${projectId}/architecture/narrative/recompute`,
+      { method: "POST" },
+    ),
+
+  listForeshadowsV2: (projectId: string) =>
+    request<{ items: import("./types").ForeshadowV2[] }>(
+      `/api/projects/${projectId}/architecture/foreshadows`,
+    ),
+
+  planForeshadowV2: (
+    projectId: string,
+    payload: {
+      content: string;
+      importance?: number;
+      foreshadow_type?: string;
+      target_window?: Record<string, unknown>;
+      source_refs?: unknown[];
+    },
+  ) =>
+    request<import("./types").ForeshadowV2>(
+      `/api/projects/${projectId}/architecture/foreshadows`,
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+
+  advanceForeshadow: (
+    projectId: string,
+    foreshadowId: string,
+    payload: {
+      event_type: "setup" | "reinforce" | "misdirect" | "reveal" | "payoff" | "abandon";
+      chapter_id?: string | null;
+      canon_event_id?: string | null;
+      evidence_ref?: string | null;
+      description?: string | null;
+    },
+  ) =>
+    request<Record<string, unknown>>(
+      `/api/projects/${projectId}/architecture/foreshadows/${foreshadowId}/advance`,
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+
+  getForeshadowEvidence: (projectId: string, foreshadowId: string) =>
+    request<{ items: import("./types").ForeshadowEvidence[] }>(
+      `/api/projects/${projectId}/architecture/foreshadows/${foreshadowId}/evidence`,
+    ),
+
+  compileContractBaselineV2: (
+    projectId: string,
+    payload: {
+      kernel?: Record<string, unknown> | null;
+      bible?: Record<string, unknown> | null;
+      genesis?: Record<string, unknown> | null;
+      opening?: Record<string, unknown> | null;
+    } = {},
+  ) =>
+    request<{ contract: import("./types").StoryContractV2; problems: string[] }>(
+      `/api/projects/${projectId}/contract/v2/compile-baseline`,
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+
+  syncBible: (
+    projectId: string,
+    payload: {
+      architecture: Record<string, unknown>;
+      plan: Record<string, unknown>;
+      bible?: Record<string, unknown> | null;
+    },
+  ) =>
+    request<{
+      patch: import("./types").BibleDeltaPatch;
+      updated_bible: Record<string, unknown>;
+      new_character_guards: import("./types").CharacterVoiceGuard[];
+    }>(
+      `/api/projects/${projectId}/bible/sync`,
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+
+  upgradeStructuralContractV2: (
+    projectId: string,
+    payload: {
+      baseline_contract: Record<string, unknown>;
+      architecture: Record<string, unknown>;
+      plan: Record<string, unknown>;
+      bible?: Record<string, unknown> | null;
+      new_character_guards?: import("./types").CharacterVoiceGuard[] | null;
+    },
+  ) =>
+    request<{ contract: import("./types").StoryContractV2 }>(
+      `/api/projects/${projectId}/contract/v2/upgrade-structural`,
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+
+  confirmContractStep: (
+    projectId: string,
+    contract: Record<string, unknown>,
+  ) =>
+    request<{ step: string; contract: Record<string, unknown>; confirmed: boolean }>(
+      `/api/projects/${projectId}/architecture/contract/confirm-step`,
+      { method: "POST", body: JSON.stringify({ contract }) },
+    ),
+
+  initRuntimeStateV2: (
+    projectId: string,
+    payload: {
+      genesis: Record<string, unknown>;
+      bible: Record<string, unknown>;
+      contract?: Record<string, unknown> | null;
+      architecture?: Record<string, unknown> | null;
+      plan?: Record<string, unknown> | null;
+    },
+  ) =>
+    request<{ runtime_state: import("./types").RuntimeStateV2 }>(
+      `/api/projects/${projectId}/runtime-state/v2/init`,
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+
+  // ==================== Execution Tier v3.0 ====================
+
+  getExecutionContext: (projectId: string, chapterId: string) =>
+    request<import("./types").ChapterExecutionContextView>(
+      `/api/projects/${projectId}/chapters/${chapterId}/execution/context`,
+    ),
+
+  generateExecutionTurnOptions: (
+    projectId: string,
+    chapterId: string,
+    forceRegenerate: boolean = false,
+  ) =>
+    request<import("./types").DirectorOptionV3[]>(
+      `/api/projects/${projectId}/chapters/${chapterId}/execution/options?force_regenerate=${forceRegenerate}`,
+      { method: "POST" },
+    ),
+
+  actorPreviewTurn: (projectId: string, chapterId: string, optionId: string) =>
+    request<import("./types").ActorPreviewResponse>(
+      `/api/projects/${projectId}/chapters/${chapterId}/execution/actor-preview`,
+      {
+        method: "POST",
+        body: JSON.stringify({ option_id: optionId }),
+      },
+    ),
+
+  selectAndRenderTurn: (
+    projectId: string,
+    chapterId: string,
+    payload: {
+      option_id?: string;
+      custom_option?: import("./types").DirectorOptionV3;
+    },
+  ) =>
+    request<import("./types").ChapterExecutionContextView>(
+      `/api/projects/${projectId}/chapters/${chapterId}/execution/select-and-render`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  finalizeChapterGate: (projectId: string, chapterId: string, maxEdits: number = 1) =>
+    request<import("./types").ChapterExecutionContextView>(
+      `/api/projects/${projectId}/chapters/${chapterId}/execution/finalize-gate?max_edits=${maxEdits}`,
+      { method: "POST" },
+    ),
+
+  commitAndRolloverChapter: (projectId: string, chapterId: string) =>
+    request<import("./types").ChapterExecutionContextView>(
+      `/api/projects/${projectId}/chapters/${chapterId}/execution/commit-rollover`,
+      { method: "POST" },
+    ),
+
+  runAutopilot: (projectId: string, chapterId: string, payload: { max_edits?: number } = {}) =>
+    request<import("./types").AutopilotRunResponse>(
+      `/api/projects/${projectId}/chapters/${chapterId}/execution/autopilot`,
+      {
+        method: "POST",
+        body: JSON.stringify({ max_edits: payload.max_edits ?? 1 }),
+      },
+    ),
+
+  // ---- Document Envelope & Versions ----------------------------------------
+  getDocumentEnvelope: (projectId: string, docType: import("./types").DocType) =>
+    request<{
+      pointer: import("./types").ProjectDocPointer;
+      envelope: import("./types").DocumentVersionEnvelope | null;
+    }>(`/api/projects/${projectId}/docs/${docType}`),
+
+  patchDocumentField: (
+    projectId: string,
+    docType: import("./types").DocType,
+    fieldPath: string,
+    newValue: any,
+    expectedWorkingVersion: number,
+  ) =>
+    request<{
+      pointer: import("./types").ProjectDocPointer;
+      envelope: import("./types").DocumentVersionEnvelope;
+      reference_hints: Array<{ field_path: string; snippet: string }>;
+    }>(`/api/projects/${projectId}/docs/${docType}/field`, {
+      method: "PATCH",
+      body: JSON.stringify({
+        field_path: fieldPath,
+        new_value: newValue,
+        expected_working_version: expectedWorkingVersion,
+      }),
+    }),
+
+  aiReviseField: (
+    projectId: string,
+    docType: import("./types").DocType,
+    fieldPath: string,
+    userInstruction: string,
+    expectedWorkingVersion: number,
+  ) =>
+    request<import("./types").RevisionPreview>(
+      `/api/projects/${projectId}/docs/${docType}/field/ai-revise`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          field_path: fieldPath,
+          user_instruction: userInstruction,
+          expected_working_version: expectedWorkingVersion,
+        }),
+      },
+    ),
+
+  applyRevision: (
+    projectId: string,
+    docType: import("./types").DocType,
+    previewId: string,
+    expectedWorkingVersion: number,
+    targetOverrideValue?: any,
+    acceptedCascadePaths?: string[],
+  ) =>
+    request<{
+      pointer: import("./types").ProjectDocPointer;
+      envelope: import("./types").DocumentVersionEnvelope;
+    }>(`/api/projects/${projectId}/docs/${docType}/field/apply-revision`, {
+      method: "POST",
+      body: JSON.stringify({
+        preview_id: previewId,
+        expected_working_version: expectedWorkingVersion,
+        target_override_value: targetOverrideValue,
+        accepted_cascade_paths: acceptedCascadePaths || [],
+      }),
+    }),
+
+  auditDocument: (projectId: string, docType: import("./types").DocType) =>
+    request<import("./types").AuditReport>(
+      `/api/projects/${projectId}/docs/${docType}/audit`,
+      {
+        method: "POST",
+      },
+    ),
+
+  confirmDocument: (
+    projectId: string,
+    docType: import("./types").DocType,
+    expectedWorkingVersion: number,
+    ignoreWarnings = false,
+  ) =>
+    request<{
+      pointer: import("./types").ProjectDocPointer;
+      envelope: import("./types").DocumentVersionEnvelope;
+    }>(`/api/projects/${projectId}/docs/${docType}/confirm`, {
+      method: "POST",
+      body: JSON.stringify({
+        expected_working_version: expectedWorkingVersion,
+        ignore_warnings: ignoreWarnings,
+      }),
+    }),
+
+  discardDocumentDraft: (projectId: string, docType: import("./types").DocType) =>
+    request<{
+      pointer: import("./types").ProjectDocPointer;
+      envelope: import("./types").DocumentVersionEnvelope;
+    }>(`/api/projects/${projectId}/docs/${docType}/discard-draft`, {
+      method: "POST",
+    }),
+
+  resetDocumentDraft: (
+    projectId: string,
+    docType: import("./types").DocType,
+    data: Record<string, any>,
+    userSupplements?: string[],
+  ) =>
+    request<{
+      pointer: import("./types").ProjectDocPointer;
+      envelope: import("./types").DocumentVersionEnvelope;
+    }>(`/api/projects/${projectId}/docs/${docType}/draft`, {
+      method: "PUT",
+      body: JSON.stringify({
+        data,
+        user_supplements: userSupplements,
+      }),
+    }),
+
+  proposeDecision: (
+    projectId: string,
+    decisionKey: string,
+    question?: string,
+    count = 3,
+  ) =>
+    request<import("./types").DecisionProposeResponse>(
+      `/api/projects/${projectId}/decisions/propose`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          decision_key: decisionKey,
+          question: question,
+          count: count,
+        }),
+      },
     ),
 };
 

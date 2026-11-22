@@ -1,0 +1,407 @@
+"""契约文档的落库、读回与建书时的写入（Stage 4 / `world_bibles.contract`）。
+
+这一组钉的是「作者看到的」和「库里存的」是同一份东西：
+
+1. 指纹只跟内容有关，键顺序变了不算改；
+2. 写入**不升版本**——版本归 `contract_service.insert_contract`，
+   两边各升一次就会出现「条款第 1 版、文档第 2 版」；
+3. 没有圣经行时写入要报错，而不是静默丢掉；
+4. 立项期的项目读出来是 `document=null, version=0`，不是「空契约」；
+5. 建书时带 `contract` 才落库，不带就留 NULL，空契约直接 422。
+
+第 5 条最容易被改坏：把 `contract` 从请求里漏掉，接口照样 200，
+书也照样建出来，只是作者在第 4 步确认的东西没了——没有任何报错。
+"""
+
+from __future__ import annotations
+
+import pytest
+from sqlalchemy import text
+
+from app.core.errors import HardValidationFailed, NotFound
+from app.schemas.contract_document import ContractDocument
+from app.services import contract_document as service
+
+IDEA = "钟楼每夜重置时间，守夜人靠停摆的怀表找回妹妹"
+
+
+@pytest.fixture
+def project_id(project) -> str:
+    """`POST /api/projects` 返回的是 `{project, chapter}`，不是扁平的项目行。"""
+    return project["project"]["id"]
+
+
+def _kernel() -> dict:
+    """一份能通过确认门槛的纯值内核（§6.1）。"""
+    return {
+        "kernel_version": "1.0",
+        "lifecycle_status": "draft",
+        "story_identity": {
+            "title": "停摆怀表",
+            "primary_genre": "末世",
+            "secondary_genres": ["时间循环"],
+            "narrative_tone": ["冷峻"],
+            "tone_execution": "情绪越重句子越短，用钟声切断回忆。",
+        },
+        "story_premise": "守夜人想用停摆的怀表找回妹妹，钟楼每夜把时间拨回原点。",
+        "protagonist_core": {
+            "role": "钟楼守夜人",
+            "temperament": "沉默、执拗，把恐惧压成一句短话",
+            "primary_goal": "找回妹妹",
+            "core_motivation": "不肯接受妹妹已死",
+            "stakes": "失败则连妹妹的名字都记不起",
+        },
+        "central_conflict": "守夜人 vs 维持循环的钟楼。",
+        "dramatic_question": "妹妹为什么死在第一轮之前？",
+        "narrative_engine": {
+            "core_mechanism": "每轮循环他都差一步救下她。",
+            "progression_mechanism": "他的记忆每轮少一点。",
+            "escalation_mechanism": "能改写的结果越来越少。",
+        },
+        "commercial_positioning": {
+            "platform_fit": "强钩子开篇，每章一次可验证的翻盘。",
+            "target_audience": "喜欢规则解谜与亲情线的读者。",
+            "selling_points": ["时间循环规则可推理", "每轮翻盘都有代价"],
+            "execution_risks": ["循环机制疲劳"],
+        },
+        "reader_promise": {
+            "core_experience": "看一个人用有限的十二小时反复试错。",
+            "emotional_arc": "明知不可为仍要试的执拗，到学会告别。",
+            "core_payoffs": [
+                {
+                    "payoff": "信息差翻盘：靠上一轮记住的细节先手拿回主动。",
+                    "category": "dramatic",
+                }
+            ],
+        },
+        "ending_direction": "主角学会与妹妹的死相处。",
+        "creative_boundaries": {
+            "must_preserve": ["妹妹始终不知道自己在循环里"],
+            "must_avoid": [],
+        },
+        "pending_decisions": [],
+    }
+
+
+def _raw_rule(**overrides) -> dict:
+    """一份**模型会写出来**的规则（未规整）。字段故意不全、类型故意偏。"""
+    rule = {
+        "rule_id": "CR-001",
+        "category": "world_fact",
+        "rule_type": "hard",
+        "severity": "blocking",
+        "statement": "每次回溯不得超过一小时。",
+        "scope": "全书",
+        "condition": None,
+        "source_refs": ["bible.loop_policy"],
+        "status": "confirmed",
+        "source": "derived",
+        "validation": {"method": "deterministic", "criterion": "回溯时长 ≤ 1h"},
+    }
+    rule.update(overrides)
+    return rule
+
+
+def _raw_document(rules: list[dict] | None = None, **overrides) -> dict:
+    document = {
+        "contract_version": "0.1",
+        "contract_type": "baseline",
+        "compilation_scope": {"kernel": True, "bible": True},
+        "rules": [_raw_rule()] if rules is None else rules,
+        "unresolved_constraints": [],
+        "change_policy": {},
+    }
+    document.update(overrides)
+    return document
+
+
+# ---------------------------------------------------------------------------
+# 指纹
+# ---------------------------------------------------------------------------
+
+
+def test_hash_ignores_key_order():
+    """键顺序不是内容：重新序列化一次不该看起来像改了契约。"""
+    first = {"contract_version": "0.1", "rules": [], "contract_type": "baseline"}
+    second = {"contract_type": "baseline", "rules": [], "contract_version": "0.1"}
+    assert service.document_hash(first) == service.document_hash(second)
+
+
+def test_hash_changes_when_a_rule_changes():
+    base = _raw_document()
+    changed = _raw_document(rules=[_raw_rule(statement="每次回溯不得超过两小时。")])
+    assert service.document_hash(base) != service.document_hash(changed)
+
+
+def test_hash_of_a_validated_model_matches_its_payload():
+    """`ContractDocument` 和它的 dict 必须算出同一个指纹。
+
+    否则「确认记录里的 hash」和「库里那一份的 hash」永远对不上，
+    事后没法回答「这份快照对应哪一版正文」。
+    """
+    payload = service.validate_document(_raw_document())[0].model_dump(mode="json")
+    model = ContractDocument.model_validate(payload)
+    assert service.document_hash(model) == service.document_hash(payload)
+
+
+# ---------------------------------------------------------------------------
+# 规整与硬关
+# ---------------------------------------------------------------------------
+
+
+def test_soft_rule_claiming_blocking_is_downgraded():
+    """`soft` + `semantic` 声明 blocking 是自欺：机器判不了，闸门拦不住。
+
+    降级发生在规整阶段，所以作者在页面上看到的是「警告」——与真实行为一致。
+    """
+    document, _ = service.validate_document(
+        _raw_document(
+            rules=[
+                _raw_rule(
+                    rule_type="soft",
+                    severity="blocking",
+                    validation={"method": "semantic", "criterion": "读起来不别扭"},
+                )
+            ]
+        )
+    )
+    assert document.rules[0].severity == "warning"
+
+
+def test_enforce_compiled_refuses_an_empty_document():
+    document, _ = service.validate_document(_raw_document(rules=[]))
+    with pytest.raises(HardValidationFailed) as excinfo:
+        service.enforce_compiled(document)
+    assert "一条规则都没有" in str(excinfo.value)
+
+
+def test_enforce_compiled_accepts_a_document_with_rules():
+    document, _ = service.validate_document(_raw_document())
+    service.enforce_compiled(document)  # 不抛就是通过
+
+
+# ---------------------------------------------------------------------------
+# 落库与读回
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_write_without_a_bible_row_is_an_error(client, session_factory):
+    """没有圣经行时不能静默成功。
+
+    静默成功的话，作者确认过的契约就凭空消失了，而且下次读是「没契约」，
+    看起来像从没编译过——比报错难查得多。
+
+    这里用**立项草稿**而不是 `project` 夹具：`POST /api/projects` 建的是完整
+    项目（带圣经、章节、Genesis），草稿才有「有项目行、没圣经行」的状态。
+    """
+    draft = await client.post(
+        "/api/onboarding/drafts",
+        json={"seed_idea": IDEA, "step": 4, "drafts": {}},
+    )
+    assert draft.status_code == 201, draft.text
+    draft_id = draft.json()["id"]
+
+    async with session_factory() as session:
+        with pytest.raises(NotFound):
+            await service.write_contract_document(session, draft_id, _raw_document())
+
+
+@pytest.mark.asyncio
+async def test_write_then_read_roundtrips(client, session_factory, project_id):
+    async with session_factory() as session:
+        before = (
+            await session.execute(
+                text("SELECT contract_version FROM projects WHERE id = :pid"),
+                {"pid": project_id},
+            )
+        ).mappings().one()["contract_version"]
+
+        written = await service.write_contract_document(session, project_id, _raw_document())
+        await session.commit()
+
+        after = (
+            await session.execute(
+                text("SELECT contract_version FROM projects WHERE id = :pid"),
+                {"pid": project_id},
+            )
+        ).mappings().one()["contract_version"]
+
+    assert written["hash"] == service.document_hash(written["document"])
+
+    async with session_factory() as session:
+        view = await service.get_contract_document(session, project_id)
+
+    assert view.document is not None
+    assert view.rule_count == 1
+    assert view.document.rules[0].statement == "每次回溯不得超过一小时。"
+    # 写入本身**不升版本**：版本归 `contract_service.insert_contract`。
+    # 两边各升一次就会出现「条款第 1 版、文档第 2 版」这种对不上的记录。
+    assert after == before
+    # `confirmed` 只由版本号推导，不由「库里有没有文档」推导：
+    # 文档先落、确认记录后写，这个中间态必须读成「未确认」。
+    assert view.confirmed is (view.version > 0)
+
+
+@pytest.mark.asyncio
+async def test_reading_a_planning_project_returns_an_empty_view(client, session_factory):
+    """立项期：契约还在草稿里，库里本来就没有——不是「空契约」。"""
+    draft = await client.post(
+        "/api/onboarding/drafts",
+        json={"seed_idea": IDEA, "step": 4, "drafts": {}},
+    )
+    assert draft.status_code == 201, draft.text
+    draft_id = draft.json()["id"]
+
+    async with session_factory() as session:
+        view = await service.get_contract_document(session, draft_id)
+
+    assert view.document is None
+    assert view.version == 0
+    assert view.confirmed is False
+    assert view.rule_count == 0
+
+
+@pytest.mark.asyncio
+async def test_route_returns_the_confirmed_document(client, session_factory, project_id):
+    async with session_factory() as session:
+        await service.write_contract_document(session, project_id, _raw_document())
+        await session.commit()
+
+    response = await client.get(f"/api/projects/{project_id}/contract/document")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["rule_count"] == 1
+    assert body["document"]["rules"][0]["rule_id"] == "CR-001"
+
+
+# ---------------------------------------------------------------------------
+# 建书时的写入（complete_onboarding 8d）
+# ---------------------------------------------------------------------------
+
+
+async def _onboarding_payload(client, draft_id: str) -> dict:
+    bible = (
+        await client.post(
+            "/api/onboarding/generate-bible",
+            json={
+                "title": "停摆怀表",
+                "seed_idea": IDEA,
+                "genre_primary": "suspense",
+                "platform_id": "fanqie",
+                "protagonist_name": "陈默",
+                "kernel": _kernel(),
+            },
+        )
+    ).json()
+    plan = (
+        await client.post(
+            "/api/onboarding/generate-plan",
+            json={
+                "title": "停摆怀表",
+                "genre_primary": "suspense",
+                "platform_id": "fanqie",
+                "world_bible": bible,
+                "characters": bible["characters"],
+            },
+        )
+    ).json()
+    return {
+        "title": "停摆怀表",
+        "seed_idea": IDEA,
+        "genre_primary": "suspense",
+        "platform_id": "fanqie",
+        "world_bible": bible,
+        "characters": bible["characters"],
+        "factions": bible.get("factions") or [],
+        "plan": plan,
+        "project_id": draft_id,
+        "kernel": _kernel(),
+        "selling_points": ["停摆的怀表每夜回拨一次", "守夜人记得所有人，唯独忘了妹妹"],
+    }
+
+
+async def _draft(client) -> str:
+    res = await client.post(
+        "/api/onboarding/drafts",
+        json={"seed_idea": IDEA, "step": 1, "drafts": {}},
+    )
+    assert res.status_code == 201, res.text
+    return res.json()["id"]
+
+
+@pytest.mark.asyncio
+async def test_complete_persists_the_contract_the_author_confirmed(client, session_factory):
+    draft_id = await _draft(client)
+    payload = await _onboarding_payload(client, draft_id)
+    payload["contract"] = _raw_document()
+
+    response = await client.post("/api/onboarding/complete", json=payload)
+    assert response.status_code == 200, response.text
+
+    async with session_factory() as session:
+        row = (
+            await session.execute(
+                text("SELECT contract FROM world_bibles WHERE project_id = :pid"),
+                {"pid": response.json()["project_id"]},
+            )
+        ).mappings().one()
+    assert row["contract"] is not None
+    assert len(row["contract"]["rules"]) == 1
+    assert row["contract"]["rules"][0]["rule_id"] == "CR-001"
+
+
+@pytest.mark.asyncio
+async def test_complete_without_contract_leaves_the_column_null(client, session_factory):
+    """没带 `contract` 就是「这本书没契约」。
+
+    不能替作者补一份空的：空文档和没文档在读的一方看来一样，
+    却会让作者以为第 4 步做过了。
+    """
+    draft_id = await _draft(client)
+    payload = await _onboarding_payload(client, draft_id)
+
+    response = await client.post("/api/onboarding/complete", json=payload)
+    assert response.status_code == 200, response.text
+
+    async with session_factory() as session:
+        row = (
+            await session.execute(
+                text("SELECT contract FROM world_bibles WHERE project_id = :pid"),
+                {"pid": response.json()["project_id"]},
+            )
+        ).mappings().one()
+    assert row["contract"] is None
+
+
+@pytest.mark.asyncio
+async def test_complete_refuses_an_empty_contract_and_writes_nothing(client, session_factory):
+    """空契约必须 422，且**什么都不留下**。
+
+    整个建书在一个事务里：拒了就该连书带圣经一起回滚，
+    否则会留下一本「建好了但没有契约」的 planning 书。
+    """
+    draft_id = await _draft(client)
+    payload = await _onboarding_payload(client, draft_id)
+    payload["contract"] = _raw_document(rules=[])
+
+    response = await client.post("/api/onboarding/complete", json=payload)
+    assert response.status_code == 422, response.text
+    # M1 §11 信封：{"error": {code, message, details}}
+    assert response.json()["error"]["code"] == "HARD_VALIDATION_FAILED"
+
+    async with session_factory() as session:
+        bibles = (
+            await session.execute(
+                text("SELECT count(*) AS c FROM world_bibles WHERE project_id = :pid"),
+                {"pid": draft_id},
+            )
+        ).mappings().one()
+        project = (
+            await session.execute(
+                text("SELECT status FROM projects WHERE id = :pid"),
+                {"pid": draft_id},
+            )
+        ).mappings().one()
+    assert int(bibles["c"]) == 0, "回滚后不该留下圣经行"
+    assert project["status"] == "planning", "回滚后草稿仍是立项中"

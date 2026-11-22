@@ -1,0 +1,320 @@
+"""Genesis（初始世界状态）的字段定义 —— Genesis v2.0 纯值基线。
+
+Step 3B：初始世界基线（Genesis v2.0）
+定位：作者选定 AnchorOption 后，直接生成唯一、无冗余的初始状态快照。
+initialization_manifest 和 state_id 由后端代码确定性计算生成，不让 LLM 瞎填。
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any, Literal, Optional, Union
+
+from pydantic import BaseModel, Field, model_validator
+
+if TYPE_CHECKING:
+    from app.schemas.contracts import NovelBibleV2
+
+ExistenceState = Literal[
+    "active_on_stage", "alive_off_stage", "dead_before_opening", "not_yet_introduced"
+]
+GenesisDomain = Literal[
+    "world_conditions", "factions", "inventory", "abilities", "character_details", "mystery"
+]
+ManifestStatus = Literal["initialized", "initialized_empty", "uninitialized"]
+
+
+class StartingLocation(BaseModel):
+    location_id: str
+    name: str
+    environment: str
+
+
+class CharacterInitState(BaseModel):
+    character_id: str
+    name: Optional[str] = None
+    existence: ExistenceState
+    physical_condition: Optional[str] = None
+    emotional_state: Optional[str] = None
+    immediate_goal: Optional[str] = None
+    current_location_id: Optional[str] = None
+
+
+class RelationshipInitState(BaseModel):
+    character_ids: list[str] = Field(min_length=2, max_length=2)
+    current_dynamic: str
+
+
+class InventoryInitItem(BaseModel):
+    owner_character_id: str
+    item_id: Optional[str] = None
+    item_name: str
+    state_note: str
+
+
+class KnowledgeInitState(BaseModel):
+    character_id: str
+    known_facts: list[str] = Field(default_factory=list)
+
+
+class GenesisUnresolvedItem(BaseModel):
+    domain: GenesisDomain
+    reason: str
+
+
+class GenesisLLMOutput(BaseModel):
+    world_conditions: list[str] = Field(min_length=2, max_length=6)
+    starting_location: StartingLocation
+    character_states: list[CharacterInitState] = Field(min_length=1)
+    relationship_states: list[RelationshipInitState] = Field(default_factory=list)
+    inventory_states: list[InventoryInitItem] = Field(default_factory=list)
+    empty_inventory_confirmed: bool = False
+    empty_inventory_reason: Optional[str] = None
+    knowledge_states: list[KnowledgeInitState] = Field(default_factory=list)
+    active_pressures: list[str] = Field(min_length=1, max_length=5)
+    unresolved_items: list[GenesisUnresolvedItem] = Field(default_factory=list)
+
+
+class ManifestEntry(BaseModel):
+    domain: str
+    status: ManifestStatus
+    reason: str
+
+
+class GenesisV2(BaseModel):
+    """由后端组装 state_id、anchor、deterministic manifest 后落库的完整 Genesis"""
+
+    genesis_version: Literal["2.0", "1.0"] = "2.0"
+    lifecycle_status: Literal["draft", "confirmed", "superseded"] = "draft"
+    opening_anchor_label: str = ""
+    occurred_events: list[str] = Field(default_factory=list)
+    excluded_events: list[str] = Field(default_factory=list)
+    state: GenesisLLMOutput
+    initialization_manifest: list[ManifestEntry] = Field(default_factory=list)
+
+    # -----------------------------------------------------------------------
+    # 向下兼容属性桥接
+    # -----------------------------------------------------------------------
+    @property
+    def world_conditions(self) -> list[str]:
+        return self.state.world_conditions
+
+    @property
+    def starting_location(self) -> StartingLocation:
+        return self.state.starting_location
+
+    @property
+    def character_states(self) -> list[CharacterInitState]:
+        return self.state.character_states
+
+    @property
+    def relationship_states(self) -> list[RelationshipInitState]:
+        return self.state.relationship_states
+
+    @property
+    def inventory_states(self) -> list[InventoryInitItem]:
+        return self.state.inventory_states
+
+    @property
+    def knowledge_states(self) -> list[KnowledgeInitState]:
+        return self.state.knowledge_states
+
+    @property
+    def active_pressures(self) -> list[str]:
+        return self.state.active_pressures
+
+    @property
+    def unresolved_items(self) -> list[GenesisUnresolvedItem]:
+        return self.state.unresolved_items
+
+    @property
+    def empty_inventory_confirmed(self) -> bool:
+        return self.state.empty_inventory_confirmed
+
+    @property
+    def empty_inventory_reason(self) -> str | None:
+        return self.state.empty_inventory_reason
+
+    @property
+    def world_state(self) -> dict[str, Any]:
+        return {"conditions": [{"value": c} for c in self.state.world_conditions]}
+
+    @property
+    def entity_states(self) -> list[dict[str, Any]]:
+        result = []
+        for cs in self.state.character_states:
+            result.append({
+                "entity_id": cs.character_id,
+                "entity_type": "character",
+                "existence": {"value": cs.existence},
+                "attributes": [
+                    {"value": cs.physical_condition} if cs.physical_condition else None,
+                    {"value": cs.emotional_state} if cs.emotional_state else None,
+                ],
+            })
+        return result
+
+    @property
+    def metadata(self) -> dict[str, Any]:
+        return {
+            "story_id": "",
+            "opening_anchor": self.opening_anchor_label,
+            "source_versions": {},
+            "confirmed_at": None,
+        }
+
+
+def build_genesis_with_validation(
+    llm_out: GenesisLLMOutput,
+    bible: Any,
+    anchor_label: str,
+    occurred_events: list[str],
+    excluded_events: list[str],
+) -> GenesisV2:
+    characters = getattr(bible, "characters", None)
+    if characters is None and isinstance(bible, dict):
+        characters = bible.get("characters") or []
+    valid_char_ids = {
+        getattr(c, "character_id", None) or (c.get("character_id") if isinstance(c, dict) else "")
+        for c in (characters or [])
+    }
+    # 若包含通用代号 "protagonist"，也作为有效 ID 容错
+    valid_char_ids.discard("")
+    valid_char_ids.add("protagonist")
+
+    key_items = getattr(bible, "key_items", None)
+    if key_items is None and isinstance(bible, dict):
+        key_items = bible.get("key_items") or []
+    bible_items_by_id = {}
+    for i in (key_items or []):
+        iid = getattr(i, "item_id", None) or (i.get("item_id") if isinstance(i, dict) else "")
+        if iid:
+            bible_items_by_id[iid] = i
+
+    # 1. 强校验：禁止幽灵人物 ID
+    for cs in llm_out.character_states:
+        if cs.character_id not in valid_char_ids:
+            raise ValueError(f"Genesis 出现未在 Bible 注册的 character_id: {cs.character_id}")
+    for rel in llm_out.relationship_states:
+        for cid in rel.character_ids:
+            if cid not in valid_char_ids:
+                raise ValueError(f"relationship_states 出现非法 character_id: {cid}")
+    for ks in llm_out.knowledge_states:
+        if ks.character_id not in valid_char_ids:
+            raise ValueError(f"knowledge_states 出现非法 character_id: {ks.character_id}")
+
+    # 2. 强校验：若关联了 Bible 核心道具，名称必须强制对齐 Bible，防止“手表变怀表”
+    for inv in llm_out.inventory_states:
+        if inv.owner_character_id not in valid_char_ids:
+            raise ValueError(f"inventory_states 出现非法持有者: {inv.owner_character_id}")
+        if inv.item_id:
+            if inv.item_id not in bible_items_by_id:
+                raise ValueError(f"inventory_states 引用了不存在的 item_id: {inv.item_id}")
+            item_obj = bible_items_by_id[inv.item_id]
+            inv.item_name = getattr(item_obj, "name", None) or (
+                item_obj.get("name") if isinstance(item_obj, dict) else inv.item_name
+            )  # 强制水合官方名称
+
+    # 3. 确定性计算 initialization_manifest（彻底杜绝数据与清单脱节）
+    if llm_out.inventory_states:
+        inv_status, inv_reason = "initialized", "开局持有物品已初始化"
+    elif llm_out.empty_inventory_confirmed:
+        inv_status, inv_reason = "initialized_empty", llm_out.empty_inventory_reason or "已确认为空"
+    else:
+        inv_status, inv_reason = "uninitialized", "资料未提及开局物资，留待剧情补充"
+
+    factions = getattr(bible, "factions", None)
+    if factions is None and isinstance(bible, dict):
+        factions = bible.get("factions") or []
+
+    manifest = [
+        ManifestEntry(domain="world_conditions", status="initialized", reason="世界初始环境已确立"),
+        ManifestEntry(domain="character_states", status="initialized", reason="核心人物 t=0 状态已确立"),
+        ManifestEntry(domain="starting_location", status="initialized", reason="开局场景已确立"),
+        ManifestEntry(
+            domain="relationships",
+            status="initialized" if llm_out.relationship_states else "uninitialized",
+            reason="初始关系已初始化" if llm_out.relationship_states else "暂未初始化人物关系",
+        ),
+        ManifestEntry(domain="inventory", status=inv_status, reason=inv_reason),
+        ManifestEntry(
+            domain="factions",
+            status="initialized" if factions else "uninitialized",
+            reason="沿用 Bible 势力基线" if factions else "势力派系尚未划分",
+        ),
+        ManifestEntry(
+            domain="character_knowledge",
+            status="initialized" if llm_out.knowledge_states else "uninitialized",
+            reason="t=0 认知边界已确立" if llm_out.knowledge_states else "初始认知尚未初始化",
+        ),
+        ManifestEntry(domain="active_pressures", status="initialized", reason="开局即时压力已记录"),
+    ]
+
+    return GenesisV2(
+        opening_anchor_label=anchor_label,
+        occurred_events=occurred_events,
+        excluded_events=excluded_events,
+        state=llm_out,
+        initialization_manifest=manifest,
+    )
+
+
+# ===========================================================================
+# Legacy 模型兼容与接口响应模型
+# ===========================================================================
+
+GenesisDocument = GenesisV2
+
+GenesisStatus = Literal["confirmed", "proposed", "unknown"]
+GenesisSource = Literal["user_input", "derived", "ai_inferred"]
+GenesisLifecycle = Literal["draft", "confirmed", "superseded"]
+GenesisEntityType = Literal["character", "object", "location"]
+GenesisDomainStatus = Literal["initialized", "initialized_empty", "uninitialized"]
+GenesisKnowledgeType = Literal["known", "suspected", "misconception", "unknown"]
+
+
+class GenesisProblem(BaseModel):
+    field: str = ""
+    issue: str = ""
+
+
+class GenesisGenerateResponse(BaseModel):
+    document: Union[GenesisV2, dict[str, Any]]
+    source: Literal["model", "fallback"] = "model"
+    problems: list[GenesisProblem] = Field(default_factory=list)
+
+
+class GenesisView(BaseModel):
+    document: Union[GenesisV2, dict[str, Any], None] = None
+    confirmed: bool = False
+    unresolved_count: int = 0
+    uninitialized_domains: list[str] = Field(default_factory=list)
+    problems: list[GenesisProblem] = Field(default_factory=list)
+
+
+def document_summary(document: Any) -> dict[str, Any]:
+    if isinstance(document, GenesisV2):
+        return {
+            "lifecycle": document.lifecycle_status,
+            "entities": [cs.character_id for cs in document.state.character_states],
+            "inventory": len(document.state.inventory_states),
+            "knowledge": len(document.state.knowledge_states),
+            "uninitialized": [
+                m.domain for m in document.initialization_manifest if m.status == "uninitialized"
+            ],
+            "unresolved": len(document.state.unresolved_items),
+        }
+    if isinstance(document, dict):
+        state = document.get("state") or {}
+        return {
+            "lifecycle": document.get("lifecycle_status", "draft"),
+            "entities": [cs.get("character_id") for cs in state.get("character_states") or []],
+            "inventory": len(state.get("inventory_states") or []),
+            "knowledge": len(state.get("knowledge_states") or []),
+            "uninitialized": [
+                m.get("domain")
+                for m in document.get("initialization_manifest") or []
+                if m.get("status") == "uninitialized"
+            ],
+            "unresolved": len(state.get("unresolved_items") or []),
+        }
+    return {}

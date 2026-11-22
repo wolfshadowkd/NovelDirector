@@ -140,9 +140,10 @@ def render_beat(
             et = fact.get("entity_type")
             field = fact.get("field")
             to = fact.get("to_value")
-            if et == "character" and field == "current_goal":
-                parts.append(f"他在心里把下一步定了下来：{to}。")
-            elif et == "character" and field == "emotion":
+            if et == "character_goal":
+                content = to.get("content") if isinstance(to, dict) else to
+                parts.append(f"他在心里把下一步定了下来：{content}。")
+            elif et == "character" and field in {"current_emotion", "emotion"}:
                 parts.append("他的神情变了，像是终于承认了什么。")
             elif et == "relationship" and field in {"affinity", "trust"}:
                 parts.append("两个人之间的距离，比刚才近了一点，也可能只是雾太浓。")

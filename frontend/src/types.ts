@@ -1,3 +1,45 @@
+export type PovPerson = "first_person" | "second_person" | "third_person";
+export type PovFocalization = "limited" | "omniscient" | "objective";
+export type PovPerspectiveMode = "single" | "multiple";
+
+export type POVMode = "third_limited" | "first_person" | "third_multiple" | "third_omniscient";
+
+export type StoryScale =
+  | "short_1_5w"
+  | "novella_5_15w"
+  | "medium_15_50w"
+  | "long_50w_plus"
+  | "short"
+  | "medium"
+  | "long";
+
+export type OpeningStyle =
+  | "auto"
+  | "chronological_from_zero"
+  | "crisis_in_medias_res"
+  | "flashback_suspense"
+  | "chronological"
+  | "in_medias_res"
+  | "flashback";
+
+export interface PovConfig {
+  person: PovPerson;
+  focalization: PovFocalization;
+  perspective_mode: PovPerspectiveMode;
+}
+
+export interface ProjectCreativeConfig {
+  original_idea: string;
+  user_constraints: string[];
+  platform_id: string;
+  genre_primary?: string | null;
+  pov: PovConfig;
+  story_scale: StoryScale;
+  target_total_chars?: number | null;
+  chapter_word_target_chars: number;
+  opening_style: OpeningStyle;
+}
+
 export interface ProjectSummary {
   id: string;
   title: string;
@@ -9,6 +51,11 @@ export interface ProjectSummary {
   current_branch: number;
   total_words: number;
   created_at: string;
+  pov_mode?: POVMode;
+  story_scale?: StoryScale;
+  chapter_word_target?: number;
+  word_count_target?: number;
+  opening_style?: OpeningStyle;
 }
 
 /** One bookshelf card (PRD v1.3 §15.4). Derived server-side. */
@@ -59,6 +106,20 @@ export interface PurgeProjectResult {
   };
 }
 
+export interface PurgeAllArchivedResult {
+  purged_count: number;
+  titles: string[];
+  deleted: {
+    chapters?: number;
+    scenes?: number;
+    beats?: number;
+    versions?: number;
+    deltas?: number;
+    snapshots?: number;
+    characters?: number;
+  };
+}
+
 export interface ShelfQuery {
   status?: ShelfStatus;
   genre?: string;
@@ -88,6 +149,10 @@ export interface ActiveSessionState {
   round_no?: number;
   turn_id?: string | null;
   filtered_count?: number;
+  /** `degraded` 的原因（见 `DirectorOptionBatch.degrade_reason`）。刷新后也要保住。 */
+  degraded?: boolean;
+  degrade_reason?: string | null;
+  degrade_reason_text?: string | null;
   /** 上一轮已提交、还没生成下一批选项时为 true。 */
   needs_options?: boolean;
   goal?: {
@@ -157,10 +222,29 @@ export interface CharacterState {
   role: string;
   core_desire: string | null;
   core_fear: string | null;
+  /** 文档 §6.4 的字段；旧账本里只有 `current_goal` / `emotion`，两列都还在。 */
+  flaw?: string | null;
+  speech_style?: string | null;
   current_goal: string | null;
   emotion: string | null;
+  /** {label, intensity, cause}；比 `emotion`（VARCHAR(30)）多一层结构。 */
+  current_emotion?: { label?: string; intensity?: number; cause?: string } | null;
+  traits?: string[];
+  arc?: Record<string, unknown>;
   status: string;
   power_state: Record<string, unknown>;
+  plugin_data?: Record<string, unknown>;
+}
+
+/** 人物目标栈（`character_goal` 实体的行，文档 §6.10）：人物的目标不是叙事目标树。 */
+export interface CharacterGoalState {
+  id: string;
+  character_id: string;
+  horizon: string;
+  content: string;
+  status: string;
+  priority: number;
+  source?: string | null;
 }
 
 export interface RelationshipState {
@@ -244,6 +328,8 @@ export interface StateView {
   timeline: TimelineState[];
   world: Record<string, unknown>;
   goal_progress: GoalState[];
+  /** 人物目标栈：`character_goal` 实体投影出来的行。 */
+  character_goals?: CharacterGoalState[];
 }
 
 export interface DeltaSummary {
@@ -325,6 +411,14 @@ export interface DirectorOption {
   source?: "llm" | "rule_template" | "custom";
   /** FR-DIR-03：过滤与校验只看选项自己的契约，不从 predicted_delta 反推。 */
   action_contract?: Record<string, unknown> | null;
+  /** 双轨制：戏剧冲突与潜台词意图。 */
+  dramatic_intent?: {
+    dramatic_goal?: string;
+    emotional_shift?: string;
+    information_gap?: string;
+    dialogue_subtext?: string;
+    forbidden_reveals?: string[];
+  } | null;
   predicted_delta: {
     summary?: string;
     items?: Array<Record<string, unknown>>;
@@ -346,7 +440,28 @@ export interface DirectorOptionBatch {
   turn_no: number;
   turn_id: string | null;
   degraded?: boolean;
-  dropped?: Array<{ title?: string; reason?: string }>;
+  /**
+   * `degraded` 为什么为真。`degraded` 只回答「选项卡是不是模型给的」，
+   * 不回答「模型最近怎么了」——超时该等、格式坏该换一批、全被规则拦下则
+   * 换一批也没用。前端按它分文案，不要把这三种情况说成同一句。
+   */
+  degrade_reason?: string | null;
+  degrade_reason_text?: string | null;
+  /**
+   * 这一批被丢掉的选项。`reason` 以 `filtered:` 开头的是**模型写过**、
+   * 被状态规则拦下的（带 `title`/`rules`/`details`）；其余是模型层故障。
+   */
+  dropped?: Array<{
+    title?: string;
+    reason?: string;
+    /** `llm_output_partial` 时的一句话说明（「只救回 1/3 套」之类）。 */
+    detail?: string;
+    /** 模型实际交回几条、以及本轮的期望条数。 */
+    recovered?: number;
+    expected?: number;
+    rules?: string[];
+    details?: Array<{ rule?: string; message?: string }>;
+  }>;
   reroll_budget?: Record<string, unknown> | null;
 }
 
@@ -387,6 +502,63 @@ export interface CustomDraft {
   round_no: number;
 }
 
+export interface NarrativeArc {
+  id: string;
+  project_id: string;
+  name: string;
+  arc_type: "main_plot" | "character_arc" | "relationship" | "mystery" | "promise";
+  status: "active" | "resolved" | "dormant";
+  scope_start_chapter: number;
+  scope_end_chapter: number | null;
+  target_chapters: number[];
+  core_promise: string;
+  milestones: Array<{ id: string; name: string; target_chapter?: number; status: string }>;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface RollingPlan {
+  project_id: string;
+  current_chapter_no: number;
+  horizon: number;
+  detailed_horizon: Array<{
+    chapter_no: number;
+    chapter_id?: string;
+    title?: string;
+    target_words?: number;
+    pov_character?: string;
+    status?: string;
+    arcs: Array<{ id: string; name: string; promise: string; arc_type: string }>;
+  }>;
+  distant_skeleton: Array<{
+    chapter_no: number;
+    chapter_id?: string;
+    title?: string;
+    status?: string;
+    arcs: Array<{ id: string; name: string; promise: string; arc_type: string }>;
+  }>;
+}
+
+export interface WorkingStateResponse {
+  chapter_id: string;
+  session: {
+    id: string;
+    chapter_id: string;
+    base_state_version: number;
+    status: "in_progress" | "finalized" | "abandoned";
+    working_deltas_count: number;
+  } | null;
+  deltas_count: number;
+  deltas: Array<{
+    id: string;
+    seq: number;
+    summary?: string;
+    items?: Array<Record<string, unknown>>;
+    created_at: string;
+  }>;
+  working_state_projection: Record<string, unknown>;
+}
+
 /** 渲染闸门：ready=false 时把 missing 逐条列给作者，而不是只说「未达标」。 */
 export interface RenderGateReport {
   chapter_id: string;
@@ -410,7 +582,8 @@ export interface ScriptCardFact {
   from_value: unknown;
   to_value: unknown;
   reason: string | null;
-  presentation: string | null;
+  /** `beat_delta_items.mode`：enact / mention / consequence（offstage 不进卡片）。 */
+  mode: string | null;
 }
 
 export interface ScriptCardBeat {
@@ -607,6 +780,7 @@ export interface LLMLogEntry {
   id: string;
   timestamp: string;
   node: string;
+  task_name?: string;
   provider: string;
   model: string;
   base_url: string;
@@ -627,10 +801,19 @@ export interface LLMLogEntry {
     latency_ms: number;
     input_tokens: number;
     output_tokens: number;
+    reasoning_tokens?: number;
+    content_tokens?: number;
   };
-  /** EMPTY: provider returned no content (e.g. fake provider without a fallback). */
-  status: "SUCCESS" | "FALLBACK" | "ERROR" | "EMPTY";
+  /**
+   * PENDING：请求已发出、还在等模型回应（`latency_ms` 是已等待时长，随刷新增长）。
+   * ABANDONED：请求发出过，但后端重启或连接中断，永远等不到回应。
+   * EMPTY：provider 返回了空内容（例如 fake provider 没有 fallback）。
+   */
+  status: "PENDING" | "SUCCESS" | "FALLBACK" | "ERROR" | "EMPTY" | "ABANDONED";
   error?: string;
+  /** 请求发出与收到回应的时间；PENDING/ABANDONED 记录没有 finished_at。 */
+  started_at?: string;
+  finished_at?: string;
 }
 
 export interface SystemLogEntry {
@@ -654,52 +837,176 @@ export interface ClearLogsResult {
   removed_backups: string[];
 }
 
-export interface BenchmarkWork {
-  id: string;
-  title: string;
-  platform_id: string;
-  genre_primary: string;
-  genre_tags: string[];
-  synopsis: string;
-  why_benchmark: string;
+/** Bible 里的一个业务字段（Stage 3 方案 §3）。 */
+export type BibleFieldStatus = "confirmed" | "proposed" | "unknown" | "deferred";
+export type BibleFieldSource = "user_input" | "ai_inferred" | "derived";
+
+export interface BibleField {
+  value: unknown;
+  status: BibleFieldStatus;
+  source: BibleFieldSource | null;
 }
 
-export interface OnboardingAnalyzeResult {
-  titles: string[];
-  suggested_genre: string;
-  suggested_platform: string;
-  platform_fit_reason: string;
-  golden_finger: {
-    name: string;
-    mechanism: string;
-    cost: string;
-    visual_cue: string;
+export interface WorldRule {
+  rule_id: string;
+  name: string;
+  description: string;
+  scope?: string;
+  absolute_limits?: string | null;
+  rule?: any;
+}
+
+export interface WorldSetting {
+  setting?: any;
+  background?: string;
+  era_and_tech_level?: string | null;
+  macro_environment?: string;
+  world_state_premise?: any;
+  world_rules?: WorldRule[];
+  apocalypse?: {
+    cause?: any;
+    characteristics?: any[];
+    survival_environment?: any;
   };
-  selling_points: string[];
-  protagonist: {
-    name: string;
-    identity: string;
-    core_desire: string;
-    core_fear: string;
-    personality: string[];
-  };
-  tone: Record<string, number>;
 }
 
-export interface OnboardingMarketFitResult {
-  benchmark_title: string;
-  pace_advice: string;
-  payoff_cycle: string;
-  toxic_warnings: string[];
-  /** 兜底时为 null —— 没有模型判断就不给分数，界面显示「未评估」。 */
-  innovation_score: number | null;
-  suggestions?: string[];
-  /** 标杆与本书题材的匹配程度，决定建议该借多少。 */
-  benchmark_match?: "author" | "exact" | "genre_cross_platform" | "platform_other_genre" | "any";
-  /** true = 模型没给出可用结果，正文来自按题材的规则兜底。 */
-  degraded?: boolean;
+export interface PowerTier {
+  tier_level?: number | null;
+  tier_name: string;
+  description: string;
+  cost_or_limits?: string | null;
 }
 
+export interface PowerSystem {
+  system_id: string;
+  name: any;
+  category?: string;
+  core_mechanic?: string;
+  core_function?: any;
+  tier_system?: PowerTier[];
+  tiers_or_stages?: string[];
+  hard_rules?: string[];
+  activation?: any;
+  activation_and_rules?: string | null;
+  limitations?: any[];
+  limitations_and_costs?: string[];
+  costs?: any[];
+  exceptions?: any[];
+}
+
+export interface Faction {
+  faction_id: string;
+  name: string;
+  nature?: string;
+  faction_type?: string;
+  doctrine?: string;
+  stance_and_goal?: string;
+  social_status?: string;
+  influence_scope?: string | null;
+}
+
+export interface Location {
+  location_id: string;
+  name: string;
+  location_type?: string;
+  terrain_and_climate?: string;
+  strategic_value?: string;
+  features?: string;
+}
+
+export interface KeyItem {
+  item_id: string;
+  name: string;
+  item_type?: string;
+  physical_appearance?: string;
+  inherent_properties?: string;
+  description?: string;
+  linked_system_id?: string | null;
+  origin_lore?: string | null;
+}
+
+export interface CharacterProfile {
+  character_id: string;
+  name: string;
+  role_tier?: string;
+  role?: any;
+  public_identity?: string;
+  identity?: any;
+  personality?: string;
+  speech_style?: string;
+  stable_traits?: any[];
+  initial_abilities_or_skills?: string[];
+  goals?: any[];
+  knowledge?: any[];
+  baseline_goal?: string;
+}
+
+export interface RelationshipProfile {
+  relationship_id?: string;
+  character_ids: string[];
+  party_a_id?: string;
+  party_b_id?: string;
+  relation_label?: string;
+  relationship?: any;
+  relationship_type?: string;
+  emotional_foundation?: string;
+  emotional_basis?: any;
+  emotional_bond?: string;
+  interaction_chemistry?: string;
+  conflicts?: any[];
+}
+
+export interface MysteryEntry {
+  mystery_id: string;
+  title?: string;
+  question: any;
+  truth_status?: any;
+  truth_summary?: string | null;
+  reveal_stage?: string;
+  reveal_boundary?: any;
+}
+
+export interface UnresolvedItem {
+  domain?: string;
+  item?: string;
+  field?: string;
+  importance?: "high" | "medium" | "low";
+  reason?: string;
+}
+
+export interface BibleKnowledgeBoundaries {
+  objective_truth: any[];
+  protagonist_knowledge: any[];
+  reader_knowledge: any[];
+}
+
+export interface NovelBibleV0 {
+  bible_version: "2.0" | "0.1";
+  lifecycle_status?: "draft" | "confirmed";
+  world: WorldSetting;
+  power_systems: PowerSystem[];
+  factions: Faction[];
+  locations: Location[];
+  key_items: KeyItem[];
+  characters: CharacterProfile[];
+  relationships: RelationshipProfile[];
+  mystery_registry: MysteryEntry[];
+  common_knowledge_baseline: string[];
+  unresolved_items: UnresolvedItem[];
+  // legacy compatibility
+  world_rules?: WorldRule[];
+  ability_systems?: PowerSystem[];
+  knowledge_boundaries?: BibleKnowledgeBoundaries;
+}
+
+export interface BibleProposalResponse {
+  bible: NovelBibleV0;
+  lifecycle_status: "draft" | "confirmed";
+  source?: string;
+  problems?: string[];
+}
+
+/** 旧的「设定集」形状：仍用于开书写入，不再是第 3 步的产物。 */
 export interface OnboardingBibleResult {
   power_system: {
     name: string;
@@ -829,4 +1136,1898 @@ export interface PlanBeat {
   beat_type: string;
   delta_summary?: string | null;
 }
+
+
+// ---------------------------------------------------------------------------
+// 故事内核（Story Kernel）：这本书的**身份**。契约由它派生。
+// 字段按《产品系统设计文档 v2.0》§6.1；当前值存在 projects 的 Kernel 列，
+// 历史版本存在 project_snapshots(kind='kernel')。
+//
+// 文档是**纯值**的：每个字段直接是业务值，唯一的状态是文档级
+// `lifecycle_status`（草稿 / 已确认），由服务端在保存与确认时写。
+// ---------------------------------------------------------------------------
+export type KernelPayoffCategory = "plot" | "mystery" | "character" | "emotional" | "genre" | "dramatic";
+
+/** 必须在后续规划中兑现的一条具体戏剧回报。 */
+export interface KernelPayoff {
+  payoff_id?: string;
+  /** 「触发条件 + 行动/反转 + 具体满足点」，不写空泛的「……的爽感」。 */
+  payoff: string;
+  category: KernelPayoffCategory;
+  reader_expectation?: string;
+  completion_criteria?: string[];
+}
+
+export interface KernelOpenQuestion {
+  question_id: string;
+  question: string;
+  importance: "high" | "medium" | "low";
+  reason: string;
+  related_fields?: string[];
+}
+
+/** 值为 null 或现阶段不该拍板的字段，以及留待谁决定。 */
+export interface KernelPendingDecision {
+  field: string;
+  reason: string;
+}
+
+/**
+ * Story Kernel v1.0（定稿版）。
+ *
+ * 它只回答「这个故事是什么」，所以里面**没有**世界规则、人物档案、章节节奏、
+ * 具体结局——那些属于下游。
+ */
+export interface StoryKernel {
+  kernel_version: string;
+  lifecycle_status: "draft" | "confirmed";
+  story_identity: {
+    /** 用户没给书名时为 null，不编一个。 */
+    title: string | null;
+    primary_genre: string | null;
+    /** 辅助题材或类型元素。 */
+    secondary_genres: string[];
+    /** 推动剧情的特殊叙事机制。 */
+    narrative_mechanisms?: string[];
+    /** 叙事风格与情感基调，至少一条。 */
+    narrative_tone: string[];
+    /** 上述基调在核心冲突与日常桥段里的具体落地方式。 */
+    tone_execution?: string;
+  };
+  /** 一句话核心前提：初始处境 -> 触发事件 -> 核心机制 -> 核心困局。 */
+  story_premise: string;
+  protagonist_core: {
+    role: string | null;
+    /** 性格底色、行事特征与语言风格锚点。 */
+    temperament?: string;
+    primary_goal: string | null;
+    core_motivation: string | null;
+    /** 目标失败或成功将产生的核心代价。 */
+    stakes: string | null;
+  };
+  /** 贯穿全书的对抗双方及核心矛盾焦点。 */
+  central_conflict: string | null;
+  /** 牵引读者持续追更的核心悬念问句。 */
+  dramatic_question: string | null;
+  narrative_engine: {
+    /** 持续制造剧情冲突的核心引擎 / 规则 / 关系。 */
+    core_mechanism: string | null;
+    /** 信息、能力、关系或局势如何递增推进。 */
+    progression_mechanism: string | null;
+    /** 阻力、代价或危机层级如何升级。 */
+    escalation_mechanism: string | null;
+  };
+  commercial_positioning?: {
+    platform_fit: string;
+    target_audience: string;
+    /** 2~4 条具体可识别的商业差异化卖点。 */
+    selling_points: string[];
+    /** 1~3 条后续需规避的创作风险。 */
+    execution_risks: string[];
+  };
+  reader_promise: {
+    core_experience: string | null;
+    /** 读者在追读过程中经历的主要情绪体验与反差张力。 */
+    emotional_experience?: string | null;
+    /** 读者经历的主要情绪起伏轨迹（兼容）。 */
+    emotional_arc?: string;
+    core_payoffs?: KernelPayoff[];
+  };
+  core_payoffs: KernelPayoff[];
+  resolution_direction?: string | null;
+  /** 只写叙事收束方向；用户未明确时为 null。 */
+  ending_direction: string | null;
+  creative_boundaries: {
+    /** 直接提取自用户原文与偏好的不可篡改硬要素，至少一条。 */
+    must_preserve: string[];
+    must_avoid: string[];
+  };
+  open_questions?: KernelOpenQuestion[];
+  pending_decisions?: KernelPendingDecision[];
+  /** 以下只在版本快照里出现。 */
+  version?: number;
+  source?: "model" | "author" | "fallback";
+  context?: Record<string, unknown>;
+  change_reason?: string | null;
+  created_at?: string;
+}
+
+/**
+ * 契约条款。字段名与后端 `contract_service` 一致——不要在这里另起一套
+ * `tier` / `text` / `rule_key` 的别名：条款是闸门的输入，两套名字迟早对不上，
+ * 对不上的表现就是整页渲染时读到 undefined 直接崩。
+ */
+export interface KernelClause {
+  id: string;
+  /** 条款短名，给作者看的标题。 */
+  name: string;
+  category?: string;
+  /** 层级：hard / structural 进闸门，soft / preference 只做评审提示。 */
+  layer: "hard" | "structural" | "soft" | "preference";
+  /** 条款正文。 */
+  content: string;
+  /** 判定器键（`code:...`）；`none` 表示没有判定器，闸门判不了。 */
+  judge: string;
+  params?: Record<string, unknown>;
+  source?: string;
+}
+
+export interface KernelProblems {
+  problems: Array<{ field: string; message: string }>;
+}
+
+export interface KernelView {
+  /** projects 列里的当前内容（可能含未确认的修改）。 */
+  kernel: StoryKernel;
+  /** 已确认的那一版；从没确认过为 null。 */
+  active: StoryKernel | null;
+  /** 只在当前内容与已确认版本不一致时给。 */
+  draft: StoryKernel | null;
+  /** 已确认的版本号，0 = 从没确认过。 */
+  version: number;
+  confirmed: boolean;
+  has_draft: boolean;
+  /** 历史版本快照，新的在前。 */
+  versions: StoryKernel[];
+  blank: StoryKernel;
+}
+
+export interface KernelDerivation extends KernelProblems {
+  kernel: StoryKernel;
+  clauses: KernelClause[];
+  /** 绑定到真实判定器、闸门真会跑的条数。 */
+  judgeable?: number;
+}
+
+export interface KernelProposal extends KernelDerivation {
+  source: "model" | "author" | "fallback";
+}
+
+// ---------------------------------------------------------------------------
+// Baseline Contract v0（Stage 4 方案）
+// ---------------------------------------------------------------------------
+// 字段名与后端 `contract_constitution.normalize_contract()` 一一对应。
+// 不要在这里另起别名（`tier`/`text`/`rule_key` 那种）——别名一旦和真实字段
+// 分家，渲染期就是 `undefined.tier` 整页崩，而且看起来像「契约没生成」。
+
+/** 约束类型：只有 hard / unknown_guard + deterministic 能真的阻断。 */
+export type ContractRuleType = "hard" | "soft" | "conditional" | "unknown_guard";
+export type ContractSeverity = "blocking" | "warning" | "advisory";
+export type ContractStatus = "proposed" | "confirmed" | "rejected";
+export type ContractSource = "user_input" | "ai_inferred" | "derived";
+export type ContractCategory =
+  | "story_identity"
+  | "world_fact"
+  | "character"
+  | "narrative"
+  | "reader_promise"
+  | "information"
+  | "unknown";
+
+export interface ContractValidation {
+  /** deterministic = 机器可判；semantic = 要模型判；manual = 要作者看。 */
+  method: "deterministic" | "semantic" | "manual";
+  criterion: string;
+}
+
+export interface ContractRule {
+  rule_id: string;
+  category: ContractCategory;
+  rule_type: ContractRuleType;
+  severity: ContractSeverity;
+  statement: string;
+  scope: string;
+  condition: string | null;
+  /** 指向 `kernel.*` / `bible.*` 的字段路径——规则的可追溯来源。 */
+  source_refs: string[];
+  status: ContractStatus;
+  source: ContractSource;
+  validation: ContractValidation;
+}
+
+export interface ContractUnresolved {
+  topic: string;
+  reason: string;
+  impact: string;
+}
+
+export interface ContractDocument {
+  contract_version: string;
+  contract_type: string;
+  compilation_scope: Record<string, unknown>;
+  rules: ContractRule[];
+  unresolved_constraints: ContractUnresolved[];
+  change_policy: Record<string, string>;
+}
+
+/** 编译结果。`source=fallback` 表示模型没给可用结果，用的是空契约。 */
+export interface ContractCompileResult {
+  contract: ContractDocument;
+  source: "model" | "fallback";
+  /** 确定性自检问题（空数组 = 干净）。不阻断，但作者要知道。 */
+  problems: Array<{ rule_id?: string; issue: string }>;
+}
+
+/**
+ * `GET /contract/document` 的返回体：已落库的那一份。
+ *
+ * `document === null` 有**两种**含义，靠 `version` 分开，别混：
+ * - `version === 0`：立项期，契约还在草稿里，库里本来就没有；
+ * - `version > 0`：老项目，建书时还没有 `contract` 这一列。
+ * 两种情况都不能渲染成「契约是空的」——前者是还没做，后者是没记下来。
+ */
+export interface ContractDocumentView {
+  document: ContractDocument | null;
+  /** 已确认的契约版本，0 = 从没确认过。 */
+  version: number;
+  confirmed: boolean;
+  rule_count: number;
+}
+
+// ---------------------------------------------------------------------------
+// OpeningConditions（Stage 5 方案）：故事从哪一刻开始
+// ---------------------------------------------------------------------------
+// 字段名与后端 `app/schemas/opening_conditions.py`（提示词 §4 JSON Schema）
+// 一一对应，顶层字段一个不多一个不少（§6 第 2 条）。
+//
+// 这一版**没有** `opening_options`：作者要回答的只有「故事从哪一刻开始」，
+// 其余八项是跟着这个锚点走的结果，不是并列的选项。锚点的候选时间点挂在
+// `unresolved_items[field="opening_anchor"].options` 上——§6 禁止新增顶层
+// 字段，而候选值确实需要一个落点。
+//
+// 三条渲染时不能写错的语义（写错就会变成 Genesis 里的假事实）：
+//   initial_assets 为空      = 原始创意没提供物品，**不等于一无所有**
+//   excluded_events          = 此刻尚未发生，**不是永久禁令**
+//   initial_knowledge        = 知道什么，**不等于知道真相**
+
+/** 业务字段状态。`unknown` 是正经取值：本阶段允许「还不知道」。 */
+export type OpeningStatus = "confirmed" | "proposed" | "unknown";
+export type OpeningSource = "user_input" | "ai_inferred" | "derived";
+export type OpeningImportance = "high" | "medium" | "low";
+
+/** `{value, status, source}`；未知字段的 value 与 source 都是 null。 */
+export interface OpeningValue {
+  value: string | null;
+  status: OpeningStatus;
+  source: OpeningSource | null;
+}
+
+/** 故事正式开始的时间锚点。`relative_position` 是 Genesis 唯一必须有的输入。 */
+export interface OpeningAnchor {
+  relative_position: OpeningValue;
+  description: OpeningValue;
+}
+
+export interface OpeningLocation {
+  name: OpeningValue;
+  environment: OpeningValue;
+}
+
+export interface OpeningCharacterState {
+  /** 角色别名（`protagonist` / `friend`），不是数据库 UUID：人物可能还没落库。 */
+  character_id: string;
+  existence: OpeningValue;
+  physical_condition: OpeningValue;
+  current_role: OpeningValue;
+}
+
+/** 开局时**已经成立**的关系（「将会形成」属于 Canon 事件，不在这里）。 */
+export interface OpeningRelationship {
+  character_ids: string[];
+  value: string | null;
+  status: OpeningStatus;
+  source: OpeningSource | null;
+}
+
+export interface OpeningKnowledge {
+  character_id: string;
+  value: string | null;
+  status: OpeningStatus;
+  source: OpeningSource | null;
+}
+
+/** 开局时**尚未发生**的关键事件。是时间事实，不是禁令。 */
+export interface OpeningEvent {
+  event: string;
+  status: OpeningStatus;
+  source: OpeningSource | null;
+}
+
+/** 时间锚点的候选值（作者要从中选一个）。 */
+export interface OpeningAnchorOption {
+  option_id: string;
+  label: string;
+}
+
+/**
+ * 影响 Genesis 正确生成的未知事项。
+ *
+ * `options` 只对 `field="opening_anchor"` 有意义：候选时间点没有别的落点。
+ */
+export interface OpeningUnresolved {
+  field: string;
+  importance: OpeningImportance;
+  reason: string;
+  options: OpeningAnchorOption[];
+}
+
+// ===========================================================================
+// Step 3A：开局锚点提案（OpeningAnchorProposal）
+// ===========================================================================
+
+export interface StoryMilestone {
+  milestone_id: string;
+  summary: string;
+}
+
+export interface AnchorOption {
+  option_id: string;
+  label: string;
+  opening_scene_preview: string;
+  pacing_note: string;
+  occurred_milestone_ids: string[];
+  excluded_milestone_ids: string[];
+  is_recommended: boolean;
+}
+
+export interface OpeningAnchorProposal {
+  opening_conditions_version?: string;
+  story_milestones: StoryMilestone[];
+  anchor_options: AnchorOption[];
+}
+
+export interface OpeningConditionsDocument {
+  opening_conditions_version?: string;
+  opening_anchor?: OpeningAnchor;
+  world_conditions?: OpeningValue[];
+  location?: OpeningLocation;
+  character_states?: OpeningCharacterState[];
+  relationships?: OpeningRelationship[];
+  initial_assets?: OpeningValue[];
+  initial_knowledge?: OpeningKnowledge[];
+  active_threats?: OpeningValue[];
+  excluded_events?: OpeningEvent[];
+  unresolved_items?: OpeningUnresolved[];
+  // v2 提案扩展
+  story_milestones?: StoryMilestone[];
+  anchor_options?: AnchorOption[];
+}
+
+/**
+ * 生成结果。`source=fallback` 表示模型没给可用结果，文档里各项都是空的——
+ * 前端必须能区分「没生成」和「生成了空文档」。
+ */
+export interface OpeningConditionsResult {
+  document: OpeningConditionsDocument;
+  proposal?: OpeningAnchorProposal;
+  source: "model" | "fallback";
+  problems: Array<{ field?: string; issue: string }>;
+}
+
+/**
+ * `GET /opening-conditions`：已落库的那一份。
+ *
+ * `document === null` 有两种含义：立项期还没生成（条件在草稿里），
+ * 或老项目建书时还没有这一列。
+ */
+export interface OpeningConditionsView {
+  document: OpeningConditionsDocument | null;
+  /** 时间锚点是否已由作者确认。没确认就不能建书。 */
+  anchor_confirmed: boolean;
+  /** 时间锚点正文，列表页直接显示。 */
+  anchor: string | null;
+  unresolved_count: number;
+}
+
+// ---------------------------------------------------------------------------
+// Genesis（Stage 6）：故事开始那一刻的初始世界状态
+// ---------------------------------------------------------------------------
+// 字段名与后端 `app/schemas/genesis.py` 一一对应。
+//
+// 与 Opening Conditions 的分工，混了就会写出假事实：
+//   Opening   从哪一刻开始（约束）
+//   Genesis   那一刻世界客观是什么样（状态，确认后冻结）
+//
+// 三个状态域必须分开显示，不能都渲染成「没有」：
+//   initialized        已建立
+//   initialized_empty  已确认为空（后端强制要求 reason）
+//   uninitialized      尚未建立 —— 不是空集合
+//
+// `state_id` / `metadata` 由服务端生成：模型会重号，也会写 `story_001` 这种示例值。
+
+export type GenesisStatus = "confirmed" | "proposed" | "unknown";
+export type GenesisSource = "user_input" | "derived" | "ai_inferred";
+export type GenesisLifecycle = "draft" | "confirmed" | "superseded";
+export type GenesisEntityType = "character" | "object" | "location";
+export type GenesisDomainStatus = "initialized" | "initialized_empty" | "uninitialized";
+export type GenesisKnowledgeType = "known" | "suspected" | "misconception" | "unknown";
+
+export interface GenesisStateItem {
+  state_id: string;
+  value: string | null;
+  status: GenesisStatus;
+  source: GenesisSource | null;
+  source_refs: string[];
+}
+
+export interface GenesisEntityState {
+  entity_id: string;
+  entity_type: GenesisEntityType;
+  existence: GenesisStateItem;
+  attributes: GenesisStateItem[];
+}
+
+export interface GenesisRelationshipState {
+  state_id: string;
+  character_ids: string[];
+  value: string | null;
+  status: GenesisStatus;
+  source: GenesisSource | null;
+  source_refs: string[];
+}
+
+export interface GenesisInventoryState {
+  state_id: string;
+  holder_id: string;
+  item: string;
+  /** 自由文本（「少量」「三天份」）：不假装有精确数字。 */
+  quantity: string | null;
+  status: GenesisStatus;
+  source: GenesisSource | null;
+  source_refs: string[];
+}
+
+export interface GenesisKnowledgeValue {
+  subject: string;
+  knowledge_type: GenesisKnowledgeType;
+  detail: string | null;
+}
+
+export interface GenesisKnowledgeState {
+  state_id: string;
+  character_id: string;
+  value: GenesisKnowledgeValue;
+  status: GenesisStatus;
+  source: GenesisSource | null;
+  source_refs: string[];
+}
+
+export interface GenesisManifestItem {
+  domain: string;
+  status: GenesisDomainStatus;
+  /** `initialized_empty` 必须给理由：空集合只有在「确实为空」时才成立。 */
+  reason: string | null;
+}
+
+export interface GenesisUnresolved {
+  field: string;
+  reason: string;
+}
+
+export interface GenesisMetadata {
+  story_id: string;
+  opening_anchor: string;
+  source_versions: Record<string, string>;
+  confirmed_at: string | null;
+}
+
+// ===========================================================================
+// Step 3B：初始世界基线 Genesis v2.0
+// ===========================================================================
+
+export type ExistenceState =
+  | "active_on_stage"
+  | "alive_off_stage"
+  | "dead_before_opening"
+  | "not_yet_introduced";
+
+export type GenesisDomain =
+  | "world_conditions"
+  | "factions"
+  | "inventory"
+  | "abilities"
+  | "character_details"
+  | "mystery";
+
+export type ManifestStatus = "initialized" | "initialized_empty" | "uninitialized";
+
+export interface StartingLocation {
+  location_id: string;
+  name: string;
+  environment: string;
+}
+
+export interface CharacterInitState {
+  character_id: string;
+  name?: string | null;
+  existence: ExistenceState;
+  physical_condition?: string | null;
+  emotional_state?: string | null;
+  immediate_goal?: string | null;
+  current_location_id?: string | null;
+}
+
+export interface RelationshipInitState {
+  character_ids: [string, string] | string[];
+  current_dynamic: string;
+}
+
+export interface InventoryInitItem {
+  owner_character_id: string;
+  item_id?: string | null;
+  item_name: string;
+  state_note: string;
+}
+
+export interface KnowledgeInitState {
+  character_id: string;
+  known_facts: string[];
+}
+
+export interface GenesisUnresolvedItem {
+  domain: GenesisDomain;
+  reason: string;
+}
+
+export interface GenesisLLMOutput {
+  world_conditions: string[];
+  starting_location: StartingLocation;
+  character_states: CharacterInitState[];
+  relationship_states: RelationshipInitState[];
+  inventory_states: InventoryInitItem[];
+  empty_inventory_confirmed: boolean;
+  empty_inventory_reason?: string | null;
+  knowledge_states: KnowledgeInitState[];
+  active_pressures: string[];
+  unresolved_items: GenesisUnresolvedItem[];
+}
+
+export interface ManifestEntry {
+  domain: string;
+  status: ManifestStatus;
+  reason: string;
+}
+
+export interface GenesisV2 {
+  genesis_version: "2.0" | "1.0";
+  lifecycle_status: "draft" | "confirmed" | "superseded";
+  opening_anchor_label: string;
+  occurred_events: string[];
+  excluded_events: string[];
+  state: GenesisLLMOutput;
+  initialization_manifest: ManifestEntry[];
+}
+
+export type GenesisDocument = GenesisV2 | {
+  genesis_version: string;
+  lifecycle_status: GenesisLifecycle;
+  metadata?: GenesisMetadata;
+  world_state?: { conditions: GenesisStateItem[] };
+  entity_states?: GenesisEntityState[];
+  relationship_states?: GenesisRelationshipState[];
+  inventory_states?: GenesisInventoryState[];
+  knowledge_states?: GenesisKnowledgeState[];
+  active_conditions?: GenesisStateItem[];
+  initialization_manifest?: GenesisManifestItem[];
+  unresolved_items?: GenesisUnresolved[];
+  // v2 direct fields
+  state?: GenesisLLMOutput;
+  opening_anchor_label?: string;
+  occurred_events?: string[];
+  excluded_events?: string[];
+};
+
+/** 生成结果。`source=fallback` 表示模型没给可用结果，文档只剩骨架。 */
+export interface GenesisGenerateResult {
+  document: GenesisDocument;
+  source: "model" | "fallback";
+  problems: Array<{ field?: string; issue: string }>;
+}
+
+/** `GET /genesis`：已落库的那一份（或立项期的空壳）。 */
+export interface GenesisView {
+  document: GenesisDocument | null;
+  confirmed: boolean;
+  unresolved_count: number;
+  /** 尚未初始化的状态域：Scene Plan 前要补，不是错误。 */
+  uninitialized_domains: string[];
+  problems: Array<{ field?: string; issue: string }>;
+}
+
+
+
+// ---------------------------------------------------------------------------
+// Narrative Architecture（Stage 7）：全书的宏观叙事设计
+//
+// 三个制品不许合并：
+//   Contract      世界按什么规则运转（约束，每条挂 judge）
+//   Genesis       开局那一刻是什么样（状态，冻结）
+//   Architecture  故事由哪些线构成、怎么走完（设计，可否决、可重做）
+//
+// 它不进状态库：不参与 `S_n = Genesis + Σ Delta_i`，建书只把版本与确认时间
+// 记进快照的 source_refs。
+//
+// 每个设计项带两个**正交**字段，混用会把 AI 推断变成已确认事实：
+//   status  confirmed（算数）/ proposed（候选）/ unknown（没定）
+//   source  user_input / derived / ai_inferred
+//
+// `local_key` 是本次生成内的临时标识，不是 ID：正式 ID 与 story_id 由服务端
+// 分配。它必须唯一，且 depends_on / related_threads / threads / dependencies
+// 都要落在真实存在的 key 上——重号会让「哪条线依赖哪条线」永久说不清。
+// ---------------------------------------------------------------------------
+
+export type ArchitectureStatus = "confirmed" | "proposed" | "unknown";
+export type ArchitectureSource = "user_input" | "derived" | "ai_inferred";
+/** 文档生命周期。设计文档写作 design_status，取值与 Genesis 的 lifecycle 对应。 */
+export type ArchitectureLifecycle = "proposed" | "confirmed" | "superseded";
+export type ThreadType = "main" | "secondary" | "supporting";
+export type InteractionType =
+  | "cause"
+  | "conflict"
+  | "resource"
+  | "information"
+  | "character"
+  | "other";
+/** `undecided` 是正经取值：作者还没决定结局，不是缺陷。 */
+export type BoundaryType = "required" | "allowed" | "prohibited" | "undecided";
+export type DecisionPriority = "high" | "medium" | "low";
+export type ValidationVerdict = "pass" | "warning" | "fail";
+
+/** 一条带可信度的设计陈述。`content=null` 必须配 `status=unknown`。 */
+export interface ArchitectureItem {
+  content: string | null;
+  status: ArchitectureStatus;
+  source: ArchitectureSource | null;
+}
+
+export interface ArchitectureCausalStep {
+  local_key: string;
+  content: string | null;
+  causal_role: string | null;
+  depends_on: string[];
+  status: ArchitectureStatus;
+  source: ArchitectureSource | null;
+}
+
+export interface ArchitectureStorySpine {
+  central_dramatic_question: ArchitectureItem;
+  core_causal_chain: ArchitectureCausalStep[];
+  progression_logic: ArchitectureItem;
+}
+
+export interface ArchitectureThread {
+  local_key: string;
+  name: string;
+  thread_type: ThreadType;
+  dramatic_goal: string | null;
+  driving_force: string | null;
+  progression_pattern: string | null;
+  /** 主线必须有：没有终点，写到一半就会悬着。 */
+  completion_condition: string | null;
+  related_threads: string[];
+  status: ArchitectureStatus;
+  source: ArchitectureSource | null;
+}
+
+export interface ArchitectureThreadInteraction {
+  local_key: string;
+  threads: string[];
+  interaction_type: InteractionType;
+  description: string | null;
+  dramatic_effect: string | null;
+  status: ArchitectureStatus;
+  source: ArchitectureSource | null;
+}
+
+/** 揭露层级。读者认知 / 人物认知 / 客观真相必须分开写。 */
+export interface ArchitectureRevealLayer {
+  layer: string;
+  reader_revelation: string | null;
+  character_revelation: string | null;
+  /** 允许为 null：谜底没定是正常状态。 */
+  truth_revealed: string | null;
+  status: ArchitectureStatus;
+  source: ArchitectureSource | null;
+}
+
+export interface ArchitectureMystery {
+  local_key: string;
+  question: string | null;
+  known_facts: string[];
+  unknowns: string[];
+  dependencies: string[];
+  reveal_layers: ArchitectureRevealLayer[];
+  /** true = 承诺全书必须回答；这类谜题要在 required_resolutions 里有对应条目。 */
+  final_answer_required: boolean;
+  status: ArchitectureStatus;
+  source: ArchitectureSource | null;
+}
+
+export interface ArchitectureInformationPolicy {
+  description: string | null;
+  constraints: string[];
+  status: ArchitectureStatus;
+  source: ArchitectureSource | null;
+}
+
+export interface ArchitectureMysteryBlock {
+  core_mystery: string | null;
+  mysteries: ArchitectureMystery[];
+  information_policy: ArchitectureInformationPolicy;
+}
+
+export interface ArchitectureCharacter {
+  /** 必须能映射到 Bible / Opening Conditions 的真实人物。 */
+  character_ref: string;
+  narrative_role: string | null;
+  dramatic_goal: string | null;
+  internal_conflict: string | null;
+  development_direction: string | null;
+  relationship_dynamics: string[];
+  story_function: string[];
+  status: ArchitectureStatus;
+  source: ArchitectureSource | null;
+}
+
+export interface ArchitectureProgressionDimension {
+  dimension: string;
+  progression: string | null;
+  status: ArchitectureStatus;
+  source: ArchitectureSource | null;
+}
+
+export interface ArchitecturePayoff {
+  local_key: string;
+  payoff: string | null;
+  /** 兑现之前必须先发生什么：没有铺垫的回报等于机械降神。 */
+  required_setup: string[];
+  emotional_effect: string | null;
+  status: ArchitectureStatus;
+  source: ArchitectureSource | null;
+}
+
+export interface ArchitectureDramaticProgression {
+  escalation_logic: string | null;
+  progression_dimensions: ArchitectureProgressionDimension[];
+  payoff_strategy: ArchitecturePayoff[];
+  repetition_control: string | null;
+}
+
+export interface ArchitectureResolution {
+  question: string | null;
+  resolution_requirement: string | null;
+  status: ArchitectureStatus;
+  source: ArchitectureSource | null;
+}
+
+export interface ArchitectureBoundary {
+  description: string | null;
+  boundary_type: BoundaryType;
+  status: ArchitectureStatus;
+  source: ArchitectureSource | null;
+}
+
+export interface ArchitectureEndingRequirements {
+  required_resolutions: ArchitectureResolution[];
+  outcome_boundaries: ArchitectureBoundary[];
+  ending_direction: ArchitectureItem;
+}
+
+/** 仍需作者决定的问题。这不是失败清单，是「下一步必须问作者什么」。 */
+export interface ArchitectureUnresolvedDecision {
+  question: string;
+  impact: string;
+  decision_priority: DecisionPriority;
+}
+
+export interface ArchitectureValidation {
+  contract_compliance: ValidationVerdict;
+  causal_coherence: ValidationVerdict;
+  thread_coherence: ValidationVerdict;
+  mystery_coherence: ValidationVerdict;
+  missing_dependencies: string[];
+  issues: string[];
+}
+
+export interface ArchitectureMetadata {
+  story_id: string;
+  source_versions: Record<string, string>;
+  confirmed_at: string | null;
+}
+
+export interface CharacterArcStage {
+  stage_id: string;
+  stage_name: string;
+  trigger_event: string;
+  behavioral_and_emotional_shift: string;
+}
+
+export interface CharacterArcPlan {
+  character_id: string;
+  narrative_role: string;
+  starting_flaw_or_baseline: string;
+  arc_stages: CharacterArcStage[];
+}
+
+export interface StoryArcBlueprint {
+  arc_id: string;
+  volume_no: number;
+  arc_name: string;
+  estimated_chapter_range: string;
+  arc_goal: string;
+  central_tension: string;
+  target_character_arc_stages: string[];
+  tone_and_relief_beat: string;
+  exit_state_shift: string;
+}
+
+export interface WorldClockStep {
+  clock_step: number;
+  pressure_source: string;
+  escalation_effect: string;
+}
+
+export interface ArchitectureDocument {
+  schema_version: string;
+  stage: "narrative_architecture";
+  design_status: ArchitectureLifecycle;
+  metadata: ArchitectureMetadata;
+  story_spine: ArchitectureStorySpine;
+  narrative_threads: ArchitectureThread[];
+  thread_interactions: ArchitectureThreadInteraction[];
+  mystery_architecture: ArchitectureMysteryBlock;
+  character_architecture: ArchitectureCharacter[];
+  dramatic_progression: ArchitectureDramaticProgression;
+  ending_requirements: ArchitectureEndingRequirements;
+  unresolved_decisions: ArchitectureUnresolvedDecision[];
+  architecture_validation: ArchitectureValidation;
+  character_arcs?: CharacterArcPlan[];
+  story_arcs?: StoryArcBlueprint[];
+  world_escalation_clock?: WorldClockStep[];
+}
+
+/** 生成结果。`source=fallback` 表示模型没给可用结果，文档只剩骨架。 */
+export interface ArchitectureGenerateResult {
+  document: ArchitectureDocument;
+  source: "model" | "fallback";
+  problems: Array<{ field?: string; issue: string }>;
+}
+
+/** `GET /architecture`：已落库的那一份（或立项期的空壳）。 */
+export interface ArchitectureView {
+  document: ArchitectureDocument | null;
+  confirmed: boolean;
+  design_status: string;
+  main_threads: number;
+  thread_count: number;
+  mystery_count: number;
+  /** 还需作者决定的问题数。 */
+  open_decisions: number;
+  problems: Array<{ field?: string; issue: string }>;
+}
+
+// ---------------------------------------------------------------------------
+// Architecture v2（0027）：四道开书门 + Spec → Draft → Render → Commit
+// ---------------------------------------------------------------------------
+// 字段名与 `backend/app/services/arch_v2/*` 的返回体一一对应。这里**不补**服务端
+// 没有的字段：面板上显示「—」比编一个看起来合理的值更诚实。
+
+export type V2Severity = "blocking" | "warning" | "advisory";
+export type BibleDocumentStatus = "draft" | "confirmed" | "superseded";
+export type DraftStatus = "draft" | "approved" | "rejected" | "committed" | "superseded";
+export type SpecStatus = "draft" | "approved" | "superseded";
+export type ValidationStatus = "pass" | "warning" | "blocked";
+export type UnknownStatus = "open" | "resolved" | "deferred" | "rejected";
+export type UnknownPriority = "high" | "normal" | "low";
+export type ForeshadowLifecycleState =
+  | "planned"
+  | "planted"
+  | "reinforced"
+  | "misdirected"
+  | "revealed"
+  | "closed"
+  | "abandoned";
+
+/** Story Bible 的版本化视图。每次写入都是新版本，确认才推进 `projects.bible_version`。 */
+export interface BibleVersionView {
+  id: string;
+  version: number;
+  status: BibleDocumentStatus;
+  document: Record<string, unknown>;
+  change_reason?: string | null;
+  source?: string;
+  confirmed_at?: string | null;
+}
+
+export interface BibleView {
+  current: BibleVersionView | null;
+  confirmed: BibleVersionView | null;
+  has_draft: boolean;
+}
+
+export interface OnboardingGateState {
+  done: boolean;
+  version?: number;
+  status?: string | null;
+  problems?: string[];
+  document?: Record<string, unknown> | null;
+  plan_version?: number;
+  contract_version?: number;
+}
+
+export interface ArchitectureOnboardingState {
+  project_id: string;
+  project: {
+    title: string;
+    seed_idea: string | null;
+    genre_primary: string | null;
+    platform_id: string | null;
+    tone: Record<string, number> | null;
+  };
+  steps: {
+    kernel: OnboardingGateState;
+    bible: OnboardingGateState;
+    genesis: OnboardingGateState;
+    contract?: OnboardingGateState;
+    planning: OnboardingGateState;
+  };
+  next_step: "kernel" | "bible" | "genesis" | "contract" | "planning" | null;
+  bible_version: number;
+  state_version: number;
+}
+
+export interface SpecChange {
+  domain: string;
+  entity_id?: string | null;
+  path: string;
+  operation: string;
+  value?: unknown;
+}
+
+export interface SpecBeat {
+  beat_key: string;
+  seq: number;
+  beat_type: string;
+  description: string;
+  changes: SpecChange[];
+}
+
+export interface SpecScene {
+  scene_key: string;
+  seq: number;
+  goal: string;
+  conflict: string;
+  outcome: string;
+  location_name?: string | null;
+  pov_character_id?: string | null;
+  beats: SpecBeat[];
+}
+
+export interface SpecDirection {
+  chapter_no: number;
+  goal: string;
+  conflict: string;
+  turning_point: string;
+  hook: string;
+  pov_character_id?: string | null;
+  target_emotion: string;
+  must_happen: string[];
+  unknown_notes: string[];
+}
+
+export interface ChapterSpec {
+  id: string;
+  chapter_id: string;
+  version: number;
+  direction: SpecDirection;
+  scenes: SpecScene[];
+  status: SpecStatus;
+  compiled_from: Record<string, unknown>;
+  problems: string[];
+}
+
+export interface DeltaDraftItem {
+  id: string;
+  seq: number;
+  subject_entity_id: string;
+  subject_entity_type: string | null;
+  state_domain: string;
+  state_path: string;
+  operation: string;
+  before_value: unknown;
+  after_value: unknown;
+  cause_description: string | null;
+  must_present: boolean;
+  status: string;
+}
+
+export interface DeltaDraftView {
+  id: string;
+  chapter_id: string;
+  status: DraftStatus;
+  expected_state_version: number;
+  branch_no: number;
+  loop_iteration: number;
+  unresolved_changes: unknown[];
+  items: DeltaDraftItem[];
+}
+
+export interface ValidationIssue {
+  issue_id: string;
+  issue_type: string;
+  severity: V2Severity | string;
+  description: string;
+  evidence_refs: string[];
+  suggested_fixes: string[];
+  resolution_status: string;
+  /** `false` 表示这条来自模型建议，永远不是 blocking。 */
+  deterministic: boolean;
+}
+
+export interface ValidationCheck {
+  check_type: string;
+  status: string;
+  description: string;
+}
+
+export interface ValidationRun {
+  id: string;
+  target_object_type?: string;
+  target_object_id?: string;
+  overall_status: ValidationStatus;
+  checks?: ValidationCheck[];
+  issues: ValidationIssue[];
+  blocking_issue_ids: string[];
+  commit_eligible: boolean;
+  created_at?: string;
+}
+
+export interface ValidationSummary {
+  id: string;
+  target_object_type: string;
+  target_object_id: string | null;
+  overall_status: ValidationStatus;
+  blocking_issue_ids: string[];
+  created_at: string;
+}
+
+export interface PipelineStepState {
+  done: boolean;
+  status?: string | null;
+  version?: number;
+  problems?: string[];
+  draft_id?: string | null;
+  validation_status?: ValidationStatus | null;
+  blocking_issue_ids?: string[];
+  issues?: ValidationIssue[];
+  word_count?: number;
+  delta_id?: string;
+  state_version?: number;
+}
+
+export interface PipelineStatus {
+  chapter_id: string;
+  chapter_no: number;
+  chapter_status: string;
+  steps: {
+    spec: PipelineStepState;
+    draft: PipelineStepState;
+    render: PipelineStepState;
+    commit: PipelineStepState;
+  };
+  resume_from: "spec" | "draft" | "render" | "approve" | "done";
+  chapter_text: string | null;
+}
+
+export interface PipelineRunResult {
+  project_id: string;
+  chapter_id: string;
+  produced: {
+    spec?: ChapterSpec;
+    draft?: DeltaDraftView;
+    validation?: ValidationRun;
+    render?: { chapter_id: string; chapter_text: string; reused?: boolean };
+  };
+  blocked: {
+    stage: string;
+    blocking_issue_ids: string[];
+    issues: ValidationIssue[];
+  } | null;
+  ok: boolean;
+}
+
+export interface PendingChapter {
+  chapter_id: string;
+  chapter_no: number;
+  title: string | null;
+  chapter_status: string;
+  spec_status: SpecStatus | null;
+  draft_id: string | null;
+  draft_status: DraftStatus | null;
+  validation_status: ValidationStatus | null;
+}
+
+export interface CanonEvent {
+  id: string;
+  chapter_no: number;
+  chapter_id: string | null;
+  event_type: string;
+  description: string;
+  participants: unknown[];
+  location_id: string | null;
+  cause_event_ids: unknown[];
+  delta_item_ids: unknown[];
+  knowledge_changes: unknown[];
+  story_time: string | null;
+  branch_no: number;
+  loop_iteration: number;
+  committed_at: string | null;
+}
+
+export interface DependencyEdge {
+  id: string;
+  source_object_type: string;
+  source_object_id: string | null;
+  source_version: number;
+  target_object_type: string;
+  target_object_id: string | null;
+  target_version: number;
+  dependency_type: string;
+  validity_status: string;
+  reason: string | null;
+  updated_at?: string;
+}
+
+export interface StaleTarget {
+  target_object_type: string;
+  target_object_id: string | null;
+  target_version: number;
+  affected_by: Array<{
+    object_type: string;
+    object_id: string;
+    version: number;
+    reason: string | null;
+  }>;
+}
+
+export interface UnknownItem {
+  id: string;
+  source_object_type: string;
+  source_object_id: string;
+  source_version: number;
+  field_path: string | null;
+  question: string;
+  impact_scope: string[];
+  decision_priority: UnknownPriority;
+  resolution_status: UnknownStatus;
+  resolved_by_object_id: string;
+  updated_at: string;
+}
+
+export interface NarrativeSignal {
+  subject_type: string | null;
+  subject_id: string;
+  value: Record<string, unknown>;
+  source: string;
+  confidence: number | null;
+  state_version: number;
+}
+
+export interface NarrativeSnapshot {
+  state_version: number;
+  signals: Record<string, NarrativeSignal[]>;
+  /** 结构性声明：叙事信号永远不阻断提交。 */
+  blocking: false;
+}
+
+export interface ForeshadowV2 {
+  id: string;
+  content: string;
+  state: ForeshadowLifecycleState;
+  importance: number;
+  foreshadow_type: string | null;
+  scope: string | null;
+  planted_chapter: number;
+  reveal_window_start: number | null;
+  reveal_window_end: number | null;
+  target_window: Record<string, unknown>;
+  source_refs: unknown[];
+  evidence_count: number;
+  lifecycle_version: number;
+}
+
+export interface ForeshadowEvidence {
+  id: string;
+  event_type: string;
+  chapter_id: string | null;
+  canon_event_id: string | null;
+  evidence_ref: string | null;
+  description: string | null;
+  created_at: string;
+}
+
+export interface AuthorityMap {
+  authority: Record<string, string>;
+  forbidden: Record<string, string>;
+  kernel: Record<string, unknown>;
+  bible: Record<string, unknown>;
+  planning: Record<string, unknown>;
+}
+
+export interface ConflictMatrix {
+  matrix: Record<
+    string,
+    {
+      authoritative?: string;
+      action?: string;
+      blocking?: boolean;
+      note?: string;
+    }
+  >;
+  severity_ceiling_for_model: string;
+}
+
+// ==================== Contract v2.0 ====================
+export type EnforcementPhase = "architecture" | "planning" | "director" | "actor" | "narrator" | "reviewer";
+export type RuleSeverity = "blocking" | "warning";
+
+export interface TimelineGuard {
+  guard_id: string;
+  event_description: string;
+  unlocked: boolean;
+  blocking_rule: string;
+  applicable_phases: EnforcementPhase[];
+}
+
+export interface SecrecyGuard {
+  mystery_id: string;
+  reveal_stage: "early" | "mid" | "late" | "climax" | "finale";
+  must_hide_items: string[];
+  unlocked: boolean;
+}
+
+export interface CharacterVoiceGuard {
+  character_id: string;
+  character_name: string;
+  must_reflect: string[];
+  forbidden_ooc: string[];
+}
+
+export interface StyleAndToneGuard {
+  tone_rules: string[];
+  banned_jargon_or_cliches: string[];
+}
+
+export interface RuleCeiling {
+  source_id: string;
+  name: string;
+  constraint: string;
+}
+
+export interface ForeshadowWindow {
+  foreshadow_id: string;
+  description: string;
+  plant_by_chapter: number;
+  no_reveal_before_chapter: number;
+  close_by_chapter: number | null;
+}
+
+export interface ChapterObligation {
+  chapter_no: number;
+  waypoints: string[];
+  must_happen?: string[];
+  hook_type: string;
+  turn_count_range: [number, number];
+  exact_beat_count?: number;
+  word_count_min: number;
+  word_count_max: number;
+}
+
+export interface StructuralObligations {
+  required_resolutions: string[];
+  prohibited_endings: string[];
+  causal_order_chain: string[];
+  foreshadow_windows: ForeshadowWindow[];
+  chapter_obligations: ChapterObligation[];
+}
+
+export interface StoryContractV2 {
+  contract_version: "2.0";
+  contract_stage: "baseline" | "structural";
+  timeline_guards: TimelineGuard[];
+  secrecy_guards: SecrecyGuard[];
+  rule_ceilings: RuleCeiling[];
+  must_preserve: string[];
+  must_avoid: string[];
+  open_undecided_fields: string[];
+  character_voice_guards: CharacterVoiceGuard[];
+  style_and_tone_guard: StyleAndToneGuard;
+  structural_obligations?: StructuralObligations | null;
+}
+
+// ==================== Bible Sync ====================
+export interface NewCharacterItem {
+  character_id: string;
+  name: string;
+  role_tier: "protagonist" | "key_partner" | "antagonist" | "supporting";
+  identity: string;
+  personality: string;
+  speech_style: string;
+  stable_traits: string[];
+  baseline_goal: string;
+}
+
+export interface NewRelationshipItem {
+  character_ids: string[];
+  relationship_type: string;
+  emotional_bond: string;
+  interaction_chemistry: string;
+}
+
+export interface NewFactionItem {
+  faction_id: string;
+  name: string;
+  faction_type: string;
+  stance_and_goal: string;
+  influence_scope: string | null;
+}
+
+export interface NewLocationItem {
+  location_id: string;
+  name: string;
+  location_type: string;
+  features: string;
+}
+
+export interface NewKeyItem {
+  item_id: string;
+  name: string;
+  item_type: "goldfinger_carrier" | "key_artifact" | "clue_item" | "resource" | "other";
+  description: string;
+  linked_system_id: string | null;
+  origin_lore: string | null;
+}
+
+export interface PowerSystemRefinementItem {
+  system_id: string;
+  newly_clarified_rules: string | null;
+  newly_clarified_limitations: string[];
+}
+
+export interface NewMysteryItem {
+  mystery_id: string;
+  question: string;
+  truth_summary: string | null;
+  reveal_stage: "early" | "mid" | "late" | "climax" | "finale";
+  must_hide_until_reveal: string[];
+}
+
+export interface BibleDeltaPatch {
+  new_characters: NewCharacterItem[];
+  new_relationships: NewRelationshipItem[];
+  new_factions: NewFactionItem[];
+  new_locations: NewLocationItem[];
+  new_key_items: NewKeyItem[];
+  power_system_refinements: PowerSystemRefinementItem[];
+  new_mysteries: NewMysteryItem[];
+  resolved_unresolved_fields: string[];
+}
+
+// ==================== Runtime State v2.0 ====================
+export type CharStatus = "alive" | "dead" | "missing" | "unknown" | "not_introduced";
+export type PersistenceScope = "standard" | "persistent_across_resets";
+export type ThreadProgressState = "open" | "advancing" | "climax" | "closed" | "abandoned";
+export type ForeshadowStatus = "unplanted" | "planted" | "reinforced" | "closed" | "abandoned";
+
+export interface CharacterRuntimeState {
+  character_id: string;
+  name: string;
+  role_tier: "protagonist" | "key_partner" | "antagonist" | "supporting";
+  status: CharStatus;
+  physical_condition: string | null;
+  emotional_state: string;
+  current_location_id: string | null;
+  immediate_goal: string | null;
+  stats: Record<string, unknown>;
+}
+
+export interface RelationshipRuntimeState {
+  character_ids: string[];
+  relation_type: string;
+  affinity: number;
+  trust: number;
+  current_dynamic: string;
+}
+
+export interface InventoryRuntimeItem {
+  owner_character_id: string;
+  item_id: string | null;
+  item_name: string;
+  quantity_or_state: string;
+  persistence: PersistenceScope;
+}
+
+export interface KnowledgeFact {
+  fact_key: string;
+  fact: string;
+  persistence: PersistenceScope;
+}
+
+export interface CharacterKnowledgeState {
+  character_id: string;
+  facts: KnowledgeFact[];
+}
+
+export interface WorldSnapshotCore {
+  world_conditions: string[];
+  active_location_id: string;
+  active_location_env: string;
+  character_states: Record<string, CharacterRuntimeState>;
+  relationship_states: RelationshipRuntimeState[];
+  inventory_states: InventoryRuntimeItem[];
+  knowledge_states: Record<string, CharacterKnowledgeState>;
+  faction_states: Record<string, Record<string, unknown>>;
+  active_pressures: string[];
+  world_flags: Record<string, unknown>;
+}
+
+export interface MustHappenCheckItem {
+  requirement_id: string;
+  description: string;
+  fulfilled: boolean;
+  fulfilled_at_beat: number | null;
+}
+
+export interface ThreadRuntimeState {
+  thread_id: string;
+  name: string;
+  thread_type: "main" | "secondary" | "supporting";
+  state: ThreadProgressState;
+  progress: number;
+}
+
+export interface ForeshadowRuntimeState {
+  foreshadow_id: string;
+  summary: string;
+  importance: number;
+  status: ForeshadowStatus;
+  promised_close_chapter: number | null;
+}
+
+export interface MysteryRuntimeState {
+  mystery_id: string;
+  question: string;
+  protagonist_unlocked_layer: number;
+  reader_revealed_layer: number;
+}
+
+export interface TimelineEventRecord {
+  event_seq: number;
+  chapter_no: number;
+  beat_no: number;
+  story_time_label: string;
+  location_name: string;
+  summary: string;
+  unlocked_guard_id: string | null;
+}
+
+export interface NarrativeTracker {
+  threads: Record<string, ThreadRuntimeState>;
+  foreshadows: Record<string, ForeshadowRuntimeState>;
+  mysteries: Record<string, MysteryRuntimeState>;
+  current_chapter_waypoints: MustHappenCheckItem[];
+  current_chapter_must_happen?: MustHappenCheckItem[];
+  character_arc_progress: Record<string, string>;
+  unlocked_timeline_guards: string[];
+  committed_events: TimelineEventRecord[];
+}
+
+export interface ChapterEditorialContext {
+  last_beat_ending_state: string | null;
+  recent_phrase_frequency: Record<string, number>;
+  banned_repetitions_next_beat: string[];
+}
+
+export interface RuntimeStateV2 {
+  story_id: string;
+  state_version: number;
+  volume_no: number;
+  chapter_no: number;
+  beat_no: number;
+  last_delta_id: string | null;
+  world_snapshot: WorldSnapshotCore;
+  narrative_tracker: NarrativeTracker;
+  editorial_context: ChapterEditorialContext;
+}
+
+// ==================== Arc & Chapter Blueprint v3.0 ====================
+export type BlueprintHookType =
+  | "cliffhanger"
+  | "reversal_reveal"
+  | "mystery_question"
+  | "emotional_punch"
+  | "anticipation";
+
+export type ForeshadowActionType = "plant" | "reinforce" | "reveal" | "close";
+
+export interface ForeshadowOp {
+  foreshadow_id: string;
+  action: ForeshadowActionType;
+  note: string;
+}
+
+export interface ChapterWaypoint {
+  waypoint_id: string;
+  order: number;
+  objective: string;
+  tone_checkpoint?: string | null;
+  unlocks_timeline_guard?: string | null;
+  foreshadow_op?: ForeshadowOp | null;
+}
+
+export interface GravityPull {
+  advance_thread_ids: string[];
+  target_character_arc_stage_id?: string | null;
+}
+
+export interface ExitHookSpec {
+  hook_type: BlueprintHookType;
+  hook_target: string;
+}
+
+export interface ChapterBlueprint {
+  chapter_no: number;
+  working_title: string;
+  chapter_goal: string;
+  entry_premise: string;
+  active_conflict_and_pressure: string;
+  target_word_count: number;
+  estimated_turns: number;
+  involved_character_ids: string[];
+  waypoints: ChapterWaypoint[];
+  gravity_pull: GravityPull;
+  director_freedom_space: string;
+  exit_hook: ExitHookSpec;
+}
+
+export interface ForeshadowWindowSpec {
+  foreshadow_id: string;
+  description: string;
+  plant_by_chapter: number;
+  no_reveal_before_chapter: number;
+  close_by_chapter?: number | null;
+}
+
+export interface ArcBlueprintV3 {
+  blueprint_version: "3.0";
+  lifecycle_status: "draft" | "confirmed";
+  target_arc_id: string;
+  volume_no: number;
+  arc_summary: string;
+  foreshadow_windows: ForeshadowWindowSpec[];
+  chapters: ChapterBlueprint[];
+}
+
+// ==================== Execution Tier v3.0 ====================
+
+export type StrategyTypeV3 =
+  | "advance_main"
+  | "humor_relief"
+  | "conflict_escalation"
+  | "reversal"
+  | "foreshadow"
+  | "character_arc";
+
+export interface CharacterUpdateV3 {
+  character_id: string;
+  status?: string | null;
+  emotional_state?: string | null;
+  location_name?: string | null;
+  stat_changes?: Record<string, unknown>;
+}
+
+export interface RelationshipUpdateV3 {
+  character_ids: [string, string];
+  affinity_delta: number;
+  trust_delta: number;
+  new_dynamic?: string | null;
+}
+
+export interface InventoryOpV3 {
+  action: "gain" | "lose" | "use" | "transfer";
+  owner_character_id: string;
+  item_name: string;
+  persistence?: "standard" | "persistent_across_resets";
+}
+
+export interface KnowledgeGainV3 {
+  character_id: string;
+  fact_key: string;
+  fact: string;
+  persistence?: "standard" | "persistent_across_resets";
+}
+
+export interface ThreadProgressUpdateV3 {
+  thread_id: string;
+  new_progress: number;
+}
+
+export interface ForeshadowOpV3 {
+  foreshadow_id: string;
+  action: "plant" | "reinforce" | "reveal" | "close";
+  note?: string;
+}
+
+export interface StateDeltasV3 {
+  character_updates: CharacterUpdateV3[];
+  relationship_updates: RelationshipUpdateV3[];
+  inventory_ops: InventoryOpV3[];
+  knowledge_gains: KnowledgeGainV3[];
+  thread_progress_updates: ThreadProgressUpdateV3[];
+  foreshadow_ops: ForeshadowOpV3[];
+  fulfills_waypoint_ids: string[];
+  unlocks_guard_ids: string[];
+  timeline_event_summary: string;
+}
+
+export interface DramaticIntentV3 {
+  dramatic_goal: string;
+  emotional_shift: string;
+  information_gap?: string;
+  dialogue_subtext?: string;
+}
+
+export interface DirectorScoresV3 {
+  waypoint_alignment: number;
+  character_arc_fit: number;
+  tone_and_hook_strength: number;
+  novelty: number;
+}
+
+export interface DirectorOptionV3 {
+  option_id: string;
+  strategy_type: StrategyTypeV3;
+  title: string;
+  scene_location: string;
+  turn_beat_outline: string[];
+  risk_or_cost: string;
+  dramatic_intent: DramaticIntentV3;
+  state_deltas: StateDeltasV3;
+  scores: DirectorScoresV3;
+}
+
+export interface ActorPreviewResponse {
+  option_id: string;
+  preview_dialogue_and_action: string;
+  cost_seconds: number;
+}
+
+export interface ReviewerScoresV2 {
+  hook_and_cliffhanger: number;
+  tone_and_emotion_fit: number;
+  pacing_and_anti_water: number;
+  payoff_and_tension: number;
+  character_voice_and_ooc: number;
+  pov_consistency: number;
+}
+
+export interface ChapterReviewOutputV2 {
+  overall_pass: boolean;
+  scores: ReviewerScoresV2;
+  contract_violations: string[];
+  repeated_cliches_detected: string[];
+  actionable_fix_instructions: string[];
+}
+
+export interface ChapterEditorResult {
+  original_text: string;
+  edited_text: string;
+  fixes_applied: string[];
+  word_count: number;
+  attempt: number;
+}
+
+export interface TurnExecutionRecord {
+  turn_no: number;
+  selected_option: DirectorOptionV3;
+  scene_text: string;
+  word_count: number;
+  state_deltas: StateDeltasV3;
+  timeline_summary: string;
+}
+
+export interface ChapterExecutionContextView {
+  project_id: string;
+  chapter_id: string;
+  chapter_no: number;
+  working_title: string;
+  current_turn: number;
+  estimated_turns: number;
+  target_word_count: number;
+  current_chars: number;
+  turn_budget: number;
+  pending_waypoints: ChapterWaypoint[];
+  completed_waypoints: ChapterWaypoint[];
+  freedom_space: string;
+  exit_hook: ExitHookSpec;
+  current_options: DirectorOptionV3[];
+  turn_history: TurnExecutionRecord[];
+  full_prose: string;
+  status: "in_progress" | "turns_completed" | "reviewed" | "finalized";
+  review_result?: ChapterReviewOutputV2 | null;
+  editor_result?: ChapterEditorResult | null;
+  reconciliation_result?: ChapterReconciliationOutput | null;
+  chapter_snapshot?: Record<string, unknown> | null;
+  is_committed?: boolean;
+}
+
+export interface CharReconciliation {
+  character_id: string;
+  actual_end_status: "alive" | "dead" | "missing" | "unknown";
+  actual_physical_condition?: string | null;
+  actual_emotional_state: string;
+}
+
+export interface EmergentInventoryChange {
+  action: "gain" | "lose" | "use";
+  owner_character_id: string;
+  item_name: string;
+  persistence?: "standard" | "persistent_across_resets";
+}
+
+export interface EmergentKnowledgeGain {
+  character_id: string;
+  fact_key: string;
+  fact: string;
+  persistence?: "standard" | "persistent_across_resets";
+}
+
+export interface EmergentNamedEntity {
+  entity_type: "character" | "location";
+  name: string;
+  brief_description: string;
+}
+
+export interface ChapterReconciliationOutput {
+  confirmed_final_location_name: string;
+  character_reconciliations: CharReconciliation[];
+  emergent_inventory_changes: EmergentInventoryChange[];
+  emergent_knowledge_gains: EmergentKnowledgeGain[];
+  emergent_named_entities: EmergentNamedEntity[];
+  verified_fulfilled_waypoint_ids: string[];
+  unfulfilled_or_dropped_notes: string[];
+  chapter_ending_physical_anchor: string;
+  chapter_canon_summary: string;
+}
+
+export interface AutopilotRunResponse {
+  chapter_id: string;
+  chapter_no: number;
+  turns_executed: number;
+  final_word_count: number;
+  final_prose: string;
+  review_result: ChapterReviewOutputV2;
+  editor_result?: ChapterEditorResult | null;
+  turn_history: TurnExecutionRecord[];
+  reconciliation_result?: ChapterReconciliationOutput | null;
+  chapter_snapshot?: Record<string, unknown> | null;
+  is_committed?: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// Document Envelope & Version Management
+// ---------------------------------------------------------------------------
+
+export type DocType =
+  | "kernel"
+  | "bible"
+  | "opening_anchor"
+  | "genesis"
+  | "contract"
+  | "architecture"
+  | "blueprint";
+
+export type FieldControlType = "user_input" | "user_edited";
+export type DocLifecycleStatus = "draft" | "confirmed" | "outdated";
+
+export interface AuditIssue {
+  field_path: string;
+  issue: string;
+  suggested_value?: any;
+}
+
+export interface AuditCacheRecord {
+  content_hash: string;
+  passed: boolean;
+  blocking_conflicts: AuditIssue[];
+  warnings: AuditIssue[];
+  audited_at: string;
+}
+
+export interface DocumentVersionEnvelope<T = any> {
+  project_id: string;
+  doc_type: DocType;
+  version: number;
+  lifecycle_status: DocLifecycleStatus;
+  data: T;
+  field_sources: Record<string, FieldControlType>;
+  dependencies: Record<string, number>;
+  outdated_reason?: string | null;
+  audit_cache?: AuditCacheRecord | null;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface ProjectDocPointer {
+  project_id: string;
+  doc_type: DocType;
+  confirmed_version?: number | null;
+  working_version: number;
+  updated_at?: string;
+}
+
+export interface CascadeSuggestion {
+  field_path: string;
+  conflict_only: boolean;
+  is_user_edited: boolean;
+  proposed_value?: any;
+  reason: string;
+}
+
+export interface RevisionPreview {
+  preview_id: string;
+  project_id: string;
+  doc_type: DocType;
+  base_working_version: number;
+  base_content_hash: string;
+  target_field_path: string;
+  proposed_value?: any;
+  revision_note: string;
+  cascade_suggestions: CascadeSuggestion[];
+  expires_at: string;
+}
+
+export interface AuditReport {
+  passed: boolean;
+  blocking_conflicts: AuditIssue[];
+  warnings: AuditIssue[];
+  cached?: boolean;
+}
+
+export interface DecisionOption {
+  option_id: string;
+  title: string;
+  description: string;
+  rationale: string;
+  patch_field_path: string;
+  patch_value: any;
+}
+
+export interface DecisionProposeResponse {
+  decision_key: string;
+  options: DecisionOption[];
+}
+
+
+
 

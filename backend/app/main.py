@@ -11,9 +11,13 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import text
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from app.api.routes_architecture import router as architecture_router
+from app.api.routes_contract import router as contract_router
 from app.api.routes_director import router as director_router
+from app.api.routes_documents import router as documents_router, decision_router
 from app.api.routes_export import router as export_router
 from app.api.routes_foreshadow import router as foreshadow_router
+from app.api.routes_kernel import router as kernel_router
 from app.api.routes_onboarding import router as onboarding_router
 from app.api.routes_projects import router as projects_router
 from app.api.routes_render import router as render_router
@@ -143,6 +147,11 @@ app.include_router(system_router)
 app.include_router(onboarding_router)
 app.include_router(export_router)
 app.include_router(foreshadow_router)
+app.include_router(kernel_router)
+app.include_router(contract_router)
+app.include_router(architecture_router)
+app.include_router(documents_router)
+app.include_router(decision_router)
 
 
 

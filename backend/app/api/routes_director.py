@@ -7,8 +7,24 @@ from app.api.deps import IdempotencyKeyDep, SessionDep, UserDep
 from app.schemas.contracts import CustomInput
 from app.services import director as director_service
 from app.services import projects as project_service
+from app.services import working_state as working_state_service
+from app.services import chapter_execution as chapter_execution_service
+from app.schemas.execution_v3 import (
+    ActorPreviewRequest,
+    ActorPreviewResponse,
+    AutopilotRunRequest,
+    AutopilotRunResponse,
+    ChapterExecutionContextView,
+    DirectorOptionV3,
+    SelectAndRenderTurnRequest,
+)
 
 router = APIRouter(prefix="/api/projects/{project_id}", tags=["director"])
+
+# ===========================================================================
+# Legacy Beat Mode Endpoints (V1/V2 - Deprecated in favor of /execution/*)
+# 保留用于历史数据读取与底层数据库兼容，前端导演台已全量切换至 Director v3.0
+# ===========================================================================
 
 
 class SelectOptionBody(BaseModel):
@@ -206,3 +222,154 @@ async def conclude_session(
     return await director_service.conclude_session(
         session, project_id, session_id, str(user["id"])
     )
+
+
+class FinalizeChapterBody(BaseModel):
+    prose: str | None = None
+    note: str | None = None
+
+
+@router.get("/chapters/{chapter_id}/working-state")
+async def get_chapter_working_state(
+    project_id: str, chapter_id: str, session: SessionDep, user: UserDep
+) -> dict:
+    await project_service.get_project(session, project_id, str(user["id"]))
+    return await working_state_service.get_working_state_overview(
+        session, project_id, chapter_id
+    )
+
+
+@router.post("/chapters/{chapter_id}/finalize-atomic")
+async def finalize_chapter_atomic(
+    project_id: str,
+    chapter_id: str,
+    session: SessionDep,
+    user: UserDep,
+    payload: FinalizeChapterBody | None = None,
+) -> dict:
+    await project_service.get_project(session, project_id, str(user["id"]))
+    results = await working_state_service.finalize_chapter_atomic(
+        session, project_id, chapter_id, str(user["id"])
+    )
+    return {
+        "finalized": True,
+        "chapter_id": chapter_id,
+        "committed_deltas": [
+            r.model_dump(mode="json") if hasattr(r, "model_dump") else r
+            for r in results
+        ],
+    }
+
+
+# ===========================================================================
+# Execution Tier v3.0 Endpoints
+# ===========================================================================
+
+
+@router.get("/chapters/{chapter_id}/execution/context")
+async def get_execution_context(
+    project_id: str,
+    chapter_id: str,
+    session: SessionDep,
+    user: UserDep,
+) -> ChapterExecutionContextView:
+    """获取章节当前执行上下文视界（引力坐标、当前回合、待达路标、正文留痕等）。"""
+    await project_service.get_project(session, project_id, str(user["id"]))
+    return await chapter_execution_service.get_or_create_execution_context(
+        session, project_id, chapter_id, user_id=str(user["id"])
+    )
+
+
+@router.post("/chapters/{chapter_id}/execution/options")
+async def generate_turn_options(
+    project_id: str,
+    chapter_id: str,
+    session: SessionDep,
+    user: UserDep,
+    force_regenerate: bool = False,
+) -> list[DirectorOptionV3]:
+    """为当前回合生成/刷新 3 个差异化场景推进方案。"""
+    await project_service.get_project(session, project_id, str(user["id"]))
+    return await chapter_execution_service.generate_director_turn_options(
+        session, project_id, chapter_id, user_id=str(user["id"]), force_regenerate=force_regenerate
+    )
+
+
+@router.post("/chapters/{chapter_id}/execution/actor-preview")
+async def actor_preview_option(
+    project_id: str,
+    chapter_id: str,
+    payload: ActorPreviewRequest,
+    session: SessionDep,
+    user: UserDep,
+) -> ActorPreviewResponse:
+    """按需调用 Actor v2.0 对选定方案执行微试演（80~150字交锋台词）。"""
+    await project_service.get_project(session, project_id, str(user["id"]))
+    return await chapter_execution_service.preview_actor_turn(
+        session, project_id, chapter_id, payload.option_id, user_id=str(user["id"])
+    )
+
+
+@router.post("/chapters/{chapter_id}/execution/select-and-render")
+async def select_and_render_turn(
+    project_id: str,
+    chapter_id: str,
+    payload: SelectAndRenderTurnRequest,
+    session: SessionDep,
+    user: UserDep,
+) -> ChapterExecutionContextView:
+    """确认选择方案：状态引擎确定性执行 StateDelta，Narrator 一次性渲染 600~1000 字场景。"""
+    await project_service.get_project(session, project_id, str(user["id"]))
+    return await chapter_execution_service.execute_turn_select_and_render(
+        session,
+        project_id,
+        chapter_id,
+        option_id=payload.option_id,
+        custom_option=payload.custom_option,
+        user_id=str(user["id"]),
+    )
+
+
+@router.post("/chapters/{chapter_id}/execution/finalize-gate")
+async def finalize_chapter_gate(
+    project_id: str,
+    chapter_id: str,
+    session: SessionDep,
+    user: UserDep,
+    max_edits: int = 1,
+) -> ChapterExecutionContextView:
+    """触发 Reviewer v2.0 终审与 ChapterEditor 定向精修闭环交付。"""
+    await project_service.get_project(session, project_id, str(user["id"]))
+    return await chapter_execution_service.finalize_chapter_quality_gate(
+        session, project_id, chapter_id, user_id=str(user["id"]), max_edits=max_edits
+    )
+
+
+@router.post("/chapters/{chapter_id}/execution/commit-rollover")
+async def commit_chapter_state_and_rollover(
+    project_id: str,
+    chapter_id: str,
+    session: SessionDep,
+    user: UserDep,
+) -> ChapterExecutionContextView:
+    """终稿状态对账与跨章提交结算（ChapterStateCommitter）。"""
+    await project_service.get_project(session, project_id, str(user["id"]))
+    return await chapter_execution_service.reconcile_and_commit_chapter(
+        session, project_id, chapter_id, user_id=str(user["id"])
+    )
+
+
+@router.post("/chapters/{chapter_id}/execution/autopilot")
+async def run_autopilot(
+    project_id: str,
+    chapter_id: str,
+    payload: AutopilotRunRequest,
+    session: SessionDep,
+    user: UserDep,
+) -> AutopilotRunResponse:
+    """自动巡航模式：自动选优推进完全部回合，并完成终审与精修交付。"""
+    await project_service.get_project(session, project_id, str(user["id"]))
+    return await chapter_execution_service.run_autopilot_chapter(
+        session, project_id, chapter_id, user_id=str(user["id"]), max_edits=payload.max_edits
+    )
+

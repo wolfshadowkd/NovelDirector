@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import uuid
 from typing import Any
@@ -27,9 +28,11 @@ from app.services.common import (
     normalize_knowledge_value,
     payload_hash,
     transaction,
+    uuid_or_none,
 )
 from app.services.drift import detect_drift
-from app.services.state import field_dictionary
+from app.services.state import field_dictionary, value_shape
+from app.services.state.enums import normalize_enum
 from app.services.state.presentation import assign_presentation
 from app.services.state.projector import project_item
 from app.services.state.rules import validate_action_contract, validate_items
@@ -39,6 +42,8 @@ from app.services.state.state_view import (
     quantity_delta,
     structural_for,
 )
+
+logger = logging.getLogger("noveldirector.state.service")
 
 # (table, id column) per entity type — derived from the field dictionary so an
 # entity type is declared exactly once (P2-7).
@@ -51,12 +56,18 @@ ENTITY_LOOKUP: dict[str, tuple[str, str]] = {
 }
 
 SCALAR_CAS_FIELDS = {
-    "character": {"status", "core_fear", "current_goal", "emotion"},
-    "relationship": {"affinity", "trust", "stance", "relation_type"},
+    "character": {"status", "core_desire", "core_fear", "flaw", "speech_style"},
+    "relationship": {"affinity", "relation_type"},
     "thread": {"state", "progress"},
     "item_holding": {"quantity"},
     "foreshadow": {"state"},
-    "goal": {"progress"},
+    "goal": {"structural_progress"},
+}
+
+#: Delta 字段名与列名不一致的少数几处。CAS 要比的是列上的当前值，
+#: 不是 to_value：`goal.structural_progress` 落在 `goals.progress`。
+CAS_COLUMN = {
+    ("goal", "structural_progress"): "progress",
 }
 
 
@@ -93,9 +104,10 @@ def _auto_from_value(entity_type: str, row: dict[str, Any], field: str) -> Any:
     allowed = SCALAR_CAS_FIELDS.get(entity_type, set())
     if field not in allowed:
         return None
-    value = row.get(field)
-    if field in {"progress", "quantity"} and value is not None:
-        return float(value) if field == "progress" else int(value)
+    column = CAS_COLUMN.get((entity_type, field), field)
+    value = row.get(column)
+    if column in {"progress", "quantity"} and value is not None:
+        return float(value) if column == "progress" else int(value)
     return value
 
 
@@ -114,7 +126,12 @@ async def _validate_draft(
     items: list[dict[str, Any]] = []
     for item in sorted(draft.items, key=lambda i: i.seq):
         try:
-            field_dictionary.validate_shape(item.entity_type, item.field)
+            # 提交边界放行旧字段名：升级前已生成、此刻正摆在作者眼前的选项带着
+            # `emotion` / `trust` 这类名字，直接拒掉等于让按钮点不动。模型边界
+            # （`director._normalize_items`）用的是严格模式，新选项只会用文档词表。
+            field_dictionary.validate_shape(
+                item.entity_type, item.field, legacy=True
+            )
         except ValueError as exc:
             raise HardValidationFailed(str(exc)) from exc
 
@@ -124,7 +141,89 @@ async def _validate_draft(
             entity_id = None
         if item.entity_type == "timeline" and item.field == "add_event":
             entity_id = entity_id or str(uuid.uuid4())
+
+        # 智能实体 ID 自动兜底（仅针对系统选项，防模型漏传或已有选项缺失 entity_id）
+        if not entity_id and (draft.source == "system_option" or draft.option_id):
+            if item.entity_type in {"character", "knowledge"}:
+                protagonist_row = await fetch_one(
+                    session,
+                    """
+                    SELECT id FROM characters
+                    WHERE project_id = :pid AND (role = 'protagonist' OR status = 'alive')
+                    ORDER BY (role = 'protagonist') DESC, created_at ASC LIMIT 1
+                    """,
+                    pid=project_id,
+                )
+                if protagonist_row:
+                    entity_id = str(protagonist_row["id"])
+            elif item.entity_type == "goal":
+                c_goal_id = chapter.get("goal_id")
+                if c_goal_id:
+                    entity_id = str(c_goal_id)
+                else:
+                    goal_row = await fetch_one(
+                        session,
+                        """
+                        SELECT id FROM goals
+                        WHERE project_id = :pid AND status = 'active'
+                        ORDER BY (level = 'chapter' AND ref_no = :cno) DESC, (level = 'chapter') DESC, created_at ASC LIMIT 1
+                        """,
+                        pid=project_id,
+                        cno=int(chapter.get("chapter_no") or 1),
+                    )
+                    if goal_row:
+                        entity_id = str(goal_row["id"])
+            elif item.entity_type == "thread":
+                thread_row = await fetch_one(
+                    session,
+                    """
+                    SELECT id FROM plot_threads
+                    WHERE project_id = :pid AND state NOT IN ('closed', 'abandoned')
+                    ORDER BY is_main DESC, created_at ASC LIMIT 1
+                    """,
+                    pid=project_id,
+                )
+                if thread_row:
+                    entity_id = str(thread_row["id"])
+
+        if entity_id and uuid_or_none(entity_id) is None:
+            # 兼容模型误将角色名或剧情线名作为 entity_id 的情况
+            if item.entity_type == "character":
+                c_row = await fetch_one(
+                    session,
+                    "SELECT id FROM characters WHERE project_id = :pid AND name = :name LIMIT 1",
+                    pid=project_id,
+                    name=entity_id,
+                )
+                if c_row:
+                    entity_id = str(c_row["id"])
+            elif item.entity_type == "thread":
+                t_row = await fetch_one(
+                    session,
+                    "SELECT id FROM plot_threads WHERE project_id = :pid AND name = :name LIMIT 1",
+                    pid=project_id,
+                    name=entity_id,
+                )
+                if t_row:
+                    entity_id = str(t_row["id"])
+            elif item.entity_type == "goal":
+                g_row = await fetch_one(
+                    session,
+                    "SELECT id FROM goals WHERE project_id = :pid AND title = :title LIMIT 1",
+                    pid=project_id,
+                    title=entity_id,
+                )
+                if g_row:
+                    entity_id = str(g_row["id"])
+
         if item.entity_type == "knowledge" and not entity_id:
+            if draft.source == "system_option" or draft.option_id:
+                logger.warning(
+                    "Skipping orphan system_option item with missing entity_id: %s.%s",
+                    item.entity_type,
+                    item.field,
+                )
+                continue
             raise HardValidationFailed(
                 "knowledge/add requires entity_id of the character",
                 details={"entity_type": item.entity_type, "field": item.field},
@@ -150,6 +249,13 @@ async def _validate_draft(
                     },
                 ) from exc
         if not entity_id and not is_creation and item.entity_type != "world":
+            if draft.source == "system_option" or draft.option_id:
+                logger.warning(
+                    "Skipping orphan system_option item with missing entity_id: %s.%s",
+                    item.entity_type,
+                    item.field,
+                )
+                continue
             raise HardValidationFailed(
                 "entity_id is required for this field",
                 details={"entity_type": item.entity_type, "field": item.field},
@@ -171,10 +277,34 @@ async def _validate_draft(
             # 真正不可用的形态原样返回，由 `validate_items` 的 `knowledge_shape`
             # 用中文说清楚。
             to_value = normalize_knowledge_value(to_value)
-        elif item.field == "progress":
+        elif item.field in {"progress", "structural_progress"}:
             # 同理：`thread.progress` 是 0~1，`goals.progress` 是 0~100，模型写的
             # 百分数在修复前就已经落进选项里了。
             to_value = coerce_progress(item.entity_type, to_value)
+
+        # 枚举字段在**这里**归一化，而不是等到投影时才做：重放读的是
+        # `delta_items.to_value`，如果明细里存着「已放弃」而库里是 'abandoned'，
+        # 对账会报一条永远修不掉的差异。归一化后的值同时进明细和库。
+        to_value = normalize_enum(item.entity_type, item.field, to_value)
+
+        # 值形状契约（`state/value_shape.py`）：长度、整数范围这类列限制。
+        # 在这里收敛而不是留给 projector，是因为提交不可逆——截断一两个字符
+        # 比让作者在最后一步吃 422/500 好；修不动的形状（`trust` 给了一句
+        # 「高」）仍然拒绝，绝不猜一个数字写进去。
+        to_value, shape_problems = value_shape.coerce_value(
+            item.entity_type, item.field, to_value
+        )
+        if shape_problems:
+            problem = shape_problems[0]
+            raise HardValidationFailed(
+                problem["message"],
+                details={
+                    "entity_type": item.entity_type,
+                    "field": item.field,
+                    "seq": item.seq,
+                    "value": problem.get("value"),
+                },
+            )
 
         items.append(
             {
@@ -186,7 +316,7 @@ async def _validate_draft(
                 "from_value": from_value,
                 "to_value": to_value,
                 "reason": item.reason,
-                "presentation_requirement": item.presentation_requirement,
+                "must_present": item.must_present,
             }
         )
 
@@ -558,6 +688,8 @@ async def commit_delta(
     user_id: str,
     expected_state_version: int | None = None,
     idempotency_key: str | None = None,
+    event_kind: str = "fact",
+    correction_of: str | None = None,
 ) -> CommitResult:
     key = idempotency_key or f"auto:{uuid.uuid4()}"
     draft_hash = payload_hash(draft.model_dump(mode="json"))
@@ -618,6 +750,33 @@ async def commit_delta(
                 details={"chapter_id": str(chapter["id"]), "status": chapter["status"]},
             )
 
+        if event_kind not in {"fact", "correction", "branch"}:
+            raise HardValidationFailed(
+                "unknown event kind", details={"event_kind": event_kind}
+            )
+        if event_kind == "correction":
+            if not correction_of:
+                raise HardValidationFailed(
+                    "correction event must reference the corrected event",
+                    details={"event_kind": event_kind},
+                )
+            target = await fetch_one(
+                session,
+                "SELECT id, chapter_id FROM state_deltas WHERE project_id = :pid AND id = :did",
+                pid=project_id,
+                did=correction_of,
+            )
+            if not target:
+                raise HardValidationFailed(
+                    "correction target does not exist in this project",
+                    details={"correction_of": correction_of},
+                )
+        elif correction_of:
+            raise HardValidationFailed(
+                "correction_of is only valid for event_kind=correction",
+                details={"event_kind": event_kind},
+            )
+
         scene = None
         if draft.scene_id:
             scene = await fetch_one(
@@ -671,10 +830,11 @@ async def commit_delta(
             INSERT INTO state_deltas
                 (project_id, branch_no, chapter_id, scene_id, source, status,
                  changes, user_custom_input, idempotency_key, state_version,
-                 actor_user_id, payload_hash, committed_at)
+                 actor_user_id, payload_hash, committed_at, event_kind, correction_of)
             VALUES
                 (:pid, :branch, :cid, :sid, :source, 'committed',
-                 CAST(:changes AS JSONB), :custom_text, :key, :version, :uid, :hash, now())
+                 CAST(:changes AS JSONB), :custom_text, :key, :version, :uid, :hash, now(),
+                 :event_kind, :correction_of)
             RETURNING *
             """,
             pid=project_id,
@@ -695,6 +855,8 @@ async def commit_delta(
             version=new_version,
             uid=user_id,
             hash=draft_hash,
+            event_kind=event_kind,
+            correction_of=correction_of,
         )
         delta_id = str(delta["id"])
 
@@ -704,12 +866,10 @@ async def commit_delta(
                 """
                 INSERT INTO delta_items
                     (project_id, delta_id, seq, entity_type, entity_id, entity_key,
-                     field, from_value, to_value, reason,
-                     presentation_requirement, presentation_state)
+                     field, from_value, to_value, reason, must_present)
                 VALUES
                     (:pid, :did, :seq, :etype, :eid, :ekey, :field,
-                     CAST(:frm AS JSONB), CAST(:to AS JSONB), :reason,
-                     :requirement, :state)
+                     CAST(:frm AS JSONB), CAST(:to AS JSONB), :reason, :must_present)
                 RETURNING id
                 """,
                 pid=project_id,
@@ -722,8 +882,7 @@ async def commit_delta(
                 frm=json_dumps(item["from_value"]) if item["from_value"] is not None else None,
                 to=json_dumps(item["to_value"]) if item["to_value"] is not None else None,
                 reason=item["reason"],
-                requirement=item["presentation_requirement"],
-                state="offstage" if item["presentation_requirement"] == "offstage" else "pending",
+                must_present=item["must_present"],
             )
             item["id"] = str(inserted["id"])
 
@@ -867,6 +1026,10 @@ async def commit_delta(
                 },
             )
 
+        # 回边：return 发生在事务块内，`transaction()` 的 COMMIT 不会执行，
+        # 所以这里必须显式提交，否则整份 Delta 静默回滚（旧代码同理）。
+        await session.commit()
+
         if settings.snapshot_every_versions > 0 and new_version % settings.snapshot_every_versions == 0:
             state = await load_state(session, project_id)
             await session.execute(
@@ -879,7 +1042,9 @@ async def commit_delta(
                         (:pid, :cid, :version, :branch, 1, :checksum,
                          CAST(:snapshot AS JSONB), 'periodic',
                          (SELECT current_plan_version_id FROM projects WHERE id = :pid))
-                    ON CONFLICT (project_id, branch_no, state_version) DO NOTHING
+                    -- 唯一约束 0016 起含 kind：同一 state_version 允许并存
+                    -- periodic / chapter_finalize / initial(Genesis) 多种快照。
+                    ON CONFLICT (project_id, branch_no, state_version, kind) DO NOTHING
                     """
                 ),
                 {
@@ -940,8 +1105,7 @@ async def get_delta(session: AsyncSession, project_id: str, delta_id: str) -> di
         session,
         """
         SELECT id, seq, entity_type, entity_id, entity_key, field,
-               from_value, to_value, reason, presentation_requirement,
-               presentation_state
+               from_value, to_value, reason, must_present
         FROM delta_items WHERE delta_id = :did ORDER BY seq
         """,
         did=delta_id,

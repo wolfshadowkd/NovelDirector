@@ -126,7 +126,7 @@ async def test_extractor_output_with_unknown_entity_id_is_not_silently_accepted(
                     "seq": 1,
                     "entity_type": "character",
                     "entity_id": "11111111-1111-1111-1111-111111111111",
-                    "field": "current_goal",
+                    "field": "core_desire",
                     "to_value": "去东海岸",
                 }
             ],
@@ -179,7 +179,7 @@ async def test_tolerated_wrapper_keeps_model_values_and_commits_in_two_steps(
                         "seq": 1,
                         "entity_type": "character",
                         "entity_id": hero["id"],
-                        "field": "current_goal",
+                        "field": "core_desire",
                         "to_value": "查清钟楼为何停在十一点五十九分",
                         "reason": "作者指定",
                     },
@@ -208,7 +208,7 @@ async def test_tolerated_wrapper_keeps_model_values_and_commits_in_two_steps(
     body = draft.json()
 
     # 模型给的值原样保留 —— 不是桩函数编的。
-    goals = [i["to_value"] for i in body["draft"]["items"] if i["field"] == "current_goal"]
+    goals = [i["to_value"] for i in body["draft"]["items"] if i["field"] == "core_desire"]
     assert goals == ["查清钟楼为何停在十一点五十九分"]
     assert body["passed_filter"] is True
     assert body["violations"] == []
@@ -228,9 +228,9 @@ async def test_tolerated_wrapper_keeps_model_values_and_commits_in_two_steps(
 
     state = (await client.get(f"/api/projects/{pid}/state")).json()
     after = {row["name"]: row for row in state["characters"]}["林昭"]
-    assert after["current_goal"] == "查清钟楼为何停在十一点五十九分"
+    assert after["core_desire"] == "查清钟楼为何停在十一点五十九分"
     # 作者原话只落在审计字段，没有污染任何状态值。
-    assert author_text not in after["current_goal"]
+    assert author_text not in after["core_desire"]
     assert any("面馆" in (e.get("summary") or "") for e in state["timeline"])
 
     async with session_factory() as session:

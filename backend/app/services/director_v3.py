@@ -1,0 +1,743 @@
+"""Director v3.0: 回合级场景导演台服务。
+
+核心原则：
+1. 全水合白名单：真实中文名 + 角色 ID + 性格指纹，严禁“主角=好友”错位。
+2. 注入真实已知 fact_key 列表，杜绝 blind guess 幻觉。
+3. 强类型 StateDeltas 替换脆弱的 to_value 万能字典。
+4. 内置叙事引力（Gravity Clock）：感知当前回合与剩余路标，最终回合强制收束至 exit_hook。
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from typing import Any
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.errors import HardValidationFailed
+
+from app.schemas.arc_blueprint import ChapterBlueprint
+from app.schemas.contract_v2 import StoryContractV2
+from app.schemas.execution_v3 import (
+    CharacterUpdateV3,
+    DirectorOptionV3,
+    DirectorOptionsOutputV3,
+    DirectorScoresV3,
+    DramaticIntentV3,
+    InventoryOpV3,
+    KnowledgeGainV3,
+    RelationshipUpdateV3,
+    StateDeltasV3,
+    ThreadProgressUpdateV3,
+)
+from app.schemas.runtime_state import RuntimeStateV2
+from app.services.common import json_dumps
+from app.services.model_gateway import GatewayResponse, model_gateway
+
+logger = logging.getLogger("noveldirector.director_v3")
+
+DIRECTOR_SYSTEM_PROMPT = """你是商业网文共创系统的场景导演节点（Scene Director）。
+
+## 任务
+根据当前 RuntimeState、本章路标蓝图（Chapter Blueprint）及契约红线，为【当前回合（Turn）】构思恰好 3 个在行动路线、戏剧策略或基调呈现上截然不同的推进方案。
+
+## 核心原则
+1. 路标引力与收敛控制：
+   - 必须优先推进尚未完成的【待抵达路标(pending_waypoints)】。
+   - 【专注当前主攻路标，严禁抢戏越界】：每个非最终回合（is_final_turn = false）只需专心演完当前主攻的目标路标即可稳健收住，严禁贪多抢戏把后续回合才该发生的路标剧情（如后续回合才该发生的核心道具获取、关键人物登场、核心反转等）提前演完！把戏份和悬念留给下一回合。
+   - 若当前已是本章最后一个回合（is_final_turn = true），3 个方案都必须在本回合内完成所有剩余路标并收束至【章末钩子(exit_hook)】。
+2. 严守契约与时间线红线：
+   - 未解锁的 timeline_guards 除非本方案显式通过 unlocks_guard_ids 触发，否则严禁提前使用其结果。
+   - 严禁泄露 secrecy_guards 中的禁透谜底。
+   - 必须落实 style_and_tone_guard（如喜剧反差、悬疑压迫等），拒绝千篇一律的套路。
+3. 严禁重复与抄袭：绝对不能重复【本章节已发生事件】或【上一批未采纳选项】的套路。
+4. 三个方案必须真实分化（同题异构，严禁雷同）：
+   - 【策略互斥】：3 个方案的 strategy_type 必须各不相同！严禁出现两个方案使用相同的 strategy_type（例如：方案A用 advance_main 稳健推进，方案B用 conflict_escalation 或 reversal 突发剧变/反转，方案C用 humor_relief 或 foreshadow 黑色幽默破局/伏笔深挖）。
+   - 【动作与内容严禁复制】：3 个方案的 turn_beat_outline、risk_or_cost、dramatic_intent 必须完全独立构思！严禁在不同方案之间复制相同或近似的句子与动作描写，严禁仅修改标题而沿用相同细纲正文！违者判定为严重生成失败。
+   - 【并列可行】：严禁把 3 个选项拆解为时间上的串行步骤 1、步骤 2、步骤 3！它们是【并列的 3 条可行路径】，供作者挑选其一执行！
+   - 除非是本章最终收束回合，否则 3 个方案都应当聚焦于实现【当前待达成的首个目标路标（current_target_waypoint）】，但提供 3 种截然不同的行动走位、戏剧策略与代价权衡（例如：方案A智取潜入、方案B正面威慑、方案C示弱反杀）。
+5. 实体引用精确：所有 character_id、thread_id、foreshadow_id、waypoint_id 必须严格取自【实体白名单】，严禁自造 ID。
+6. 思考与推演收敛硬约束（Thinking Discipline）：
+   - 聚焦 3 个方案的策略差异：深度推演当前回合的核心戏剧冲突与 3 种差异化走位，严禁脑内复述全量上下文或上轮细纲。
+   - 内部思考控制在 1000~2000 字以内：快速敲定 3 条方案的策略差异、代价权衡与因果逻辑即可。
+   - 严禁在思考过程中提前起草完整 JSON 草稿或伪代码；想清方案架构后立刻结束思考，直接输出最终合法 JSON。
+
+## 输出 JSON Schema
+只输出合法 JSON 对象（首字符 `{`，尾字符 `}`，禁止 Markdown 围栏与额外解释）：
+{
+  "options": [
+    {
+      "option_id": "A | B | C",
+      "strategy_type": "advance_main | humor_relief | conflict_escalation | reversal | foreshadow | character_arc",
+      "title": "string（8~16字，明确指出本场戏怎么演）",
+      "scene_location": "string（本回合发生的具体场景名称）",
+      "turn_beat_outline": ["string（3~4句按顺序展开的本回合场景动作/交锋简述，支撑600~1000字完整戏份）"],
+      "risk_or_cost": "string（选择该方案将带来的代价、隐患或关系张力）",
+      "dramatic_intent": {
+        "dramatic_goal": "string（本场核心戏剧冲突）",
+        "emotional_shift": "string（情绪曲线，如：插科打诨->突生变故->惊险反转）",
+        "information_gap": "string（本场人物之间的认知差）",
+        "dialogue_subtext": "string（人物台词潜台词与互动化学反应）"
+      },
+      "state_deltas": {
+        "character_updates": [
+          {
+            "character_id": "string",
+            "status": "alive | dead | missing | unknown | null（不变则 null）",
+            "emotional_state": "string | null",
+            "location_name": "string | null",
+            "stat_changes": {}
+          }
+        ],
+        "relationship_updates": [
+          {
+            "character_ids": ["string", "string"],
+            "affinity_delta": "integer（-30~30）",
+            "trust_delta": "integer（-30~30）",
+            "new_dynamic": "string | null"
+          }
+        ],
+        "inventory_ops": [
+          {
+            "action": "gain | lose | use | transfer",
+            "owner_character_id": "string",
+            "item_name": "string",
+            "persistence": "standard | persistent_across_resets"
+          }
+        ],
+        "knowledge_gains": [
+          {
+            "character_id": "string",
+            "fact_key": "string（英文短标识）",
+            "fact": "string（本回合新获悉的事实）",
+            "persistence": "standard | persistent_across_resets"
+          }
+        ],
+        "thread_progress_updates": [
+          { "thread_id": "string", "new_progress": "number（0.0~1.0）" }
+        ],
+        "foreshadow_ops": [
+          { "foreshadow_id": "string", "action": "plant | reinforce | reveal | close", "note": "string" }
+        ],
+        "fulfills_waypoint_ids": ["string（本回合明确达成的 waypoint_id）"],
+        "unlocks_guard_ids": ["string（若本回合正式触发了未发生事件，填其 guard_id）"],
+        "timeline_event_summary": "string（一句话客观记录本回合结束时已发生的 Canon 事实）"
+      },
+      "scores": {
+        "waypoint_alignment": "number（0~10）",
+        "character_arc_fit": "number（0~10）",
+        "tone_and_hook_strength": "number（0~10）",
+        "novelty": "number（0~10）"
+      }
+    }
+  ]
+}"""
+
+
+def build_director_user_prompt(
+    *,
+    chapter_no: int,
+    chapter_title: str,
+    current_turn: int,
+    estimated_turns: int,
+    chapter_blueprint: ChapterBlueprint | dict[str, Any],
+    runtime_state: RuntimeStateV2 | dict[str, Any],
+    contract: StoryContractV2 | dict[str, Any],
+    architecture: dict[str, Any] | None = None,
+    bible: dict[str, Any] | None = None,
+    rejected_option_titles: list[str] | None = None,
+    completed_waypoint_ids: list[str] | None = None,
+) -> str:
+    """构建 Director v3.0 User Prompt"""
+    is_final_turn = current_turn >= estimated_turns
+
+    # 1. 待抵达路标 (Pending Waypoints)
+    cb_dict = chapter_blueprint if isinstance(chapter_blueprint, dict) else chapter_blueprint.model_dump()
+    all_wps = cb_dict.get("waypoints", []) or []
+    
+    # 提取已达成的路标
+    fulfilled_ids = set(completed_waypoint_ids or [])
+    if isinstance(runtime_state, RuntimeStateV2):
+        for wp_item in runtime_state.narrative_tracker.current_chapter_waypoints:
+            if getattr(wp_item, "fulfilled", False) or getattr(wp_item, "checked", False):
+                fulfilled_ids.add(getattr(wp_item, "requirement_id", "") or "")
+                fulfilled_ids.add(getattr(wp_item, "description", "") or "")
+                fulfilled_ids.add(getattr(wp_item, "item_text", "") or "")
+    elif isinstance(runtime_state, dict):
+        nt = runtime_state.get("narrative_tracker", {})
+        for wp_item in nt.get("current_chapter_waypoints", []):
+            if isinstance(wp_item, dict) and (wp_item.get("fulfilled") or wp_item.get("checked")):
+                fulfilled_ids.add(wp_item.get("requirement_id", "") or "")
+                fulfilled_ids.add(wp_item.get("description", "") or "")
+                fulfilled_ids.add(wp_item.get("item_text", "") or "")
+    fulfilled_ids.discard("")
+
+    pending_waypoints = []
+    for wp in all_wps:
+        wp_id = wp.get("waypoint_id") if isinstance(wp, dict) else getattr(wp, "waypoint_id", "")
+        wp_obj = wp.get("objective") if isinstance(wp, dict) else getattr(wp, "objective", "")
+        if wp_id not in fulfilled_ids and wp_obj not in fulfilled_ids:
+            pending_waypoints.append({
+                "waypoint_id": wp_id,
+                "order": wp.get("order") if isinstance(wp, dict) else getattr(wp, "order", 1),
+                "objective": wp_obj,
+                "tone_checkpoint": wp.get("tone_checkpoint") if isinstance(wp, dict) else getattr(wp, "tone_checkpoint", None),
+                "unlocks_timeline_guard": wp.get("unlocks_timeline_guard") if isinstance(wp, dict) else getattr(wp, "unlocks_timeline_guard", None),
+            })
+
+    # 2. 角色全水合状态（真实姓名 + 弧光阶段 + 状态）
+    characters_status = []
+    rs_chars = {}
+    if isinstance(runtime_state, RuntimeStateV2):
+        rs_chars = runtime_state.world_snapshot.character_states
+        char_arc_progress = getattr(runtime_state.narrative_tracker, "character_arc_progress", {}) or {}
+    else:
+        ws = (runtime_state or {}).get("world_snapshot", {})
+        rs_chars = ws.get("character_states", {})
+        char_arc_progress = (runtime_state or {}).get("narrative_tracker", {}).get("character_arc_progress", {}) or {}
+
+    bible_chars = (bible or {}).get("characters", []) or []
+    bible_char_map = {c.get("character_id") or c.get("id"): c for c in bible_chars if isinstance(c, dict)}
+
+    for c_id, c_state in rs_chars.items():
+        b_info = bible_char_map.get(c_id, {})
+        name = getattr(c_state, "name", None) or b_info.get("name", c_id)
+        role = getattr(c_state, "role_tier", None) or b_info.get("role", "supporting")
+        current_arc_stage = char_arc_progress.get(c_id, "stage_01")
+        if isinstance(c_state, dict):
+            phys_cond = c_state.get("physical_condition", "正常")
+            emo_state = c_state.get("emotional_state", "冷静")
+            curr_goals = c_state.get("current_goals", [])
+        else:
+            phys_cond = getattr(c_state, "physical_condition", "正常") or "正常"
+            emo_state = getattr(c_state, "emotional_state", "冷静") or "冷静"
+            curr_goals = getattr(c_state, "current_goals", []) or []
+
+        characters_status.append({
+            "character_id": c_id,
+            "name": name,
+            "role_tier": role,
+            "current_arc_stage": current_arc_stage,
+            "physical_condition": phys_cond,
+            "emotional_state": emo_state,
+            "current_goals": curr_goals,
+            "speech_style": b_info.get("speech_style", ""),
+            "persona_tags": b_info.get("persona_tags", []),
+        })
+
+    # 3. 关系与道具
+    if isinstance(runtime_state, RuntimeStateV2):
+        active_loc = f"{runtime_state.world_snapshot.active_location_id}（{runtime_state.world_snapshot.active_location_env}）"
+        relationships = [r.model_dump() for r in runtime_state.world_snapshot.relationship_states]
+        inventories = [i.model_dump() for i in runtime_state.world_snapshot.inventory_states]
+        knowledge_keys = {
+            cid: [f.fact_key for f in getattr(kstate, "facts", [])] if hasattr(kstate, "facts") else list((kstate or {}).get("facts", {}).keys())
+            for cid, kstate in runtime_state.world_snapshot.knowledge_states.items()
+        }
+        raw_events = getattr(runtime_state.narrative_tracker, "committed_events", [])
+        committed_events = [
+            (e.summary if hasattr(e, "summary") else (e.get("summary") if isinstance(e, dict) else str(e)))
+            for e in raw_events
+            if getattr(e, "chapter_no", None) == chapter_no or (isinstance(e, dict) and e.get("chapter_no") == chapter_no) or getattr(e, "summary", None)
+        ]
+        unlocked_guards = set(getattr(runtime_state.narrative_tracker, "unlocked_timeline_guards", []))
+    else:
+        ws = (runtime_state or {}).get("world_snapshot", {})
+        active_loc = f"{ws.get('active_location_id')}（{ws.get('active_location_env')}）"
+        relationships = ws.get("relationship_states", []) or ws.get("relationships", [])
+        inventories = ws.get("inventory_states", [])
+        knowledge_keys = {
+            cid: [f.get("fact_key") for f in kstate.get("facts", [])] if isinstance(kstate.get("facts"), list) else list((kstate or {}).get("facts", {}).keys())
+            for cid, kstate in ws.get("knowledge_states", {}).items()
+        }
+        raw_events = (runtime_state or {}).get("narrative_tracker", {}).get("committed_events", [])
+        committed_events = [
+            (e.get("summary") if isinstance(e, dict) else (getattr(e, "summary", None) or str(e)))
+            for e in raw_events
+            if (isinstance(e, dict) and e.get("chapter_no") == chapter_no) or getattr(e, "chapter_no", None) == chapter_no or (isinstance(e, dict) and e.get("summary"))
+        ]
+        unlocked_guards = set((runtime_state or {}).get("narrative_tracker", {}).get("unlocked_timeline_guards", []))
+
+    # 4. 契约红线
+    c_dict = (
+        contract.model_dump()
+        if isinstance(contract, StoryContractV2)
+        else (contract or {})
+    )
+    all_tl_guards = c_dict.get("timeline_guards", []) or []
+    locked_timeline_guards = [
+        g for g in all_tl_guards
+        if (g.get("guard_id") if isinstance(g, dict) else getattr(g, "guard_id", "")) not in unlocked_guards
+    ]
+    secrecy_guards = c_dict.get("secrecy_guards", []) or []
+    style_guard = c_dict.get("style_and_tone_guard", {}) or {}
+
+    # 5. 白名单
+    char_whitelist = {c["character_id"]: c["name"] for c in characters_status}
+    thread_whitelist = {
+        (t.get("thread_id") or t.get("local_key")): t.get("name")
+        for t in (architecture or {}).get("narrative_threads", [])
+        if isinstance(t, dict)
+    }
+    foreshadow_whitelist = {
+        (f.get("foreshadow_id") or f.get("id")): f.get("summary") or f.get("description")
+        for f in (architecture or {}).get("mystery_and_foreshadow_blueprint", {}).get("foreshadow_blueprints", [])
+        if isinstance(f, dict)
+    }
+    waypoint_whitelist = {
+        wp["waypoint_id"]: wp["objective"]
+        for wp in pending_waypoints
+    }
+
+    # 6. 时钟压力
+    clock_step = 1
+    if architecture and architecture.get("world_escalation_clock"):
+        steps = architecture["world_escalation_clock"]
+        clock_step = steps[min(current_turn - 1, len(steps) - 1)] if steps else 1
+
+    freedom_space = cb_dict.get("director_freedom_space", "允许自由设计破局手段与对峙走位")
+    exit_hook = cb_dict.get("exit_hook", "章末留下强烈期待")
+
+    return f"""## 回合调度坐标
+- 当前进度：第 {chapter_no} 章《{chapter_title}》 | Turn {current_turn} / {estimated_turns} (is_final_turn={str(is_final_turn).lower()})
+- 本章自由发挥空间：{freedom_space}
+- 本章预期钩子：{json_dumps(exit_hook)}
+- 待抵达路标（Pending Waypoints）：{json_dumps(pending_waypoints)}
+
+## 当前实时世界状态（RuntimeState 快照）
+- 当前地点与环境：{active_loc}
+- 出场及关联人物状态（含当前弧光阶段）：{json_dumps(characters_status)}
+- 现有关系与道具：{json_dumps({"relationships": relationships, "inventories": inventories})}
+- 各角色当前已知事实（fact_key）：{json_dumps(knowledge_keys)}
+- 外部时钟压力：{json_dumps(clock_step)}
+
+## 契约红线（不可违背）
+- 尚未解锁的时间线禁区（若本回合触发则必须在 unlocks_guard_ids 声明）：{json_dumps(locked_timeline_guards)}
+- 剧透保密锁（严禁提前透露）：{json_dumps(secrecy_guards)}
+- 文风与防 OOC 要求：{json_dumps(style_guard)}
+
+## 实体白名单（必须严格使用以下 ID）
+- characters: {json_dumps(char_whitelist)}
+- threads: {json_dumps(thread_whitelist)}
+- foreshadows: {json_dumps(foreshadow_whitelist)}
+- waypoints: {json_dumps(waypoint_whitelist)}
+
+## 去重参考
+- 本章前几回合已提交事件：{json_dumps(committed_events)}
+- 上一批已否决选项标题：{json_dumps(rejected_option_titles or [])}
+
+请构思 3 个差异化场景回合方案 JSON。"""
+
+
+def _fallback_director_options(
+    chapter_blueprint: ChapterBlueprint | dict[str, Any] | int | None = None,
+    current_turn: int = 1,
+    estimated_turns: int = 3,
+    char_whitelist: dict[str, str] | None = None,
+    pending_waypoints: list[dict[str, Any]] | None = None,
+    scene_location: str = "避难所主控区",
+    **kwargs: Any,
+) -> DirectorOptionsOutputV3:
+    """确定性兜底生成 3 个符合 Schema 的场景选项"""
+    ch_no = 1
+    if isinstance(chapter_blueprint, int):
+        ch_no = chapter_blueprint
+    elif chapter_blueprint is not None:
+        if isinstance(chapter_blueprint, ChapterBlueprint):
+            ch_no = chapter_blueprint.chapter_no
+            estimated_turns = chapter_blueprint.estimated_turns
+            if pending_waypoints is None:
+                pending_waypoints = [w.model_dump() for w in chapter_blueprint.waypoints]
+        elif isinstance(chapter_blueprint, dict):
+            ch_no = chapter_blueprint.get("chapter_no", 1)
+            estimated_turns = chapter_blueprint.get("estimated_turns", estimated_turns)
+            if pending_waypoints is None:
+                pending_waypoints = chapter_blueprint.get("waypoints", [])
+
+    if char_whitelist is None:
+        char_whitelist = {}
+        runtime_state = kwargs.get("runtime_state")
+        if isinstance(runtime_state, RuntimeStateV2):
+            for cid, c in runtime_state.world_snapshot.character_states.items():
+                char_whitelist[cid] = getattr(c, "name", cid)
+
+    c_ids = list(char_whitelist.keys())
+    c1 = c_ids[0] if c_ids else "c1"
+    c2 = c_ids[1] if len(c_ids) > 1 else "c2"
+    c1_name = char_whitelist.get(c1, "林越")
+    c2_name = char_whitelist.get(c2, "陈默")
+
+    wp_id = "wp_default"
+    wp_obj = "推进核心线索调查"
+    if pending_waypoints:
+        first_wp = pending_waypoints[0]
+        if isinstance(first_wp, dict):
+            wp_id = first_wp.get("waypoint_id", "wp_default")
+            wp_obj = first_wp.get("objective", "推进核心线索调查")
+        elif hasattr(first_wp, "waypoint_id"):
+            wp_id = getattr(first_wp, "waypoint_id", "wp_default")
+            wp_obj = getattr(first_wp, "objective", "推进核心线索调查")
+
+    is_final = kwargs.get("is_final_turn", current_turn >= estimated_turns)
+
+    opt_a = DirectorOptionV3(
+        option_id="A",
+        strategy_type="advance_main",
+        title="智斗摸查核心枢纽" if not is_final else "合力破局收紧网口",
+        scene_location=scene_location,
+        turn_beat_outline=[
+            f"{c1_name}与{c2_name}在{scene_location}碰头，压低声音确认异常参数与外部动态。",
+            f"两人借巡视掩护深入关键仪器节点，险些与突发警报迎面撞上。",
+            f"{c1_name}临场冷静调换布线，暗中搜集到证明危机倒计时的直接物证。",
+        ],
+        risk_or_cost=f"行动痕迹引起监控轻微报警，{c2_name}精神高度紧绷。",
+        dramatic_intent=DramaticIntentV3(
+            dramatic_goal="在不惊动外部的前提下完成目标摸查",
+            emotional_shift="高度戒备 -> 险遭暴露的窒息感 -> 智力破局的短暂释然",
+            information_gap=f"{c1_name}掌握循环规律，而{c2_name}仅以为是一场偶发事故",
+            dialogue_subtext="表面平淡对答，实则句句在试探安全退路",
+        ),
+        state_deltas=StateDeltasV3(
+            character_updates=[
+                CharacterUpdateV3(character_id=c1, emotional_state="冷静果决"),
+                CharacterUpdateV3(character_id=c2, emotional_state="高度戒备"),
+            ],
+            relationship_updates=[
+                RelationshipUpdateV3(character_ids=[c1, c2], trust_delta=5, new_dynamic="战术默契加深"),
+            ],
+            inventory_ops=[
+                InventoryOpV3(action="gain", owner_character_id=c1, item_name="异常记录微晶"),
+            ],
+            knowledge_gains=[
+                KnowledgeGainV3(character_id=c1, fact_key="fact_clock_anomaly", fact="避难所时钟存在人工调慢痕迹"),
+            ],
+            thread_progress_updates=[ThreadProgressUpdateV3(thread_id="t1", new_progress=0.35)],
+            fulfills_waypoint_ids=[wp_id],
+            timeline_event_summary=f"{c1_name}成功在{scene_location}取得关键物证，{wp_obj}初步达成。",
+        ),
+        scores=DirectorScoresV3(waypoint_alignment=9.0, character_arc_fit=8.5, tone_and_hook_strength=8.0, novelty=7.5),
+    )
+
+    opt_b = DirectorOptionV3(
+        option_id="B",
+        strategy_type="conflict_escalation",
+        title="正面交锋突围险境",
+        scene_location=scene_location,
+        turn_beat_outline=[
+            f"外部异动骤然冲击{scene_location}防御闸门，刺耳警报瞬间引爆现场。",
+            f"{c1_name}当机立断拔枪掩护，与突入的黑影展开短兵相接的近距离搏杀。",
+            f"{c2_name}引爆过载装置阻断追击通道，两人借浓烟掩护狼狈突围。",
+        ],
+        risk_or_cost="剧烈交火导致关键通道彻底坍塌，体能消耗巨大。",
+        dramatic_intent=DramaticIntentV3(
+            dramatic_goal="强行冲垮围堵以争取撤离窗口",
+            emotional_shift="突遭袭击的惊骇 -> 殊死搏杀的暴烈 -> 暂时脱险的虚脱",
+            information_gap="袭击者明显掌握两人的撤离路线，内部疑云加剧",
+            dialogue_subtext="短促指令与背靠背防御中显露生死托付",
+        ),
+        state_deltas=StateDeltasV3(
+            character_updates=[
+                CharacterUpdateV3(character_id=c1, emotional_state="战意紧绷"),
+                CharacterUpdateV3(character_id=c2, emotional_state="呼吸急促受创"),
+            ],
+            relationship_updates=[
+                RelationshipUpdateV3(character_ids=[c1, c2], trust_delta=10, affinity_delta=5, new_dynamic="生死之交"),
+            ],
+            inventory_ops=[
+                InventoryOpV3(action="use", owner_character_id=c2, item_name="过载电磁脉冲棒"),
+            ],
+            knowledge_gains=[
+                KnowledgeGainV3(character_id=c1, fact_key="fact_breach_weakpoint", fact="突围黑影畏惧高频强光"),
+            ],
+            thread_progress_updates=[ThreadProgressUpdateV3(thread_id="t1", new_progress=0.4)],
+            fulfills_waypoint_ids=[wp_id],
+            timeline_event_summary=f"{c1_name}与{c2_name}在{scene_location}遭遇伏击并强行突围。",
+        ),
+        scores=DirectorScoresV3(waypoint_alignment=8.5, character_arc_fit=8.0, tone_and_hook_strength=9.0, novelty=8.0),
+    )
+
+    opt_c = DirectorOptionV3(
+        option_id="C",
+        strategy_type="humor_relief" if not is_final else "reversal",
+        title="虚张声势绝处逢生",
+        scene_location=scene_location,
+        turn_beat_outline=[
+            f"两人误打误撞闯入废弃后勤库，误触广播系统发出古怪杂音。",
+            f"{c1_name}顺水推舟伪装成高级巡查官，言语施压震慑门外巡哨。",
+            f"哨兵犹疑退缩的一瞬，两人闪电般抢下核心控制台权限。",
+        ],
+        risk_or_cost="骗术随时可能被拆穿，只能维持极短时间。",
+        dramatic_intent=DramaticIntentV3(
+            dramatic_goal="以小博大化解搜查危机",
+            emotional_shift="荒诞错愕 -> 命悬一线的伪装 -> 险胜后的冷汗与反差喜感",
+            information_gap="对方误以为主角有深厚背景，主角实则全靠临场硬撑",
+            dialogue_subtext="一本正经地胡说八道，眼神疯狂示意配合",
+        ),
+        state_deltas=StateDeltasV3(
+            character_updates=[
+                CharacterUpdateV3(character_id=c1, emotional_state="啼笑皆非但眼神锐利"),
+            ],
+            relationship_updates=[
+                RelationshipUpdateV3(character_ids=[c1, c2], affinity_delta=8, new_dynamic="心照不宣的滑头配合"),
+            ],
+            knowledge_gains=[
+                KnowledgeGainV3(character_id=c1, fact_key="fact_sentry_gullible", fact="哨兵通信系统目前与总控脱节"),
+            ],
+            thread_progress_updates=[ThreadProgressUpdateV3(thread_id="t1", new_progress=0.3)],
+            fulfills_waypoint_ids=[wp_id],
+            timeline_event_summary=f"{c1_name}虚张声势骗退巡哨，取得控制台短暂权限。",
+        ),
+        scores=DirectorScoresV3(waypoint_alignment=8.0, character_arc_fit=8.5, tone_and_hook_strength=8.5, novelty=9.0),
+    )
+
+    return DirectorOptionsOutputV3(options=[opt_a, opt_b, opt_c])
+
+
+async def generate_director_options_v3(
+    session: AsyncSession,
+    *,
+    chapter_no: int,
+    chapter_title: str,
+    current_turn: int,
+    estimated_turns: int,
+    chapter_blueprint: ChapterBlueprint | dict[str, Any],
+    runtime_state: RuntimeStateV2 | dict[str, Any],
+    contract: StoryContractV2 | dict[str, Any],
+    architecture: dict[str, Any] | None = None,
+    bible: dict[str, Any] | None = None,
+    rejected_option_titles: list[str] | None = None,
+    completed_waypoint_ids: list[str] | None = None,
+    project_id: str | None = None,
+    user_id: str | None = None,
+) -> DirectorOptionsOutputV3:
+    """生成 Director v3.0 三大差异化推进方案"""
+    user_prompt = build_director_user_prompt(
+        chapter_no=chapter_no,
+        chapter_title=chapter_title,
+        current_turn=current_turn,
+        estimated_turns=estimated_turns,
+        chapter_blueprint=chapter_blueprint,
+        runtime_state=runtime_state,
+        contract=contract,
+        architecture=architecture,
+        bible=bible,
+        rejected_option_titles=rejected_option_titles,
+        completed_waypoint_ids=completed_waypoint_ids,
+    )
+
+    try:
+        response: GatewayResponse | None = await model_gateway.chat_completion(
+            node="director",
+            task_name=f"构思剧情走向 (Director v3.0 Turn {current_turn}/{estimated_turns})",
+            messages=[
+                {"role": "system", "content": DIRECTOR_SYSTEM_PROMPT},
+                {"role": "user", "content": user_prompt},
+            ],
+            session=session,
+            user_id=user_id,
+            prompt_template="director_options_v3",
+            prompt_version="v3.0",
+            temperature=0.75,
+            max_tokens=16384,
+            response_format={"type": "json_object"},
+            schema_validator=DirectorOptionsOutputV3,
+        )
+        if response and response.parsed_json:
+            if isinstance(response.parsed_json, DirectorOptionsOutputV3):
+                return response.parsed_json
+            return DirectorOptionsOutputV3.model_validate(response.parsed_json)
+    except Exception as exc:
+        logger.warning("模型生成 Director v3 选项失败: %s", exc)
+        if not (response and response.provider == "fake"):
+            raise HardValidationFailed(f"场景导演台: 模型生成场景方案选项失败: {exc}，请重试")
+
+    # 仅离线测试桩模式 (provider=fake) 允许兜底白名单解析
+    if not (response and response.provider == "fake"):
+        raise HardValidationFailed("场景导演台: 模型未返回有效场景方案选项，请重试")
+    char_whitelist = {}
+    if bible and bible.get("characters"):
+        for c in bible["characters"]:
+            if isinstance(c, dict):
+                cid = c.get("character_id") or c.get("id") or "char_mc"
+                char_whitelist[cid] = c.get("name", "主角")
+    if not char_whitelist:
+        char_whitelist = {"char_mc": "主角", "char_partner": "搭档"}
+
+    cb_dict = chapter_blueprint if isinstance(chapter_blueprint, dict) else chapter_blueprint.model_dump()
+    pending_wps = cb_dict.get("waypoints", []) or []
+
+    return _fallback_director_options(
+        chapter_no=chapter_no,
+        current_turn=current_turn,
+        estimated_turns=estimated_turns,
+        char_whitelist=char_whitelist,
+        pending_waypoints=pending_wps,
+        scene_location=cb_dict.get("entry_premise", "安全据点"),
+    )
+
+
+def apply_state_deltas_v3(
+    state: RuntimeStateV2,
+    deltas: StateDeltasV3,
+    scene_location: str | None = None,
+    bible: dict[str, Any] | None = None,
+) -> RuntimeStateV2:
+    """确定性执行 StateDelta v3.0 并更新 RuntimeState 快照与叙事追踪器"""
+    ws = state.world_snapshot
+    nt = state.narrative_tracker
+    old_loc = ws.active_location_id
+    new_loc = None
+
+    # 0. 地点同步更新
+    if scene_location and scene_location.strip():
+        new_loc = scene_location.strip()
+
+    # 1. 角色状态更新
+    for cu in deltas.character_updates:
+        if cu.character_id in ws.character_states:
+            c = ws.character_states[cu.character_id]
+            if cu.emotional_state:
+                c.emotional_state = cu.emotional_state
+            if cu.status:
+                c.status = cu.status
+                if cu.status == "alive" and getattr(c, "physical_condition", None) == "死亡":
+                    c.physical_condition = "正常"
+                elif cu.status == "dead":
+                    c.physical_condition = "死亡"
+            if getattr(cu, "physical_condition", None):
+                c.physical_condition = cu.physical_condition
+            if cu.location_name:
+                c.current_location_id = cu.location_name
+                if getattr(c, "role_tier", None) == "protagonist" or cu.character_id in {"char_mc", "char_protagonist"}:
+                    new_loc = cu.location_name
+
+    # 若主角或场景地点改变，同步清空/刷新环境描述，防止旧场景（如超市货架）带进新场景（如配电房）
+    if new_loc and new_loc != old_loc:
+        ws.active_location_id = new_loc
+        matched_env = None
+        if bible and isinstance(bible, dict):
+            for loc in bible.get("locations", []) or []:
+                if isinstance(loc, dict) and (loc.get("location_id") == new_loc or loc.get("name") == new_loc):
+                    matched_env = loc.get("environment") or loc.get("description")
+                    break
+        ws.active_location_env = matched_env or "新进入的场景，按剧情自然展开"
+    elif new_loc:
+        ws.active_location_id = new_loc
+
+    # 2. 关系更新
+    for ru in deltas.relationship_updates:
+        pair_set = set(ru.character_ids)
+        matched = False
+        for rel in ws.relationship_states:
+            if set(rel.character_ids) == pair_set:
+                rel.affinity = max(-100, min(100, rel.affinity + ru.affinity_delta))
+                rel.trust = max(-100, min(100, rel.trust + ru.trust_delta))
+                if ru.new_dynamic:
+                    rel.current_dynamic = ru.new_dynamic
+                matched = True
+                break
+        if not matched and len(ru.character_ids) == 2:
+            from app.schemas.runtime_state import RelationshipRuntimeState
+            ws.relationship_states.append(RelationshipRuntimeState(
+                character_ids=ru.character_ids,
+                relation_type="ally",
+                affinity=ru.affinity_delta,
+                trust=ru.trust_delta,
+                current_dynamic=ru.new_dynamic or "初识",
+            ))
+
+    # 3. 道具流转（含去重保护）
+    for inv in deltas.inventory_ops:
+        if inv.action == "gain":
+            # 道具去重：防止同一角色重复获得同名随身道具
+            already_holds = any(
+                item.item_name == inv.item_name and item.owner_character_id == inv.owner_character_id
+                for item in ws.inventory_states
+            )
+            if not already_holds:
+                from app.schemas.runtime_state import InventoryRuntimeItem
+                ws.inventory_states.append(InventoryRuntimeItem(
+                    owner_character_id=inv.owner_character_id,
+                    item_name=inv.item_name,
+                    quantity_or_state="完好",
+                    persistence=inv.persistence,
+                ))
+        elif inv.action in ("lose", "use", "transfer"):
+            for item in ws.inventory_states:
+                if item.item_name == inv.item_name and item.owner_character_id == inv.owner_character_id:
+                    if inv.action == "use":
+                        item.quantity_or_state = "已使用"
+                    elif inv.action == "lose":
+                        item.quantity_or_state = "遗失"
+                    break
+
+    # 4. 角色认知增益
+    for kg in deltas.knowledge_gains:
+        from app.schemas.runtime_state import CharacterKnowledgeState, KnowledgeFact
+        if kg.character_id not in ws.knowledge_states:
+            ws.knowledge_states[kg.character_id] = CharacterKnowledgeState(
+                character_id=kg.character_id,
+                facts=[],
+            )
+        k_state = ws.knowledge_states[kg.character_id]
+        found = False
+        for f in k_state.facts:
+            if f.fact_key == kg.fact_key:
+                f.fact = kg.fact
+                found = True
+                break
+        if not found:
+            k_state.facts.append(KnowledgeFact(
+                fact_key=kg.fact_key,
+                fact=kg.fact,
+                persistence=kg.persistence,
+            ))
+
+    # 5. 剧情线进度
+    for tp in deltas.thread_progress_updates:
+        if nt and tp.thread_id in nt.threads:
+            nt.threads[tp.thread_id].progress = tp.new_progress
+
+    # 6. 伏笔操作
+    for fo in deltas.foreshadow_ops:
+        if nt and fo.foreshadow_id in nt.foreshadows:
+            fs = nt.foreshadows[fo.foreshadow_id]
+            if fo.action == "plant":
+                fs.status = "active"
+            elif fo.action in ("reveal", "close"):
+                fs.status = "closed"
+                fs.status = "closed"
+
+    # 7. 达成路标标记
+    fulfilled_set = set(deltas.fulfills_waypoint_ids)
+    for wp in nt.current_chapter_waypoints:
+        req_id = getattr(wp, "requirement_id", None) or getattr(wp, "item_text", None)
+        desc = getattr(wp, "description", None) or getattr(wp, "item_text", None)
+        if (req_id and req_id in fulfilled_set) or (desc and desc in fulfilled_set):
+            if hasattr(wp, "fulfilled"):
+                wp.fulfilled = True
+            if hasattr(wp, "checked"):
+                wp.checked = True
+
+    # 8. 时间线禁区解锁
+    for g_id in deltas.unlocks_guard_ids:
+        if g_id not in nt.unlocked_timeline_guards:
+            nt.unlocked_timeline_guards.append(g_id)
+
+    # 9. 记录 Canon 事实
+    if deltas.timeline_event_summary:
+        from app.schemas.runtime_state import TimelineEventRecord
+        if isinstance(deltas.timeline_event_summary, str):
+            nt.committed_events.append(TimelineEventRecord(
+                event_seq=len(nt.committed_events) + 1,
+                chapter_no=1,
+                beat_no=len(nt.committed_events) + 1,
+                story_time_label="即时",
+                location_name=ws.active_location_id or "场景内",
+                summary=deltas.timeline_event_summary,
+            ))
+
+    # 10. 版本自增
+    state.state_version += 1
+    return state

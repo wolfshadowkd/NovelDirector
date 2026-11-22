@@ -9,6 +9,7 @@ from app.schemas.contracts import (
     BeatSpecPatch,
     ChapterPolishRequest,
     ChapterSettingsUpdate,
+    FinalizeRequest,
     TransitionBeatCreateRequest,
 )
 from app.services import projects as project_service
@@ -198,11 +199,19 @@ async def list_reviews(
 
 @router.post("/finalize")
 async def finalize_chapter(
-    project_id: str, chapter_id: str, session: SessionDep, user: UserDep
+    project_id: str,
+    chapter_id: str,
+    session: SessionDep,
+    user: UserDep,
+    payload: FinalizeRequest | None = None,
 ) -> dict:
     await project_service.get_project(session, project_id, str(user["id"]))
     return await render_service.finalize_chapter(
-        session, project_id, chapter_id, str(user["id"])
+        session,
+        project_id,
+        chapter_id,
+        str(user["id"]),
+        expected_version_vector=(payload.expected_version_vector if payload else None),
     )
 
 

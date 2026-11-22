@@ -178,7 +178,8 @@ async def test_draft_setup_state_roundtrip(client: httpx.AsyncClient):
     state = saved.json()["setup_state"]
     assert state["step"] == 2
     assert state["drafts"]["note"] == "写了一半"
-    assert state["total_steps"] == 4
+    # 六步向导（Gate 1: 小说设定, Gate 2: 故事内核, Gate 3: 世界圣经, Gate 4: 初始状态, Gate 5: 创作契约, Gate 6: 规划与建书）
+    assert state["total_steps"] == 6
 
     # The shelf shows 「立项中 · 第 2 步」 and "继续写作" points back into the wizard.
     book = (await _shelf(client))[0]
@@ -212,22 +213,17 @@ async def test_complete_reuses_the_draft_row(client: httpx.AsyncClient):
     assert draft.status_code == 201
     pid = draft.json()["id"]
 
-    analysis = (
-        await client.post(
-            "/api/onboarding/analyze",
-            json={"idea": seed, "genre_primary": "scifi", "platform_id": "fanqie"},
-        )
-    ).json()
+    # 书名与主角姓名由作者确认，不由任何生成步骤代替。
+    title = "赛博机修工"
     bible = (
         await client.post(
             "/api/onboarding/generate-bible",
             json={
-                "title": analysis["titles"][0],
+                "title": title,
                 "seed_idea": seed,
                 "genre_primary": "scifi",
                 "platform_id": "fanqie",
-                "golden_finger": analysis["golden_finger"],
-                "protagonist_name": analysis["protagonist"]["name"],
+                "protagonist_name": "陆玄",
             },
         )
     ).json()
@@ -235,7 +231,7 @@ async def test_complete_reuses_the_draft_row(client: httpx.AsyncClient):
         await client.post(
             "/api/onboarding/generate-plan",
             json={
-                "title": analysis["titles"][0],
+                "title": title,
                 "genre_primary": "scifi",
                 "platform_id": "fanqie",
                 "world_bible": bible,
@@ -247,17 +243,15 @@ async def test_complete_reuses_the_draft_row(client: httpx.AsyncClient):
     done = await client.post(
         "/api/onboarding/complete",
         json={
-            "title": analysis["titles"][0],
+            "title": title,
             "seed_idea": seed,
             "genre_primary": "scifi",
             "platform_id": "fanqie",
-            "tone": analysis["tone"],
             "world_bible": bible,
             "characters": bible["characters"],
             "factions": bible["factions"],
             "plan": plan,
             "project_id": pid,
-            "selling_points": analysis["selling_points"],
         },
     )
     assert done.status_code == 200, done.text

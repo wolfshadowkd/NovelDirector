@@ -6,64 +6,60 @@ from fastapi import APIRouter
 
 from app.api.deps import SessionDep, UserDep
 from app.schemas.contracts import (
-    OnboardingAnalyzeRequest,
-    OnboardingAnalyzeResponse,
+    BibleGenerateRequest,
+    BibleProposalResponse,
+    LegacyOnboardingBibleResponse,
     OnboardingBibleGenerateRequest,
     OnboardingBibleResponse,
     OnboardingCompleteRequest,
     OnboardingDraftRequest,
-    OnboardingMarketFitRequest,
-    OnboardingMarketFitResponse,
     OnboardingPlanGenerateRequest,
     OnboardingPlanResponse,
 )
+from app.services import bible as bible_service
+from app.services import kernel as kernel_service
 from app.services import onboarding as onboarding_service
 from app.services import projects as project_service
 
 router = APIRouter(prefix="/api/onboarding", tags=["onboarding"])
 
 
-@router.get("/benchmarks")
-async def list_benchmarks(
-    session: SessionDep,
-    platform_id: str | None = None,
-    genre_primary: str | None = None,
-) -> list[dict[str, Any]]:
-    return await onboarding_service.list_benchmarks(session, platform_id, genre_primary)
-
-
-@router.post("/analyze", response_model=OnboardingAnalyzeResponse)
-async def analyze_idea(
-    payload: OnboardingAnalyzeRequest,
+@router.post("/bible", response_model=BibleProposalResponse)
+async def generate_bible_v0(
+    project_id: str,
+    payload: BibleGenerateRequest,
     session: SessionDep,
     user: UserDep,
-) -> OnboardingAnalyzeResponse:
-    return await onboarding_service.analyze_idea(
+) -> BibleProposalResponse:
+    """第 3 步：按**已确认的内核**生成 Novel Bible v0（Stage 3 方案）。
+
+    与旧的 `/generate-bible` 分开是刻意的：旧端点接受金手指与主角名、按"设定集"
+    口味一次写满；这一步按方案只做「世界基础 / 规则 / 能力 / 核心人物 / 关系 /
+    悬疑边界」，不写 Genesis、不写 Canon、不猜谜底。
+    """
+    await project_service.get_project(session, project_id, str(user["id"]))
+    if payload.kernel:
+        kernel = payload.kernel
+    else:
+        current = await kernel_service.current_kernel(session, project_id)
+        kernel = current["confirmed"] or current["kernel"]
+
+    result = await bible_service.proposal_from_kernel(
         session,
-        payload.idea,
-        payload.genre_primary,
-        payload.platform_id,
+        kernel=kernel,
+        user_confirmed_decisions="\n".join(payload.user_confirmed_decisions),
+        additional_user_settings=payload.additional_user_settings,
         user_id=user.get("id"),
+    )
+    return BibleProposalResponse(
+        bible=result["bible"],
+        lifecycle_status=result.get("lifecycle_status", "draft"),
+        source=result.get("source", "model"),
+        problems=result.get("problems", []),
     )
 
 
-@router.post("/market-fit", response_model=OnboardingMarketFitResponse)
-async def evaluate_market_fit(
-    payload: OnboardingMarketFitRequest,
-    session: SessionDep,
-    user: UserDep,
-) -> OnboardingMarketFitResponse:
-    return await onboarding_service.evaluate_market_fit(
-        session,
-        payload.idea_summary,
-        payload.genre_primary,
-        payload.platform_id,
-        payload.benchmark_work_id,
-        user_id=user.get("id"),
-    )
-
-
-@router.post("/generate-bible", response_model=OnboardingBibleResponse)
+@router.post("/generate-bible", response_model=LegacyOnboardingBibleResponse)
 async def generate_bible(
     payload: OnboardingBibleGenerateRequest,
     session: SessionDep,
@@ -77,6 +73,7 @@ async def generate_bible(
         payload.platform_id,
         payload.golden_finger,
         payload.protagonist_name,
+        kernel=payload.kernel,
         user_id=user.get("id"),
     )
 
@@ -97,6 +94,10 @@ async def generate_plan(
         payload.length_preset,
         str(payload.project_id) if payload.project_id else None,
         user_id=user.get("id"),
+        opening_conditions=payload.opening_conditions,
+        genesis=payload.genesis,
+        architecture=payload.architecture,
+        contract=payload.contract,
     )
 
 
@@ -121,6 +122,11 @@ async def create_draft(
         platform_id=payload.platform_id,
         step=payload.step,
         drafts=payload.drafts,
+        pov_mode=payload.pov_mode,
+        story_scale=payload.story_scale,
+        chapter_word_target=payload.chapter_word_target,
+        word_count_target=payload.word_count_target,
+        opening_style=payload.opening_style,
     )
 
 

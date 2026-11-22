@@ -1,0 +1,84 @@
+"""Bible Sync 数据结构定义（受控增量同步补丁）。
+
+在 Architecture 与 Plan 确认后调用，把规划中自然长出的新角色、新地点、新道具、新势力
+与规则补丁增量同步录入 Core Bible。
+"""
+
+from __future__ import annotations
+
+from typing import Literal, Optional
+from pydantic import BaseModel, Field
+
+
+class NewCharacterItem(BaseModel):
+    character_id: str
+    name: str
+    role_tier: Literal["protagonist", "key_partner", "antagonist", "supporting"] = "supporting"
+    identity: str
+    personality: str
+    speech_style: str
+    stable_traits: list[str] = Field(min_length=1, max_length=5)
+    baseline_goal: str
+
+
+class NewRelationshipItem(BaseModel):
+    character_ids: list[str] = Field(min_length=2, max_length=2)
+    relationship_type: str
+    emotional_bond: str
+    interaction_chemistry: str
+
+
+class NewFactionItem(BaseModel):
+    faction_id: str
+    name: str
+    faction_type: str
+    stance_and_goal: str
+    influence_scope: Optional[str] = None
+
+
+class NewLocationItem(BaseModel):
+    location_id: str
+    name: str
+    location_type: str
+    features: str
+
+
+class NewKeyItem(BaseModel):
+    item_id: str
+    name: str
+    item_type: Literal[
+        "goldfinger_carrier",
+        "key_artifact",
+        "clue_item",
+        "resource",
+        "other",
+    ] = "other"
+    description: str
+    linked_system_id: Optional[str] = None
+    origin_lore: Optional[str] = None
+
+
+class PowerSystemRefinementItem(BaseModel):
+    system_id: str
+    newly_clarified_rules: Optional[str] = None
+    newly_clarified_limitations: list[str] = Field(default_factory=list)
+
+
+class NewMysteryItem(BaseModel):
+    mystery_id: str
+    question: str
+    truth_summary: Optional[str] = None
+    reveal_stage: Literal["early", "mid", "late", "climax", "finale"] = "late"
+    must_hide_until_reveal: list[str] = Field(default_factory=list)
+
+
+class BibleDeltaPatch(BaseModel):
+    """Bible 增量补丁文档（严格增量，禁止复述既有实体）"""
+    new_characters: list[NewCharacterItem] = Field(default_factory=list)
+    new_relationships: list[NewRelationshipItem] = Field(default_factory=list)
+    new_factions: list[NewFactionItem] = Field(default_factory=list)
+    new_locations: list[NewLocationItem] = Field(default_factory=list)
+    new_key_items: list[NewKeyItem] = Field(default_factory=list)
+    power_system_refinements: list[PowerSystemRefinementItem] = Field(default_factory=list)
+    new_mysteries: list[NewMysteryItem] = Field(default_factory=list)
+    resolved_unresolved_fields: list[str] = Field(default_factory=list)

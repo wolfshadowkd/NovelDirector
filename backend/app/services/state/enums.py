@@ -25,12 +25,14 @@ from app.core.errors import HardValidationFailed
 CHARACTER_STATUS = ("alive", "dead", "missing", "unknown")
 THREAD_STATE = ("open", "advancing", "climax", "closed", "abandoned")
 THREAD_TYPE = ("main", "sub", "romance", "mystery", "growth")
+GOAL_STATUS = ("pending", "active", "achieved", "failed", "abandoned")
 
 #: (entity_type, field) → 合法取值。顺序即 prompt 展示顺序。
 ENUM_FIELDS: dict[tuple[str, str], tuple[str, ...]] = {
     ("character", "status"): CHARACTER_STATUS,
     ("thread", "state"): THREAD_STATE,
     ("thread", "type"): THREAD_TYPE,
+    ("goal", "status"): GOAL_STATUS,
 }
 
 #: 中文/口语同义词 → 枚举值。按 key 精确匹配 `entity.field`。
@@ -67,6 +69,19 @@ _SYNONYMS: dict[str, dict[str, str]] = {
         "悬疑线": "mystery",
         "成长线": "growth",
     },
+    "goal.status": {
+        "待定": "pending",
+        "未开始": "pending",
+        "进行中": "active",
+        "推进中": "active",
+        "已达成": "achieved",
+        "达成": "achieved",
+        "已完成": "achieved",
+        "失败": "failed",
+        "未达成": "failed",
+        "已放弃": "abandoned",
+        "放弃": "abandoned",
+    },
 }
 
 _PARENTHETICAL = re.compile(r"[（(][^）)]*[）)]")
@@ -76,6 +91,7 @@ _FIELD_LABEL: dict[str, str] = {
     "character.status": "角色状态",
     "thread.state": "线索状态",
     "thread.type": "线索类型",
+    "goal.status": "目标状态",
 }
 
 _VALUE_LABEL: dict[str, dict[str, str]] = {
@@ -98,6 +114,13 @@ _VALUE_LABEL: dict[str, dict[str, str]] = {
         "romance": "感情线",
         "mystery": "悬疑线",
         "growth": "成长线",
+    },
+    "goal.status": {
+        "pending": "待定",
+        "active": "进行中",
+        "achieved": "已达成",
+        "failed": "失败",
+        "abandoned": "已放弃",
     },
 }
 

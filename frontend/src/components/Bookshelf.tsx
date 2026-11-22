@@ -63,6 +63,9 @@ export function Bookshelf({
   const [purging, setPurging] = useState<ShelfBook | null>(null);
   const [purgeInput, setPurgeInput] = useState("");
   const [purgeBusy, setPurgeBusy] = useState(false);
+  const [purgingAll, setPurgingAll] = useState(false);
+  const [purgeAllInput, setPurgeAllInput] = useState("");
+  const [purgeAllBusy, setPurgeAllBusy] = useState(false);
   const [purgeNotice, setPurgeNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
 
@@ -182,6 +185,32 @@ export function Bookshelf({
       onError(errorText(err));
     } finally {
       setPurgeBusy(false);
+    }
+  }
+
+  function startPurgeAll() {
+    setMenuFor(null);
+    setPurgeNotice(null);
+    setPurgeAllInput("");
+    setPurgingAll(true);
+  }
+
+  const purgeAllReady =
+    purgeAllInput.trim() === "确认删除全部书籍" && !purgeAllBusy;
+
+  async function confirmPurgeAll() {
+    if (!purgeAllReady) return;
+    setPurgeAllBusy(true);
+    try {
+      const result = await api.purgeAllArchivedProjects(purgeAllInput.trim());
+      setPurgeNotice(`已彻底清除全部 ${result.purged_count} 本已归档书籍。`);
+      setPurgingAll(false);
+      setPurgeAllInput("");
+      await load();
+    } catch (err) {
+      onError(errorText(err));
+    } finally {
+      setPurgeAllBusy(false);
     }
   }
 
@@ -317,10 +346,19 @@ export function Bookshelf({
           {showArchivedSection && archived.length > 0 && (
             <section className="shelf-archived">
               <div className="shelf-section-head">
-                <h2>已归档</h2>
-                <span className="muted small">
-                  归档可随时恢复；确认不再需要时，可在卡片菜单里彻底删除（不可撤销）
-                </span>
+                <div className="shelf-section-title-wrap">
+                  <h2>已归档</h2>
+                  <span className="muted small">
+                    归档可随时恢复；确认不再需要时，可在卡片菜单里彻底删除（不可撤销）
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="ghost danger-text small shelf-purge-all-btn"
+                  onClick={startPurgeAll}
+                >
+                  🗑️ 一键清除全部已归档
+                </button>
               </div>
               <div className="shelf-grid">
                 {archived.map((book) => (
@@ -351,7 +389,20 @@ export function Bookshelf({
           )}
         </>
       ) : (
-        <table className="shelf-table">
+        <div className="shelf-table-wrapper">
+          {status === "archived" && archived.length > 0 && (
+            <div className="shelf-table-batch-bar">
+              <span className="muted small">当前显示 {archived.length} 本已归档书籍</span>
+              <button
+                type="button"
+                className="ghost danger-text small shelf-purge-all-btn"
+                onClick={startPurgeAll}
+              >
+                🗑️ 一键清除全部已归档
+              </button>
+            </div>
+          )}
+          <table className="shelf-table">
           <thead>
             <tr>
               <th>书名</th>
@@ -416,6 +467,7 @@ export function Bookshelf({
             ))}
           </tbody>
         </table>
+        </div>
       )}
 
       {renaming && (
@@ -534,6 +586,85 @@ export function Bookshelf({
                 disabled={!purgeReady}
               >
                 {purgeBusy ? <Spinner label="正在删除…" /> : "确认彻底删除"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {purgingAll && (
+        <div
+          className="modal-backdrop"
+          onClick={() => {
+            if (!purgeAllBusy) setPurgingAll(false);
+          }}
+        >
+          <div
+            className="modal shelf-dialog shelf-purge"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <h3>彻底清除全部已归档书籍（共 {archived.length} 本）</h3>
+
+            <div className="check-banner check-bad">
+              <strong>这一步不可撤销。</strong>
+              <span>
+                没有回收站，也没有二次恢复入口。这 {archived.length} 本书的所有正文、状态链、版本与全部计划会一起彻底消失。
+              </span>
+            </div>
+
+            <div className="shelf-purge-all-booklist">
+              <div className="muted small">将删除的书籍清单：</div>
+              <ul>
+                {archived.map((b) => (
+                  <li key={b.id}>
+                    《{b.title}》· {b.chapter_count} 章 · 约 {b.word_count.toLocaleString()} 字
+                  </li>
+                ))}
+              </ul>
+            </div>
+
+            <label className="muted small" htmlFor="purge-all-confirm">
+              请在下方完整输入：
+              <code className="shelf-purge-title">确认删除全部书籍</code>
+            </label>
+            <input
+              id="purge-all-confirm"
+              autoFocus
+              value={purgeAllInput}
+              placeholder="确认删除全部书籍"
+              disabled={purgeAllBusy}
+              onChange={(event) => setPurgeAllInput(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") void confirmPurgeAll();
+                if (event.key === "Escape" && !purgeAllBusy) setPurgingAll(false);
+              }}
+            />
+            {purgeAllInput.trim() !== "" &&
+              purgeAllInput.trim() !== "确认删除全部书籍" && (
+                <p className="muted small shelf-purge-hint">
+                  文字不一致，按钮保持禁用。
+                </p>
+              )}
+
+            <div className="shelf-dialog-actions">
+              <button
+                type="button"
+                className="ghost"
+                onClick={() => setPurgingAll(false)}
+                disabled={purgeAllBusy}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="primary danger-btn"
+                onClick={confirmPurgeAll}
+                disabled={!purgeAllReady}
+              >
+                {purgeAllBusy ? (
+                  <Spinner label="正在清空…" />
+                ) : (
+                  "确认彻底清除全部已归档书籍"
+                )}
               </button>
             </div>
           </div>

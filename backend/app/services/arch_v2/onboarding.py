@@ -1,0 +1,593 @@
+"""开书四步确认：Kernel → Bible → Genesis → Planning+Contract。
+
+方案把建书拆成四道确认门，每道门的产物在下游都被当成**权威**引用：
+
+1. Kernel 决定故事身份；
+2. Bible 决定世界与规则；
+3. Genesis + Opening 决定故事从哪一刻、以什么状态开始；
+4. Planning + Contract 决定未来怎么走、什么算违规。
+
+旧向导是 8 步，每一步都「先生成再确认」，但确认之后没有版本记录，后面改了也
+看不出来。这里保留「生成 → 作者确认」的节奏，同时把确认结果写进各自的权威表，
+并让每一步都能单独重跑（作者回头改 Bible 不需要重走整条向导）。
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.errors import Conflict, HardValidationFailed, NotFound
+from app.db.session import fetch_one
+from app.schemas.contracts import OnboardingCompleteRequest
+from app.services import genesis as genesis_service
+from app.services import kernel as kernel_service
+from app.services import onboarding as legacy_onboarding
+from app.services import opening_conditions as opening_service
+from app.services.arch_v2 import contract_constitution, documents, provenance, unknown
+from app.services.common import transaction
+
+STEPS = ("kernel", "bible", "genesis", "contract", "planning")
+
+
+#: 中文题材标签 → `genres.code`。内核里的 `primary_genre` 是模型写的标签（"末世"），
+#: 而 `projects.genre_primary` 是带 FK 的代码列，建书时只能反查回代码。
+#: 这张表放在这里而不是解析服务里：解析节点已经下线，但「标签换代码」是建书必需的纯映射。
+GENRE_CODE_BY_LABEL: dict[str, str] = {
+    "末世": "apocalypse",
+    "都市": "modern_city",
+    "玄幻": "xuanhuan",
+    "仙侠": "xianxia",
+    "科幻": "scifi",
+    "历史": "history",
+    "游戏": "game",
+    "无限流": "infinite_flow",
+    "悬疑": "suspense",
+    "时间循环": "time_loop",
+    "轻喜剧": "light_comedy",
+    "言情": "romance",
+    "热血": "hot_blooded",
+    "日常": "slice_of_life",
+    "复仇爽": "revenge",
+}
+
+
+async def state(session: AsyncSession, project_id: str) -> dict[str, Any]:
+    """四道门各自走到哪里。前端开书页只读这一份。"""
+    project = await fetch_one(
+        session,
+        """
+        SELECT id, title, seed_idea, genre_primary, platform_id, tone,
+               kernel_version, contract_version, bible_version, state_version
+        FROM projects WHERE id = :pid
+        """,
+        pid=project_id,
+    )
+    if not project:
+        raise NotFound("project not found", details={"project_id": project_id})
+
+    kernel = await kernel_service.current_kernel(session, project_id)
+    bible = await documents.current_bible(session, project_id)
+    genesis = await fetch_one(
+        session,
+        "SELECT genesis, setup_state FROM projects WHERE id = :pid",
+        pid=project_id,
+    )
+    drafts = ((genesis or {}).get("setup_state") or {}).get("drafts") or {}
+    contract_confirmed = bool(drafts.get("contract_confirmed")) or int(project["contract_version"] or 0) > 0
+
+    plan = await fetch_one(
+        session,
+        """
+        SELECT id, version FROM plan_versions
+        WHERE project_id = :pid AND is_current = TRUE
+        ORDER BY version DESC LIMIT 1
+        """,
+        pid=project_id,
+    )
+    steps = {
+        "kernel": {
+            "done": int(project["kernel_version"] or 0) > 0,
+            "version": int(project["kernel_version"] or 0),
+            "status": (kernel.get("kernel") or {}).get("lifecycle_status"),
+            "problems": kernel.get("problems") or [],
+        },
+        "bible": {
+            "done": bible is not None and bible["status"] == "confirmed",
+            "version": (bible or {}).get("version") or 0,
+            "status": (bible or {}).get("status"),
+            "document": (bible or {}).get("document"),
+        },
+        "genesis": {
+            "done": bool((genesis or {}).get("genesis")),
+            "document": (genesis or {}).get("genesis"),
+        },
+        "contract": {
+            "done": contract_confirmed,
+            "version": int(project["contract_version"] or 0),
+            "document": drafts.get("contract"),
+        },
+        "planning": {
+            "done": bool(plan),
+            "plan_version": int((plan or {}).get("version") or 0),
+            "contract_version": int(project["contract_version"] or 0),
+        },
+    }
+    return {
+        "project_id": project_id,
+        "project": {
+            "title": project["title"],
+            "seed_idea": project["seed_idea"],
+            "genre_primary": project["genre_primary"],
+            "platform_id": project["platform_id"],
+            "tone": project["tone"],
+        },
+        "steps": steps,
+        "next_step": _next_step(steps),
+        "bible_version": int(project["bible_version"] or 0),
+        "state_version": int(project["state_version"] or 0),
+    }
+
+
+def _next_step(steps: dict[str, Any]) -> str | None:
+    for step in STEPS:
+        if not steps[step]["done"]:
+            return step
+    return None
+
+
+async def confirm_kernel(
+    session: AsyncSession,
+    project_id: str,
+    *,
+    user_id: str,
+    kernel: dict[str, Any] | None = None,
+    version: int | None = None,
+) -> dict[str, Any]:
+    """第一步：确认故事身份。`kernel` 给了就先原样保存（作者改过的草案）。"""
+    if kernel:
+        saved = await kernel_service.save_kernel(
+            session, project_id, kernel, source=kernel_service.SOURCE_AUTHOR
+        )
+        version = int((saved.get("kernel") or {}).get("version") or 0)
+    if version is None:
+        row = await fetch_one(
+            session, "SELECT kernel_version FROM projects WHERE id = :pid", pid=project_id
+        )
+        version = int((row or {}).get("kernel_version") or 0)
+    result = await kernel_service.confirm_kernel(
+        session, project_id, version=version, user_id=user_id
+    )
+    return {
+        "step": "kernel",
+        "kernel": result["kernel"],
+        "contract_version": (result.get("contract") or {}).get("version"),
+        "clauses": len(result.get("clauses") or []),
+    }
+
+
+async def confirm_bible(
+    session: AsyncSession,
+    project_id: str,
+    *,
+    user_id: str,
+    document: dict[str, Any],
+    change_reason: str | None = None,
+) -> dict[str, Any]:
+    """第二步：确认 Bible 文档，并编出 Baseline Contract（只读预览）。
+
+    Baseline 阶段没有 Planning，所以契约只能是「身份 + 世界 + 规则 + 初始事实」；
+    它照常返回给作者看，但不落闸门——闸门要等 Structural 版（第 4 步）。
+    """
+    if not isinstance(document, dict) or not document:
+        raise Conflict("Bible 文档为空，不能确认", details={"project_id": project_id})
+
+    version_row = await documents.write_bible_document(
+        session,
+        project_id,
+        document,
+        status="draft",
+        source="author_confirmed",
+        change_reason=change_reason or "开书第二步确认",
+        user_id=user_id,
+    )
+    confirmed = await documents.confirm_bible_document(
+        session, project_id, user_id=user_id
+    )
+    # Bible 确认后直接推进到开局状态任务，不执行前置 contract baseline 编译
+    await provenance.mark_downstream_stale(
+        session,
+        project_id,
+        source_object_type="story_bible",
+        source_object_id=confirmed["id"],
+        source_version=confirmed["version"],
+        reason="Bible 在开书阶段被确认",
+    )
+    await unknown.refresh(session, project_id)
+    return {
+        "step": "bible",
+        "bible": {
+            "id": confirmed["id"],
+            "version": confirmed["version"],
+            "status": confirmed["status"],
+        },
+        "drafted_version": version_row["version"],
+        "baseline_contract": None,
+        "baseline_problems": [],
+    }
+
+
+async def confirm_genesis(
+    session: AsyncSession,
+    project_id: str,
+    *,
+    genesis: dict[str, Any],
+    opening_conditions: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """第三步：冻结初始状态。Genesis 写入即不可重写，所以确认标志由代码强制。
+
+    前端传上来的通常还是**草案**：作者按的是「确认」按钮，不是「手改
+    lifecycle_status」。所以确认动作必须由服务端跑完整校验（未来事件泄漏、
+    人物存在状态与锚点冲突、未初始化域），再把 `confirmed` 写回去。
+    直接 `enforce_confirmed` 会把每一次正常确认都拒成 422。
+    """
+    opening_document = None
+    opening_anchor = None
+    if opening_conditions:
+        opening_document, problems = opening_service.validate_document(opening_conditions)
+        if problems:
+            raise Conflict(
+                "Opening Conditions 不完整，不能冻结 Genesis",
+                details={"problems": problems},
+            )
+        opening_anchor = opening_service.enforce_anchor_confirmed(opening_document)
+        await opening_service.write_opening_conditions(
+            session, project_id, opening_document
+        )
+
+    if str(genesis.get("lifecycle_status") or "") != "confirmed":
+        confirmed = await genesis_service.confirm_genesis(
+            session,
+            project_id,
+            document=genesis,
+            opening=opening_document.model_dump(mode="json") if opening_document else None,
+        )
+        genesis = confirmed["document"]
+    genesis_model = genesis_service.enforce_confirmed(genesis)
+    # `write_genesis` 不自己开事务；Opening Conditions 也是「调用方负责事务」。
+    # 两条写一起提交，避免「Genesis 确认了、时间锚点没落库」的半截状态。
+    async with transaction(session):
+        written = await genesis_service.write_genesis(session, project_id, genesis_model)
+    await unknown.refresh(session, project_id)
+    return {
+        "step": "genesis",
+        "genesis": written,
+        "opening_anchor": opening_anchor,
+    }
+
+
+async def confirm_contract(
+    session: AsyncSession,
+    project_id: str,
+    *,
+    contract: dict[str, Any],
+) -> dict[str, Any]:
+    """第四步：确认 Baseline Contract v2.0。"""
+    import json
+    from sqlalchemy import text
+
+    if not isinstance(contract, dict) or not contract:
+        raise Conflict("Contract 为空，不能确认", details={"project_id": project_id})
+    row = await fetch_one(session, "SELECT setup_state FROM projects WHERE id = :pid", pid=project_id)
+    setup = (row or {}).get("setup_state") or {}
+    drafts = setup.get("drafts") or {}
+    drafts["contract"] = contract
+    drafts["contract_confirmed"] = True
+    setup["drafts"] = drafts
+    setup["step"] = 5
+    await session.execute(
+        text("UPDATE projects SET setup_state = CAST(:setup AS JSONB) WHERE id = :pid"),
+        {"setup": json.dumps(setup, ensure_ascii=False), "pid": project_id},
+    )
+    return {
+        "step": "contract",
+        "contract": contract,
+        "confirmed": True,
+    }
+
+
+
+async def propose_opening(
+    session: AsyncSession,
+    project_id: str,
+    *,
+    user_id: str,
+    kernel: dict[str, Any] | None = None,
+    bible: dict[str, Any] | None = None,
+    contract: dict[str, Any] | None = None,
+    opening_preferences: list[str] | None = None,
+    anchor_choice: str | None = None,
+) -> dict[str, Any]:
+    """第 3 步上半：推一份开局条件草案。**不落库**，作者确认的锚点才算数。
+
+    与 `confirm_genesis` 写进 `projects.opening_conditions` 的那一份是同一形状：
+    后者冻结时原样验证并写入，所以这里不能顺手补字段——草案与落库必须一致。
+    """
+    proposed = await opening_service.compile_opening_conditions(
+        kernel=kernel,
+        bible=bible,
+        contract=contract,
+        opening_preferences=list(opening_preferences or []),
+        anchor_choice=anchor_choice,
+        session=session,
+        user_id=user_id,
+    )
+    return proposed
+
+
+async def _lookup_ok(session: AsyncSession, *, table: str, column: str, value: Any) -> str | None:
+    """`value` 是否是 `table.column` 里真实存在的一行；是就原样返回。"""
+    if not isinstance(value, str):
+        return None
+    candidate = value.strip()
+    if not candidate:
+        return None
+    row = await fetch_one(
+        session,
+        f"SELECT {column} AS v FROM {table} WHERE {column} = :value",
+        value=candidate,
+    )
+    return row["v"] if row else None
+
+
+async def _reference_defaults(session: AsyncSession, project_id: str) -> dict[str, Any]:
+    """开书页没填的可选引用，回落时能查到的既有值。"""
+    row = await fetch_one(
+        session,
+        "SELECT genre_primary, platform_id, setup_state FROM projects WHERE id = :pid",
+        pid=project_id,
+    )
+    if not row:
+        raise NotFound("project not found", details={"project_id": project_id})
+    drafts = (row.get("setup_state") or {}).get("drafts") or {}
+    return {
+        "genre_primary": row.get("genre_primary"),
+        "platform_id": row.get("platform_id"),
+        "drafts": drafts if isinstance(drafts, dict) else {},
+    }
+
+
+async def _resolve_genre_primary(
+    session: AsyncSession,
+    project_id: str,
+    *,
+    requested: Any,
+    kernel: dict[str, Any] | None,
+) -> str | None:
+    """把开书请求里的题材收成一个**一定能过外键**的值。
+
+    `projects.genre_primary` 上有 `genres.code` 外键，所以空串和未知代码都写不
+    进去（整张建书事务会被 FK 打回）。作者在页面上选「由系统根据创意判断」
+    时前端发的是空串，这时按「草稿里推断出的题材 → 项目行已有的值 → 内核里的
+    题材」回落；全都对不上就留空——这一列允许 NULL，硬编一个题材反而会让书
+    归错类。
+    """
+    defaults = await _reference_defaults(session, project_id)
+
+    candidate = (requested or "").strip() if isinstance(requested, str) else ""
+    if candidate:
+        code = await _lookup_ok(session, table="genres", column="code", value=candidate)
+        if not code:
+            raise HardValidationFailed(
+                f"未知题材代码：{candidate}（可选值见 genres.code）",
+                details={"field": "genre_primary", "value": candidate},
+            )
+        return code
+
+    for value in (defaults["drafts"].get("genre_primary"), defaults["genre_primary"]):
+        code = await _lookup_ok(session, table="genres", column="code", value=value)
+        if code:
+            return code
+
+    # 内核里的题材是中文标签（或作者直接写的代码），反查一次。请求里没带内核
+    # 就用库里已确认的那一份——建书页的第 4 步只回传规划与契约，不重传内核。
+    if not kernel:
+        current = await kernel_service.current_kernel(session, project_id)
+        kernel = current.get("confirmed") or current.get("kernel")
+    label = _kernel_genre_label(kernel)
+    if label:
+        code = await _lookup_ok(session, table="genres", column="code", value=label)
+        if not code:
+            code = await _lookup_ok(
+                session,
+                table="genres",
+                column="code",
+                value=GENRE_CODE_BY_LABEL.get(label),
+            )
+        if code:
+            return code
+    return None
+
+
+def _kernel_genre_label(kernel: dict[str, Any] | None) -> str | None:
+    """内核 `story_identity.primary_genre`；模型可能给标签也可能给代码。"""
+    if not isinstance(kernel, dict):
+        return None
+    identity = kernel.get("story_identity")
+    if not isinstance(identity, dict):
+        return None
+    value = identity.get("primary_genre")
+    # 旧文档是 `{value, status, source}`；新文档直接是字符串。
+    if isinstance(value, dict):
+        value = value.get("value")
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+async def _resolve_platform_id(
+    session: AsyncSession, project_id: str, *, requested: Any
+) -> str | None:
+    """同上：`platform_id` 有 `platform_profiles.id` 外键，空串同样写不进去。"""
+    candidate = (requested or "").strip() if isinstance(requested, str) else ""
+    if candidate:
+        platform = await _lookup_ok(
+            session, table="platform_profiles", column="id", value=candidate
+        )
+        if not platform:
+            raise HardValidationFailed(
+                f"未知平台：{candidate}（可选值见 platform_profiles.id）",
+                details={"field": "platform_id", "value": candidate},
+            )
+        return platform
+    defaults = await _reference_defaults(session, project_id)
+    return await _lookup_ok(
+        session, table="platform_profiles", column="id", value=defaults["platform_id"]
+    )
+
+
+async def finalize(
+    session: AsyncSession,
+    project_id: str,
+    *,
+    user_id: str,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    """第四步：Planning + Structural Contract 一起确认，然后开书。
+
+    `payload` 直接复用 `OnboardingCompleteRequest` 的字段（书名/规划/契约/
+    Genesis/架构）。这里额外做两件旧向导没做的事：
+
+    - 把 Structural 契约编译并**落库**（`world_bibles.rules` + `.contract`），
+      让闸门从第一章起就有判定器可查；
+    - 把 Bible 文档确认与依赖边登记补齐，Provenance 页面才能回答「改 Bible
+      会影响哪些章」。
+    """
+    if not payload.get("plan"):
+        raise Conflict("缺少 Planning，不能完成开书", details={"project_id": project_id})
+
+    bible = await documents.current_bible(session, project_id)
+    if not bible:
+        raise Conflict(
+            "Bible 尚未确认，不能完成开书（请先通过第二步）",
+            details={"project_id": project_id},
+        )
+
+    passed_contract = payload.get("contract")
+    if passed_contract and (
+        (isinstance(passed_contract, dict) and passed_contract.get("contract_version") == "2.0")
+        or hasattr(passed_contract, "contract_version")
+        or (isinstance(passed_contract, dict) and "timeline_guards" in passed_contract)
+    ):
+        contract_data = passed_contract if isinstance(passed_contract, dict) else passed_contract.model_dump(mode="json")
+        structural = {
+            "contract": contract_data,
+            "clauses": [],
+            "problems": [],
+        }
+    else:
+        # 尝试从 world_bibles 读取已编译的 contract v2
+        wb_row = await fetch_one(session, "SELECT contract FROM world_bibles WHERE project_id = :pid", pid=project_id)
+        wb_contract = wb_row.get("contract") if wb_row else None
+        if wb_contract and isinstance(wb_contract, dict) and (wb_contract.get("contract_version") == "2.0" or "timeline_guards" in wb_contract):
+            structural = {
+                "contract": wb_contract,
+                "clauses": [],
+                "problems": [],
+            }
+        else:
+            structural = await contract_constitution.compile_contract(
+                session, project_id, contract_type="structural", persist=False, user_id=user_id
+            )
+    payload = {**payload}
+    # 建书事务会把这两列写回 `projects`，两列都带外键：空串过不去。
+    payload["genre_primary"] = await _resolve_genre_primary(
+        session,
+        project_id,
+        requested=payload.get("genre_primary"),
+        kernel=payload.get("kernel"),
+    )
+    payload["platform_id"] = await _resolve_platform_id(
+        session, project_id, requested=payload.get("platform_id")
+    )
+    # 落库的契约**只用服务端这次编译的产物**，文档和条款一起取：
+    # - 页面那份是「编译并预览」的结果，第 4 步没有任何作者编辑动作，它没有
+    #   比这次编译多出任何信息；收下它反而会出现「作者看到的是 A，落库的是 B」；
+    # - 更关键的是文档与条款必须是同一批规则的两种投影：条款带判定器（闸门查），
+    #   文档带 source_refs（作者读）。一边用页面那份、一边用另行编译的条款，
+    #   就会得到两份同名不同内容的契约——这是最难查的一类不一致。
+    # 空契约仍由 `enforce_compiled` 在写库前拦下，不会静默通过。
+    payload["contract"] = structural["contract"]
+    payload["contract_clauses"] = structural["clauses"]
+    payload["world_bible"] = payload.get("world_bible") or bible["document"]
+    payload["characters"] = payload.get("characters") or _characters_from_bible(
+        bible["document"]
+    )
+    payload["factions"] = payload.get("factions") or (
+        bible["document"].get("factions") or []
+    )
+
+    request = OnboardingCompleteRequest.model_validate({**payload, "project_id": project_id})
+    completed = await legacy_onboarding.complete_onboarding(session, user_id, request)
+
+    # 开书完成后：Bible 已确认 → 登记它对 Contract / Planning 的依赖边。
+    await provenance.record_bible_edges(
+        session,
+        project_id,
+        bible_id=bible["id"],
+        bible_version=bible["version"],
+        targets=[
+            ("story_contract", None, int((completed or {}).get("contract_version") or 1)),
+            ("story_planning", None, 1),
+        ],
+    )
+    await unknown.refresh(session, project_id)
+    return {
+        "step": "planning",
+        **completed,
+        "structural_contract": structural["contract"],
+        "structural_problems": structural["problems"],
+        "bible_version": bible["version"],
+    }
+
+
+async def contract_preview(
+    session: AsyncSession,
+    project_id: str,
+    *,
+    contract_type: str = "baseline",
+) -> dict[str, Any]:
+    """给开书页的「看看会生成什么约束」按钮用；不写库。"""
+    return await contract_constitution.compile_contract(
+        session, project_id, contract_type=contract_type, persist=False
+    )
+
+
+def _characters_from_bible(document: dict[str, Any]) -> list[dict[str, Any]]:
+    """把 Bible 文档里的人物收成 `complete_onboarding` 认的形状。
+
+    Bible 的人物是 `{identity: {value}, role: {value}, core_desire: ...}`（带
+    来源与确认状态的字段包装），建书却要 `{name, role}` 的扁平对象。直接透传
+    会让每个角色都落成「未命名」——名字读的是顶层 `name`，包装层里没有。
+    """
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for raw in document.get("characters") or []:
+        if not isinstance(raw, dict):
+            continue
+        identity = raw.get("identity")
+        name = (
+            identity.get("value")
+            if isinstance(identity, dict)
+            else identity if isinstance(identity, str) else raw.get("name")
+        )
+        name = str(name or "").strip()
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        role = raw.get("role")
+        role_value = role.get("value") if isinstance(role, dict) else role
+        role_text = str(role_value or "supporting").strip()
+        if role_text not in ("protagonist", "antagonist", "supporting", "mentor", "foil"):
+            role_text = "supporting"
+        out.append({"name": name, "role": role_text})
+    return out

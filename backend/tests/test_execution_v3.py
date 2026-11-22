@@ -1,0 +1,659 @@
+"""Execution Tier v3.0 单元与集成测试。
+
+覆盖：
+1. Director v3.0: 选项生成、重试降级与强类型 StateDeltas 应用
+2. Actor v2.0: 按需微试演生成与无 think 模式
+3. Narrator v3.0: 600~1000 字场景渲染与防复读词黑名单
+4. Reviewer v2.0 & ChapterEditor: 终审打分与定向精修闭环
+5. Chapter Execution: 单回合执行流与 Autopilot 自动巡航模式
+"""
+
+from __future__ import annotations
+
+import pytest
+from unittest.mock import AsyncMock, patch
+
+from app.schemas.arc_blueprint import (
+    ChapterBlueprint,
+    ChapterWaypoint,
+    ExitHookSpec,
+    GravityPull,
+)
+from app.schemas.execution_v3 import (
+    CharacterUpdateV3,
+    DirectorOptionV3,
+    DramaticIntentV3,
+    ForeshadowOpV3,
+    InventoryOpV3,
+    KnowledgeGainV3,
+    RelationshipUpdateV3,
+    ReviewerScoresV2,
+    ChapterReviewOutputV2,
+    StateDeltasV3,
+    ThreadProgressUpdateV3,
+)
+from app.schemas.runtime_state import (
+    ChapterEditorialContext,
+    CharacterKnowledgeState,
+    CharacterRuntimeState,
+    InventoryRuntimeItem,
+    KnowledgeFact,
+    NarrativeTracker,
+    RelationshipRuntimeState,
+    RuntimeStateV2,
+    WorldSnapshotCore,
+)
+from app.services.actor_v2 import run_actor_preview_v2
+from app.services.director_v3 import (
+    _fallback_director_options,
+    apply_state_deltas_v3,
+    generate_director_options_v3,
+)
+from app.services.narrator_v3 import _extract_recent_cliches, render_turn_scene_v3
+from app.services.reviewer_v2 import (
+    finalize_chapter_with_gate,
+    run_chapter_editor,
+    run_reviewer_v2,
+)
+
+
+@pytest.fixture
+def sample_runtime_state() -> RuntimeStateV2:
+    return RuntimeStateV2(
+        story_id="proj_001",
+        state_version=0,
+        world_snapshot=WorldSnapshotCore(
+            active_location_id="loc_shelter",
+            active_location_env="废弃地下车库，空气潮湿，弥漫着柴油味",
+            character_states={
+                "c1": CharacterRuntimeState(
+                    character_id="c1",
+                    name="林越",
+                    role_tier="protagonist",
+                    emotional_state="警惕",
+                    current_location_id="loc_shelter",
+                ),
+                "c2": CharacterRuntimeState(
+                    character_id="c2",
+                    name="陈默",
+                    role_tier="key_partner",
+                    emotional_state="焦躁",
+                    current_location_id="loc_shelter",
+                ),
+            },
+            relationship_states=[
+                RelationshipRuntimeState(
+                    character_ids=["c1", "c2"],
+                    relation_type="ally",
+                    affinity=80,
+                    trust=85,
+                    current_dynamic="生死搭档",
+                ),
+            ],
+            inventory_states=[
+                InventoryRuntimeItem(
+                    owner_character_id="c1",
+                    item_id="item_watch",
+                    item_name="青铜怀表",
+                    quantity_or_state="完好",
+                ),
+            ],
+            knowledge_states={
+                "c1": CharacterKnowledgeState(
+                    character_id="c1",
+                    facts=[
+                        KnowledgeFact(
+                            fact_key="loop_trigger",
+                            fact="怀表指针在零点会倒转",
+                        ),
+                    ],
+                ),
+            },
+        ),
+        narrative_tracker=NarrativeTracker(),
+        editorial_context=ChapterEditorialContext(
+            chapter_no=1,
+            banned_repetitions_next_beat=["深吸一口气", "瞳孔骤缩"],
+        ),
+    )
+
+
+@pytest.fixture
+def sample_chapter_blueprint() -> ChapterBlueprint:
+    return ChapterBlueprint(
+        chapter_no=1,
+        working_title="第一章 倒计时前的微光",
+        chapter_goal="在旧城区废墟中找到失落的怀表并识破巡逻队陷阱",
+        entry_premise="林越在隐蔽地下车库清点剩余物资，门外警报骤响",
+        active_conflict_and_pressure="追捕巡逻队的搜查犬正在逼近避难所",
+        target_word_count=2500,
+        estimated_turns=3,
+        involved_character_ids=["c1", "c2"],
+        waypoints=[
+            ChapterWaypoint(
+                waypoint_id="wp_1_1",
+                order=1,
+                objective="识破巡逻队陷阱，与陈默达成突围战术共识",
+                tone_checkpoint="紧张压抑中的并肩默契",
+            ),
+            ChapterWaypoint(
+                waypoint_id="wp_1_2",
+                order=2,
+                objective="在钟楼残骸前正面击退先头追兵，捡起神秘怀表",
+                tone_checkpoint="短兵相接的硬核交锋",
+            ),
+            ChapterWaypoint(
+                waypoint_id="wp_1_3",
+                order=3,
+                objective="启动怀表指针并发现时间重置的端倪",
+                tone_checkpoint="世界观震撼展开",
+            ),
+        ],
+        gravity_pull=GravityPull(advance_thread_ids=["t1"]),
+        director_freedom_space="突围走位路线，两人的配合对话与临场应变",
+        exit_hook=ExitHookSpec(
+            hook_type="cliffhanger",
+            hook_target="远方钟楼大钟骤然逆转，世界陷入灰白色静止",
+        ),
+    )
+
+
+# ---------------------------------------------------------------------------
+# 1. Director v3.0 选项生成与状态应用测试
+# ---------------------------------------------------------------------------
+
+def test_fallback_director_options(sample_chapter_blueprint, sample_runtime_state):
+    """测试模型失败时的确定性兜底方案生成"""
+    options = _fallback_director_options(
+        sample_chapter_blueprint,
+        current_turn=1,
+        is_final_turn=False,
+        runtime_state=sample_runtime_state,
+    )
+    assert len(options) == 3
+    assert options[0].option_id == "A"
+    assert options[1].option_id == "B"
+    assert options[2].option_id == "C"
+    assert options[0].strategy_type == "advance_main"
+    assert len(options[0].turn_beat_outline) >= 2
+    assert options[0].state_deltas.timeline_event_summary != ""
+
+
+def test_apply_state_deltas_v3(sample_runtime_state):
+    """测试强类型 StateDeltas 应用到 RuntimeStateV2"""
+    deltas = StateDeltasV3(
+        character_updates=[
+            CharacterUpdateV3(
+                character_id="c1",
+                emotional_state="极度专注",
+                location_name="钟楼废墟",
+            ),
+        ],
+        relationship_updates=[
+            RelationshipUpdateV3(
+                character_ids=["c1", "c2"],
+                affinity_delta=5,
+                trust_delta=3,
+                new_dynamic="患难与共",
+            ),
+        ],
+        inventory_ops=[
+            InventoryOpV3(
+                action="gain",
+                owner_character_id="c2",
+                item_name="防暴盾牌",
+            ),
+        ],
+        knowledge_gains=[
+            KnowledgeGainV3(
+                character_id="c1",
+                fact_key="clock_secret",
+                fact="大钟后方藏有军用电台",
+            ),
+        ],
+        thread_progress_updates=[
+            ThreadProgressUpdateV3(thread_id="t1", new_progress=0.35),
+        ],
+        fulfills_waypoint_ids=["wp_1_1"],
+        timeline_event_summary="林越在钟楼击碎了追兵的盾牌，陈默缴获了防暴盾牌。",
+    )
+
+    new_state = apply_state_deltas_v3(sample_runtime_state, deltas)
+
+    # 验证人物状态更新
+    c1 = new_state.world_snapshot.character_states["c1"]
+    assert c1.emotional_state == "极度专注"
+    assert c1.current_location_id == "钟楼废墟"
+
+    # 验证关系演变
+    rel = new_state.world_snapshot.relationship_states[0]
+    assert rel.affinity == 85
+    assert rel.trust == 88
+    assert rel.current_dynamic == "患难与共"
+
+    # 验证道具流转
+    items = [i.item_name for i in new_state.world_snapshot.inventory_states if i.owner_character_id == "c2"]
+    assert "防暴盾牌" in items
+
+    # 验证认知获悉
+    c1_know = new_state.world_snapshot.knowledge_states["c1"]
+    assert any(f.fact_key == "clock_secret" for f in c1_know.facts)
+
+
+@pytest.mark.asyncio
+async def test_generate_director_options_v3_with_mock(sample_chapter_blueprint, sample_runtime_state):
+    """测试通过 model_gateway 成功返回 DirectorOptionsOutputV3"""
+    mock_response = AsyncMock()
+    mock_response.parsed_json = {
+        "options": [
+            {
+                "option_id": "A",
+                "strategy_type": "advance_main",
+                "title": "正面强攻突围",
+                "scene_location": "地下车库通道",
+                "turn_beat_outline": [
+                    "林越借助汽油桶阻断追兵视野",
+                    "陈默持钢管压制搜查犬",
+                    "两人冲出侧门抵达街道",
+                ],
+                "risk_or_cost": "消耗了仅剩的半桶燃油储备",
+                "dramatic_intent": {
+                    "dramatic_goal": "在追兵包围成型前突围",
+                    "emotional_shift": "压抑到决绝",
+                    "information_gap": "追兵不知地下有暗道",
+                    "dialogue_subtext": "林越催促陈默不要恋战",
+                },
+                "state_deltas": {
+                    "character_updates": [],
+                    "relationship_updates": [],
+                    "inventory_ops": [],
+                    "knowledge_gains": [],
+                    "thread_progress_updates": [],
+                    "foreshadow_ops": [],
+                    "fulfills_waypoint_ids": ["wp_1_1"],
+                    "unlocks_guard_ids": [],
+                    "timeline_event_summary": "林越与陈默引爆汽油桶阻隔追兵，成功逃离地下据点。",
+                },
+                "scores": {
+                    "waypoint_alignment": 9.0,
+                    "character_arc_fit": 8.5,
+                    "tone_and_hook_strength": 8.0,
+                    "novelty": 7.5,
+                },
+            }
+        ]
+    }
+
+    with patch("app.services.model_gateway.model_gateway.chat_completion", return_value=mock_response):
+        options = await generate_director_options_v3(
+            session=AsyncMock(),
+            chapter_no=1,
+            chapter_title="第一章",
+            current_turn=1,
+            estimated_turns=3,
+            chapter_blueprint=sample_chapter_blueprint,
+            runtime_state=sample_runtime_state,
+            contract=None,
+        )
+
+        assert len(options) == 1
+        assert options[0].title == "正面强攻突围"
+        assert options[0].state_deltas.fulfills_waypoint_ids == ["wp_1_1"]
+
+
+# ---------------------------------------------------------------------------
+# 2. Actor v2.0 按需微试演测试
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_actor_preview_v2(sample_runtime_state):
+    """测试 Actor 微试演，确认无 think 模式和输出结构"""
+    mock_response = AsyncMock()
+    mock_response.content = "陈默一把拽住林越的胳膊，压低嗓子道：'外头至少三条狗，你现在出去就是送死！' 林越没有回头，只是冷静地推开枪栓：'再等三十秒，连送死的机会都没了。'"
+
+    option = _fallback_director_options(
+        None, current_turn=1, is_final_turn=False, runtime_state=sample_runtime_state
+    )[0]
+
+    with patch("app.services.model_gateway.model_gateway.chat_completion", return_value=mock_response) as mock_call:
+        res = await run_actor_preview_v2(
+            session=AsyncMock(),
+            selected_option=option,
+            runtime_state=sample_runtime_state,
+        )
+
+        assert res.option_id == option.option_id
+        assert "陈默" in res.preview_dialogue_and_action
+        assert "林越" in res.preview_dialogue_and_action
+        # 验证调用参数传入了 no_think=True
+        call_kwargs = mock_call.call_args[1]
+        assert call_kwargs.get("no_think") is True
+
+
+# ---------------------------------------------------------------------------
+# 3. Narrator v3.0 场景执笔与去重黑名单测试
+# ---------------------------------------------------------------------------
+
+def test_extract_recent_cliches():
+    """测试从文本中自动提取高频四字词语"""
+    prose = "瞳孔骤缩。他看着前方，眼神中瞳孔骤缩，心头一震随后又是心头一震。"
+    cliches = _extract_recent_cliches(prose)
+    assert "瞳孔骤缩" in cliches
+    assert "心头一震" in cliches
+
+
+@pytest.mark.asyncio
+async def test_render_turn_scene_v3(sample_runtime_state):
+    """测试 Narrator 场景渲染"""
+    mock_response = AsyncMock()
+    mock_response.content = (
+        "雨水顺着破损的排风管道滴落在积水里，发出沉闷的单音。林越蹲在掩体后，食指压在怀表冰凉的表盖上。"
+        "陈默猫着腰从另一侧翻过来，嘴里嚼着半截草茎，眼神却死死盯着入口处晃动的狼眼手电光柱。"
+        "‘三组巡逻，带了两条杜宾。’陈默的声音压得很低，‘硬冲我们只有四成胜算。’"
+        "林越看了一眼手腕：‘足够了。二十秒后变电箱短路，你盯左边。’"
+    )
+
+    option = _fallback_director_options(
+        None, current_turn=1, is_final_turn=False, runtime_state=sample_runtime_state
+    )[0]
+
+    with patch("app.services.model_gateway.model_gateway.chat_completion", return_value=mock_response) as mock_call:
+        res = await render_turn_scene_v3(
+            session=AsyncMock(),
+            chapter_no=1,
+            current_turn=1,
+            estimated_turns=3,
+            selected_option=option,
+            runtime_state=sample_runtime_state,
+            turn_budget=800,
+        )
+
+        assert res.chapter_no == 1
+        assert res.turn_no == 1
+        assert "林越" in res.prose
+        assert res.word_count > 50
+        call_kwargs = mock_call.call_args[1]
+        assert call_kwargs.get("no_think") is False
+
+
+# ---------------------------------------------------------------------------
+# 4. Reviewer v2.0 与 ChapterEditor 质量闭环测试
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_run_reviewer_v2_pass():
+    """测试 Reviewer 打分全部 >= 7 时 overall_pass 为 True"""
+    mock_response = AsyncMock()
+    mock_response.parsed_json = {
+        "overall_pass": True,
+        "scores": {
+            "hook_and_cliffhanger": 8,
+            "tone_and_emotion_fit": 9,
+            "pacing_and_anti_water": 8,
+            "payoff_and_tension": 8,
+            "character_voice_and_ooc": 9,
+            "pov_consistency": 9,
+        },
+        "contract_violations": [],
+        "repeated_cliches_detected": [],
+        "actionable_fix_instructions": [],
+    }
+
+    with patch("app.services.model_gateway.model_gateway.chat_completion", return_value=mock_response):
+        out = await run_reviewer_v2(
+            session=AsyncMock(),
+            chapter_text="长篇正文...",
+        )
+        assert out.overall_pass is True
+        assert out.scores.hook_and_cliffhanger == 8
+
+
+@pytest.mark.asyncio
+async def test_finalize_chapter_with_gate_loop(sample_chapter_blueprint):
+    """测试当 Reviewer 首次未过时，触发 ChapterEditor 精修并二次通过"""
+    review_fail = AsyncMock()
+    review_fail.parsed_json = {
+        "overall_pass": False,
+        "scores": {
+            "hook_and_cliffhanger": 5,
+            "tone_and_emotion_fit": 8,
+            "pacing_and_anti_water": 6,
+            "payoff_and_tension": 7,
+            "character_voice_and_ooc": 8,
+            "pov_consistency": 8,
+        },
+        "contract_violations": ["章末缺少悬念钩子"],
+        "repeated_cliches_detected": ["瞳孔骤缩x4"],
+        "actionable_fix_instructions": ["强化章末突发危机，删减复读描写"],
+    }
+
+    editor_mock = AsyncMock()
+    editor_mock.content = "精修后的正文，删去了复读，章末补上了逆转警报！"
+
+    review_pass = AsyncMock()
+    review_pass.parsed_json = {
+        "overall_pass": True,
+        "scores": {
+            "hook_and_cliffhanger": 8,
+            "tone_and_emotion_fit": 8,
+            "pacing_and_anti_water": 8,
+            "payoff_and_tension": 8,
+            "character_voice_and_ooc": 8,
+            "pov_consistency": 8,
+        },
+        "contract_violations": [],
+        "repeated_cliches_detected": [],
+        "actionable_fix_instructions": [],
+    }
+
+    with patch(
+        "app.services.model_gateway.model_gateway.chat_completion",
+        side_effect=[review_fail, editor_mock, review_pass],
+    ):
+        final_text, final_review, editor_res = await finalize_chapter_with_gate(
+            session=AsyncMock(),
+            chapter_text="初始有问题的正文...",
+            blueprint=sample_chapter_blueprint,
+            max_edits=1,
+        )
+
+        assert final_review.overall_pass is True
+        assert editor_res is not None
+        assert "逆转警报" in final_text
+
+
+def test_apply_state_deltas_v3_location_and_revival(sample_runtime_state: RuntimeStateV2):
+    """测试 apply_state_deltas_v3 地点同步、角色起死回生与路标达成更新"""
+    # 模拟 c2 之前死亡
+    sample_runtime_state.world_snapshot.character_states["c2"].status = "dead"
+    sample_runtime_state.world_snapshot.character_states["c2"].physical_condition = "死亡"
+    sample_runtime_state.world_snapshot.active_location_id = "loc_old"
+
+    from app.schemas.runtime_state import MustHappenCheckItem
+    sample_runtime_state.narrative_tracker.current_chapter_waypoints = [
+        MustHappenCheckItem(requirement_id="wp_1_1", description="在废墟发现幸存者", fulfilled=False),
+        MustHappenCheckItem(requirement_id="wp_1_2", description="突破包围圈", fulfilled=False),
+    ]
+
+    deltas = StateDeltasV3(
+        character_updates=[
+            CharacterUpdateV3(
+                character_id="c2",
+                status="alive",
+                location_name="旧城区废墟",
+            ),
+            CharacterUpdateV3(
+                character_id="c1",
+                location_name="旧城区废墟",
+            ),
+        ],
+        fulfills_waypoint_ids=["wp_1_1"],
+        timeline_event_summary="时间回溯到伏击之前，陈默生还",
+    )
+
+    updated = apply_state_deltas_v3(sample_runtime_state, deltas, scene_location="旧城区废墟")
+
+    # 1. 地点更新
+    assert updated.world_snapshot.active_location_id == "旧城区废墟"
+    assert updated.world_snapshot.character_states["c1"].current_location_id == "旧城区废墟"
+    # 2. 角色复活与状态恢复
+    assert updated.world_snapshot.character_states["c2"].status == "alive"
+    assert updated.world_snapshot.character_states["c2"].physical_condition == "正常"
+    # 3. 路标标记为已达成
+    assert updated.narrative_tracker.current_chapter_waypoints[0].fulfilled is True
+    assert updated.narrative_tracker.current_chapter_waypoints[1].fulfilled is False
+
+
+@pytest.mark.asyncio
+async def test_narrator_v3_protagonist_and_no_ghost_character(
+    sample_runtime_state: RuntimeStateV2,
+    sample_chapter_blueprint: ChapterBlueprint,
+):
+    """测试 Narrator v3.0 绝不出现硬编码的测试角色'沈淮'，POV严格使用真实主角"""
+    captured_prompt = None
+
+    async def mock_chat(**kwargs):
+        nonlocal captured_prompt
+        messages = kwargs.get("messages", [])
+        for m in messages:
+            if m.get("role") == "user":
+                captured_prompt = m.get("content", "")
+        res = AsyncMock()
+        res.content = "林越握紧怀表，低声道：“跟紧我。”"
+        res.provider = "test"
+        return res
+
+    with patch("app.services.model_gateway.model_gateway.chat_completion", side_effect=mock_chat):
+        # 传入带有真实角色林越的 bible
+        bible = {
+            "characters": [
+                {
+                    "character_id": "c1",
+                    "name": "林越",
+                    "role_tier": "protagonist",
+                    "speech_style": "冷静沉着",
+                    "persona_tags": ["果断", "敏锐"],
+                }
+            ]
+        }
+        selected_opt = _fallback_director_options(sample_chapter_blueprint, current_turn=1).options[0]
+        res = await render_turn_scene_v3(
+            session=AsyncMock(),
+            chapter_no=1,
+            chapter_title="序章 废墟重启",
+            contract=None,
+            bible=bible,
+            current_turn=1,
+            estimated_turns=3,
+            selected_option=selected_opt,
+            runtime_state=sample_runtime_state,
+        )
+
+        assert captured_prompt is not None
+        assert "主视角(POV)：林越" in captured_prompt
+        assert "沈淮" not in captured_prompt
+        assert "冷硬写实中夹带轻微荒诞感" not in captured_prompt
+        assert "倒吸一口凉气" not in captured_prompt
+        assert "序章 废墟重启" in captured_prompt
+
+
+def test_director_options_output_rejects_duplicate_options():
+    """测试 DirectorOptionsOutputV3 严禁标题或场景细纲雷同复制"""
+    from app.schemas.execution_v3 import DirectorOptionV3, DirectorOptionsOutputV3, DramaticIntentV3, StateDeltasV3
+    import pytest
+    from pydantic import ValidationError
+
+    opt_a = DirectorOptionV3(
+        option_id="A",
+        strategy_type="advance_main",
+        title="潜入商场避难所",
+        scene_location="旧商城",
+        turn_beat_outline=["林越翻越倒塌卷帘门", "避开巡逻哨兵探照灯", "成功进入通风管道"],
+        risk_or_cost="体力消耗",
+        dramatic_intent=DramaticIntentV3(
+            dramatic_goal="潜入内部",
+            emotional_shift="紧张到平复",
+            information_gap="敌不知我入",
+            dialogue_subtext="小心行事",
+        ),
+        state_deltas=StateDeltasV3(timeline_event_summary="林越潜入商场避难所"),
+    )
+
+    # 标题重复
+    opt_b_duplicate_title = opt_a.model_copy(update={"option_id": "B", "turn_beat_outline": ["不同动作1", "不同动作2"]})
+    with pytest.raises(ValidationError, match="选项标题重复"):
+        DirectorOptionsOutputV3(options=[opt_a, opt_b_duplicate_title])
+
+    # 场景细纲雷同复制（即用户遇到的选项B和选项C内容一模一样）
+    opt_c_duplicate_beats = opt_a.model_copy(update={"option_id": "C", "title": "完全不同的假标题"})
+    with pytest.raises(ValidationError, match="雷同复制"):
+        DirectorOptionsOutputV3(options=[opt_a, opt_c_duplicate_beats])
+
+
+@pytest.mark.asyncio
+async def test_generate_director_turn_options_concurrent_lock(sample_chapter_blueprint, sample_runtime_state):
+    """测试并发请求同一章节推演台时，通过 Future 互斥锁复用，绝不发起两次 LLM 请求"""
+    import asyncio
+    from app.services.chapter_execution import (
+        _EXECUTION_STATE_CACHE,
+        _IN_FLIGHT_OPTION_GENERATIONS,
+        generate_director_turn_options,
+    )
+    from unittest.mock import patch, AsyncMock
+
+    project_id = "test_p_concurrent"
+    chapter_id = "test_c_concurrent"
+    cache_key = f"{project_id}:{chapter_id}"
+
+    _EXECUTION_STATE_CACHE[cache_key] = {
+        "project_id": project_id,
+        "chapter_id": chapter_id,
+        "chapter_no": 1,
+        "working_title": "第一章",
+        "blueprint": sample_chapter_blueprint,
+        "runtime_state": sample_runtime_state,
+        "contract": {},
+        "bible": {},
+        "architecture": {},
+        "current_turn": 1,
+        "estimated_turns": 3,
+        "target_word_count": 2500,
+        "current_chars": 0,
+        "pending_waypoints": [],
+        "completed_waypoints": [],
+        "freedom_space": "自由设计",
+        "exit_hook": {},
+        "current_options": [],
+        "turn_history": [],
+        "full_prose": "",
+        "status": "in_progress",
+    }
+    _IN_FLIGHT_OPTION_GENERATIONS.clear()
+
+    call_count = 0
+
+    async def mock_generate(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        await asyncio.sleep(0.05)  # 模拟网络与模型推理延迟
+        from app.services.director_v3 import _fallback_director_options
+        return _fallback_director_options(sample_chapter_blueprint, current_turn=1)
+
+    with patch("app.services.chapter_execution.generate_director_options_v3", side_effect=mock_generate):
+        # 模拟 3 个并发请求同时到达
+        tasks = [
+            generate_director_turn_options(AsyncMock(), project_id, chapter_id),
+            generate_director_turn_options(AsyncMock(), project_id, chapter_id),
+            generate_director_turn_options(AsyncMock(), project_id, chapter_id),
+        ]
+        results = await asyncio.gather(*tasks)
+
+        # 3 个调用都成功拿到了选项
+        assert len(results) == 3
+        assert len(results[0]) == 3
+        assert results[0][0].title == results[1][0].title
+
+        # 但底层的 LLM 选项生成函数只被调用了 1 次！
+        assert call_count == 1
+
+

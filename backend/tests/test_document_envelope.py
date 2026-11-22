@@ -1,0 +1,298 @@
+from __future__ import annotations
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy import text
+
+from app.core.errors import Conflict, Forbidden, HardValidationFailed
+from app.main import app
+from app.schemas.document_envelope import (
+    AiReviseRequest,
+    ApplyRevisionRequest,
+    AuditIssue,
+    ConfirmDocRequest,
+    FieldPatchRequest,
+)
+from app.services import document_envelope as doc_service
+from app.services.model_gateway import GatewayResponse, model_gateway
+
+
+@pytest.fixture
+async def sample_project(project):
+    return str(project["project"]["id"])
+
+
+def test_path_navigation():
+    data = {
+        "story_premise": "原前提",
+        "characters": [
+            {
+                "character_id": "char_protagonist",
+                "name": "林寻",
+                "speech_style": "沉稳自嘲",
+            },
+            {
+                "character_id": "char_support_01",
+                "name": "陈默",
+                "speech_style": "乐观话痨",
+            },
+        ],
+    }
+
+    # 测试读取
+    assert doc_service.get_field_by_path(data, "story_premise") == "原前提"
+    assert doc_service.get_field_by_path(data, "characters.char_protagonist.name") == "林寻"
+    assert doc_service.get_field_by_path(data, "characters.char_support_01.speech_style") == "乐观话痨"
+    assert doc_service.get_field_by_path(data, "non_existent.path") is None
+
+    # 测试写入
+    updated, ok = doc_service.set_field_by_path(
+        data, "characters.char_protagonist.speech_style", "极度冷静"
+    )
+    assert ok
+    assert updated["characters"][0]["speech_style"] == "极度冷静"
+
+    updated, ok = doc_service.set_field_by_path(data, "story_premise", "新前提")
+    assert ok
+    assert updated["story_premise"] == "新前提"
+
+
+@pytest.mark.asyncio
+async def test_initial_envelope_and_field_sources(session_factory, sample_project):
+    async with session_factory() as session:
+        kernel_data = {
+            "story_premise": "AI生成的粗略前提",
+            "protagonist_core": {
+                "role": "普通幸存者",
+                "primary_goal": "活下去并寻找真相",
+            },
+            "creative_boundaries": {
+                "must_preserve": ["怀表可回溯", "好友陈默开局牺牲"],
+                "must_avoid": ["不得写死具体结局"],
+            },
+        }
+        env = await doc_service.initialize_document_envelope(
+            session, sample_project, "kernel", kernel_data
+        )
+        await session.commit()
+
+        assert env.version == 1
+        assert env.lifecycle_status == "draft"
+        # 验证 Section I.4 规则：must_preserve / must_avoid 为 user_input，story_premise 不加锁（默认 AI 生成）
+        assert env.field_sources.get("creative_boundaries.must_preserve") == "user_input"
+        assert env.field_sources.get("creative_boundaries.must_avoid") == "user_input"
+        assert "story_premise" not in env.field_sources
+
+
+@pytest.mark.asyncio
+async def test_patch_field_and_version_forking(session_factory, sample_project):
+    async with session_factory() as session:
+        kernel_data = {
+            "story_premise": "初始前提",
+            "protagonist_core": {"primary_goal": "主线目标"},
+        }
+        await doc_service.initialize_document_envelope(
+            session, sample_project, "kernel", kernel_data
+        )
+        # 先确认 v1
+        await doc_service.confirm_document(
+            session, sample_project, "kernel", ConfirmDocRequest(expected_working_version=1, ignore_warnings=True)
+        )
+        await session.commit()
+
+        # 修改字段：由于 v1 已确认，修改会自动 fork 产生 v2 (draft)
+        patched, hints = await doc_service.patch_field(
+            session,
+            sample_project,
+            "kernel",
+            FieldPatchRequest(
+                field_path="story_premise",
+                new_value="用户手动精心调整的前提",
+                expected_working_version=1,
+            ),
+        )
+        await session.commit()
+
+        assert patched.version == 2
+        assert patched.lifecycle_status == "draft"
+        assert patched.data["story_premise"] == "用户手动精心调整的前提"
+        assert patched.field_sources["story_premise"] == "user_edited"
+
+        # 检查原 v1 依然完整保留在库中作为快照
+        v1 = await doc_service.get_envelope_version(session, sample_project, "kernel", 1)
+        assert v1 is not None
+        assert v1.version == 1
+        assert v1.lifecycle_status == "confirmed"
+        assert v1.data["story_premise"] == "初始前提"
+
+        # 测试放弃草稿
+        discarded = await doc_service.discard_draft(session, sample_project, "kernel")
+        await session.commit()
+        assert discarded.version == 1
+        assert discarded.lifecycle_status == "confirmed"
+
+        # 再次获取工作指针，已经回退至 1
+        ptr = await doc_service.get_or_create_pointer(session, sample_project, "kernel")
+        assert ptr.working_version == 1
+        assert ptr.confirmed_version == 1
+
+
+@pytest.mark.asyncio
+async def test_ai_revise_forbids_user_input(session_factory, sample_project):
+    async with session_factory() as session:
+        kernel_data = {
+            "story_premise": "前提",
+            "creative_boundaries": {
+                "must_preserve": ["不可违背的事实"],
+            },
+        }
+        await doc_service.initialize_document_envelope(
+            session, sample_project, "kernel", kernel_data
+        )
+        await session.commit()
+
+        # 试图调用 AI 修订 user_input 字段 -> 抛出 403 Forbidden
+        with pytest.raises(Forbidden):
+            await doc_service.ai_revise_field(
+                session,
+                sample_project,
+                "kernel",
+                AiReviseRequest(
+                    field_path="creative_boundaries.must_preserve",
+                    user_instruction="把事实改写一下",
+                    expected_working_version=1,
+                ),
+            )
+
+
+@pytest.mark.asyncio
+async def test_outdated_propagation_via_dag(session_factory, sample_project):
+    async with session_factory() as session:
+        # 初始化并确认 kernel v1
+        await doc_service.initialize_document_envelope(
+            session, sample_project, "kernel", {"story_premise": "k1", "protagonist_core": {"primary_goal": "g1"}}
+        )
+        await doc_service.confirm_document(
+            session, sample_project, "kernel", ConfirmDocRequest(expected_working_version=1, ignore_warnings=True)
+        )
+
+        # 初始化并确认 bible v1，其依赖 kernel v1
+        await doc_service.initialize_document_envelope(
+            session, sample_project, "bible", {"setting": "b1"}, dependencies={"kernel": 1}
+        )
+        await doc_service.confirm_document(
+            session, sample_project, "bible", ConfirmDocRequest(expected_working_version=1, ignore_warnings=True)
+        )
+        await session.commit()
+
+        # 现在 kernel 升级为 v2 并确认
+        await doc_service.patch_field(
+            session, sample_project, "kernel", FieldPatchRequest(field_path="story_premise", new_value="k2", expected_working_version=1)
+        )
+        await doc_service.confirm_document(
+            session, sample_project, "kernel", ConfirmDocRequest(expected_working_version=2, ignore_warnings=True)
+        )
+        await session.commit()
+
+        # 检查下游 bible 的状态是否已自动标记为 outdated
+        bible_env = await doc_service.get_working_envelope(session, sample_project, "bible")
+        assert bible_env.lifecycle_status == "outdated"
+        assert "上游 kernel 已更新至 v2" in (bible_env.outdated_reason or "")
+
+
+@pytest.mark.asyncio
+async def test_api_endpoints_integration(sample_project):
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        # 1. 初始化写入 kernel
+        res = await client.get(f"/api/projects/{sample_project}/docs/kernel")
+        assert res.status_code == 200
+        data = res.json()
+        assert data["pointer"]["working_version"] == 1
+
+        # 2. 测试决策提案端点 (Item 7)
+        dec_res = await client.post(
+            f"/api/projects/{sample_project}/decisions/propose",
+            json={"decision_key": "title", "question": "请提供书名候选", "count": 3},
+        )
+        assert dec_res.status_code == 200
+        dec_data = dec_res.json()
+        assert dec_data["decision_key"] == "title"
+        assert isinstance(dec_data["options"], list)
+
+
+@pytest.mark.asyncio
+async def test_document_persist_logging(sample_project, session_factory, caplog):
+    import logging
+    caplog.set_level(logging.INFO)
+    async with session_factory() as session:
+        env = await doc_service.get_working_envelope(session, sample_project, "kernel")
+        await doc_service.save_envelope(session, env)
+    
+    assert "[DOCUMENT PERSIST]" in caplog.text
+    assert "doc_type=kernel" in caplog.text
+    assert "status=SUCCESS" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_apply_revision_timezone_and_flow(session_factory, sample_project, monkeypatch):
+    import json
+    async with session_factory() as session:
+        kernel_data = {
+            "story_premise": "原前提",
+            "protagonist_core": {"role": "医生", "primary_goal": "治病"},
+        }
+        await doc_service.initialize_document_envelope(
+            session, sample_project, "kernel", kernel_data
+        )
+        await session.commit()
+
+        # Mock model_gateway to return a valid revision
+        from app.services.model_gateway import GatewayResponse
+        async def fake_chat_completion(*args, **kwargs):
+            return GatewayResponse(
+                node="field_revision",
+                provider="mock",
+                model="test-model",
+                latency_ms=10,
+                content=json.dumps({
+                    "proposed_value": "修订后的新前提",
+                    "revision_note": "增强了悬疑感",
+                    "cascade_suggestions": []
+                }),
+                prompt_tokens=100,
+                completion_tokens=50,
+                total_tokens=150,
+            )
+        monkeypatch.setattr("app.services.document_envelope.model_gateway.chat_completion", fake_chat_completion)
+
+        preview = await doc_service.ai_revise_field(
+            session,
+            sample_project,
+            "kernel",
+            AiReviseRequest(
+                field_path="story_premise",
+                user_instruction="改成悬疑风格",
+                expected_working_version=1,
+            )
+        )
+        await session.commit()
+
+        assert preview.preview_id is not None
+        assert preview.proposed_value == "修订后的新前提"
+
+        # Apply revision
+        applied = await doc_service.apply_revision(
+            session,
+            sample_project,
+            "kernel",
+            ApplyRevisionRequest(
+                preview_id=preview.preview_id,
+                expected_working_version=1,
+            )
+        )
+        await session.commit()
+
+        assert applied.data["story_premise"] == "修订后的新前提"
+        assert applied.field_sources["story_premise"] == "user_edited"
+

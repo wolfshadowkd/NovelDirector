@@ -3,6 +3,8 @@
 .env.local
 .env.*.local
 !.env.example
+.model_config.json
+.model_config.json.tmp
 
 # --- Python ------------------------------------------------------------------
 __pycache__/
@@ -41,6 +43,7 @@ Thumbs.db
 .idea/
 .vscode/
 *.swp
+.workbuddy-ai/
 
 # --- Local data / backups ----------------------------------------------------
 infra/data/

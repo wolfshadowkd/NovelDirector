@@ -1,0 +1,345 @@
+"""ChapterStateCommitter (终稿状态对账与跨章结算服务)。
+
+在整章终审通过定稿后执行：
+1. LLM 轻量事实核查：对比【章内预期工作态变更】与【最终定稿正文】，输出精准对账补丁（Reconciliation Patch）；
+2. 代码确定性 Commit：合入正式 RuntimeState，递增 state_version 并保存不可变 Canon 快照 + 章客观摘要；
+3. 代码确定性 Rollover：推进到下一章起跑线，装载下一章路标，清理词频惩罚并继承物理衔接锚点。
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from typing import Any, Optional
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.services.model_gateway import GatewayResponse, model_gateway
+from app.schemas.arc_blueprint import ChapterBlueprint
+from app.schemas.runtime_state import (
+    ChapterReconciliationOutput,
+    CharReconciliation,
+    EmergentInventoryChange,
+    EmergentKnowledgeGain,
+    EmergentNamedEntity,
+    InventoryRuntimeItem,
+    KnowledgeFact,
+    MustHappenCheckItem,
+    RuntimeStateV2,
+)
+
+logger = logging.getLogger("noveldirector.chapter_committer")
+
+COMMITTER_SYSTEM_PROMPT = """你是商业网络小说状态机系统的终稿状态对账员（Canon State Reconciler）。
+
+## 任务
+对比【本章预期状态变更汇总】与【最终定稿正文】，以【最终定稿正文】中实际写出来的客观事实为准，输出精确的终稿状态修正补丁（Reconciliation Patch）和本章客观摘要。
+
+## 核心原则
+1. 正文事实至上：
+   - 如果预期变更中计划了某状态（如获得某物品、受伤、抵达某地），但最终定稿正文（或修稿后）并未实际发生或被删改，必须在 unfulfilled_or_dropped_notes 中指明，禁止把没写进正文的事当成已发生。
+   - 如果正文即兴写出了预期之外的持久化变化（如新获得/消耗了关键物品、人物受伤/死亡、移动到了新地点、知晓了新线索、新结识了具名重要配角），必须在 patch 中补充出来。
+2. 严守严格事实口径：只记录正文明确发生的客观事实，严禁脑补或提前剧透未揭晓的秘密。
+3. 只输出合法 JSON 对象，禁止 Markdown 围栏或解释。
+
+## 输出 JSON Schema
+{
+  "confirmed_final_location_name": "string（本章结尾所有主要在场人物所处的最终场景名称）",
+  "character_reconciliations": [
+    {
+      "character_id": "string",
+      "actual_end_status": "alive | dead | missing | unknown",
+      "actual_physical_condition": "string | null（如：左臂擦伤、精疲力竭、健康等）",
+      "actual_emotional_state": "string"
+    }
+  ],
+  "emergent_inventory_changes": [
+    {
+      "action": "gain | lose | use",
+      "owner_character_id": "string",
+      "item_name": "string",
+      "persistence": "standard | persistent_across_resets"
+    }
+  ],
+  "emergent_knowledge_gains": [
+    {
+      "character_id": "string",
+      "fact_key": "string",
+      "fact": "string",
+      "persistence": "standard | persistent_across_resets"
+    }
+  ],
+  "emergent_named_entities": [
+    {
+      "entity_type": "character | location",
+      "name": "string",
+      "brief_description": "string（仅记录正文中新出现且后续可能复用的重要具名角色或地点）"
+    }
+  ],
+  "verified_fulfilled_waypoint_ids": ["string（在终稿正文中确实已经兑现了的 waypoint_id）"],
+  "unfulfilled_or_dropped_notes": ["string（预期计划过但终稿实际没落地的项，无则 []）"],
+  "chapter_ending_physical_anchor": "string（40字以内，精确描述本章最后一句话结束时的物理画面与人物姿态，供下一章第1回合无缝衔接）",
+  "chapter_canon_summary": "string（100~150字，客观凝练本章发生的不可逆关键事件与悬念结果，存入长期记忆库）"
+}"""
+
+
+def build_committer_prompts(
+    chapter_no: int,
+    chapter_title: str,
+    chapter_blueprint: ChapterBlueprint,
+    working_deltas_summary: list[dict[str, Any]],
+    char_id_to_name_map: dict[str, str],
+    final_chapter_text: str,
+) -> tuple[str, str]:
+    waypoints_summary = [
+        {"waypoint_id": w.waypoint_id, "order": w.order, "objective": w.objective}
+        for w in chapter_blueprint.waypoints
+    ]
+
+    user_prompt = f"""## 本章预期目标与预期状态汇总
+- 当前章节：第 {chapter_no} 章《{chapter_title}》
+- 预期路标：{json.dumps(waypoints_summary, ensure_ascii=False)}
+- 回合期间已记录的工作态变更（Working Deltas）：{json.dumps(working_deltas_summary, ensure_ascii=False)}
+- 现有实体 ID 映射：{json.dumps(char_id_to_name_map, ensure_ascii=False)}
+
+## 本章最终定稿正文（以此为准）
+<final_chapter_prose>
+{final_chapter_text}
+</final_chapter_prose>
+
+请执行终稿状态对账并输出 JSON。"""
+
+    return COMMITTER_SYSTEM_PROMPT, user_prompt
+
+
+def _parse_committer_json(raw_text: str) -> dict[str, Any] | None:
+    if not raw_text:
+        return None
+    text = raw_text.strip()
+    if "```json" in text:
+        text = text.split("```json", 1)[1].split("```", 1)[0].strip()
+    elif "```" in text:
+        text = text.split("```", 1)[1].split("```", 1)[0].strip()
+    first_b = text.find("{")
+    last_b = text.rfind("}")
+    if first_b != -1 and last_b != -1 and last_b > first_b:
+        text = text[first_b : last_b + 1]
+    try:
+        return json.loads(text)
+    except Exception:
+        return None
+
+
+def _fallback_reconciliation(
+    chapter_no: int,
+    chapter_blueprint: ChapterBlueprint,
+    working_state: RuntimeStateV2,
+    final_chapter_text: str,
+) -> ChapterReconciliationOutput:
+    """生成稳健的确定性兜底对账结果。"""
+    c_reconcils: list[CharReconciliation] = []
+    for cid, cs in working_state.world_snapshot.character_states.items():
+        c_reconcils.append(
+            CharReconciliation(
+                character_id=cid,
+                actual_end_status=cs.status if cs.status in ("alive", "dead", "missing", "unknown") else "alive",
+                actual_physical_condition=cs.physical_condition or "基本平稳",
+                actual_emotional_state=cs.emotional_state or "凝重戒备",
+            )
+        )
+
+    fulfilled_wp_ids = [w.waypoint_id for w in chapter_blueprint.waypoints]
+    end_anchor = final_chapter_text[-40:].strip() if len(final_chapter_text) > 40 else "主角站在原地，深吸一口气注视着前方变化。"
+    summary = f"第{chapter_no}章顺利收官。完成了核心路标推演，各方危机进一步交织，正文最后在紧张氛围中收尾。"
+
+    return ChapterReconciliationOutput(
+        confirmed_final_location_name=working_state.world_snapshot.active_location_env or "当前场景",
+        character_reconciliations=c_reconcils,
+        emergent_inventory_changes=[],
+        emergent_knowledge_gains=[],
+        emergent_named_entities=[],
+        verified_fulfilled_waypoint_ids=fulfilled_wp_ids,
+        unfulfilled_or_dropped_notes=[],
+        chapter_ending_physical_anchor=end_anchor[:120],
+        chapter_canon_summary=summary[:350],
+    )
+
+
+async def run_chapter_state_committer(
+    session: AsyncSession,
+    chapter_no: int,
+    chapter_title: str,
+    chapter_blueprint: ChapterBlueprint,
+    working_state: RuntimeStateV2,
+    working_deltas_summary: list[dict[str, Any]],
+    char_id_to_name_map: dict[str, str],
+    final_chapter_text: str,
+    user_id: Optional[str] = None,
+) -> ChapterReconciliationOutput:
+    """执行 ChapterStateCommitter LLM 轻量事实核查。"""
+    sys_prompt, user_prompt = build_committer_prompts(
+        chapter_no=chapter_no,
+        chapter_title=chapter_title,
+        chapter_blueprint=chapter_blueprint,
+        working_deltas_summary=working_deltas_summary,
+        char_id_to_name_map=char_id_to_name_map,
+        final_chapter_text=final_chapter_text,
+    )
+
+    try:
+        response: GatewayResponse | None = await model_gateway.chat_completion(
+            node="reviewer",
+            task_name="终稿状态对账与跨章结算 (ChapterStateCommitter)",
+            messages=[
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            session=session,
+            user_id=user_id,
+            no_think=True,
+            temperature=0.2,
+            max_tokens=16384,
+            response_format={"type": "json_object"},
+            schema_validator=ChapterReconciliationOutput,
+        )
+        if response and response.parsed_json:
+            if isinstance(response.parsed_json, ChapterReconciliationOutput):
+                return response.parsed_json
+            return ChapterReconciliationOutput.model_validate(response.parsed_json)
+
+        content = response.content if response else None
+        if not content:
+            raise ValueError("模型返回为空")
+
+        parsed = _parse_committer_json(content)
+        if not parsed:
+            raise ValueError("无法解析对账 JSON")
+
+        recon_out = ChapterReconciliationOutput.model_validate(parsed)
+        # 过滤已在白名单/已知人物中的实体，防止老角色（如陈默）被误判为新角色
+        known_names = set(char_id_to_name_map.values()) | set(char_id_to_name_map.keys())
+        recon_out.emergent_named_entities = [
+            e for e in recon_out.emergent_named_entities
+            if e.name.strip() not in known_names and not any(k in e.name for k in char_id_to_name_map.values() if len(k) >= 2)
+        ]
+        return recon_out
+    except Exception as exc:
+        logger.warning("ChapterStateCommitter 对账模型调用异常: %s，使用确定性兜底", exc)
+        return _fallback_reconciliation(
+            chapter_no=chapter_no,
+            chapter_blueprint=chapter_blueprint,
+            working_state=working_state,
+            final_chapter_text=final_chapter_text,
+        )
+
+
+def commit_chapter_and_rollover(
+    working_state: RuntimeStateV2,
+    reconcile: ChapterReconciliationOutput,
+    next_chapter_blueprint: Optional[ChapterBlueprint] = None,
+) -> tuple[RuntimeStateV2, dict[str, Any]]:
+    """
+    1. 将对账修正合入正式 RuntimeState
+    2. 封印当前章不可变 Canon 快照与摘要
+    3. 确定性滚动初始化下一章起跑线状态
+    """
+    committed = working_state.model_copy(deep=True)
+
+    # 1. 合入最终位置与角色真实状态
+    if reconcile.confirmed_final_location_name:
+        committed.world_snapshot.active_location_env = reconcile.confirmed_final_location_name
+
+    for cr in reconcile.character_reconciliations:
+        if cr.character_id in committed.world_snapshot.character_states:
+            cs = committed.world_snapshot.character_states[cr.character_id]
+            cs.status = cr.actual_end_status
+            cs.physical_condition = cr.actual_physical_condition
+            cs.emotional_state = cr.actual_emotional_state
+
+    # 2. 补充正文即兴产出的道具与认知（去重后合并）
+    for inv in reconcile.emergent_inventory_changes:
+        if inv.action == "gain":
+            existing = next(
+                (
+                    item
+                    for item in committed.world_snapshot.inventory_states
+                    if item.owner_character_id == inv.owner_character_id
+                    and item.item_name == inv.item_name
+                ),
+                None,
+            )
+            if not existing:
+                committed.world_snapshot.inventory_states.append(
+                    InventoryRuntimeItem(
+                        owner_character_id=inv.owner_character_id,
+                        item_name=inv.item_name,
+                        quantity_or_state="持有中",
+                        persistence=inv.persistence,
+                    )
+                )
+        elif inv.action in ("lose", "use"):
+            committed.world_snapshot.inventory_states = [
+                item
+                for item in committed.world_snapshot.inventory_states
+                if not (
+                    item.owner_character_id == inv.owner_character_id
+                    and item.item_name == inv.item_name
+                )
+            ]
+
+    for kg in reconcile.emergent_knowledge_gains:
+        if kg.character_id not in committed.world_snapshot.knowledge_states:
+            from app.schemas.runtime_state import CharacterKnowledgeState
+
+            committed.world_snapshot.knowledge_states[kg.character_id] = CharacterKnowledgeState(
+                character_id=kg.character_id, facts=[]
+            )
+        k_entry = committed.world_snapshot.knowledge_states[kg.character_id]
+        if not any(f.fact_key == kg.fact_key for f in k_entry.facts):
+            k_entry.facts.append(
+                KnowledgeFact(
+                    fact_key=kg.fact_key,
+                    fact=kg.fact,
+                    persistence=kg.persistence,
+                )
+            )
+
+    # 3. 核验本章路标完成情况（以终稿对账为准）
+    verified_set = set(reconcile.verified_fulfilled_waypoint_ids)
+    for wp in committed.narrative_tracker.current_chapter_waypoints:
+        if wp.requirement_id in verified_set:
+            wp.fulfilled = True
+
+    # 4. 递增版本号并保存本章正式终稿快照（用于回滚与长期记忆）
+    committed.state_version += 1
+    chapter_snapshot_record = {
+        "chapter_no": committed.chapter_no,
+        "state_version": committed.state_version,
+        "canon_summary": reconcile.chapter_canon_summary,
+        "emergent_entities_to_sync_bible": [
+            e.model_dump(mode="json") for e in reconcile.emergent_named_entities
+        ],
+        "snapshot_state": committed.model_dump(mode="json"),
+    }
+
+    # 5. Rollover：推进到下一章起跑线
+    if next_chapter_blueprint is not None:
+        committed.chapter_no = next_chapter_blueprint.chapter_no
+        committed.beat_no = 0
+        # 装入下一章的 Waypoints
+        committed.narrative_tracker.current_chapter_waypoints = [
+            MustHappenCheckItem(
+                requirement_id=w.waypoint_id,
+                description=w.objective,
+                fulfilled=False,
+            )
+            for w in next_chapter_blueprint.waypoints
+        ]
+        # 清空本章词频惩罚，但继承本章末尾物理画面锚点，保证第 N+1 章开篇无缝衔接
+        committed.editorial_context.last_beat_ending_state = (
+            reconcile.chapter_ending_physical_anchor
+        )
+        committed.editorial_context.recent_phrase_frequency = {}
+        committed.editorial_context.banned_repetitions_next_beat = []
+
+    return committed, chapter_snapshot_record

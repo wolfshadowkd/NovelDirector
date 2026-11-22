@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 import uuid
@@ -28,13 +29,19 @@ from app.services.common import (
     json_dumps,
     normalize_knowledge_value,
     transaction,
+    uuid_or_none,
 )
 from app.services.model_gateway import model_gateway
 from app.services.state.enums import enum_item_errors
-from app.services.state.field_dictionary import FIELD_DICTIONARY
+from app.services.state.field_dictionary import (
+    CREATION_FIELDS,
+    PROJECT_KEYED_ENTITIES,
+    is_allowed_field,
+)
 from app.services.state.rules import RULE_TYPES, validate_action_contract
 from app.services.state.service import commit_delta, result_for_delta
 from app.services.state.state_view import load_state
+from app.services.state.value_shape import coerce_value
 
 logger = logging.getLogger("noveldirector.director")
 
@@ -93,6 +100,16 @@ NEUTRAL_SCORE = 6.0
 
 #: 一次生成最多下发几个选项（PRD 15.6：每轮 3 个选项卡 + 1 个自定义输入框）。
 MAX_OPTIONS = 3
+
+#: 提交时按 `WHERE id = :eid` 直接定位、且没有「按名字/标题找回」兜底的实体类型。
+#: 这些类型的 `entity_id` 必须是真 UUID，否则 asyncpg 会在绑定参数阶段报
+#: `invalid input syntax for type uuid` → 500。
+_ROW_ID_ONLY_ENTITY_TYPES = {
+    "relationship",
+    "foreshadow",
+    "truth_fragment",
+    "item_holding",
+}
 
 SCORE_LABELS = {
     "narrative_progress": "叙事推进",
@@ -174,6 +191,14 @@ async def create_session(
 ) -> dict[str, Any]:
     async with transaction(session):
         await _ensure_directable(session, project_id, chapter_id)
+        # 章节单活会话不变量：开启新会话前，先清理本章历史遗留的未关闭会话
+        await session.execute(
+            text(
+                "UPDATE director_sessions SET status = 'closed', closed_at = now() "
+                "WHERE project_id = :pid AND chapter_id = :cid AND status = 'active'"
+            ),
+            {"pid": project_id, "cid": chapter_id},
+        )
         project = await fetch_one(
             session, "SELECT state_version FROM projects WHERE id = :pid", pid=project_id
         )
@@ -210,6 +235,55 @@ async def create_session(
 # ---------------------------------------------------------------------------
 # 轮次（D4）：`turn_no` 是「生成批次」，`round_no` 才是作者看到的「推进轮」
 # ---------------------------------------------------------------------------
+
+
+#: 模型这次为什么没给出可用选项（`degraded` 只回答「是不是模型给的」，回答不了
+#: 「模型到底怎么了」）。前端按这张表分文案：说「超时」和说「模型不可用」对作者
+#: 是两回事——前者换个批次可能就好，后者点了也白点。
+DROP_REASONS: dict[str, str] = {
+    "llm_timeout": "模型这次超时了，没有在时限内写完全部选项",
+    "llm_invalid_json": "模型写出的选项不是完整 JSON（通常在长提示下中途被截断或串了格式）",
+    "llm_empty_output": "模型这次返回了空内容",
+    "llm_all_options_filtered": "模型给出了选项，但全部被状态规则拦下，没有一条能落进世界状态",
+    "llm_unusable_options": "模型这次确实写了内容，但写崩了（结构不成形），没有一条能用作选项",
+    "llm_unavailable": "模型服务连不上或拒绝请求",
+    "llm_refused": "模型这次回复的是一段说明，而不是选项",
+}
+
+#: `llm_error` 只是「异常」的兜底，不是判断依据：网关把底层异常重新抛出来时保留
+#: 了类型（例如解析失败仍是 `JSONDecodeError`），这里按类型归到上面的口径上。
+_EXCEPTION_REASONS: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("Timeout",), "llm_timeout"),
+    (("JSONDecodeError",), "llm_invalid_json"),
+    (("Connect", "Network", "Connection"), "llm_unavailable"),
+)
+
+
+def _llm_reason(exc: BaseException | None) -> str:
+    """把一次模型异常的裸露类名翻成作者能读懂的归因。"""
+    if exc is None:
+        return "llm_error"
+    name = type(exc).__name__
+    for needles, reason in _EXCEPTION_REASONS:
+        if any(needle.lower() in name.lower() for needle in needles):
+            return reason
+    return "llm_error"
+
+
+def _dropped_payload(title: str, violations: list[dict[str, Any]]) -> dict[str, Any]:
+    """一条被硬过滤拦下的选项：留着标题和原因，往前端抽屉里送。
+
+    以前 `dropped` 只在**模型层**丢选项时填，被状态规则拦下的选项只落了个
+    `filtered_count`。于是「模型给了 3 个、拦下 3 个」和「模型一个没给」在页面上
+    长得一样——一个说「模型不行」，另一个其实在说「本书的规则不让这样走」。
+    """
+    rules = sorted({str(v.get("rule")) for v in violations if v.get("rule")})
+    return {
+        "title": title,
+        "reason": "filtered:" + (",".join(rules) or "unknown"),
+        "rules": rules,
+        "details": violations[:6],
+    }
 
 
 async def _open_turn(
@@ -604,10 +678,14 @@ def _option_specs(state: dict[str, Any], chapter: dict[str, Any]) -> list[dict[s
                 "items": [
                     {
                         "seq": 1,
-                        "entity_type": "character",
-                        "entity_id": protagonist_id,
-                        "field": "current_goal",
-                        "to_value": f"完成「{chapter_title}」的核心目标",
+                        "entity_type": "character_goal",
+                        "field": "add",
+                        "to_value": {
+                            "character_id": protagonist_id,
+                            "content": f"完成「{chapter_title}」的核心目标",
+                            "horizon": "scene",
+                            "priority": 2,
+                        },
                         "reason": "主线推进",
                     },
                     {
@@ -661,8 +739,8 @@ def _option_specs(state: dict[str, Any], chapter: dict[str, Any]) -> list[dict[s
                         "seq": 2,
                         "entity_type": "character",
                         "entity_id": protagonist_id,
-                        "field": "emotion",
-                        "to_value": "动摇",
+                        "field": "current_emotion",
+                        "to_value": {"label": "动摇"},
                         "reason": "角色成长",
                     },
                     {
@@ -690,16 +768,20 @@ def _option_specs(state: dict[str, Any], chapter: dict[str, Any]) -> list[dict[s
             {
                 "seq": 1,
                 "entity_type": "world",
-                "field": "danger",
+                "field": "plugin_state.danger_index",
                 "to_value": 0.55,
                 "reason": "冲突升级",
             },
             {
                 "seq": 2,
-                "entity_type": "character",
-                "entity_id": antagonist_id,
-                "field": "current_goal",
-                "to_value": f"阻止{protagonist_name}完成「{chapter_title}」",
+                "entity_type": "character_goal",
+                "field": "add",
+                "to_value": {
+                    "character_id": antagonist_id,
+                    "content": f"阻止{protagonist_name}完成「{chapter_title}」",
+                    "horizon": "mid",
+                    "priority": 2,
+                },
                 "reason": "冲突升级",
             },
         ]
@@ -755,8 +837,8 @@ def _option_specs(state: dict[str, Any], chapter: dict[str, Any]) -> list[dict[s
                         "seq": 1,
                         "entity_type": "relationship",
                         "entity_id": relationship.get("id"),
-                        "field": "trust",
-                        "to_value": min(100, int(relationship.get("trust") or 0) + 12),
+                        "field": "affinity",
+                        "to_value": min(100, int(relationship.get("affinity") or 0) + 12),
                         "reason": "反转：选择相信",
                     },
                     {
@@ -771,8 +853,8 @@ def _option_specs(state: dict[str, Any], chapter: dict[str, Any]) -> list[dict[s
                         "seq": 3,
                         "entity_type": "character",
                         "entity_id": protagonist_id,
-                        "field": "power_state",
-                        "to_value": {"time_rewind_used": 1},
+                        "field": "plugin_data.time_rewind_used",
+                        "to_value": 1,
                         "reason": "反转：第一次主动使用底牌",
                     },
                 ],
@@ -785,6 +867,16 @@ def _option_specs(state: dict[str, Any], chapter: dict[str, Any]) -> list[dict[s
     # 和模型选项长得一模一样——作者以为自己在选模型给的方案。
     for spec in specs:
         spec["source"] = "rule_template"
+        spec.setdefault(
+            "dramatic_intent",
+            {
+                "dramatic_goal": spec.get("title", ""),
+                "emotional_shift": "",
+                "information_gap": "",
+                "dialogue_subtext": spec.get("description", "")[:100],
+                "forbidden_reveals": [],
+            },
+        )
     return specs
 
 
@@ -797,39 +889,104 @@ _OPTIONS_SYSTEM = (
     "根据【当前状态】与本章目标，构思恰好 3 个彼此不同的剧情推进方案。\n"
     "硬性要求：\n"
     "1. 只输出 JSON：{\"options\": [...]}，不要任何解释或 Markdown 围栏。\n"
-    "2. 每个方案必须自带 items（真正改变世界状态的明细，1-4 条）与 action_contract"
-    "（前置条件契约）。缺 action_contract 的方案会被丢弃。\n"
-    "3. items 的 entity_id 必须逐字取自【实体白名单】里的短代号（如 c1、t1），"
+    "2. 每个方案必须自带 items（真正改变世界状态的明细，1-4 条）、action_contract"
+    "（前置条件契约）与 dramatic_intent（戏剧冲突与潜台词意图）。缺契约或戏剧意图会被降级。\n"
+    "3. items 的 entity_id 必须逐字取自【实体白名单】里的短代号（如 c1、t1、g1），"
     "不得编造，也不要写完整 UUID；"
     "entity_type.field 只能取【允许的组合】。\n"
     "4. action_contract 结构：{\"actors\":[角色代号], \"required_knowledge\":[], "
     "\"referenced_threads\":[剧情线代号], \"target_entities\":[{\"type\":\"...\",\"id\":\"代号\"}], "
-    "\"rule_refs\":[...]}；rule_refs 只能取："
+    "\"rule_refs\":[...]}；required_knowledge 只能填【当前状态】中已知的事实 key。如果该事件是角色去'发现'新事实，required_knowledge 填空数组 []，不要填尚未发现的事实。rule_refs 只能取："
     + " / ".join(sorted(RULE_TYPES))
     + "。\n"
-    "5. scores 六维（0-10）：narrative_progress 叙事推进、emotion 情绪强度、"
+    "5. dramatic_intent 结构：{\"dramatic_goal\":\"戏剧冲突焦点与核心目的\",\"emotional_shift\":\"情绪转折曲线（如：意外->怀疑->克制）\","
+    "\"information_gap\":\"信息差/认知不对称（如：谁知道什么、谁被瞒在鼓里）\",\"dialogue_subtext\":\"对话潜台词与行动掩饰\","
+    "\"forbidden_reveals\":[\"本拍绝对禁止提前透露的秘密或事实\"]}。\n"
+    "6. scores 六维（0-10）：narrative_progress 叙事推进、emotion 情绪强度、"
     "character_arc 人物弧光贴合、foreshadow_balance 伏笔平衡、pacing 节奏适配、"
     "novelty 新颖度；risk 是 0-1 的风险系数（越高扣分越多）。\n"
-    "6. 必须基于【最近几轮已提交】与【上一批选项】：不要重复已经做过的事，"
+    "7. 必须基于【最近几轮已提交】与【上一批选项】：不要重复已经做过的事，"
     "也不要重复上一批的标题。\n"
-    "7. 三个方案的类型尽量分散（advance_main / character_growth / "
+    "8. 三个方案的类型尽量分散（advance_main / character_growth / "
     "conflict_escalation / reversal / foreshadow / relief_humor）。\n"
-    "8. title 8-16 字，description 40-80 字，risk_warning 一句代价说明。\n"
-    "9. to_value 的量纲：thread.progress 是 0-1 的小数（25% 写 0.25），"
-    "goal.progress 是 0-100 的数（25% 写 25）；timeline.add_event 与 knowledge.add "
-    "的 to_value 是对象，形状见【允许的 entity_type.field 组合】。"
+    "9. title 8-16 字，description 40-80 字，risk_warning 一句代价说明。\n"
+    "10. to_value 的量纲：thread.progress 是 0-1 的小数（25% 写 0.25），"
+    "goal.structural_progress 是 0-100 的数（25% 写 25）；timeline.add_event 与 "
+    "knowledge.add 的 to_value 是对象，形状见【允许的 entity_type.field 组合】。"
 )
 
-_OPTION_SCHEMA_SAMPLE = (
-    '{"options":[{"type":"advance_main","title":"…","description":"…",'
-    '"risk_warning":"…","scores":{"narrative_progress":8.0,"emotion":7.0,'
-    '"character_arc":6.0,"foreshadow_balance":6.0,"pacing":7.0,"novelty":6.0,'
-    '"risk":0.3},"items":[{"seq":1,"entity_type":"character","entity_id":"c1",'
-    '"field":"current_goal","to_value":"…","reason":"…"}],'
-    '"action_contract":{"actors":["c1"],"required_knowledge":[],'
-    '"referenced_threads":["t1"],"target_entities":[{"type":"character","id":"c1"}],'
-    '"rule_refs":["character_alive"]}}]}'
-)
+_OPTION_SCHEMA_SAMPLE = """{
+  "options": [
+    {
+      "type": "advance_main",
+      "title": "试探对方虚实",
+      "description": "主角在临时据点向盟友试探口风，确认对方对时间异象的反应。",
+      "risk_warning": "若盘问过深可能引起盟友的怀疑与警惕。",
+      "scores": {
+        "narrative_progress": 8.0,
+        "emotion": 7.0,
+        "character_arc": 6.0,
+        "foreshadow_balance": 6.0,
+        "pacing": 7.0,
+        "novelty": 6.0,
+        "risk": 0.3
+      },
+      "items": [
+        {
+          "seq": 1,
+          "entity_type": "character",
+          "entity_id": "c1",
+          "field": "current_emotion",
+          "to_value": {"label": "警惕"},
+          "reason": "试探对方时保持高度戒备"
+        }
+      ],
+      "action_contract": {
+        "actors": ["c1"],
+        "required_knowledge": [],
+        "referenced_threads": ["t1"],
+        "target_entities": [{"type": "character", "id": "c1"}],
+        "rule_refs": ["character_alive"]
+      },
+      "dramatic_intent": {
+        "dramatic_goal": "试探对方",
+        "emotional_shift": "警惕->掩饰",
+        "information_gap": "主角知道秘密但对方不知情",
+        "dialogue_subtext": "用家常话试探口风",
+        "forbidden_reveals": ["循环秘密"]
+      }
+    }
+  ]
+}"""
+
+
+def _build_options_tail_prompt(option_count: int, emphasize_shape: bool = False) -> str:
+    """构建位于用户消息最末尾的硬性输出形状约束。
+
+    实测表明（与 contract_constitution 经验一致）：本地模型（如 Qwen3.6-35B）
+    在长提示词下若末尾写「请构思 3 个剧情选项：」，很容易被诱导直接输出裸数组或平铺 token 流；
+    将缩进规整的 JSON 范式与结构硬约束放置于用户消息末尾，能从根源上防止模型结构写崩。
+    """
+    warning = (
+        "注意：items 是一个数组，数组里每一条都必须是完整的 {...} 对象；"
+        "不要把对象写成用逗号分隔的键值平铺串，不要把 { } 放进引号里。\n"
+        if emphasize_shape
+        else ""
+    )
+    return (
+        f"\n\n## 最终指令与输出形状（必须严格遵守）\n\n"
+        f"{warning}"
+        f"请构思 {option_count} 个剧情选项：\n\n"
+        f"【硬性格式要求】\n"
+        f"1. 顶层必须是一个 JSON 对象：第一个非空白字符必须是 '{{'，最后一个非空白字符必须是 '}}'。\n"
+        f"2. 严禁直接输出数组（绝不能以 '[' 开头），选项必须放在根对象的 \"options\" 字段中。\n"
+        f"3. 每个选项的 items 必须是一个对象数组：数组里每一项必须是独立的 {{...}} 对象，包含 seq, entity_type, entity_id, field, to_value, reason 字段。\n"
+        f"4. 绝不要把对象写成用逗号分隔的键值平铺串，绝不要把 '{{' 或 '}}' 放进引号中；键与值之间必须使用冒号 ':' 连接，绝不要使用逗号 ',' 代替冒号。\n"
+        f"5. 每个选项必须包含完整的 action_contract 与 dramatic_intent 对象。\n"
+        f"6. 只输出合法 JSON 文本，不要任何 Markdown 标记（如 ```json）或前后解释。\n\n"
+        f"标准 JSON 输出格式范例（字段名与层级必须一致）：\n"
+        f"{_OPTION_SCHEMA_SAMPLE}\n"
+    )
 
 
 def _resolve_knowledge(raw: Any, ref) -> list[Any]:
@@ -860,6 +1017,13 @@ def _normalize_contract(
     `context` 用来把短代号（`c1`）换回真 UUID。换不回来的原样保留：硬过滤会把它
     判成「实体不存在」，这是降级，不是崩溃——绝不能让模型编的 id 直接进 SQL。
     """
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw.strip())
+            if isinstance(parsed, dict):
+                raw = parsed
+        except Exception:
+            pass
     if not isinstance(raw, dict) or not raw:
         return None, ["missing_action_contract"]
     errors: list[str] = []
@@ -894,10 +1058,15 @@ def _normalize_contract(
             "target_entities": [
                 {
                     "type": str(t.get("type")),
-                    "id": _ref(t.get("id"), str(t.get("type"))),
+                    # 单例实体没有 id：`{"type":"world","id":"g3"}` 里的 `g3`
+                    # 是模型自己猜的代号，留着只会让硬过滤判「实体不存在」。
+                    "id": ""
+                    if str(t.get("type")) in PROJECT_KEYED_ENTITIES
+                    else _ref(t.get("id"), str(t.get("type"))),
                 }
                 for t in targets
-                if isinstance(t, dict) and t.get("id")
+                if isinstance(t, dict)
+                and (t.get("id") or str(t.get("type")) in PROJECT_KEYED_ENTITIES)
             ],
             "rule_refs": list(rules),
         },
@@ -905,39 +1074,306 @@ def _normalize_contract(
     )
 
 
+def _unflatten_token_stream(
+    raw_list: list[Any],
+) -> tuple[list[dict[str, Any]], dict[str, Any], list[dict[str, Any]]]:
+    """从模型退化生成的平铺 token 流中解包出 items、extra_fields 与 extra_options。
+
+    本地模型在注意力漂移或长生成时，可能会把 JSON 结构退化为扁平的逗号分隔 token 序列，
+    例如 `[{"seq":1,...}, "{", "seq", 2, "entity_type", "character", ..., "action_contract", "{...}"]`。
+    本函数恢复其中的对象结构，不丢弃模型已经构思好的状态变更。
+    """
+    items: list[dict[str, Any]] = []
+    extra_fields: dict[str, Any] = {}
+    extra_options: list[dict[str, Any]] = []
+
+    cleaned_tokens: list[Any] = []
+    for elem in raw_list:
+        if isinstance(elem, str) and elem.strip() in {"{", "}", "[", "]", ","}:
+            continue
+        cleaned_tokens.append(elem)
+
+    i = 0
+    cur_item: dict[str, Any] = {}
+    cur_opt: dict[str, Any] = {}
+
+    item_keys = {"seq", "entity_type", "entity_id", "field", "to_value", "from_value", "reason"}
+    opt_keys = {
+        "type",
+        "title",
+        "description",
+        "risk_warning",
+        "scores",
+        "items",
+        "action_contract",
+        "dramatic_intent",
+    }
+
+    while i < len(cleaned_tokens):
+        token = cleaned_tokens[i]
+
+        if isinstance(token, dict):
+            if cur_item:
+                items.append(cur_item)
+                cur_item = {}
+            if "title" in token and "description" in token:
+                extra_options.append(token)
+            else:
+                items.append(token)
+            i += 1
+            continue
+
+        if isinstance(token, str) and token.strip().startswith(("{", "[")):
+            try:
+                parsed = json.loads(token)
+                if isinstance(parsed, dict):
+                    if cur_item:
+                        items.append(cur_item)
+                        cur_item = {}
+                    if "title" in parsed and "description" in parsed:
+                        extra_options.append(parsed)
+                    else:
+                        items.append(parsed)
+                    i += 1
+                    continue
+                elif isinstance(parsed, list):
+                    if cur_item:
+                        items.append(cur_item)
+                        cur_item = {}
+                    for sub in parsed:
+                        if isinstance(sub, dict):
+                            items.append(sub)
+                    i += 1
+                    continue
+            except Exception:
+                pass
+
+        if isinstance(token, str) and i + 1 < len(cleaned_tokens):
+            k = token.strip()
+            v = cleaned_tokens[i + 1]
+
+            if isinstance(v, str) and v.strip().startswith(("{", "[")):
+                try:
+                    v = json.loads(v)
+                except Exception:
+                    pass
+
+            if k == "type" and isinstance(v, str) and v in {
+                "advance_main",
+                "character_growth",
+                "conflict_escalation",
+                "reversal",
+                "foreshadow",
+                "relief_humor",
+            }:
+                if cur_item:
+                    items.append(cur_item)
+                    cur_item = {}
+                if cur_opt and cur_opt.get("title"):
+                    extra_options.append(cur_opt)
+                cur_opt = {"type": v}
+                i += 2
+                continue
+
+            if cur_opt:
+                if k in opt_keys:
+                    cur_opt[k] = v
+                    i += 2
+                    continue
+
+            if k in {"action_contract", "dramatic_intent"}:
+                if cur_item:
+                    items.append(cur_item)
+                    cur_item = {}
+                extra_fields[k] = v
+                i += 2
+                continue
+
+            if k in item_keys:
+                if k == "entity_type" and "entity_type" in cur_item:
+                    items.append(cur_item)
+                    cur_item = {}
+                elif k == "seq" and "seq" in cur_item:
+                    items.append(cur_item)
+                    cur_item = {}
+                cur_item[k] = v
+                i += 2
+                continue
+
+        i += 1
+
+    if cur_item:
+        items.append(cur_item)
+    if cur_opt and cur_opt.get("title"):
+        extra_options.append(cur_opt)
+
+    return items, extra_fields, extra_options
+
+
 def _normalize_items(
-    raw_items: Any, context: director_context.DirectorContext | None = None
+    raw_items: Any,
+    context: director_context.DirectorContext | None = None,
+    extra_out: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]] | None:
     """把模型给的 items 收敛成可落库的形状。
 
     `entity_id` 可能是短代号（`c1`），在这里换回真 UUID。换不回来的原样保留，
     交给硬过滤判「实体不存在」——模型编的 id 不能直接进 SQL。
     """
+    if isinstance(raw_items, str):
+        s = raw_items.strip()
+        if s.startswith(('"[', "'[")) and s.endswith((']"', "]'")):
+            try:
+                s = json.loads(s)
+            except Exception:
+                pass
+        try:
+            parsed = json.loads(s)
+            if isinstance(parsed, list):
+                raw_items = parsed
+            elif isinstance(parsed, dict):
+                raw_items = [parsed]
+        except Exception:
+            pass
+
     if not isinstance(raw_items, list) or not raw_items:
         return None
+
+    unflattened, extra_fields, extra_opts = _unflatten_token_stream(raw_items)
+    if extra_out is not None:
+        extra_out.update(extra_fields)
+        if extra_opts:
+            extra_out.setdefault("extra_options", []).extend(extra_opts)
+
+    if not unflattened:
+        return None
+
     items: list[dict[str, Any]] = []
-    for index, item in enumerate(raw_items):
+    for index, item in enumerate(unflattened):
         if not isinstance(item, dict):
-            return None
+            continue
         entity_type = str(item.get("entity_type") or "")
         field = str(item.get("field") or "")
-        if field not in FIELD_DICTIONARY.get(entity_type, set()):
-            return None
-        entity_id = item.get("entity_id") or None
-        if entity_id and context is not None:
-            entity_id = context.resolve(entity_id, entity_type) or entity_id
+        raw_eid = item.get("entity_id") or ""
+        str_eid = str(raw_eid).strip().lower()
+
+        # 智能纠偏：针对模型常见的实体类型和字段对应偏差进行修复
+        if not is_allowed_field(entity_type, field):
+            if field in {"structural_progress"} or str_eid.startswith("g"):
+                entity_type = "goal"
+                if field == "progress":
+                    field = "structural_progress"
+            elif field in {"add_event"}:
+                entity_type = "timeline"
+            elif field in {"rule_exception"}:
+                entity_type = "world"
+            elif field in {"plant", "reinforce", "close"}:
+                entity_type = "foreshadow"
+            elif field in {"affinity", "relation_type"}:
+                entity_type = "relationship"
+            elif field in {"gain", "lose", "use", "destroy", "transfer"}:
+                entity_type = "item_holding"
+            elif str_eid.startswith("c") and field in {
+                "status", "core_desire", "core_fear", "flaw", "current_emotion", "arc", "traits", "speech_style"
+            }:
+                entity_type = "character"
+            elif str_eid.startswith("t") and field in {"state", "progress"}:
+                entity_type = "thread"
+
+        # 严格校验：若纠偏后仍不在词表中，跳过该条明细而不是全盘丢弃选项
+        if not is_allowed_field(entity_type, field):
+            continue
+
+        raw_eid = (
+            item.get("entity_id")
+            or item.get("entity_key")
+            or item.get("character_id")
+            or item.get("character")
+            or item.get("goal_id")
+            or item.get("thread_id")
+            or item.get("target_id")
+            or item.get("target")
+            or ""
+        )
+        entity_id = None
+        if raw_eid:
+            if context is not None:
+                entity_id = context.resolve(raw_eid, entity_type) or str(raw_eid).strip()
+            else:
+                entity_id = str(raw_eid).strip()
+
+        # 智能兜底推断：如果模型省略了 entity_id，根据实体类型与上下文推导
+        if not entity_id and context is not None:
+            if entity_type in {"character", "knowledge"}:
+                entity_id = context.protagonist_id or (
+                    context.whitelist.get("character")[0]["id"]
+                    if context.whitelist.get("character")
+                    else None
+                )
+            elif entity_type == "goal":
+                entity_id = context.chapter_goal_id or (
+                    context.whitelist.get("goal")[0]["id"]
+                    if context.whitelist.get("goal")
+                    else None
+                )
+            elif entity_type == "thread":
+                entity_id = context.main_thread_id or (
+                    context.whitelist.get("thread")[0]["id"]
+                    if context.whitelist.get("thread")
+                    else None
+                )
+
+        is_creation = (entity_type, field) in CREATION_FIELDS
+        # 这几类的 entity_id 必须是**真实行 id**：提交时直接 `WHERE id = :eid`，
+        # 提交路径也没有「按名字/标题找回」的兜底（只有角色/剧情线/目标有）。
+        # 模型把角色代号写进 `relationship.affinity` 时（实测 turn 7：
+        # `{"entity_type":"relationship","entity_id":"c1"}`），非 UUID 字符串会
+        # 被 asyncpg 当场拒掉 —— invalid input syntax for type uuid → 500。
+        # 宁可丢掉这一条明细，也不要让作者在「确认推进此步」才炸。
+        if (
+            entity_type in _ROW_ID_ONLY_ENTITY_TYPES
+            and entity_id
+            and uuid_or_none(entity_id) is None
+        ):
+            logger.warning(
+                "Dropping item whose entity_id is not a row id: %s.%s id=%r",
+                entity_type,
+                field,
+                entity_id,
+            )
+            continue
+        if entity_type == "world":
+            entity_id = None
+        elif entity_type == "timeline" and field == "add_event":
+            pass
+        elif entity_type == "knowledge" and not entity_id:
+            logger.warning("Dropping knowledge item missing character entity_id: %s", item)
+            continue
+        elif not entity_id and not is_creation:
+            logger.warning("Dropping orphan item missing entity_id: %s.%s", entity_type, field)
+            continue
+
         to_value = item.get("to_value")
+        if isinstance(to_value, str) and to_value.strip().startswith(("{", "[")):
+            try:
+                to_value = json.loads(to_value.strip())
+            except Exception:
+                pass
+
         if entity_type == "knowledge" and field == "add":
             to_value = normalize_knowledge_value(to_value)
-        elif field == "progress":
+        elif field in {"progress", "structural_progress"}:
             # 两个同名字段两套量纲：`plot_threads.progress` 是 NUMERIC(4,3)（0~1），
             # `goals.progress` 是 NUMERIC(5,2)（0~100）。模型一律按百分数写，于是
             # thread 那条在 UPDATE 时抛 `numeric field overflow` → DBAPIError → 500
             # （2026-11-01 线上）。量纲在提示词里写清楚，在这里也兜住。
             to_value = coerce_progress(entity_type, to_value)
+        # 列限制（VARCHAR 长度、SMALLINT 范围）在模型边界就收敛：选项一生成
+        # 就是能落库的形状，作者不会在「确认推进此步」时才撞上长度错误。
+        to_value, _ = coerce_value(entity_type, field, to_value)
         items.append(
             {
-                "seq": int(item.get("seq") or index + 1),
+                "seq": int(item.get("seq") or len(items) + 1),
                 "entity_type": entity_type,
                 "entity_id": entity_id,
                 "entity_key": item.get("entity_key") or None,
@@ -947,7 +1383,25 @@ def _normalize_items(
                 "reason": (str(item.get("reason"))[:60] if item.get("reason") else None),
             }
         )
-    return items
+    return items if items else None
+
+
+def _partial_dropped(got: int, repaired: bool, expected: int = MAX_OPTIONS) -> dict[str, Any]:
+    """「这一批只交回 N/3 套」的记录。
+
+    `repaired=True` 说明原文不合法、是网关把结构修回来之后才读到这些的——
+    那和「模型自己只想了一个方向」不是一回事，文案必须分开。
+    """
+    return {
+        "reason": "llm_output_partial",
+        "detail": (
+            f"模型输出结构损坏，补回括号后也只读到 {got}/{expected} 套"
+            if repaired
+            else f"模型这次只交回 {got}/{expected} 套"
+        ),
+        "recovered": got,
+        "expected": expected,
+    }
 
 
 async def _generate_director_options_llm(
@@ -961,12 +1415,17 @@ async def _generate_director_options_llm(
     context: director_context.DirectorContext | None = None,
     round_no: int | None = None,
     user_id: str | None = None,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """让 Director 节点发散候选选项。返回 (可用选项, 被丢弃的选项)。
+    option_count: int = MAX_OPTIONS,
+    emphasize_shape: bool = False,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
+    """让 Director 节点发散候选选项。返回 (可用选项, 被丢弃的选项, 模型是否写了内容)。
 
     与旧实现的差别：**选项的 items 与 action_contract 也由模型产出**。旧代码
     只取文案、状态变更永远来自模板，于是「点『向某人交底』却落了『推进主线』
     的三条 item」，而硬过滤校验的是模板契约 → `passed_filter` 对 LLM 选项恒真。
+
+    `option_count` / `emphasize_shape` 是给「整批写崩之后的重试」用的：少要几个
+    方案、把结构要求再说一遍，模型就更容易写出成形的对象。
     """
     chapter_no = chapter.get("chapter_no") or 1
     chapter_title = chapter.get("title") or f"第{chapter_no}章"
@@ -986,14 +1445,14 @@ async def _generate_director_options_llm(
                 + _intent_block(intent or {})
                 + ctx_block
                 + director_context.field_block()
-                + f"\n输出结构示例（字段名必须一致）：{_OPTION_SCHEMA_SAMPLE}\n"
-                + "请构思 3 个剧情选项："
+                + _build_options_tail_prompt(option_count, emphasize_shape)
             ),
         },
     ]
 
     res = await model_gateway.invoke(
         node="director",
+        task_name="构思剧情走向 (Director)",
         messages=messages,
         project_id=project_id,
         chapter_id=str(chapter.get("id")) if chapter else None,
@@ -1003,21 +1462,57 @@ async def _generate_director_options_llm(
         prompt_template="director_options",
         prompt_version="v2",
         round_no=round_no,
+        max_tokens=16384,
+        # 一批 3 个选项是本项目最长的模型输出，本地模型最容易在末尾断掉。
+        # 允许救回已写完整的条目；剩下的按下面的 dropped 如实上报。
+        json_repair=True,
     )
-    if not res.parsed_json or not isinstance(res.parsed_json, dict):
-        return [], [{"reason": "director_returned_no_json"}]
-    llm_options = res.parsed_json.get("options") or []
+    raw_json = res.parsed_json
+    llm_options: list[Any] = []
+    if isinstance(raw_json, list):
+        # `[{"option": {...}}, ...]` 是本地方模型抄提示词示例的常见外壳：
+        # 每项只有 `option` 键，真正的方案在它里面。直接当选项用会让
+        # `opt.get("title")` 恒为空 → 整批报 missing_title。
+        llm_options = [
+            item["option"] if isinstance(item, dict) and isinstance(item.get("option"), dict) else item
+            for item in raw_json
+        ]
+    elif isinstance(raw_json, dict):
+        llm_options = (
+            raw_json.get("options")
+            or raw_json.get("choices")
+            or raw_json.get("items")
+            or []
+        )
+    else:
+        return [], [{"reason": "director_returned_no_json"}], False
     if not isinstance(llm_options, list):
-        return [], [{"reason": "options_not_a_list"}]
+        return [], [{"reason": "options_not_a_list"}], True
 
     specs: list[dict[str, Any]] = []
     dropped: list[dict[str, Any]] = []
-    for opt in llm_options:
+    candidates = list(llm_options)
+
+    for opt in candidates:
         if not isinstance(opt, dict):
             dropped.append({"reason": "option_not_an_object"})
             continue
         title = str(opt.get("title") or "").strip()
-        items = _normalize_items(opt.get("items"), context)
+        opt_extras: dict[str, Any] = {}
+        items = _normalize_items(opt.get("items"), context, extra_out=opt_extras)
+
+        # 救援：若模型将 action_contract / dramatic_intent 扁平化混入了 items
+        if not opt.get("action_contract") and opt_extras.get("action_contract"):
+            opt["action_contract"] = opt_extras["action_contract"]
+        if not opt.get("dramatic_intent") and opt_extras.get("dramatic_intent"):
+            opt["dramatic_intent"] = opt_extras["dramatic_intent"]
+
+        # 若在 items 序列中提取到额外 option，且候选数不足时补入
+        if opt_extras.get("extra_options"):
+            for extra_opt in opt_extras["extra_options"]:
+                if isinstance(extra_opt, dict) and extra_opt not in candidates:
+                    candidates.append(extra_opt)
+
         contract, contract_errors = _normalize_contract(
             opt.get("action_contract"), context
         )
@@ -1030,6 +1525,22 @@ async def _generate_director_options_llm(
         if contract is None:
             dropped.append({"title": title, "reason": ";".join(contract_errors)})
             continue
+        dramatic_intent = opt.get("dramatic_intent")
+        if isinstance(dramatic_intent, str):
+            try:
+                parsed_intent = json.loads(dramatic_intent.strip())
+                if isinstance(parsed_intent, dict):
+                    dramatic_intent = parsed_intent
+            except Exception:
+                pass
+        if not isinstance(dramatic_intent, dict):
+            dramatic_intent = {
+                "dramatic_goal": _clip(title),
+                "emotional_shift": "",
+                "information_gap": "",
+                "dialogue_subtext": str(opt.get("description") or "")[:100],
+                "forbidden_reveals": [],
+            }
         specs.append(
             {
                 "type": str(opt.get("type") or "advance_main"),
@@ -1039,12 +1550,19 @@ async def _generate_director_options_llm(
                 "scores": compose_scores(opt.get("scores"), source="llm"),
                 "items": items,
                 "action_contract": contract,
+                "dramatic_intent": dramatic_intent,
                 "source": "llm",
             }
         )
-        if len(specs) >= MAX_OPTIONS:
+        if len(specs) >= option_count:
             break
-    return specs, dropped
+
+    # 少给了几套，必须说出来：界面拿到 1 个选项时，「模型只想了一个」和
+    # 「模型想了 3 个、但输出坏了 2 个」是完全不同的两件事。以前这两种情况
+    # 在 `director_turns` / `dropped` / 横幅里都没有区别——作者只会以为模型懒。
+    if len(llm_options) < option_count:
+        dropped.append(_partial_dropped(len(llm_options), res.json_repaired, option_count))
+    return specs, dropped, bool(llm_options)
 
 
 # ---------------------------------------------------------------------------
@@ -1174,10 +1692,16 @@ async def generate_options(
     # number and idempotency key stable while we wait.
     specs: list[dict[str, Any]] = []
     dropped: list[dict[str, Any]] = []
+    #: 模型这一侧到底出了什么事（见 `DROP_REASONS`）。`degraded` 只说「现在的
+    #: 选项卡不是模型给的」，说不清是超时、截断，还是模型给了但全被规则拦了——
+    #: 而这三种情况下作者该做的事完全不同。
+    degrade_reason: str | None = None
     is_fake = model_config_manager.get_config().provider == "fake"
-    if not is_fake:
+    if is_fake:
+        degrade_reason = "fake_provider"
+    else:
         try:
-            specs, dropped = await _generate_director_options_llm(
+            specs, dropped, saw_options = await _generate_director_options_llm(
                 session,
                 project_id=project_id,
                 state=state,
@@ -1189,9 +1713,53 @@ async def generate_options(
                 user_id=user_id,
             )
         except Exception as exc:  # noqa: BLE001 - 模型失败要降级，但不能静默
-            logger.warning("Director option generation failed; rule template fallback: %s", exc)
-            dropped.append({"reason": f"llm_error:{type(exc).__name__}"})
+            reason = _llm_reason(exc)
+            degrade_reason = reason
+            logger.warning(
+                "Director option generation failed (%s); rule template fallback: %s",
+                reason,
+                exc,
+            )
+            dropped.append({"reason": reason})
             specs = []
+        else:
+            if not specs:
+                # 模型写了东西，但一条都成不了形。实测（2026-11-14 turn 10）它把
+                # items 写成了「键,值,键,值」的平铺串，17KB 里连一个完整对象都
+                # 没有。这种情况**再问一次**，而且只问 1 个方案：结构负担小一半，
+                # 通常这一次就能拿到能用的选项，比直接退回模板对作者有用得多。
+                logger.warning(
+                    "Director batch produced no usable option (saw_options=%s, dropped=%s); retrying with 1 option",
+                    saw_options,
+                    [d.get("reason") for d in dropped],
+                )
+                try:
+                    specs, retry_dropped, _ = await _generate_director_options_llm(
+                        session,
+                        project_id=project_id,
+                        state=state,
+                        chapter=chapter,
+                        scene_id=scene_id,
+                        intent=intent,
+                        context=context,
+                        round_no=int(turn["round_no"]),
+                        user_id=user_id,
+                        option_count=1,
+                        emphasize_shape=True,
+                    )
+                except Exception as exc:  # noqa: BLE001 - 重试也失败就走模板
+                    reason = _llm_reason(exc)
+                    degrade_reason = reason
+                    logger.warning("Director retry failed (%s): %s", reason, exc)
+                    dropped.append({"reason": reason})
+                    specs = []
+                else:
+                    dropped = retry_dropped
+                    if not specs:
+                        # 两次都不成形：说清楚是「写崩了」而不是「什么都没写」。
+                        degrade_reason = (
+                            "llm_unusable_options" if saw_options else "llm_empty_output"
+                        )
     # Flush the usage record the gateway wrote on this session before the write
     # transaction starts.
     await session.commit()
@@ -1203,7 +1771,13 @@ async def generate_options(
         degraded = not specs
         if degraded:
             specs = _option_specs(state, chapter)[:MAX_OPTIONS]
-
+            degrade_reason = degrade_reason or (
+                "fake_provider" if is_fake else "llm_all_options_filtered"
+            )
+        await session.execute(
+            text("UPDATE director_turns SET degrade_reason = :r WHERE id = :tid"),
+            {"r": degrade_reason if degraded else None, "tid": turn["id"]},
+        )
         await record_event(
             session,
             event_type="round_started",
@@ -1216,6 +1790,7 @@ async def generate_options(
                 "state_version": int(state["state_version"]),
                 "reroll": reroll,
                 "degraded": degraded,
+                "degrade_reason": degrade_reason,
                 "dropped": len(dropped),
             },
         )
@@ -1233,19 +1808,26 @@ async def generate_options(
             )
             # 枚举字段写错值（如 status="Early-Appearance (提前登场)"）会在提交阶段
             # 炸在 UPDATE 上（DBAPIError → 500）。这里与契约违规同等对待：选项照样
-            # 落库但 passed_filter=False，作者看不到「选了也推不动」的选项。
+            # 区分硬性拦截与软性提醒：
+            # 硬拦截：角色死亡(character_alive)、枚举非法(enum_item_errors)、实体不存在等物理硬边界
+            # 软提醒：认知不对称(character_knows)等，在探索未知或打探秘密时仅作风险提醒，不全盘拦截选项
             violations += enum_item_errors(spec["items"])
-            passed = not violations
+            hard_violations = [
+                v for v in violations if v.get("rule") != "character_knows"
+            ]
+            passed = not hard_violations
+            if hard_violations:
+                dropped.append(_dropped_payload(spec["title"], hard_violations))
             row = await fetch_one(
                 session,
                 """
                 INSERT INTO choice_options
                     (project_id, session_id, turn_id, scene_id, type, title, description,
-                     predicted_delta, action_contract, risk_warning, scores,
+                     predicted_delta, action_contract, dramatic_intent, risk_warning, scores,
                      passed_filter, filter_reason, source)
                 VALUES
                     (:pid, :sid, :tid, :scene, :type, :title, :description,
-                     CAST(:predicted AS JSONB), CAST(:contract AS JSONB), :risk,
+                     CAST(:predicted AS JSONB), CAST(:contract AS JSONB), CAST(:dramatic AS JSONB), :risk,
                      CAST(:scores AS JSONB), :passed, :reason, :source)
                 RETURNING *
                 """,
@@ -1258,6 +1840,7 @@ async def generate_options(
                 description=spec["description"],
                 predicted=json_dumps(draft),
                 contract=json_dumps(spec["action_contract"]),
+                dramatic=json_dumps(spec.get("dramatic_intent") or {}),
                 risk=spec.get("risk_warning"),
                 scores=json_dumps(spec["scores"]),
                 passed=passed,
@@ -1298,6 +1881,10 @@ async def generate_options(
             )
         bundle = await _bundle(session, project_id, session_id, turn)
         bundle["degraded"] = degraded
+        bundle["degrade_reason"] = degrade_reason if degraded else None
+        bundle["degrade_reason_text"] = (
+            DROP_REASONS.get(degrade_reason or "") if degraded else None
+        )
         bundle["dropped"] = dropped
         bundle["reroll_budget"] = budget
         return bundle
@@ -1354,6 +1941,7 @@ async def _render_preview(
 
     res = await model_gateway.invoke(
         node="actor",
+        task_name="剧情走向试演 (Actor)",
         messages=messages,
         project_id=project_id,
         user_id=user_id,
@@ -1568,9 +2156,27 @@ async def select_option(
     )
     async with transaction(session):
         await session.execute(
-            text("UPDATE choice_options SET is_chosen = TRUE WHERE id = :oid"),
-            {"oid": option_id},
+            text("UPDATE choice_options SET is_chosen = TRUE, state_delta_id = :did WHERE id = :oid"),
+            {"oid": option_id, "did": result.delta_id},
         )
+        # 记录工作态明细（Chapter Working Deltas 沙盒记录）
+        try:
+            from app.services.working_state import (
+                append_working_delta,
+                get_or_create_working_session,
+            )
+
+            ws = await get_or_create_working_session(session, project_id, str(ds["chapter_id"]))
+            await append_working_delta(
+                session,
+                str(ws["id"]),
+                delta_draft=draft.model_dump(mode="json"),
+                dramatic_intent=option.get("dramatic_intent") or {},
+                source_option_id=str(option["id"]),
+            )
+        except Exception as exc:  # noqa: BLE001 - 沙盒记录失败不得阻断正典提交
+            logger.warning("Failed to record into working session: %s", exc)
+
         await _advance_turn_stage(
             session,
             str(option["turn_id"]) if option.get("turn_id") else None,
@@ -1635,18 +2241,23 @@ _CUSTOM_SYSTEM = (
     "1. 只输出 JSON：{\"summary\": \"…\", \"items\": [...]}，不要解释。\n"
     "2. 作者的输入是**导演指令**（想要发生什么、气氛与节奏怎么走），不是角色台词。"
     "指令里的写作要求（「重点突出」「铺垫后续」「幽默悬疑」）不得写成任何状态值。\n"
-    "3. character.current_goal 必须是角色此刻的具体目标（≤30 字），"
-    "**禁止把作者原话整段搬进这个字段**。\n"
+    "3. 人物此刻想做什么用 entity_type=character_goal / field=add 表达，"
+    "to_value={\"character_id\":\"c1\",\"content\":\"一句具体目标（≤30 字）\","
+    "\"horizon\":\"scene|mid|long\",\"priority\":1-5}；"
+    "**禁止把作者原话整段搬进 content**。\n"
     "4. entity_id 必须逐字取自【实体白名单】里的短代号（如 c1、t1），"
     "不得编造，也不要写完整 UUID；entity_type.field 只能取【允许的组合】。\n"
-    "5. to_value 是变更后的值：character.emotion 用一个词；thread.progress 是 0-1 小数；"
+    "5. to_value 是变更后的值：character.current_emotion 是对象 "
+    "{\"label\":\"一个词\",\"intensity\":0-1,\"cause\":\"为什么\"}；"
+    "thread.progress 是 0-1 小数；goal.structural_progress 是 0-100；"
     "timeline.add_event 的 to_value 是对象 "
     "{\"summary\":\"…\",\"story_time_sort\":<比现有最大值更大的整数>,"
     "\"chapter_no\":<本章号>,\"loop_iteration\":1}。\n"
     "6. 最多 4 条 items。没有真正改变状态的指令，就只给一条 timeline.add_event。\n"
     '输出示例：{"summary":"林寻追查手表刻字的来历","items":['
-    '{"seq":1,"entity_type":"character","entity_id":"c1","field":"current_goal",'
-    '"to_value":"查清手表刻字的来历","reason":"作者指定行动"},'
+    '{"seq":1,"entity_type":"character_goal","field":"add","to_value":'
+    '{"character_id":"c1","content":"查清手表刻字的来历","horizon":"scene","priority":2},'
+    '"reason":"作者指定行动"},'
     '{"seq":2,"entity_type":"timeline","field":"add_event","to_value":'
     '{"summary":"林寻在旧货店翻找手表的来历","story_time_sort":9000,'
     '"chapter_no":1,"loop_iteration":1},"reason":"作者指定行动"}]}'
@@ -1713,7 +2324,8 @@ def _coerce_custom_payload(
 def _contract_from_items(items: list[dict[str, Any]]) -> dict[str, Any]:
     """由 draft 反推真实契约（FR-DIR-03 的过滤依据）。
 
-    `actors` 只取「行为主体」——current_goal / emotion / power_state 的归属角色。
+    `actors` 只取「行为主体」——current_emotion / core_desire 这类「他自己的状态」
+    的归属角色，以及新建人物目标的归属人物。
     `status` 明确排除：把某人改成 dead 时，那个人不该被要求「还活着才能行动」。
     """
     actors: list[str] = []
@@ -1725,9 +2337,20 @@ def _contract_from_items(items: list[dict[str, Any]]) -> dict[str, Any]:
         entity_id = item.get("entity_id")
         field = item.get("field")
         if entity_type == "character" and entity_id:
-            if field in {"current_goal", "emotion", "power_state"}:
+            if field in {
+                "current_emotion",
+                "core_desire",
+                "core_fear",
+                "flaw",
+                "speech_style",
+            } or str(field or "").startswith("plugin_data."):
                 actors.append(str(entity_id))
             targets.append({"type": "character", "id": str(entity_id)})
+        elif entity_type == "character_goal":
+            payload = item.get("to_value") if isinstance(item.get("to_value"), dict) else {}
+            owner = entity_id or payload.get("character_id")
+            if owner:
+                actors.append(str(owner))
         elif entity_type == "thread" and entity_id:
             threads.append(str(entity_id))
             targets.append({"type": "thread", "id": str(entity_id)})
@@ -1759,23 +2382,30 @@ def _contract_from_items(items: list[dict[str, Any]]) -> dict[str, Any]:
 def _human_preview(items: list[dict[str, Any]], summary: str) -> str:
     """自定义推进的「人话摘要」。不调用模型：draft 已经结构化，直接读字段。"""
     labels = {
-        "current_goal": "目标改为",
-        "emotion": "情绪变为",
+        "current_emotion": "情绪变为",
+        "core_desire": "核心欲望改为",
         "status": "状态变为",
         "progress": "进度推进到",
+        "structural_progress": "完成度推进到",
         "add_event": "时间线新增",
         "reinforce": "强调伏笔",
         "reveal": "揭示伏笔",
         "affinity": "亲近度变为",
-        "trust": "信任度变为",
-        "danger": "危险度变为",
+        "danger_index": "危险度变为",
+        "add": "新增",
     }
     lines = [f"这一轮会发生：{summary}"]
     for item in items:
         label = labels.get(str(item.get("field")), str(item.get("field")))
         value = item.get("to_value")
         if isinstance(value, dict):
-            value = value.get("summary") or value.get("fact") or json_dumps(value)
+            value = (
+                value.get("summary")
+                or value.get("fact")
+                or value.get("label")
+                or value.get("content")
+                or json_dumps(value)
+            )
         lines.append(f"· {item.get('entity_type')}：{label} {str(value)[:60]}")
     return "\n".join(lines)
 
@@ -1828,6 +2458,7 @@ async def draft_custom_input(
 
     res = await model_gateway.invoke(
         node="delta_extractor",
+        task_name="自定义剧情抽取",
         messages=messages,
         project_id=project_id,
         chapter_id=str(ds["chapter_id"]),
@@ -1969,6 +2600,24 @@ async def commit_custom_option(
             ),
             {"did": str(result.delta_id), "oid": option["id"]},
         )
+        # 记录工作态明细（Chapter Working Deltas 沙盒记录）
+        try:
+            from app.services.working_state import (
+                append_working_delta,
+                get_or_create_working_session,
+            )
+
+            ws = await get_or_create_working_session(session, project_id, str(ds["chapter_id"]))
+            await append_working_delta(
+                session,
+                str(ws["id"]),
+                delta_draft=draft.model_dump(mode="json"),
+                dramatic_intent=option.get("dramatic_intent") or {},
+                source_option_id=str(option["id"]),
+            )
+        except Exception as exc:  # noqa: BLE001 - 同上，沙盒是旁路
+            logger.warning("Failed to record custom into working session: %s", exc)
+
         await _advance_turn_stage(
             session,
             str(option["turn_id"]) if option.get("turn_id") else None,
@@ -2173,6 +2822,11 @@ async def get_active_session(
         "filtered_count": bundle["filtered_count"],
         "turn_id": bundle["turn_id"],
         "needs_options": not bundle["options"],
+        # 刷新页面也要说清「为什么这批不是模型给的」：原因存在 turn 上，
+        # 只落 analytics_events 的话过了保留期横幅就成了一句话也没有的警告。
+        "degraded": bool(last_turn.get("degrade_reason")),
+        "degrade_reason": last_turn.get("degrade_reason"),
+        "degrade_reason_text": DROP_REASONS.get(last_turn.get("degrade_reason") or ""),
         "goal": goal,
     }
 
@@ -2220,9 +2874,9 @@ async def conclude_session(
         await session.execute(
             text(
                 "UPDATE director_sessions SET status = 'closed', closed_at = now() "
-                "WHERE project_id = :pid AND id = :sid"
+                "WHERE project_id = :pid AND chapter_id = :cid AND status = 'active'"
             ),
-            {"pid": project_id, "sid": session_id},
+            {"pid": project_id, "cid": chapter_id},
         )
         await session.execute(
             text(

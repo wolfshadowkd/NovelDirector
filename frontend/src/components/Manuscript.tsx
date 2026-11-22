@@ -108,6 +108,23 @@ function jobErrorText(job: RenderJob): string {
   return raw || "渲染失败，但没有留下错误信息。";
 }
 
+const PIPELINE_STAGES = [
+  { step: 1, label: "大纲规划", desc: "主线与事件定位" },
+  { step: 2, label: "导演共创", desc: "分拍推进与收束" },
+  { step: 3, label: "正文渲染", desc: "逐拍文学渲染" },
+  { step: 4, label: "质量校审", desc: "契约红线与量表" },
+  { step: 5, label: "锁定定稿", desc: "入库冻结并推进状态" },
+];
+
+function getPipelineStep(status: string): number {
+  if (status === "outlined") return 1;
+  if (status === "directing" || status === "goal_reached" || status === "ready_to_render") return 2;
+  if (status === "rendered") return 3;
+  if (status === "reviewing" || status === "fixing") return 4;
+  if (status === "finalized" || status === "published") return 5;
+  return 2;
+}
+
 export function Manuscript({
   projectId,
   chapter,
@@ -121,7 +138,7 @@ export function Manuscript({
   onChanged: () => void;
   onOpenRollback: () => void;
 }) {
-  const [mode, setMode] = useState<"prose" | "beat_studio">("prose");
+  const [activeTab, setActiveTab] = useState<"prose" | "review" | "beat_studio">("prose");
   const [editing, setEditing] = useState(false);
   const [editContent, setEditContent] = useState("");
   const [polishFactsCheck, setPolishFactsCheck] = useState<{
@@ -522,51 +539,128 @@ export function Manuscript({
   return (
     <div className="manuscript-layout">
       <div className="manuscript-main">
+        {/* ========================================================
+            1. 本章制作中枢控制台（Header & Command Bar）
+           ======================================================== */}
         <Card
           title={`第 ${chapter.chapter_no} 章 · ${chapter.title}`}
           subtitle="正文由 BeatRenderSpec 渲染；改剧情请回到导演台提交 Delta，而不是直接改正文。"
-          actions={<Badge tone={statusTone(chapter.status)}>{STATUS_LABEL[chapter.status] ?? chapter.status}</Badge>}
+          actions={
+            <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
+              <Badge tone={statusTone(chapter.status)}>{STATUS_LABEL[chapter.status] ?? chapter.status}</Badge>
+              {finalized && (
+                <button className="ghost danger small-btn" onClick={onOpenRollback}>
+                  要改剧情？去回滚
+                </button>
+              )}
+            </div>
+          }
         >
-          <div className="stat-row">
-            <div className="stat">
-              <span className="muted small">正文版本</span>
-              <b>{chapter.latest_version ?? "—"}</b>
-            </div>
-            <div className="stat">
-              <span className="muted small">字数</span>
-              <b>{chapter.word_count.toLocaleString()}</b>
-            </div>
-            <div className="stat">
-              <span className="muted small">状态版本</span>
-              <b>v{chapter.state_version_after ?? "—"}</b>
-            </div>
-            <div className="stat">
-              <span className="muted small">目标达成</span>
-              <b>{chapter.goal_reached_at ? "是" : "否"}</b>
-            </div>
+          {/* 制作流水线阶段指示器 */}
+          <div className="chapter-stepper">
+            {PIPELINE_STAGES.map((s, idx) => {
+              const currentStep = getPipelineStep(chapter.status);
+              const isDone = s.step < currentStep;
+              const isActive = s.step === currentStep;
+              return (
+                <div key={s.step} style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                  <div className={`stepper-step ${isDone ? "step-done" : isActive ? "step-active" : ""}`} title={s.desc}>
+                    <div className="stepper-dot">
+                      {isDone ? "✓" : s.step}
+                    </div>
+                    <span>{s.label}</span>
+                  </div>
+                  {idx < PIPELINE_STAGES.length - 1 && <span className="stepper-arrow">→</span>}
+                </div>
+              );
+            })}
+          </div>
+
+          {/* 核心指标状态胶囊组 */}
+          <div style={{ display: "flex", flexWrap: "wrap", gap: "8px", marginBottom: "14px" }}>
+            <span className="stat-capsule">
+              <span className="muted">当前版本:</span> <b>{chapter.latest_version ?? "—"}</b>
+            </span>
+            <span className="stat-capsule">
+              <span className="muted">正文字数:</span> <b>{chapter.word_count.toLocaleString()} 字</b>
+            </span>
+            <span className="stat-capsule">
+              <span className="muted">状态版本:</span> <b>v{chapter.state_version_after ?? "—"}</b>
+            </span>
+            <span className="stat-capsule">
+              <span className="muted">目标推进:</span> <b>{chapter.goal_reached_at ? "已达成" : "未达成"}</b>
+            </span>
             {chapter.hook_type && (
-              <div className="stat">
-                <span className="muted small">章末钩子</span>
-                <b>{hookLabels[chapter.hook_type] ?? chapter.hook_type}</b>
-              </div>
+              <span className="stat-capsule">
+                <span className="muted">章末钩子:</span> <b>{hookLabels[chapter.hook_type] ?? chapter.hook_type}</b>
+              </span>
+            )}
+            {chapter.promised_payoff && (
+              <span className="stat-capsule">
+                <span className="muted">规划爽点:</span> <b>{chapter.promised_payoff}</b>
+              </span>
             )}
           </div>
 
-          {chapter.promised_payoff && (
-            <p className="muted small" style={{ marginTop: "-4px" }}>
-              本章规划爽点：{chapter.promised_payoff}
-            </p>
-          )}
+          {/* 统一主控动作栏 */}
+          <div className="action-bar" style={{ marginTop: 0, paddingBottom: "10px", borderBottom: "1px solid var(--line-soft)" }}>
+            <button
+              className="primary"
+              onClick={current ? rerender : render}
+              disabled={busy !== null || immutable || renderBlocked}
+              title={renderBlocked ? "需先在导演台完成多轮推进并收束会话后方可渲染" : undefined}
+            >
+              {busy === "render" || busy === "rerender" ? (
+                <Spinner label="渲染中…" />
+              ) : current ? (
+                "🔄 重新渲染正文"
+              ) : (
+                "✨ 开始渲染正文"
+              )}
+            </button>
+
+            <button
+              className="ghost"
+              onClick={async () => {
+                if (!latestReview) {
+                  await review();
+                }
+                setActiveTab("review");
+              }}
+              disabled={busy !== null || !current || immutable}
+            >
+              {busy === "review" ? (
+                <Spinner label="校审中…" />
+              ) : latestReview ? (
+                `🔍 全章校审诊断 (${Number(latestReview.report.total_score).toFixed(1)}分)`
+              ) : (
+                "🔍 触发全章校审"
+              )}
+            </button>
+
+            <button
+              className={latestReview?.report.passed ? "primary" : "ghost"}
+              onClick={finalize}
+              disabled={busy !== null || !current || immutable || !latestReview?.report.passed}
+              title={!latestReview?.report.passed ? "需通过校审且硬校验无违背方可定稿" : undefined}
+            >
+              {busy === "finalize" ? <Spinner label="定稿中…" /> : finalized ? "🔒 已锁定定稿" : "🏆 定稿并入库"}
+            </button>
+          </div>
+
+          {/* 异常与状态提示栏 */}
+          {error && <p className="error-box" style={{ marginTop: "12px" }}>{error}</p>}
+          {notice && <p className="notice-box" style={{ marginTop: "12px" }}>{notice}</p>}
 
           {invalidated && (
-            <div className="check-banner check-bad">
+            <div className="check-banner check-bad" style={{ marginTop: "12px" }}>
               <b>这一章已被回滚失效</b>
               <span>正文版本仍可查看，但当前分支不再引用它。需要重新导演并渲染。</span>
             </div>
           )}
 
           {renderBlocked && (
-            <div className="check-banner check-bad" style={{ marginTop: "12px", marginBottom: "12px" }}>
+            <div className="check-banner check-bad" style={{ marginTop: "12px" }}>
               <b>⚠️ 渲染闸门未放行</b>
               <span>
                 本章大纲推进尚未收束（当前状态: {STATUS_LABEL[chapter.status] ?? chapter.status}）。
@@ -574,66 +668,32 @@ export function Manuscript({
                 杜绝「正文先行、状态追认」。
               </span>
               {gate && gate.missing.length > 0 && (
-                <ul className="gate-missing">
+                <ul className="gate-missing" style={{ marginTop: "6px" }}>
                   {gate.missing.map((item, index) => (
                     <li key={index}>{gateMissingText(item)}</li>
                   ))}
                 </ul>
               )}
               {gate && (
-                <span className="muted small">
+                <div className="muted small" style={{ marginTop: "6px" }}>
                   结构完成度 {(gate.completion * 100).toFixed(0)}% · 关键事件{" "}
                   {gate.must_happen.covered}/{gate.must_happen.total} · 章末钩子{" "}
                   {gate.hook_planned ? "已规划" : "未规划"}
-                </span>
-              )}
-              {gate?.active_session_id && (
-                <span className="muted small">
-                  还有进行中的导演会话，请在导演台收束后再回来渲染。
-                </span>
+                </div>
               )}
             </div>
           )}
 
           {gate?.manual_conclude && (
-            <p className="notice-box small">
+            <p className="notice-box small" style={{ marginTop: "12px" }}>
               本章由作者显式收束（完成度保留真实值 {(gate.completion * 100).toFixed(0)}%），
               闸门按「显式越权」放行。
             </p>
           )}
 
-          <div className="action-bar">
-            <button
-              className="primary"
-              onClick={render}
-              disabled={busy !== null || immutable || renderBlocked}
-              title={renderBlocked ? "需先在导演台完成多轮推进并收束会话后方可渲染" : undefined}
-            >
-              {busy === "render" ? <Spinner label="渲染中…" /> : current ? "重新渲染" : "渲染正文"}
-            </button>
-            <button className="ghost" onClick={review} disabled={busy !== null || !current || immutable}>
-              {busy === "review" ? <Spinner label="校审中…" /> : "校审"}
-            </button>
-            <button
-              className="ghost"
-              onClick={finalize}
-              disabled={busy !== null || !current || immutable || !latestReview?.report.passed}
-            >
-              {busy === "finalize" ? <Spinner label="定稿中…" /> : "定稿"}
-            </button>
-            {finalized && (
-              <button className="ghost danger" onClick={onOpenRollback}>
-                要改剧情？去回滚
-              </button>
-            )}
-          </div>
-
-          {error && <p className="error-box">{error}</p>}
-          {notice && <p className="notice-box">{notice}</p>}
-
-          {/* 渲染任务面板：状态、逐拍进度、心跳、失败原因、终止入口，缺一不可。 */}
+          {/* 渲染任务执行状态卡 */}
           {renderJob && (
-            <div className={`render-job ${jobActive ? "render-job-live" : ""}`}>
+            <div className={`render-job ${jobActive ? "render-job-live" : ""}`} style={{ marginTop: "14px" }}>
               <div className="render-job-head">
                 <Badge tone={jobTone(renderJob.status)}>
                   {JOB_STATUS_LABEL[renderJob.status] ?? renderJob.status}
@@ -648,7 +708,6 @@ export function Manuscript({
                     : `创建于 ${formatTime(renderJob.created_at)}`}
                 </span>
                 {jobActive ? (
-                  // 渲染进行中时 busy === "render"，这里不能跟着禁用，否则永远点不了终止。
                   <button
                     className="ghost danger small-btn"
                     onClick={cancelRender}
@@ -703,98 +762,126 @@ export function Manuscript({
               )}
             </div>
           )}
+        </Card>
 
-          <div
-            style={{
-              display: "flex",
-              gap: "10px",
-              marginTop: "16px",
-              marginBottom: "16px",
-              borderBottom: "1px solid #30363d",
-              paddingBottom: "10px",
-              alignItems: "center",
+        {/* ========================================================
+            2. 工作流核心功能分段切换栏（Tabbed Workflow Navigation）
+           ======================================================== */}
+        <div className="workflow-nav-bar" style={{ marginTop: "18px" }}>
+          <button
+            className={`workflow-nav-tab ${activeTab === "prose" ? "tab-active" : ""}`}
+            onClick={() => {
+              setActiveTab("prose");
+              setEditing(false);
             }}
           >
-            <button
-              className={mode === "prose" ? "primary" : "ghost"}
-              onClick={() => {
-                setMode("prose");
-                setEditing(false);
-              }}
-              style={{ fontSize: "13px", padding: "6px 14px" }}
-            >
-              📖 章节正文阅读
-            </button>
-            <button
-              className={mode === "beat_studio" ? "primary" : "ghost"}
-              onClick={() => {
-                setMode("beat_studio");
-                setEditing(false);
-              }}
-              style={{ fontSize: "13px", padding: "6px 14px" }}
-            >
-              🎬 拍子工坊与微调 (Beat Studio)
-            </button>
-            {mode === "prose" && current && !immutable && (
-              <button
-                className={editing ? "primary" : "ghost"}
-                onClick={() => {
-                  if (editing) {
-                    setEditing(false);
-                  } else {
-                    setEditContent(content);
-                    setEditing(true);
-                    setPolishFactsCheck(null);
-                  }
-                }}
-                style={{ fontSize: "13px", padding: "6px 14px", marginLeft: "auto" }}
-              >
-                {editing ? "👁️ 退出编辑" : "✏️ 润色/直改 (Polish)"}
-              </button>
-            )}
-          </div>
-
-          {polishFactsCheck && !polishFactsCheck.passed && (
-            <div className="check-banner check-bad" style={{ marginBottom: "16px" }}>
-              <b>⚠️ 修改被拒：删改了本章预定事实（{polishFactsCheck.missing_count} 处）</b>
-              <span>
-                改字可以，改剧情不行。下列事实在修改后的正文里找不到了，本次修改<strong>未保存</strong>，
-                请把它们写回正文后重新保存。
+            <span>📖 章节正文阅读与润色</span>
+            {current && (
+              <span className="muted small" style={{ fontSize: "11px" }}>
+                ({current.word_count.toLocaleString()} 字)
               </span>
-              <ul style={{ margin: "6px 0 0 18px", padding: 0, fontSize: "12px" }}>
-                {polishFactsCheck.missing_facts.map((item, index) => (
-                  <li key={index}>
-                    第 {item.beat_seq ?? "?"} 拍 · {item.entity_type ?? "?"}.{item.field ?? "?"}：
-                    {item.needle ?? describeDeltaValue(item.to_value)}
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
+            )}
+          </button>
 
-          {mode === "prose" ? (
-            editing ? (
-              <div style={{ display: "flex", flexDirection: "column", gap: "12px", marginTop: "12px" }}>
+          <button
+            className={`workflow-nav-tab ${activeTab === "review" ? "tab-active" : ""}`}
+            onClick={() => setActiveTab("review")}
+          >
+            <span>🩺 全章质量校审诊断报告</span>
+            {latestReview ? (
+              <Badge tone={latestReview.report.passed ? "good" : "warn"}>
+                {Number(latestReview.report.total_score).toFixed(1)}分 · {latestReview.report.passed ? "合格" : "需修复"}
+              </Badge>
+            ) : (
+              <span className="muted small" style={{ fontSize: "11px" }}>(未校审)</span>
+            )}
+          </button>
+
+          <button
+            className={`workflow-nav-tab ${activeTab === "beat_studio" ? "tab-active" : ""}`}
+            onClick={() => {
+              setActiveTab("beat_studio");
+              setEditing(false);
+            }}
+          >
+            <span>🎬 拍子工坊与微调 (Beat Studio)</span>
+          </button>
+        </div>
+
+        {/* ========================================================
+            3. TAB 1: 章节正文阅读与润色
+           ======================================================== */}
+        {activeTab === "prose" && (
+          <Card
+            title={selected ? `第 v${selected.version} 版正文` : "正文阅读"}
+            subtitle={
+              selected?.is_current
+                ? "当前主分支渲染版本 · 创作者可直接润色改字"
+                : selected
+                ? `历史只读版本（当前版本为 v${current?.version ?? "—"}）`
+                : "还没有正文版本"
+            }
+            actions={
+              <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
+                {current && !immutable && (
+                  <button
+                    className={editing ? "primary small-btn" : "ghost small-btn"}
+                    onClick={() => {
+                      if (editing) {
+                        setEditing(false);
+                      } else {
+                        setEditContent(content);
+                        setEditing(true);
+                        setPolishFactsCheck(null);
+                      }
+                    }}
+                  >
+                    {editing ? "👁️ 退出编辑模式" : "✏️ 润色/直改 (Polish)"}
+                  </button>
+                )}
+              </div>
+            }
+          >
+            {polishFactsCheck && !polishFactsCheck.passed && (
+              <div className="check-banner check-bad" style={{ marginBottom: "16px" }}>
+                <b>⚠️ 修改被拒：删改了本章预定事实（{polishFactsCheck.missing_count} 处）</b>
+                <span>
+                  改字可以，改剧情不行。下列事实在修改后的正文里找不到了，本次修改<strong>未保存</strong>，
+                  请把它们写回正文后重新保存。
+                </span>
+                <ul style={{ margin: "6px 0 0 18px", padding: 0, fontSize: "12px" }}>
+                  {polishFactsCheck.missing_facts.map((item, index) => (
+                    <li key={index}>
+                      第 {item.beat_seq ?? "?"} 拍 · {item.entity_type ?? "?"}.{item.field ?? "?"}：
+                      {item.needle ?? describeDeltaValue(item.to_value)}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {editing ? (
+              <div style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                   <span className="muted small">
                     💡 创作者正文直改通道：修改后将自动保存为全新正文版本，并执行第二层事实对账（Facts Check）。已定稿后严格只读。
                   </span>
-                  <span className="muted small">当前字数: {editContent.length} 字</span>
+                  <span className="muted small">当前字数: <b>{editContent.length}</b> 字</span>
                 </div>
                 <textarea
-                  rows={18}
+                  rows={20}
                   value={editContent}
                   onChange={(e) => setEditContent(e.target.value)}
                   style={{
                     width: "100%",
-                    padding: "12px",
+                    padding: "16px",
                     backgroundColor: "#0d1117",
                     border: "1px solid #30363d",
                     borderRadius: "6px",
                     color: "#c9d1d9",
                     fontFamily: "monospace",
                     fontSize: "14px",
-                    lineHeight: 1.6,
+                    lineHeight: 1.7,
                     resize: "vertical",
                   }}
                 />
@@ -808,62 +895,535 @@ export function Manuscript({
                 </div>
               </div>
             ) : (
-              <>
+              <div>
                 {selected && !selected.is_current && (
-                  <div className="check-banner">
+                  <div className="check-banner" style={{ marginBottom: "16px" }}>
                     <b>正在查看历史版本 v{selected.version}</b>
                     <span>当前版本是 v{current?.version ?? "—"}。历史正文只读。</span>
                   </div>
                 )}
 
-                <article className="prose">
-                  {content ? (
-                    content
-                      .split(/\n{2,}/)
-                      .filter((paragraph) => paragraph.trim())
-                      .map((paragraph, index) => <p key={index}>{paragraph}</p>)
-                  ) : (
-                    <Empty>还没有正文。先渲染当前状态。</Empty>
-                  )}
-                </article>
-              </>
-            )
-          ) : (
-            <BeatStudio
-              projectId={projectId}
-              chapterId={chapter.id}
-              chapterNo={chapter.chapter_no}
-              locked={immutable}
-              onUpdated={async () => {
-                const versionRows = await api.listVersions(projectId, chapter.id);
-                setVersions(versionRows);
-                const curr = versionRows.find((v) => v.is_current) ?? versionRows[0];
-                if (curr) {
-                  setSelectedId(curr.id);
-                  const full = await api.getVersion(projectId, chapter.id, curr.id);
-                  setContent(full.content ?? "");
-                }
-                onChanged();
-              }}
-            />
-          )}
+                <div className="prose-reading-desk">
+                  <article className="prose">
+                    {content ? (
+                      content
+                        .split(/\n{2,}/)
+                        .filter((paragraph) => paragraph.trim())
+                        .map((paragraph, index) => <p key={index}>{paragraph}</p>)
+                    ) : (
+                      <div style={{ textAlign: "center", padding: "40px 0" }}>
+                        <Empty>还没有正文。点击上方【开始渲染正文】生成第 1 版。</Empty>
+                      </div>
+                    )}
+                  </article>
+                </div>
 
-          <footer className="manuscript-foot">
-            <span className="muted small">
-              最后更新 {formatTime(selected?.created_at)}
-              {selected ? ` · 基于状态 v${selected.state_version}` : ""}
-            </span>
-            {current && !immutable && mode === "prose" && (
-              <button className="ghost small-btn" onClick={rerender} disabled={busy !== null}>
-                再渲染一版
-              </button>
+                {content && (
+                  <div
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      marginTop: "20px",
+                      padding: "14px 18px",
+                      background: "rgba(255, 255, 255, 0.02)",
+                      border: "1px solid var(--line-soft)",
+                      borderRadius: "8px",
+                      flexWrap: "wrap",
+                      gap: "10px",
+                    }}
+                  >
+                    <div>
+                      <span className="small" style={{ fontWeight: 500 }}>
+                        本章正文阅读完毕
+                      </span>
+                      <p className="muted small" style={{ margin: "2px 0 0" }}>
+                        最后更新于 {formatTime(selected?.created_at)} · 基于状态 v{selected?.state_version ?? "—"}
+                      </p>
+                    </div>
+
+                    <div style={{ display: "flex", gap: "10px", alignItems: "center" }}>
+                      {latestReview ? (
+                        <button
+                          className="primary small-btn"
+                          onClick={() => setActiveTab("review")}
+                        >
+                          👉 查看全章质量校审诊断报告 ({Number(latestReview.report.total_score).toFixed(1)}分 · {latestReview.report.passed ? "合格" : "待改"})
+                        </button>
+                      ) : (
+                        <button
+                          className="primary small-btn"
+                          onClick={async () => {
+                            await review();
+                            setActiveTab("review");
+                          }}
+                          disabled={busy !== null || !current || immutable}
+                        >
+                          {busy === "review" ? <Spinner label="全章校审中…" /> : "🔍 立即执行全章质量校审"}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
             )}
-          </footer>
-        </Card>
+          </Card>
+        )}
+
+        {/* ========================================================
+            4. TAB 2: 全章质量校审诊断报告
+           ======================================================== */}
+        {activeTab === "review" && (
+          <Card
+            title="全章质量校审诊断报告"
+            subtitle="创作契约与定稿硬门禁 · 文本病灶与定向问题单 · 商业网文多维量表评分"
+          >
+            {!latestReview ? (
+              <div style={{ textAlign: "center", padding: "36px 20px" }}>
+                <Empty>当前版本尚未执行全章质量校审。</Empty>
+                <p className="muted small" style={{ marginTop: "8px", marginBottom: "16px" }}>
+                  校审将对正文字数门禁、规划钩子兑现、防OOC、节奏去水与爽点量表进行深度商业质检。
+                </p>
+                {current && !immutable && (
+                  <button className="primary" onClick={review} disabled={busy !== null}>
+                    {busy === "review" ? <Spinner label="全章校审中…" /> : "🔍 立即执行全章质量校审"}
+                  </button>
+                )}
+              </div>
+            ) : (
+              <div>
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    paddingBottom: "14px",
+                    borderBottom: "1px solid var(--line-soft)",
+                    flexWrap: "wrap",
+                    gap: "12px",
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: "16px" }}>
+                    <div className={`score-ring ${latestReview.report.passed ? "ring-good" : "ring-bad"}`}>
+                      <b>{Number(latestReview.report.total_score).toFixed(1)}</b>
+                      <span>第 {latestReview.report.round} 轮</span>
+                    </div>
+                    <div>
+                      <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                        <h4 style={{ margin: 0, fontSize: "16px" }}>
+                          {latestReview.report.passed ? "校审合格，放行定稿" : "校审未达标，定稿拦截"}
+                        </h4>
+                        <Badge tone={latestReview.report.passed ? "good" : "warn"}>
+                          {latestReview.report.passed ? "通过" : "需修复"}
+                        </Badge>
+                      </div>
+                      <p className="muted small" style={{ margin: "4px 0 0" }}>
+                        硬指标门禁：{latestReview.report.hard_passed ? "✅ 全部合格" : "❌ 存在违背"} ·{" "}
+                        校审时间：{formatTime(latestReview.report.created_at)}
+                        {reviews.length > 1 ? ` · 累计 ${reviews.length} 轮记录` : ""}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div style={{ display: "flex", gap: "10px", alignItems: "center" }}>
+                    <button
+                      className="ghost small-btn"
+                      onClick={() => {
+                        setActiveTab("prose");
+                        setEditing(true);
+                      }}
+                    >
+                      ✏️ 切换到正文润色修病灶
+                    </button>
+                    {current && !immutable && (
+                      <button className="ghost small-btn" onClick={review} disabled={busy !== null}>
+                        {busy === "review" ? <Spinner label="重新校审中…" /> : "🔄 重新全章校审"}
+                      </button>
+                    )}
+                    {latestReview.report.passed && !immutable && (
+                      <button className="primary small-btn" onClick={finalize} disabled={busy !== null}>
+                        {busy === "finalize" ? <Spinner label="定稿中…" /> : "🏆 定稿并入库"}
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {!latestReview.report.passed && (
+                  <div className="check-banner check-bad" style={{ marginTop: "14px", marginBottom: "0" }}>
+                    <b>⚠️ 定稿门禁拦截中</b>
+                    <span>
+                      当前版本未达到发布标准。请根据下方「创作契约硬校验」与「文本病灶问题单」点击上方【✏️ 切换到正文润色修病灶】修复正文，或在导演台重新规划后再次校审。
+                    </span>
+                  </div>
+                )}
+
+                <div className="review-three-pillars">
+                  {/* ① 创作契约与硬校验门禁 */}
+                  <div className="review-pillar">
+                    <div className="review-pillar-head">
+                      <h5 className="review-pillar-title">
+                        <span>🛡️ 创作契约与硬校验</span>
+                      </h5>
+                      <Badge tone={latestReview.report.hard_passed ? "good" : "bad"}>
+                        {latestReview.report.hard_passed ? "全部合格" : "存在拦截项"}
+                      </Badge>
+                    </div>
+
+                    <p className="muted small" style={{ margin: 0 }}>
+                      硬校验未通过将绝对拦截定稿入库，确保正文字数与核心基线符合预期。
+                    </p>
+
+                    <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
+                      {Object.entries(latestReview.report.hard_checks).map(([key, value]) => {
+                        const detail =
+                          value && typeof value === "object"
+                            ? (value as Record<string, unknown>)
+                            : null;
+                        const isHard = detail ? detail.hard !== false : true;
+                        const ok = detail
+                          ? isHard
+                            ? detail.in_range !== false
+                            : true
+                          : Boolean(value);
+
+                        return (
+                          <div
+                            key={key}
+                            className={`hard-check-card ${ok ? "check-passed" : "check-failed"}`}
+                          >
+                            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                              <span style={{ fontWeight: 500, fontSize: "13px" }}>
+                                {ok ? "✅" : "❌"} {HARD_CHECK_LABEL[key] ?? key}
+                              </span>
+                              <Badge tone={isHard ? (ok ? "good" : "bad") : "neutral"}>
+                                {isHard ? "强制门禁" : "参考指标"}
+                              </Badge>
+                            </div>
+
+                            {key === "chapter_length" && detail && (
+                              <div className="muted small" style={{ fontSize: "11px", lineHeight: 1.5, marginTop: "2px" }}>
+                                实际: <b>{String(detail.words)}</b> 字 · 目标: {String(detail.target_words)} 字
+                                <br />
+                                合规区间: [{String(detail.range_min)} ~ {String(detail.range_max)}] 字
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* ② 文本病灶与待修问题单 */}
+                  <div className="review-pillar">
+                    <div className="review-pillar-head">
+                      <h5 className="review-pillar-title">
+                        <span>🩺 文本病灶与问题单</span>
+                      </h5>
+                      <Badge tone={latestReview.issues.length === 0 ? "good" : "warn"}>
+                        {latestReview.issues.length === 0 ? "无病灶" : `${latestReview.issues.length} 项待修`}
+                      </Badge>
+                    </div>
+
+                    {/* 规划钩子兑现卡片 */}
+                    {Boolean(latestReview.report.text_checks?.hook_payoff) &&
+                      typeof latestReview.report.text_checks?.hook_payoff === "object" && (
+                        (() => {
+                          const check = latestReview.report.text_checks.hook_payoff as {
+                            planned_hook?: string;
+                            present?: boolean;
+                            evidence?: string;
+                            note?: string;
+                          };
+                          return (
+                            <div
+                              style={{
+                                background: "rgba(255, 255, 255, 0.02)",
+                                border: `1px solid ${check.present ? "rgba(46, 204, 113, 0.3)" : "rgba(231, 76, 60, 0.3)"}`,
+                                borderRadius: "6px",
+                                padding: "10px",
+                              }}
+                            >
+                              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "4px" }}>
+                                <span style={{ fontWeight: 500, fontSize: "12px" }}>
+                                  {check.present ? "🪝 规划钩子已兑现" : "⚠️ 规划钩子未兑现"}
+                                </span>
+                                <Badge tone={check.present ? "good" : "bad"}>{check.present ? "有效" : "脱节"}</Badge>
+                              </div>
+                              {check.planned_hook && (
+                                <div className="muted small" style={{ fontSize: "11px", marginBottom: "2px" }}>
+                                  <b>规划目标：</b>{check.planned_hook}
+                                </div>
+                              )}
+                              {check.evidence && (
+                                <div className="muted small" style={{ fontSize: "11px", marginBottom: "2px" }}>
+                                  <b>章末实写：</b>…{check.evidence}
+                                </div>
+                              )}
+                              {check.note && (
+                                <div className="muted small" style={{ fontSize: "11px", color: check.present ? "var(--good)" : "var(--bad)" }}>
+                                  {check.note}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })()
+                      )}
+
+                    {/* 其它文本校验状态标签 */}
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
+                      {Object.entries(latestReview.report.text_checks).map(([key, value]) => {
+                        if (key === "hook_payoff") return null;
+                        const ok = Boolean(value);
+                        return (
+                          <div
+                            key={key}
+                            style={{
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: "4px",
+                              fontSize: "11px",
+                              padding: "3px 8px",
+                              background: ok ? "rgba(46, 204, 113, 0.08)" : "rgba(231, 76, 60, 0.08)",
+                              borderRadius: "4px",
+                              border: `1px solid ${ok ? "rgba(46, 204, 113, 0.25)" : "rgba(231, 76, 60, 0.25)"}`,
+                            }}
+                          >
+                            <span>{ok ? "✅" : "❌"}</span>
+                            <span>{DIMENSION_LABEL[key] ?? TEXT_CHECK_LABEL[key] ?? key}</span>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {/* 问题单列表 */}
+                    {latestReview.issues.length === 0 ? (
+                      <div
+                        style={{
+                          textAlign: "center",
+                          padding: "16px 8px",
+                          background: "rgba(46, 204, 113, 0.03)",
+                          borderRadius: "6px",
+                          border: "1px dashed rgba(46, 204, 113, 0.2)",
+                        }}
+                      >
+                        <span className="small" style={{ color: "var(--good)" }}>
+                          ✨ 本章正文暂无结构性病灶，品质优良
+                        </span>
+                      </div>
+                    ) : (
+                      <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
+                        {latestReview.issues.map((issue) => (
+                          <div
+                            key={issue.id}
+                            className={`issue-card ${issue.severity === "high" ? "issue-card-high" : "issue-card-warn"}`}
+                          >
+                            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                              <Badge tone={issue.severity === "high" ? "bad" : "warn"}>
+                                {DIMENSION_LABEL[issue.dimension] ?? issue.dimension} · {issue.severity === "high" ? "高危病灶" : "优化项"}
+                              </Badge>
+                            </div>
+                            <p style={{ margin: 0, fontSize: "12px", lineHeight: 1.5, color: "var(--text)" }}>
+                              {issue.fix_instruction || issue.evidence}
+                            </p>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* ③ 商业网文多维量表评分 */}
+                  <div className="review-pillar">
+                    <div className="review-pillar-head">
+                      <h5 className="review-pillar-title">
+                        <span>📊 七维量表评分</span>
+                      </h5>
+                      <span className="muted small">
+                        总分 <b>{Number(latestReview.report.total_score).toFixed(1)}</b>
+                      </span>
+                    </div>
+
+                    <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
+                      {Object.entries(latestReview.report.dimensions).map(([key, value]) => {
+                        const scale = DIMENSION_SCALE[key] ?? { max: 100, hint: "" };
+                        const numVal = Number(value);
+                        const pct = Math.min(100, Math.max(0, (numVal / scale.max) * 100));
+                        const isPassing = scale.max === 10 ? numVal >= 7 : numVal >= 70;
+
+                        return (
+                          <div key={key} title={scale.hint}>
+                            <div
+                              style={{
+                                display: "flex",
+                                justifyContent: "space-between",
+                                alignItems: "baseline",
+                                marginBottom: "3px",
+                              }}
+                            >
+                              <span className="small" style={{ fontWeight: 500 }}>
+                                {DIMENSION_LABEL[key] ?? key}
+                              </span>
+                              <span className="small">
+                                <b style={{ color: isPassing ? "var(--good)" : "var(--warn)" }}>
+                                  {numVal.toFixed(1)}
+                                </b>
+                                <span className="muted small"> / {scale.max}</span>
+                              </span>
+                            </div>
+                            <Progress value={pct} />
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    <p className="muted small" style={{ margin: "4px 0 0", fontSize: "11px", lineHeight: 1.4 }}>
+                      💡 提示：及格标准取自平台配置规范；章末钩子为 0~10 量表（≥7 及格），其余各维度均为 0~100 量表（≥70 及格）。
+                    </p>
+                  </div>
+                </div>
+              </div>
+            )}
+          </Card>
+        )}
+
+        {/* ========================================================
+            5. TAB 3: 拍子工坊与微调 (Beat Studio)
+           ======================================================== */}
+        {activeTab === "beat_studio" && (
+          <BeatStudio
+            projectId={projectId}
+            chapterId={chapter.id}
+            chapterNo={chapter.chapter_no}
+            locked={immutable}
+            onUpdated={async () => {
+              const versionRows = await api.listVersions(projectId, chapter.id);
+              setVersions(versionRows);
+              const curr = versionRows.find((v) => v.is_current) ?? versionRows[0];
+              if (curr) {
+                setSelectedId(curr.id);
+                const full = await api.getVersion(projectId, chapter.id, curr.id);
+                setContent(full.content ?? "");
+              }
+              onChanged();
+            }}
+          />
+        )}
       </div>
 
+      {/* ========================================================
+          右侧随身看板（Context Inspector 320px）
+         ======================================================== */}
       <aside className="manuscript-side">
-        <Card title="版本历史" subtitle="每次渲染都保留；仅一个 is_current。">
+        {/* 本章契约与路标 */}
+        <Card title="本章创作契约" subtitle="大纲规划的核心交付目标与约束。">
+          <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
+            <div className="review-gate-metric">
+              <span className="muted">本章规划爽点</span>
+              <span className="small" style={{ fontWeight: 500, textAlign: "right" }}>
+                {chapter.promised_payoff ?? "未设定"}
+              </span>
+            </div>
+
+            <div className="review-gate-metric">
+              <span className="muted">章末钩子</span>
+              <span className="small" style={{ fontWeight: 500, textAlign: "right" }}>
+                {chapter.hook_type ? (hookLabels[chapter.hook_type] ?? chapter.hook_type) : "未规划"}
+              </span>
+            </div>
+
+            <div className="review-gate-metric">
+              <span className="muted">状态目标</span>
+              <span className="small" style={{ fontWeight: 500 }}>
+                v{chapter.state_version_after ?? "—"}
+              </span>
+            </div>
+
+            {gate && (
+              <div className="review-gate-metric">
+                <span className="muted">结构完成度</span>
+                <span className="small" style={{ fontWeight: 500 }}>
+                  {(gate.completion * 100).toFixed(0)}%
+                </span>
+              </div>
+            )}
+          </div>
+        </Card>
+
+        {/* 质检门禁速览 */}
+        <Card title="校审门禁速览" subtitle="定稿前必须通过硬指标与质量门禁。">
+          {!latestReview ? (
+            <div style={{ textAlign: "center", padding: "16px 0" }}>
+              <Empty>还没有校审记录。</Empty>
+              {current && !immutable && (
+                <button
+                  className="primary small-btn"
+                  onClick={async () => {
+                    await review();
+                    setActiveTab("review");
+                  }}
+                  disabled={busy !== null}
+                  style={{ marginTop: "12px", width: "100%" }}
+                >
+                  {busy === "review" ? <Spinner label="校审中…" /> : "🔍 立即执行校审"}
+                </button>
+              )}
+            </div>
+          ) : (
+            <div className="review-gate-overview">
+              <div className="review-head" style={{ marginBottom: "6px" }}>
+                <div className={`score-ring ${latestReview.report.passed ? "ring-good" : "ring-bad"}`}>
+                  <b>{Number(latestReview.report.total_score).toFixed(1)}</b>
+                  <span>第 {latestReview.report.round} 轮</span>
+                </div>
+                <div>
+                  <Badge tone={latestReview.report.passed ? "good" : "warn"}>
+                    {latestReview.report.passed ? "✅ 检验合格" : "⚠️ 未达标拦截"}
+                  </Badge>
+                  <p className="muted small" style={{ margin: "4px 0 0" }}>
+                    {formatTime(latestReview.report.created_at)}
+                  </p>
+                </div>
+              </div>
+
+              <div className="review-gate-metric">
+                <span className="muted">硬性门禁指标</span>
+                <b style={{ color: latestReview.report.hard_passed ? "var(--good)" : "var(--bad)" }}>
+                  {latestReview.report.hard_passed ? "✅ 全部达标" : "❌ 存在违背"}
+                </b>
+              </div>
+
+              <div className="review-gate-metric">
+                <span className="muted">待修病灶项</span>
+                <b style={{ color: latestReview.issues.length === 0 ? "var(--good)" : "var(--warn)" }}>
+                  {latestReview.issues.length === 0 ? "0 项（优秀）" : `${latestReview.issues.length} 项待改`}
+                </b>
+              </div>
+
+              <div style={{ display: "flex", flexDirection: "column", gap: "8px", marginTop: "4px" }}>
+                <button
+                  className="ghost small-btn"
+                  onClick={() => setActiveTab("review")}
+                  style={{ width: "100%" }}
+                >
+                  👉 查看详细诊断报告 Tab
+                </button>
+
+                {latestReview.report.passed && !immutable && (
+                  <button
+                    className="primary small-btn"
+                    onClick={finalize}
+                    disabled={busy !== null}
+                    style={{ width: "100%" }}
+                  >
+                    {busy === "finalize" ? <Spinner label="定稿中…" /> : "🏆 定稿并入库"}
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+        </Card>
+
+        {/* 版本历史 */}
+        <Card title="版本历史" subtitle="每次渲染均落盘存证；仅一个当前主版本。">
           {versions.length === 0 ? (
             <Empty>还没有渲染版本。</Empty>
           ) : (
@@ -872,7 +1432,10 @@ export function Manuscript({
                 <li key={version.id}>
                   <button
                     className={`version ${version.id === selectedId ? "version-active" : ""}`}
-                    onClick={() => selectVersion(version)}
+                    onClick={() => {
+                      selectVersion(version);
+                      setActiveTab("prose");
+                    }}
                   >
                     <span>
                       <b>v{version.version}</b>
@@ -889,168 +1452,12 @@ export function Manuscript({
           )}
         </Card>
 
-        <Card
-          title="校审"
-          subtitle="三层分栏：硬校验（拦截定稿）· 文本校验与问题单（可修）· 七维评分（带量表）。"
-        >
-          {!latestReview ? (
-            <Empty>还没有校审记录。</Empty>
-          ) : (
-            <>
-              <div className="review-head">
-                <div className={`score-ring ${latestReview.report.passed ? "ring-good" : "ring-bad"}`}>
-                  <b>{Number(latestReview.report.total_score).toFixed(1)}</b>
-                  <span>第 {latestReview.report.round} 轮</span>
-                </div>
-                <div>
-                  <Badge tone={latestReview.report.passed ? "good" : "warn"}>
-                    {latestReview.report.passed ? "通过" : "未通过"}
-                  </Badge>
-                  <p className="muted small">
-                    硬校验 {latestReview.report.hard_passed ? "通过" : "失败"} ·{" "}
-                    {formatTime(latestReview.report.created_at)}
-                  </p>
-                </div>
-              </div>
-
-              <div
-                style={{
-                  display: "grid",
-                  gridTemplateColumns: "repeat(3, minmax(0, 1fr))",
-                  gap: "16px",
-                  marginTop: "14px",
-                  alignItems: "start",
-                }}
-              >
-                {/* ① 硬校验：不通过则无法定稿 */}
-                <section>
-                  <h5 className="section-title">① 硬校验</h5>
-                  <ul className="plain-list small">
-                    {Object.entries(latestReview.report.hard_checks).map(([key, value]) => {
-                      const detail =
-                        value && typeof value === "object"
-                          ? (value as Record<string, unknown>)
-                          : null;
-                      const isHard = detail ? detail.hard === true : true;
-                      const ok = detail
-                        ? isHard
-                          ? detail.in_range !== false
-                          : true
-                        : Boolean(value);
-                      return (
-                        <li key={key}>
-                          <span>{ok ? "✅" : "❌"}</span>{" "}
-                          {HARD_CHECK_LABEL[key] ?? key}
-                          {key === "chapter_length" && detail && (
-                            <span className="muted small">
-                              {" "}
-                              · {String(detail.words)} 字 / 区间 {String(detail.range_min)}–
-                              {String(detail.range_max)}（目标 {String(detail.target_words)}）
-                            </span>
-                          )}
-                          {!isHard && <span className="muted small"> · 仅提示</span>}
-                        </li>
-                      );
-                    })}
-                  </ul>
-                </section>
-
-                {/* ② 文本校验 + 问题单 */}
-                <section>
-                  <h5 className="section-title">② 文本校验</h5>
-                  <ul className="plain-list small">
-                    {Object.entries(latestReview.report.text_checks).map(([key, value]) => {
-                      if (key === "hook_payoff" && value && typeof value === "object") {
-                        const check = value as {
-                          planned_hook?: string;
-                          present?: boolean;
-                          evidence?: string;
-                          note?: string;
-                        };
-                        return (
-                          <li key={key}>
-                            <span>{check.present ? "✅" : "❌"}</span> 规划钩子兑现
-                            {check.planned_hook && (
-                              <div className="muted small">规划：{check.planned_hook}</div>
-                            )}
-                            {check.note && <div className="muted small">{check.note}</div>}
-                            {check.evidence && (
-                              <div className="muted small">章末：…{check.evidence}</div>
-                            )}
-                          </li>
-                        );
-                      }
-                      return (
-                        <li key={key}>
-                          <span>{value ? "✅" : "❌"}</span>{" "}
-                          {DIMENSION_LABEL[key] ?? TEXT_CHECK_LABEL[key] ?? key}
-                        </li>
-                      );
-                    })}
-                  </ul>
-                  {latestReview.issues.length > 0 && (
-                    <>
-                      <h5 className="section-title">问题单</h5>
-                      <ul className="issue-list">
-                        {latestReview.issues.map((issue) => (
-                          <li key={issue.id}>
-                            <Badge tone={issue.severity === "high" ? "bad" : "warn"}>
-                              {DIMENSION_LABEL[issue.dimension] ?? issue.dimension}
-                            </Badge>
-                            <p>{issue.fix_instruction || issue.evidence}</p>
-                          </li>
-                        ))}
-                      </ul>
-                    </>
-                  )}
-                </section>
-
-                {/* ③ 七维评分：每个维度标明量表范围 */}
-                <section>
-                  <h5 className="section-title">③ 维度评分</h5>
-                  <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
-                    {Object.entries(latestReview.report.dimensions).map(([key, value]) => {
-                      const scale = DIMENSION_SCALE[key] ?? { max: 100, hint: "" };
-                      return (
-                        <div key={key} title={scale.hint}>
-                          <div
-                            style={{
-                              display: "flex",
-                              justifyContent: "space-between",
-                              alignItems: "baseline",
-                            }}
-                          >
-                            <span className="muted small">
-                              {DIMENSION_LABEL[key] ?? key}
-                            </span>
-                            <span className="small">
-                              <b>{Number(value).toFixed(1)}</b>
-                              <span className="muted small"> / {scale.max}</span>
-                            </span>
-                          </div>
-                          <Progress value={(Number(value) / scale.max) * 100} />
-                        </div>
-                      );
-                    })}
-                  </div>
-                  <p className="muted small" style={{ marginTop: "8px" }}>
-                    通过线取自平台配置；钩子为 0–10 量表，其余为 0–100。
-                  </p>
-                </section>
-              </div>
-
-              {reviews.length > 1 && (
-                <p className="muted small">共 {reviews.length} 轮校审，上方为最新一轮。</p>
-              )}
-            </>
-          )}
-        </Card>
-
-        <Card title="渲染规则">
+        {/* 渲染规则与防坏红线 */}
+        <Card title="系统规则">
           <ul className="plain-list small">
-            <li>每个 must_enact 的 Delta item 必须恰好有一个 primary Beat。</li>
-            <li>校审必须基于当前 is_current 正文版本，且状态版本一致。</li>
-            <li>定稿后正文与状态不可改；需要改剧情只能回滚到之前的版本。</li>
+            <li>改剧情请回到导演台提交 Delta，而不是直接在正文改写核心事实。</li>
+            <li>正文润色（Polish）将执行事实对账门禁（Facts Check），严禁删改已定事实。</li>
+            <li>定稿入库后章节完全冻结；如需调整剧情需执行快照回滚。</li>
           </ul>
         </Card>
       </aside>

@@ -1,20 +1,60 @@
 from __future__ import annotations
 
+import json
+import logging
+from typing import Any
+
 from fastapi import APIRouter, Query
+from pydantic import BaseModel
+from sqlalchemy.ext.asyncio import AsyncSession
+
+logger = logging.getLogger(__name__)
 
 from app.api.deps import IdempotencyKeyDep, SessionDep, UserDep
+from app.core.errors import HardValidationFailed
+from app.core.schema_repair import align_dict_to_schema
 from app.db.session import fetch_all, fetch_one
+from app.schemas.architecture import ArchitectureGenerateResponse, ArchitectureView
+from app.schemas.contract_document import ContractCompileResponse, ContractDocumentView
 from app.schemas.contracts import (
+    ArchitectureConfirmRequest,
+    ArchitectureGenerateRequest,
     CommitRequest,
+    ContractCompileRequest,
+    GenesisConfirmRequest,
+    GenesisGenerateRequest,
     IntentUpdate,
     NextVolumeRequest,
+    OpeningAnchorConfirmRequest,
+    OpeningConditionsRequest,
     ProjectUpdate,
+    PurgeAllArchivedRequest,
     PurgeProjectRequest,
+    SetupProtagonistRequest,
     SetupStateUpdate,
 )
-from app.services import craft
+from app.schemas.genesis import GenesisGenerateResponse, GenesisView
+from app.schemas.contract_v2 import CharacterVoiceGuard, StoryContractV2
+from app.schemas.bible_sync import BibleDeltaPatch
+from app.schemas.runtime_state import RuntimeStateV2
+from app.services import contract_v2 as contract_v2_service
+from app.services import bible_sync as bible_sync_service
+from app.services import runtime_state as runtime_state_service
+from app.schemas.opening_conditions import (
+    OpeningConditionsResponse,
+    OpeningConditionsView,
+)
+from app.services import architecture as architecture_service
+from app.services import bible as bible_service
+from app.services import contract_constitution, craft
+from app.services import contract_document as contract_document_service
+from app.services import genesis as genesis_service
+from app.services import kernel as kernel_service
+from app.services import onboarding as onboarding_service
+from app.services import opening_conditions as opening_service
 from app.services import planning as planning_service
 from app.services import projects as project_service
+from app.services import runtime as runtime_service
 from app.services.state.service import commit_delta
 
 router = APIRouter(prefix="/api", tags=["projects"])
@@ -115,6 +155,21 @@ async def restore_project(project_id: str, session: SessionDep, user: UserDep) -
     return await project_service.restore_project(session, project_id, str(user["id"]))
 
 
+@router.post("/projects/archived/purge-all")
+async def purge_all_archived_projects(
+    payload: PurgeAllArchivedRequest,
+    session: SessionDep,
+    user: UserDep,
+) -> dict:
+    """一键彻底清除所有**已归档**的小说：章节、状态、正文版本一并消失。
+
+    作者必须手动输入「确认删除全部书籍」放行。
+    """
+    return await project_service.purge_all_archived_projects(
+        session, str(user["id"]), payload.confirm_text
+    )
+
+
 @router.post("/projects/{project_id}/purge")
 async def purge_project(
     project_id: str,
@@ -154,6 +209,42 @@ async def save_setup_state(
         total_steps=payload.total_steps,
         drafts=payload.drafts,
         title=payload.title,
+    )
+
+
+@router.post("/projects/{project_id}/setup/protagonist", status_code=201)
+async def setup_protagonist(
+    project_id: str,
+    payload: SetupProtagonistRequest,
+    session: SessionDep,
+    user: UserDep,
+) -> dict:
+    """第 1 步的产物：主角最小人物行先落库（设计文档 §4.1）。
+
+    内核的 `protagonist_id` 是必填 UUID，所以必须在定内核之前就有一行可指。
+    这里只写姓名与一句话定位，第 3 步建圣经时再补全。
+    """
+    await project_service.get_project(session, project_id, str(user["id"]))
+    return await onboarding_service.upsert_protagonist(
+        session,
+        project_id,
+        name=payload.name,
+        positioning=payload.positioning,
+    )
+
+
+@router.post("/projects/{project_id}/genesis", status_code=201)
+async def generate_genesis(
+    project_id: str, session: SessionDep, user: UserDep
+) -> dict:
+    """第 6 步：生成并冻结 Genesis（设计文档 §4.1 / §9）。
+
+    幂等：已经冻结过就直接返回那一份。Genesis 是 L0 资产，「再生成」只会
+    让开局的证据变成两个版本。
+    """
+    await project_service.get_project(session, project_id, str(user["id"]))
+    return await runtime_service.ensure_genesis(
+        session, project_id, user_id=str(user["id"])
     )
 
 
@@ -248,5 +339,791 @@ async def commit_manual_delta(
         user_id=str(user["id"]),
         expected_state_version=payload.expected_state_version,
         idempotency_key=idem,
+        event_kind=payload.event_kind,
+        correction_of=str(payload.correction_of) if payload.correction_of else None,
     )
     return result.model_dump(mode="json")
+
+
+# ---------------------------------------------------------------------------
+# P1: 剧情弧 (Narrative Arcs) 与滚动大纲 (Rolling Plan)
+# ---------------------------------------------------------------------------
+
+@router.post("/projects/{project_id}/arcs")
+async def create_narrative_arc(
+    project_id: str,
+    payload: dict,
+    session: SessionDep,
+    user: UserDep,
+) -> dict:
+    """创建跨章节剧情弧。"""
+    from app.services import narrative_arcs
+
+    await project_service.get_project(session, project_id, str(user["id"]))
+    return await narrative_arcs.create_arc(
+        session,
+        project_id,
+        name=payload.get("name") or "新剧情线",
+        arc_type=payload.get("arc_type") or "main_plot",
+        volume_no=int(payload.get("volume_no") or 1),
+        core_promise=payload.get("core_promise") or "",
+        milestones=payload.get("milestones"),
+        target_chapters=payload.get("target_chapters"),
+    )
+
+
+@router.get("/projects/{project_id}/arcs")
+async def list_narrative_arcs(
+    project_id: str,
+    session: SessionDep,
+    user: UserDep,
+    volume_no: int | None = Query(None),
+    status: str | None = Query(None),
+) -> list[dict]:
+    """查询剧情弧列表。"""
+    from app.services import narrative_arcs
+
+    await project_service.get_project(session, project_id, str(user["id"]))
+    return await narrative_arcs.list_arcs(
+        session, project_id, volume_no=volume_no, status=status
+    )
+
+
+@router.get("/projects/{project_id}/rolling-plan")
+async def get_project_rolling_plan(
+    project_id: str,
+    session: SessionDep,
+    user: UserDep,
+    current_chapter_no: int = Query(1),
+    horizon: int = Query(3),
+) -> dict:
+    """获取当前滚动大纲（近端精细规划 + 远端骨架）。"""
+    from app.services import rolling_plan
+
+    await project_service.get_project(session, project_id, str(user["id"]))
+    return await rolling_plan.get_rolling_plan(
+        session, project_id, current_chapter_no=current_chapter_no, horizon=horizon
+    )
+
+
+@router.post("/projects/{project_id}/rolling-plan/replan")
+async def replan_project_horizon(
+    project_id: str,
+    payload: dict,
+    session: SessionDep,
+    user: UserDep,
+) -> dict:
+    """未来未定稿章节滚动重算。"""
+    from app.services import rolling_plan
+
+    await project_service.get_project(session, project_id, str(user["id"]))
+    return await rolling_plan.replan_horizon(
+        session,
+        project_id,
+        from_chapter_no=int(payload.get("from_chapter_no") or 1),
+        horizon=int(payload.get("horizon") or 3),
+        chapter_updates=payload.get("chapter_updates"),
+    )
+
+
+@router.post(
+    "/projects/{project_id}/contract/baseline",
+    response_model=ContractCompileResponse,
+)
+async def compile_baseline_contract(
+    project_id: str,
+    payload: ContractCompileRequest,
+    session: SessionDep,
+    user: UserDep,
+) -> ContractCompileResponse:
+    """第 4 步：把 Kernel + Bible 编译成 Baseline Contract v0（Stage 4 方案）。
+
+    返回 `{contract, source, problems}`，**不落库**：编译产物是作者要审阅、
+    要逐条确认的草案。确认发生在建书时（`/onboarding/complete` 带上
+    `contract`），这样「作者看到的」和「写进书里的」永远是同一份。
+
+    刻意不接受 Plan：这一阶段只编译基础约束。依赖卷/章/Arc/伏笔位置的
+    结构性约束属于 Contract v1，走 `/contract/compiled-v1`。
+    """
+    await project_service.get_project(session, project_id, str(user["id"]))
+    if payload.kernel:
+        kernel = payload.kernel
+    else:
+        current = await kernel_service.current_kernel(session, project_id)
+        kernel = current["confirmed"] or current["kernel"]
+
+    result = await contract_constitution.compile_kernel_to_contract(
+        kernel=kernel,
+        bible=payload.bible,
+        confirmed_decisions=payload.confirmed_decisions,
+        session=session,
+        user_id=str(user["id"]),
+    )
+    # 用模型再收一次：`normalize_contract` 负责把近似输出收成合法值，
+    # 这里负责「收完之后必须长成这样」，坏字段过不了这一关。
+    return ContractCompileResponse.model_validate(result)
+
+
+@router.get(
+    "/projects/{project_id}/contract/document",
+    response_model=ContractDocumentView,
+)
+async def get_contract_document(
+    project_id: str,
+    session: SessionDep,
+    user: UserDep,
+) -> ContractDocumentView:
+    """读这本书确认过的契约文档（作者视角的那一份）。
+
+    立项期返回 `document=null, version=0`：契约还在草稿里，建书才落库。
+    `document=null` 而 `version>0` 说明是老项目——那时还没有这一列。
+    """
+    await project_service.get_project(session, project_id, str(user["id"]))
+    return await contract_document_service.get_contract_document(session, project_id)
+
+
+@router.post(
+    "/projects/{project_id}/opening-conditions",
+    response_model=OpeningConditionsResponse,
+)
+async def propose_opening_conditions(
+    project_id: str,
+    payload: OpeningConditionsRequest,
+    session: SessionDep,
+    user: UserDep,
+) -> OpeningConditionsResponse:
+    """第 5 步：生成一份 Opening Conditions（Stage 5 方案）。
+
+    返回 `{document, source, problems}`，**不落库**：这是作者要确认的草案。
+    文档里的时间锚点标 `proposed`（模型不得替作者锁定），作者确认发生在
+    `/opening-conditions/confirm`，落库发生在建书时（`/onboarding/complete`
+    带上 `opening_conditions`），这样「作者确认的锚点」和「Genesis 依据的锚点」
+    永远是同一份。
+
+    带 `anchor_choice` 表示作者换了时间点：整份文档按那一刻重算，锚点直接
+    标 confirmed。**不是**改一句话——换锚点会改变哪些事已经发生。
+
+    刻意不接受 Plan：顺序是「先定从哪一刻开始，再排前三章」，反过来会让模型
+    拿已经写死的细纲倒推时间起点，两者必然对不上。
+    """
+    await project_service.get_project(session, project_id, str(user["id"]))
+    if payload.kernel:
+        kernel = payload.kernel
+    else:
+        current = await kernel_service.current_kernel(session, project_id)
+        kernel = current["confirmed"] or current["kernel"]
+
+    contract = payload.contract
+    if not contract:
+        # 没传就取库里已确认的那份：开局条件必须尊重契约里的禁止揭露项，
+        # 拿不到就等于让模型自由发挥悬念边界。
+        stored = await contract_document_service.get_contract_document(session, project_id)
+        contract = stored.document.model_dump(mode="json") if stored.document else None
+
+    result = await opening_service.compile_opening_conditions(
+        kernel=kernel,
+        bible=payload.bible,
+        contract=contract,
+        opening_preferences=payload.opening_preferences,
+        anchor_choice=payload.anchor_choice,
+        session=session,
+        user_id=str(user["id"]),
+    )
+    # 用模型再收一次：`normalize_opening_conditions` 负责把近似输出收成合法值，
+    # 这里负责「收完之后必须长成这样」，坏字段过不了这一关。
+    return OpeningConditionsResponse.model_validate(result)
+
+
+@router.post(
+    "/projects/{project_id}/opening-conditions/confirm",
+    response_model=OpeningConditionsResponse,
+)
+async def confirm_opening_anchor(
+    project_id: str,
+    payload: OpeningAnchorConfirmRequest,
+    session: SessionDep,
+    user: UserDep,
+) -> OpeningConditionsResponse:
+    """作者确认开局时间锚点。**不落库**，返回确认后的整份文档。
+
+    立项期文档还在前端草案里，所以这里由前端把当前草案原样回传。服务端做两件事：
+    把锚点标成 `confirmed / user_input`，并把 `unresolved_items` 里那一条
+    `field=opening_anchor` 去掉（锚点已定，它不再是未决项）。
+
+    换锚点（`label` 与当前值不同）会被拒绝：那一刻哪些事已经发生全变了，
+    必须带 `anchor_choice` 重新生成整份文档。
+    """
+    await project_service.get_project(session, project_id, str(user["id"]))
+    document, problems = opening_service.validate_document(payload.document)
+    confirmed = opening_service.confirm_anchor(document, payload.label)
+    return OpeningConditionsResponse(
+        document=confirmed, source="model", problems=problems
+    )
+
+
+@router.get(
+    "/projects/{project_id}/opening-conditions",
+    response_model=OpeningConditionsView,
+)
+async def get_opening_conditions(
+    project_id: str,
+    session: SessionDep,
+    user: UserDep,
+) -> OpeningConditionsView:
+    """读这本书已落库的开局条件（作者视角的那一份）。
+
+    立项期返回 `document=null`：条件还在草稿里，建书才落库。
+    """
+    await project_service.get_project(session, project_id, str(user["id"]))
+    return await opening_service.get_opening_conditions(session, project_id)
+
+
+@router.post(
+    "/projects/{project_id}/genesis/generate",
+    response_model=GenesisGenerateResponse,
+)
+async def generate_genesis_draft(
+    project_id: str,
+    payload: GenesisGenerateRequest,
+    session: SessionDep,
+    user: UserDep,
+) -> GenesisGenerateResponse:
+    """第 6 步：生成 Genesis 初始世界状态（提示词 §四）。
+
+    返回 `{document, source, problems}`，**不落库**：产物是作者要确认的初始
+    状态草案。确认走 `/genesis/confirm`，建书时带 `genesis` 一起落库并冻结。
+
+    只接受已确认的上游。没有 Opening Conditions 就直接拒绝：Genesis 的唯一
+    初始时间点来自那个锚点，缺了它只能凭空造一个「现在」。
+    """
+    await project_service.get_project(session, project_id, str(user["id"]))
+
+    opening = payload.opening_conditions
+    selected_anchor = payload.selected_anchor
+    if not opening and not selected_anchor:
+        stored_opening = await opening_service.get_opening_conditions(session, project_id)
+        opening = (
+            stored_opening.document.model_dump(mode="json")
+            if stored_opening.document
+            else None
+        )
+    if not opening and not selected_anchor:
+        raise HardValidationFailed(
+            "还没有开局锚点：Genesis 要按一个已确认的时间锚点生成，"
+            "先在第 3A 步定下「故事从哪一刻开始」。",
+            details={"project_id": project_id, "missing": "opening_conditions"},
+        )
+
+    if payload.kernel:
+        kernel = payload.kernel
+    else:
+        current = await kernel_service.current_kernel(session, project_id)
+        kernel = current["confirmed"] or current["kernel"]
+
+    if payload.bible:
+        bible = payload.bible
+    else:
+        stored_bible = await project_service.get_bible(session, project_id)
+        bible = (stored_bible or {}).get("confirmed") or (stored_bible or {}).get("bible") or stored_bible
+
+    result = await genesis_service.compile_genesis(
+        kernel=kernel,
+        bible=bible,
+        contract=payload.contract,
+        opening=opening,
+        selected_anchor=selected_anchor,
+        project_id=project_id,
+        session=session,
+        user_id=str(user["id"]),
+    )
+    return GenesisGenerateResponse.model_validate(result)
+
+
+@router.post("/projects/{project_id}/genesis/confirm", response_model=GenesisView)
+async def confirm_genesis_document(
+    project_id: str,
+    payload: GenesisConfirmRequest,
+    session: SessionDep,
+    user: UserDep,
+) -> GenesisView:
+    """作者确认 Genesis：草案 → 已确认，并落库。
+
+    确认之后禁止覆盖。要改初始状态只能开修订版本 + 重放（§七）——
+    直接覆盖会让所有已提交的 Delta 指向一个不存在的过去。
+    """
+    await project_service.get_project(session, project_id, str(user["id"]))
+    opening = payload.opening_conditions
+    if not opening:
+        stored_opening = await opening_service.get_opening_conditions(session, project_id)
+        opening = (
+            stored_opening.document.model_dump(mode="json")
+            if stored_opening.document
+            else None
+        )
+    result = await genesis_service.confirm_genesis(
+        session, project_id, document=payload.document, opening=opening
+    )
+    return genesis_service.build_view(result["document"], opening)
+
+
+@router.get("/projects/{project_id}/genesis", response_model=GenesisView)
+async def get_genesis_view(
+    project_id: str,
+    session: SessionDep,
+    user: UserDep,
+) -> GenesisView:
+    """读这本书的 Genesis。
+
+    立项期返回 `document=null`：草案在前端，确认后才落库。
+    `document=null` 而书已建好，说明是老项目（那时还没有这一列）。
+    """
+    await project_service.get_project(session, project_id, str(user["id"]))
+    document = await genesis_service.get_genesis(session, project_id)
+    stored_opening = await opening_service.get_opening_conditions(session, project_id)
+    opening = (
+        stored_opening.document.model_dump(mode="json")
+        if stored_opening.document
+        else None
+    )
+    return genesis_service.build_view(document, opening)
+
+
+async def _resolve_architecture_inputs(
+    session: AsyncSession,
+    project_id: str,
+    *,
+    kernel: dict | None,
+    bible: dict | None,
+    contract: dict | None,
+    opening: dict | None,
+    genesis: dict | None,
+) -> tuple[dict | None, dict | None, dict | None, dict | None, dict | None]:
+    """把五份输入凑齐：payload 优先，缺的从库里取。
+
+    Bible 没有独立文档列（建书时才拆进 `world_bibles`），所以只能从 payload
+    拿；拿不到就拼一份最小的（世界规则 + 力量体系 + 隐藏真相），至少让模型
+    知道这是什么世界。人物校验在没有 Bible 时会退化成「只认 Opening
+    Conditions 的 character_id」——不会凭空报「无效人物」。
+    """
+    if not kernel:
+        current = await kernel_service.current_kernel(session, project_id)
+        kernel = current["confirmed"] or current["kernel"]
+
+    if not contract:
+        wb_row = await fetch_one(
+            session,
+            "SELECT contract FROM world_bibles WHERE project_id = :pid",
+            pid=project_id,
+        )
+        if wb_row and wb_row.get("contract"):
+            contract = wb_row["contract"]
+        else:
+            try:
+                stored_contract = await contract_document_service.get_contract_document(
+                    session, project_id
+                )
+                contract = (
+                    stored_contract.document.model_dump(mode="json")
+                    if hasattr(stored_contract.document, "model_dump")
+                    else (stored_contract.document if isinstance(stored_contract.document, dict) else None)
+                )
+            except Exception:
+                contract = None
+
+    if not opening:
+        stored_opening = await opening_service.get_opening_conditions(session, project_id)
+        opening = (
+            stored_opening.document.model_dump(mode="json")
+            if stored_opening.document
+            else None
+        )
+
+    if not genesis:
+        genesis = await genesis_service.get_genesis(session, project_id)
+
+    if not bible:
+        row = await fetch_one(
+            session,
+            """
+            SELECT rules, power_system, factions, hidden_truth
+              FROM world_bibles WHERE project_id = :pid
+            """,
+            pid=project_id,
+        )
+        if row:
+            bible = {
+                "world_rules": row["rules"] or [],
+                "power_system": row["power_system"] or {},
+                "factions": row["factions"] or [],
+                "hidden_truth": row["hidden_truth"] or "",
+            }
+    return kernel, bible, contract, opening, genesis
+
+
+_IN_FLIGHT_PROJECT_TASKS: set[str] = set()
+
+
+@router.post(
+    "/projects/{project_id}/architecture/generate",
+    response_model=ArchitectureGenerateResponse,
+)
+async def generate_architecture_draft(
+    project_id: str,
+    payload: ArchitectureGenerateRequest,
+    session: SessionDep,
+    user: UserDep,
+) -> ArchitectureGenerateResponse:
+    """第 7 步：生成 Narrative Architecture（设计文档 §3）。
+
+    返回 `{document, source, problems}`，**不落库**：产物是作者要确认的叙事
+    设计草案。确认走 `/architecture/confirm`，建书时带 `architecture` 一起落库。
+
+    只接受已确认的上游。没有 Genesis 就直接拒绝：架构要回答「从这一刻出发，
+    故事怎么走完」，缺了这一刻只能凭空造一个开局。
+    """
+    task_key = f"architecture:{project_id}"
+    if task_key in _IN_FLIGHT_PROJECT_TASKS:
+        raise HardValidationFailed(
+            "叙事架构正在设计生成中，请勿重复发起请求。",
+            details={"project_id": project_id, "in_flight": True},
+        )
+    _IN_FLIGHT_PROJECT_TASKS.add(task_key)
+    try:
+        await project_service.get_project(session, project_id, str(user["id"]))
+        kernel, bible, contract, opening, genesis = await _resolve_architecture_inputs(
+            session,
+            project_id,
+            kernel=payload.kernel,
+            bible=payload.bible,
+            contract=payload.contract,
+            opening=payload.opening_conditions,
+            genesis=payload.genesis,
+        )
+        if not opening:
+            raise HardValidationFailed(
+                "还没有开局条件：叙事架构要从一个已确认的时间锚点出发，"
+                "先在第 5 步定下「故事从哪一刻开始」。",
+                details={"project_id": project_id, "missing": "opening_conditions"},
+            )
+        if not genesis:
+            raise HardValidationFailed(
+                "还没有初始世界状态：叙事架构要回答「从这一刻出发故事怎么走完」，"
+                "先在第 6 步生成并确认 Genesis。",
+                details={"project_id": project_id, "missing": "genesis"},
+            )
+
+        versions = await architecture_service.collect_source_versions(
+            session, project_id, kernel=kernel, opening=opening, genesis=genesis
+        )
+        result = await architecture_service.compile_architecture(
+            kernel=kernel,
+            bible=bible,
+            contract=contract,
+            opening=opening,
+            genesis=genesis,
+            project_id=project_id,
+            source_versions=versions,
+            session=session,
+            user_id=str(user["id"]),
+        )
+        # 用模型再收一次：`normalize_architecture` 负责收成合法值，这里负责
+        # 「收完之后必须长成这样」，坏字段过不了这一关。
+        repaired_result, _ = align_dict_to_schema(result, ArchitectureGenerateResponse)
+        return ArchitectureGenerateResponse.model_validate(repaired_result)
+    finally:
+        _IN_FLIGHT_PROJECT_TASKS.discard(task_key)
+
+
+@router.post(
+    "/projects/{project_id}/architecture/confirm", response_model=ArchitectureView
+)
+async def confirm_architecture_document(
+    project_id: str,
+    payload: ArchitectureConfirmRequest,
+    session: SessionDep,
+    user: UserDep,
+) -> ArchitectureView:
+    """作者确认叙事架构：草案 → 已确认，并落库。
+
+    确认之后禁止被草案覆盖：下游 Planning 已经照着它写了细纲，覆盖等于让那些
+    细纲指向一份不存在的设计。要改只能开修订版本。
+    """
+    await project_service.get_project(session, project_id, str(user["id"]))
+    _, bible, contract, opening, _genesis = await _resolve_architecture_inputs(
+        session,
+        project_id,
+        kernel=None,
+        bible=payload.bible,
+        contract=payload.contract,
+        opening=payload.opening_conditions,
+        genesis=None,
+    )
+    result = await architecture_service.confirm_architecture(
+        session,
+        project_id,
+        document=payload.document,
+        bible=bible,
+        opening=opening,
+        contract=contract,
+    )
+    return architecture_service.build_view(
+        result["document"], bible=bible, opening=opening, contract=contract
+    )
+
+
+@router.get("/projects/{project_id}/architecture", response_model=ArchitectureView)
+async def get_architecture_view(
+    project_id: str,
+    session: SessionDep,
+    user: UserDep,
+) -> ArchitectureView:
+    """读这本书的叙事架构。
+
+    立项期返回 `document=null`：草案在前端，确认后才落库。
+    `document=null` 而书已建好，说明是老项目（那时还没有这一列）。
+    """
+    await project_service.get_project(session, project_id, str(user["id"]))
+    document = await architecture_service.get_architecture(session, project_id)
+    _, bible, contract, opening, _genesis = await _resolve_architecture_inputs(
+        session,
+        project_id,
+        kernel=None,
+        bible=None,
+        contract=None,
+        opening=None,
+        genesis=None,
+    )
+    return architecture_service.build_view(
+        document, bible=bible, opening=opening, contract=contract
+    )
+
+
+@router.get("/projects/{project_id}/contract/baseline-v0")
+async def get_contract_baseline_v0(
+    project_id: str,
+    session: SessionDep,
+    user: UserDep,
+) -> dict:
+    """阶段一编译：生成 Baseline Contract v0。"""
+    from app.services import contract_compiler
+
+    await project_service.get_project(session, project_id, str(user["id"]))
+    return await contract_compiler.compile_baseline_v0(session, project_id)
+
+
+@router.get("/projects/{project_id}/contract/compiled-v1")
+async def get_contract_compiled_v1(
+    project_id: str,
+    session: SessionDep,
+    user: UserDep,
+) -> dict:
+    """阶段二编译：生成 Compiled Contract v1。"""
+    from app.services import contract_compiler
+
+    await project_service.get_project(session, project_id, str(user["id"]))
+    return await contract_compiler.compile_plan_v1(session, project_id)
+
+
+class CompileBaselineV2Request(BaseModel):
+    kernel: dict[str, Any] | None = None
+    bible: dict[str, Any] | None = None
+    genesis: dict[str, Any] | None = None
+    opening: dict[str, Any] | None = None
+
+
+@router.post("/projects/{project_id}/contract/v2/compile-baseline")
+async def compile_baseline_contract_v2(
+    project_id: str,
+    payload: CompileBaselineV2Request,
+    session: SessionDep,
+    user: UserDep,
+) -> dict[str, Any]:
+    """Contract v2.0 基础契约编译：确定性代码组装 + 轻量 LLM 语义护栏。"""
+    await project_service.get_project(session, project_id, str(user["id"]))
+
+    kernel = payload.kernel
+    if not kernel:
+        current_k = await kernel_service.current_kernel(session, project_id)
+        kernel = current_k.get("confirmed") or current_k.get("kernel")
+
+    bible = payload.bible
+    if not bible:
+        bible = await project_service.get_bible(session, project_id)
+
+    genesis = payload.genesis
+    if not genesis:
+        g_view = await genesis_service.get_genesis_view(session, project_id)
+        genesis = g_view.document.model_dump(mode="json") if g_view.document else None
+
+    opening = payload.opening
+    if not opening:
+        stored_opening = await opening_service.get_opening_conditions(session, project_id)
+        opening = (
+            stored_opening.document.model_dump(mode="json")
+            if stored_opening.document
+            else None
+        )
+
+    llm_guards = await contract_v2_service.extract_semantic_guardrails(
+        session=session,
+        user_id=str(user["id"]),
+        kernel=kernel,
+        bible=bible,
+        genesis=genesis,
+    )
+
+    contract = contract_v2_service.compile_baseline_contract(
+        kernel=kernel,
+        bible=bible,
+        genesis=genesis,
+        llm_guards=llm_guards,
+        opening=opening,
+    )
+
+    c_dump = contract.model_dump(mode="json")
+    try:
+        from sqlalchemy import text
+        await session.execute(
+            text(
+                """
+                UPDATE world_bibles
+                SET contract = CAST(:doc AS JSONB), updated_at = now()
+                WHERE project_id = :pid
+                """
+            ),
+            {"doc": json.dumps(c_dump, ensure_ascii=False), "pid": project_id},
+        )
+    except Exception as exc:
+        logger.warning("Failed to auto-persist baseline contract: %s", exc)
+
+    return {
+        "contract": c_dump,
+        "problems": llm_guards.baseline_conflict_warnings,
+    }
+
+
+class BibleSyncRequest(BaseModel):
+    architecture: dict[str, Any]
+    plan: dict[str, Any]
+    bible: dict[str, Any] | None = None
+
+
+@router.post("/projects/{project_id}/bible/sync")
+async def sync_bible_patch(
+    project_id: str,
+    payload: BibleSyncRequest,
+    session: SessionDep,
+    user: UserDep,
+) -> dict[str, Any]:
+    """Bible Sync：对比细纲与 Bible，生成增量补丁并合入 Bible。"""
+    await project_service.get_project(session, project_id, str(user["id"]))
+
+    bible = payload.bible
+    if not bible:
+        bible = await project_service.get_bible(session, project_id)
+
+    patch = await bible_sync_service.generate_bible_sync_patch(
+        session=session,
+        user_id=str(user["id"]),
+        bible=bible,
+        architecture=payload.architecture,
+        plan=payload.plan,
+    )
+
+    updated_bible, new_char_guards = bible_sync_service.apply_bible_patch(
+        bible=bible,
+        patch=patch,
+    )
+
+    return {
+        "patch": patch.model_dump(mode="json"),
+        "updated_bible": updated_bible.model_dump(mode="json"),
+        "new_character_guards": [g.model_dump(mode="json") for g in new_char_guards],
+    }
+
+
+class UpgradeStructuralContractRequest(BaseModel):
+    baseline_contract: dict[str, Any]
+    architecture: dict[str, Any]
+    plan: dict[str, Any]
+    bible: dict[str, Any] | None = None
+    new_character_guards: list[dict[str, Any]] | None = None
+
+
+@router.post("/projects/{project_id}/contract/v2/upgrade-structural")
+async def upgrade_structural_contract_v2(
+    project_id: str,
+    payload: UpgradeStructuralContractRequest,
+    session: SessionDep,
+    user: UserDep,
+) -> dict[str, Any]:
+    """Contract v2.0 升级为结构性契约。"""
+    await project_service.get_project(session, project_id, str(user["id"]))
+
+    baseline = StoryContractV2.model_validate(payload.baseline_contract)
+    new_guards = (
+        [CharacterVoiceGuard.model_validate(g) for g in payload.new_character_guards]
+        if payload.new_character_guards
+        else []
+    )
+
+    structural = contract_v2_service.upgrade_to_structural_contract(
+        baseline=baseline,
+        bible_v1=payload.bible,
+        architecture=payload.architecture,
+        plan=payload.plan,
+        new_char_guards=new_guards,
+    )
+
+    s_dump = structural.model_dump(mode="json")
+    try:
+        from sqlalchemy import text
+        await session.execute(
+            text(
+                """
+                UPDATE world_bibles
+                SET contract = CAST(:doc AS JSONB), updated_at = now()
+                WHERE project_id = :pid
+                """
+            ),
+            {"doc": json.dumps(s_dump, ensure_ascii=False), "pid": project_id},
+        )
+    except Exception as exc:
+        logger.warning("Failed to auto-persist structural contract: %s", exc)
+
+    return {
+        "contract": s_dump,
+    }
+
+
+class InitRuntimeStateRequest(BaseModel):
+    genesis: dict[str, Any]
+    bible: dict[str, Any]
+    contract: dict[str, Any] | None = None
+    architecture: dict[str, Any] | None = None
+    plan: dict[str, Any] | None = None
+
+
+@router.post("/projects/{project_id}/runtime-state/v2/init")
+async def init_runtime_state_endpoint(
+    project_id: str,
+    payload: InitRuntimeStateRequest,
+    session: SessionDep,
+    user: UserDep,
+) -> dict[str, Any]:
+    """确定性初始化 Runtime State v2.0 (state_version=0)。"""
+    await project_service.get_project(session, project_id, str(user["id"]))
+
+    runtime_state = runtime_state_service.init_runtime_state_v2(
+        story_id=project_id,
+        genesis=payload.genesis,
+        bible=payload.bible,
+        contract=payload.contract,
+        architecture=payload.architecture,
+        plan=payload.plan,
+    )
+
+    return {
+        "runtime_state": runtime_state.model_dump(mode="json"),
+    }
+

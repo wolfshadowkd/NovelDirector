@@ -243,3 +243,88 @@ async def test_recompute_keeps_manual_conclude(client, project, session_factory)
     gate = (await client.get(f"/api/projects/{pid}/chapters/{cid}/render-gate")).json()
     assert gate["manual_conclude"] is not None
     assert gate["ready"] is True
+
+
+@pytest.mark.asyncio
+async def test_chapter_working_state_and_finalize_atomic_api(client, project):
+    """测试工作态沙盒与定稿提交 API 接口。"""
+    pid = project["project"]["id"]
+    cid = project["chapter_id"]
+
+    # 1. 开启前获取工作态概览
+    ws_initial = (
+        await client.get(f"/api/projects/{pid}/chapters/{cid}/working-state")
+    ).json()
+    assert ws_initial["chapter_id"] == cid
+    assert ws_initial["deltas_count"] == 0
+
+    # 2. 开会话并推进一步选项
+    ds = await _open_session(client, project)
+    await _commit_one_round(client, project, ds["id"])
+
+    # 3. 再次获取工作态概览：应有 1 条工作态暂存变更，session 状态为 in_progress
+    ws_after_turn = (
+        await client.get(f"/api/projects/{pid}/chapters/{cid}/working-state")
+    ).json()
+    assert ws_after_turn["deltas_count"] >= 1
+    assert ws_after_turn["session"]["status"] == "in_progress"
+
+    # 4. 定稿并提交正典
+    finalize_res = await client.post(
+        f"/api/projects/{pid}/chapters/{cid}/finalize-atomic",
+        json={"note": "完成第1章全部推演定稿"},
+    )
+    assert finalize_res.status_code == 200, finalize_res.text
+    finalize_data = finalize_res.json()
+    assert finalize_data["finalized"] is True
+    assert finalize_data["chapter_id"] == cid
+
+    # 5. 校验定稿后的工作态概览：session.status 变为 finalized
+    ws_finalized = (
+        await client.get(f"/api/projects/{pid}/chapters/{cid}/working-state")
+    ).json()
+    assert ws_finalized["session"]["status"] == "finalized"
+
+    # 6. 再次调用定稿接口：应幂等返回成功
+    idempotent_res = await client.post(
+        f"/api/projects/{pid}/chapters/{cid}/finalize-atomic",
+        json={},
+    )
+    assert idempotent_res.status_code == 200
+    assert idempotent_res.json()["finalized"] is True
+
+
+@pytest.mark.asyncio
+async def test_manual_conclude_closes_orphaned_sessions_and_unlocks_render(
+    client, project, session_factory
+):
+    """测试手动收束时能自动关闭历史残留的孤儿会话，使得渲染闸门顺利放行并解锁渲染。"""
+    from sqlalchemy import text
+
+    pid = project["project"]["id"]
+    cid = project["chapter_id"]
+
+    # 模拟先创建了一个旧会话，且未正常关闭（孤儿 active 会话）
+    async with session_factory() as session:
+        await session.execute(
+            text(
+                """
+                INSERT INTO director_sessions (id, project_id, chapter_id, base_state_version, status, started_at)
+                VALUES (gen_random_uuid(), :pid, :cid, 0, 'active', now() - interval '1 hour')
+                """
+            ),
+            {"pid": pid, "cid": cid},
+        )
+        await session.commit()
+
+    # 打开当前正常会话
+    ds = await _open_session(client, project)
+
+    # 手动收束
+    conclude_res = await client.post(f"/api/projects/{pid}/sessions/{ds['id']}/conclude")
+    assert conclude_res.status_code == 200
+
+    # 验证渲染闸门：孤儿会话已被清理，ready 为 True，missing 中绝不包含 session_active
+    gate = (await client.get(f"/api/projects/{pid}/chapters/{cid}/render-gate")).json()
+    assert "session_active" not in gate["missing"]
+    assert gate["ready"] is True

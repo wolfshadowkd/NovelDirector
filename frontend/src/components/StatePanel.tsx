@@ -230,13 +230,44 @@ export function StatePanel({ projectId, refreshKey }: { projectId: string; refre
                   </Badge>
                 </header>
                 <dl className="kv small">
-                  <dt>当前目标</dt>
-                  <dd>{character.current_goal || "—"}</dd>
-                  <dt>情绪</dt>
-                  <dd>{character.emotion || "—"}</dd>
+                  {/* 文档口径优先（core_desire / current_emotion），旧列兜底：
+                      0016 之前写的书只有 current_goal / emotion，不能让面板空着。 */}
+                  <dt>核心欲望</dt>
+                  <dd>{character.core_desire || character.current_goal || "—"}</dd>
+                  <dt>当前情绪</dt>
+                  <dd>
+                    {character.current_emotion?.label || character.emotion || "—"}
+                  </dd>
                   <dt>核心恐惧</dt>
                   <dd>{character.core_fear || "—"}</dd>
                 </dl>
+                {(state.character_goals ?? []).some(
+                  (goal) => goal.character_id === character.id,
+                ) && (
+                  <div className="character-goals">
+                    <span className="muted small">目标栈</span>
+                    <ul>
+                      {(state.character_goals ?? [])
+                        .filter((goal) => goal.character_id === character.id)
+                        .map((goal) => (
+                          <li key={goal.id}>
+                            <Badge
+                              tone={
+                                goal.status === "active"
+                                  ? "good"
+                                  : goal.status === "achieved"
+                                    ? "neutral"
+                                    : "bad"
+                              }
+                            >
+                              {goal.horizon}
+                            </Badge>{" "}
+                            {goal.content}
+                          </li>
+                        ))}
+                    </ul>
+                  </div>
+                )}
               </article>
             ))}
           </div>

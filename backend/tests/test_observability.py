@@ -399,7 +399,11 @@ async def test_model_cost_is_attributed_to_a_director_round(
                 )
             ).mappings().all()
         ]
-    assert rounds == [1, 2]
+    # stub 交回空 options → 同一轮里会再问一次（只要 1 个方案）。重试的账必须
+    # 仍然落在**本轮**：把重试记成下一轮，作者看到的轮次费用就会翻倍错位。
+    assert set(rounds) == {1, 2}
+    assert rounds == sorted(rounds)
+    assert rounds.count(1) >= 1 and rounds.count(2) >= 1
 
 
 @pytest.mark.asyncio

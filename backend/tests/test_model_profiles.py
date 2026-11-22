@@ -191,3 +191,33 @@ async def test_put_model_config_persists_both_profiles(client: httpx.AsyncClient
         assert switched_body["profiles"]["openai_compatible"]["model"] == "remote-model"
     finally:
         manager.update_config(before.model_dump())
+
+
+def test_model_config_persists_across_manager_instances(tmp_path) -> None:
+    """验证用户保存的模型配置能够落盘，并在新实例（重启服务/重载代码）启动时完整恢复。"""
+    cfg_file = tmp_path / "model_config.json"
+    mgr1 = ModelConfigManager(persistence_path=cfg_file)
+
+    # 用户在界面上修改了模型并保存
+    mgr1.update_config({
+        "provider": "openai_compatible",
+        "base_url": "https://api.deepseek.com/v1",
+        "api_key": "sk-user-secret",
+        "model": "deepseek-chat",
+        "director_model": "deepseek-reasoner",
+        "temperature": 0.5,
+    })
+
+    assert cfg_file.exists()
+
+    # 模拟服务重启：创建全新 ModelConfigManager 实例
+    mgr2 = ModelConfigManager(persistence_path=cfg_file)
+    restored = mgr2.get_config()
+
+    assert restored.provider == "openai_compatible"
+    assert restored.model == "deepseek-chat"
+    assert restored.director_model == "deepseek-reasoner"
+    assert restored.base_url == "https://api.deepseek.com/v1"
+    assert restored.api_key == "sk-user-secret"
+    assert restored.temperature == 0.5
+    assert restored.profiles["openai_compatible"].model == "deepseek-chat"

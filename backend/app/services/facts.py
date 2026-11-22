@@ -1,7 +1,7 @@
 """Fact-level text matching for the second-layer reconcile (FR-REN-05).
 
 `BeatRenderSpec.facts_to_present` entries are objects
-(`{entity_type, field, from_value, to_value, presentation}`), not strings.
+(`{entity_type, field, from_value, to_value, mode}`), not strings.
 Everything that has to answer "is this planned fact still on the page?"
 must go through this module, otherwise the check silently matches nothing.
 

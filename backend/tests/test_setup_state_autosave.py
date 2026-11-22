@@ -44,16 +44,19 @@ async def test_two_generations_do_not_overwrite_each_other(client):
 
     await client.put(
         f"/api/projects/{pid}/setup",
-        json={"step": 2, "drafts": {"analysis": {"titles": ["甲", "乙"]}}},
+        json={
+            "step": 2,
+            "drafts": {"analysis": {"core_concept": {"summary": "甲"}}},
+        },
     )
     await client.put(
         f"/api/projects/{pid}/setup",
-        json={"drafts": {"market_fit": {"benchmark_title": "某爆款"}}},
+        json={"drafts": {"constraints": "好友必须死"}},
     )
 
     drafts = (await client.get(f"/api/projects/{pid}")).json()["project"]["setup_state"]["drafts"]
-    assert drafts["analysis"]["titles"] == ["甲", "乙"]
-    assert drafts["market_fit"]["benchmark_title"] == "某爆款"
+    assert drafts["analysis"]["core_concept"]["summary"] == "甲"
+    assert drafts["constraints"] == "好友必须死"
 
 
 @pytest.mark.asyncio
@@ -93,19 +96,16 @@ async def test_client_supplied_draft_id_is_idempotent(client):
 @pytest.mark.asyncio
 async def test_completing_keeps_the_intake_record(client):
     """建完书，立项期的判断要留下来，否则「随时查看」没有东西可查。"""
-    pid = await _new_draft(client, drafts={"analysis": {"golden_finger": {"name": "裂缝调音"}}})
+    pid = await _new_draft(
+        client,
+        drafts={"analysis": {"core_concept": {"summary": "裂缝调音"}}},
+    )
     await client.put(
         f"/api/projects/{pid}/setup",
         json={"step": 4, "drafts": {"title": "裂缝调音师"}},
     )
 
     seed = "一个能听见时间裂缝的调音师。"
-    analysis = (
-        await client.post(
-            "/api/onboarding/analyze",
-            json={"idea": seed, "genre_primary": "suspense", "platform_id": "fanqie"},
-        )
-    ).json()
     bible = (
         await client.post(
             "/api/onboarding/generate-bible",
@@ -114,8 +114,7 @@ async def test_completing_keeps_the_intake_record(client):
                 "seed_idea": seed,
                 "genre_primary": "suspense",
                 "platform_id": "fanqie",
-                "golden_finger": analysis["golden_finger"],
-                "protagonist_name": analysis["protagonist"]["name"],
+                "protagonist_name": "林澈",
             },
         )
     ).json()
@@ -139,20 +138,73 @@ async def test_completing_keeps_the_intake_record(client):
             "seed_idea": seed,
             "genre_primary": "suspense",
             "platform_id": "fanqie",
-            "tone": analysis["tone"],
             "world_bible": bible,
             "characters": bible["characters"],
             "factions": bible["factions"],
             "plan": plan,
             "project_id": pid,
-            "selling_points": analysis["selling_points"],
+            "selling_points": ["能听见时间裂缝", "用调音修复因果"],
         },
     )
     assert done.status_code == 200, done.text
 
     project = (await client.get(f"/api/projects/{pid}")).json()["project"]
     state = project["setup_state"]
-    assert state["intake"]["analysis"]["golden_finger"]["name"] == "裂缝调音"
+    assert done.status_code == 200, done.text
+
+    project = (await client.get(f"/api/projects/{pid}")).json()["project"]
+    state = project["setup_state"]
+    assert state["intake"]["analysis"]["core_concept"]["summary"] == "裂缝调音"
     assert state["completed_at"]
     # 没有 step 了，书架不该再把这本书标成「立项中 · 第 N 步」。
     assert "step" not in state
+
+
+@pytest.mark.asyncio
+async def test_complete_without_a_title_uses_a_placeholder(client):
+    """书名不在任何生成步骤里定：建书请求不带 title 时用占位名，不拿创意摘句冒充书名。"""
+    pid = await _new_draft(
+        client,
+        drafts={"analysis": {"core_concept": {"summary": "裂缝调音"}}},
+    )
+    seed = "一个能听见时间裂缝的调音师。"
+    bible = (
+        await client.post(
+            "/api/onboarding/generate-bible",
+            json={
+                "title": "裂缝调音师",
+                "seed_idea": seed,
+                "genre_primary": "suspense",
+                "platform_id": "fanqie",
+            },
+        )
+    ).json()
+    plan = (
+        await client.post(
+            "/api/onboarding/generate-plan",
+            json={
+                "title": "裂缝调音师",
+                "genre_primary": "suspense",
+                "platform_id": "fanqie",
+                "world_bible": bible,
+                "characters": bible["characters"],
+            },
+        )
+    ).json()
+
+    done = await client.post(
+        "/api/onboarding/complete",
+        json={
+            "seed_idea": seed,
+            "genre_primary": "suspense",
+            "platform_id": "fanqie",
+            "world_bible": bible,
+            "characters": bible["characters"],
+            "factions": bible["factions"],
+            "plan": plan,
+            "project_id": pid,
+        },
+    )
+    assert done.status_code == 200, done.text
+    assert done.json()["title"] == "未命名"
+

@@ -9,11 +9,18 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.errors import Conflict, HardValidationFailed, NotFound
 from app.db.session import fetch_all, fetch_one
 from app.schemas.contracts import ProjectCreate
+from app.services import contract as contract_service
 from app.services import length
-from app.services.common import checksum, json_dumps, transaction
-from app.services.state.state_view import load_state
+from app.services import runtime as runtime_service
+from app.services.common import json_dumps, transaction
 
 logger = logging.getLogger("noveldirector.projects")
+
+#: 开书向导的步数。设计文档 §4.1 原本是六步，其中第一步「解析创意」已取消：
+#: 现为六步：
+#: 小说设定 → 定内核 → 建圣经 → 初始状态 → 定契约 → 规划与建书。
+#: 书架上的「立项中 · 第 N 步」按这个数字算进度，所以它只能有一个定义处。
+WIZARD_STEPS = 6
 
 
 def _insert(session: AsyncSession, sql: str, **params: Any):
@@ -27,6 +34,61 @@ async def _returning_id(session: AsyncSession, sql: str, **params: Any) -> str:
 
 
 # ---- bookshelf (PRD v1.3 §15.4) -------------------------------------------
+
+#: 平台默认创作配置联动映射（体量、建议字数、视角模式、开局偏好）
+PLATFORM_CREATION_DEFAULTS: dict[str, dict[str, Any]] = {
+    "fanqie": {
+        "story_scale": "long",
+        "word_count_target": 500_000,
+        "chapter_word_target": 2000,
+        "pov_mode": "third_limited",
+        "opening_style": "auto",
+    },
+    "qidian": {
+        "story_scale": "long",
+        "word_count_target": 800_000,
+        "chapter_word_target": 2500,
+        "pov_mode": "third_limited",
+        "opening_style": "auto",
+    },
+    "faloo": {
+        "story_scale": "long",
+        "word_count_target": 600_000,
+        "chapter_word_target": 2000,
+        "pov_mode": "third_limited",
+        "opening_style": "in_medias_res",
+    },
+    "jjwxc": {
+        "story_scale": "medium",
+        "word_count_target": 300_000,
+        "chapter_word_target": 3000,
+        "pov_mode": "third_limited",
+        "opening_style": "auto",
+    },
+    "zhihu": {
+        "story_scale": "short",
+        "word_count_target": 30_000,
+        "chapter_word_target": 4000,
+        "pov_mode": "first_person",
+        "opening_style": "in_medias_res",
+    },
+}
+
+DEFAULT_CREATION_CONFIG: dict[str, Any] = {
+    "story_scale": "long",
+    "word_count_target": 800_000,
+    "chapter_word_target": 2500,
+    "pov_mode": "third_limited",
+    "opening_style": "auto",
+}
+
+
+def get_platform_creation_defaults(platform_id: str | None) -> dict[str, Any]:
+    """根据首发平台返回默认的创作配置（用户可在立项页手动覆盖）。"""
+    if not platform_id:
+        return dict(DEFAULT_CREATION_CONFIG)
+    return dict(PLATFORM_CREATION_DEFAULTS.get(platform_id, DEFAULT_CREATION_CONFIG))
+
 
 #: Legal `projects.status` transitions. `archived` is only reachable through
 #: archive/restore so an archived book can never be edited by a stale tab.
@@ -62,6 +124,7 @@ _SHELF_SELECT = """
         p.genre_tags, p.genre_plugin, p.platform_id, pf.name AS platform_name,
         p.status, p.state_version, p.current_branch, p.current_loop,
         p.current_plan_version_id, p.setup_state, p.selling_points,
+        p.pov_mode, p.story_scale, p.word_count_target, p.chapter_word_target, p.opening_style,
         p.created_at, p.updated_at, p.archived_at,
         COALESCE(cur.chapter_no, last_chapter.chapter_no) AS current_chapter_no,
         COALESCE(cur.title, last_chapter.title) AS current_chapter_title,
@@ -110,11 +173,16 @@ def _decorate(row: dict[str, Any]) -> dict[str, Any]:
 
     row["status_label"] = STATUS_LABEL.get(str(row.get("status")), str(row.get("status")))
     row["setup_step"] = int(setup.get("step") or 0)
-    row["setup_total_steps"] = int(setup.get("total_steps") or 4)
+    row["setup_total_steps"] = int(setup.get("total_steps") or WIZARD_STEPS)
     row["setup_drafts"] = setup.get("drafts") or {}
     row["one_liner"] = one_liner or row.get("seed_idea") or ""
     row["word_count"] = int(row.get("word_count") or 0)
     row["overdue_foreshadows"] = int(row.get("overdue_foreshadows") or 0)
+    row["pov_mode"] = str(row.get("pov_mode") or "third_limited")
+    row["story_scale"] = str(row.get("story_scale") or "long")
+    row["word_count_target"] = int(row.get("word_count_target") or 800000)
+    row["chapter_word_target"] = int(row.get("chapter_word_target") or 2500)
+    row["opening_style"] = str(row.get("opening_style") or "auto")
     return row
 
 
@@ -226,7 +294,7 @@ async def resume_target(
             "project_id": project_id,
             "kind": "wizard",
             "setup_step": int(setup.get("step") or 1),
-            "setup_total_steps": int(setup.get("total_steps") or 4),
+            "setup_total_steps": int(setup.get("total_steps") or WIZARD_STEPS),
             "chapter_id": None,
             "chapter_no": None,
             "session_id": None,
@@ -483,6 +551,70 @@ async def purge_project(
     }
 
 
+_PURGE_ALL_COUNTS = """
+    SELECT
+      (SELECT count(*) FROM chapters WHERE project_id IN (SELECT id FROM projects WHERE user_id = :uid AND status = 'archived' AND archived_at IS NOT NULL)) AS chapters,
+      (SELECT count(*) FROM scenes WHERE project_id IN (SELECT id FROM projects WHERE user_id = :uid AND status = 'archived' AND archived_at IS NOT NULL)) AS scenes,
+      (SELECT count(*) FROM beats WHERE project_id IN (SELECT id FROM projects WHERE user_id = :uid AND status = 'archived' AND archived_at IS NOT NULL)) AS beats,
+      (SELECT count(*) FROM chapter_versions WHERE project_id IN (SELECT id FROM projects WHERE user_id = :uid AND status = 'archived' AND archived_at IS NOT NULL)) AS versions,
+      (SELECT count(*) FROM state_deltas WHERE project_id IN (SELECT id FROM projects WHERE user_id = :uid AND status = 'archived' AND archived_at IS NOT NULL)) AS deltas,
+      (SELECT count(*) FROM state_snapshots WHERE project_id IN (SELECT id FROM projects WHERE user_id = :uid AND status = 'archived' AND archived_at IS NOT NULL)) AS snapshots,
+      (SELECT count(*) FROM characters WHERE project_id IN (SELECT id FROM projects WHERE user_id = :uid AND status = 'archived' AND archived_at IS NOT NULL)) AS characters
+"""
+
+
+async def purge_all_archived_projects(
+    session: AsyncSession,
+    user_id: str,
+    confirm_text: str,
+) -> dict[str, Any]:
+    """彻底清除所有**已归档**的小说，必须精确输入「确认删除全部书籍」放行。"""
+    expected = "确认删除全部书籍"
+    if confirm_text.strip() != expected:
+        raise HardValidationFailed(
+            f"确认文字不匹配，必须输入「{expected}」",
+            details={"expected": expected, "provided": confirm_text},
+        )
+
+    async with transaction(session):
+        rows = await fetch_all(
+            session,
+            "SELECT id, title FROM projects WHERE user_id = :uid AND status = 'archived' AND archived_at IS NOT NULL",
+            uid=user_id,
+        )
+        if not rows:
+            return {
+                "purged_count": 0,
+                "titles": [],
+                "deleted": {},
+            }
+
+        counts = await fetch_one(session, _PURGE_ALL_COUNTS, uid=user_id) or {}
+
+        # 开启 transaction-local 的逃生阀
+        await session.execute(
+            text("SELECT set_config('noveldirector.purge', 'on', true)")
+        )
+        await session.execute(
+            text("DELETE FROM projects WHERE user_id = :uid AND status = 'archived' AND archived_at IS NOT NULL"),
+            {"uid": user_id},
+        )
+
+    titles = [str(r["title"]) for r in rows]
+    logger.warning(
+        "all archived projects purged for user=%s: count=%d titles=%r counts=%s",
+        user_id,
+        len(titles),
+        titles,
+        counts,
+    )
+    return {
+        "purged_count": len(titles),
+        "titles": titles,
+        "deleted": {key: int(value or 0) for key, value in counts.items()},
+    }
+
+
 async def save_setup_state(
     session: AsyncSession,
     project_id: str,
@@ -577,6 +709,11 @@ async def create_draft(
     platform_id: str | None = None,
     step: int = 1,
     drafts: dict[str, Any] | None = None,
+    pov_mode: str | None = None,
+    story_scale: str | None = None,
+    chapter_word_target: int | None = None,
+    word_count_target: int | None = None,
+    opening_style: str | None = None,
 ) -> dict[str, Any]:
     """Create the `planning` row the wizard writes drafts into (§15.3).
 
@@ -591,7 +728,14 @@ async def create_draft(
     if not seed:
         raise HardValidationFailed("seed_idea must not be empty")
 
-    setup = {"step": step, "total_steps": 4, "drafts": drafts or {}}
+    defaults = get_platform_creation_defaults(platform_id)
+    resolved_pov = pov_mode or defaults["pov_mode"]
+    resolved_scale = story_scale or defaults["story_scale"]
+    resolved_ch_target = chapter_word_target if chapter_word_target is not None else defaults["chapter_word_target"]
+    resolved_wc_target = word_count_target if word_count_target is not None else defaults["word_count_target"]
+    resolved_op_style = opening_style or defaults["opening_style"]
+
+    setup = {"step": step, "total_steps": WIZARD_STEPS, "drafts": drafts or {}}
     derived_title = (title or "").strip() or seed[:20]
 
     async with transaction(session):
@@ -601,10 +745,12 @@ async def create_draft(
                 """
                 INSERT INTO projects
                     (id, user_id, title, seed_idea, genre_primary, platform_id, status,
-                     state_version, current_branch, current_loop, setup_state)
+                     state_version, current_branch, current_loop, setup_state,
+                     pov_mode, story_scale, chapter_word_target, word_count_target, opening_style)
                 VALUES
                     (CAST(:draft_id AS UUID), :uid, :title, :seed, :genre, :platform,
-                     'planning', 0, 1, 1, CAST(:setup AS JSONB))
+                     'planning', 0, 1, 1, CAST(:setup AS JSONB),
+                     :pov, :scale, :ch_target, :wc_target, :op_style)
                 ON CONFLICT (id) DO NOTHING
                 RETURNING id
                 """,
@@ -612,9 +758,14 @@ async def create_draft(
                 uid=user_id,
                 title=derived_title,
                 seed=seed,
-                genre=genre_primary,
-                platform=platform_id,
+                genre=genre_primary or None,
+                platform=platform_id or None,
                 setup=json_dumps(setup),
+                pov=resolved_pov,
+                scale=resolved_scale,
+                ch_target=resolved_ch_target,
+                wc_target=resolved_wc_target,
+                op_style=resolved_op_style,
             )
             if not row:
                 existing = await fetch_one(
@@ -633,6 +784,37 @@ async def create_draft(
                         "draft id is not reusable",
                         details={"draft_id": draft_id},
                     )
+                await session.execute(
+                    text(
+                        """
+                        UPDATE projects
+                        SET title = COALESCE(:title, title),
+                            seed_idea = :seed,
+                            genre_primary = COALESCE(:genre, genre_primary),
+                            platform_id = COALESCE(:platform, platform_id),
+                            pov_mode = :pov,
+                            story_scale = :scale,
+                            chapter_word_target = :ch_target,
+                            word_count_target = :wc_target,
+                            opening_style = :op_style,
+                            updated_at = now()
+                        WHERE id = CAST(:draft_id AS UUID) AND user_id = :uid AND status = 'planning'
+                        """
+                    ),
+                    {
+                        "draft_id": draft_id,
+                        "uid": user_id,
+                        "title": derived_title,
+                        "seed": seed,
+                        "genre": genre_primary or None,
+                        "platform": platform_id or None,
+                        "pov": resolved_pov,
+                        "scale": resolved_scale,
+                        "ch_target": resolved_ch_target,
+                        "wc_target": resolved_wc_target,
+                        "op_style": resolved_op_style,
+                    },
+                )
                 return await get_shelf_row(session, str(existing["id"]), user_id)
         else:
             row = await fetch_one(
@@ -640,18 +822,25 @@ async def create_draft(
                 """
                 INSERT INTO projects
                     (user_id, title, seed_idea, genre_primary, platform_id, status,
-                     state_version, current_branch, current_loop, setup_state)
+                     state_version, current_branch, current_loop, setup_state,
+                     pov_mode, story_scale, chapter_word_target, word_count_target, opening_style)
                 VALUES
                     (:uid, :title, :seed, :genre, :platform, 'planning', 0, 1, 1,
-                     CAST(:setup AS JSONB))
+                     CAST(:setup AS JSONB),
+                     :pov, :scale, :ch_target, :wc_target, :op_style)
                 RETURNING id
                 """,
                 uid=user_id,
                 title=derived_title,
                 seed=seed,
-                genre=genre_primary,
-                platform=platform_id,
+                genre=genre_primary or None,
+                platform=platform_id or None,
                 setup=json_dumps(setup),
+                pov=resolved_pov,
+                scale=resolved_scale,
+                ch_target=resolved_ch_target,
+                wc_target=resolved_wc_target,
+                op_style=resolved_op_style,
             )
         project_id = str(row["id"])
     return await get_shelf_row(session, project_id, user_id)
@@ -907,10 +1096,12 @@ async def create_project(
             """
             INSERT INTO projects
                 (user_id, title, seed_idea, genre_primary, genre_tags, genre_plugin,
-                 platform_id, tone, status, state_version, current_branch, current_loop)
+                 platform_id, tone, status, state_version, current_branch, current_loop,
+                 pov_mode, story_scale, chapter_word_target, word_count_target, opening_style)
             VALUES
                 (:uid, :title, :seed, :genre, :tags, :plugin, :platform,
-                 CAST(:tone AS JSONB), 'planning', 0, 1, 1)
+                 CAST(:tone AS JSONB), 'planning', 0, 1, 1,
+                 :pov, :scale, :ch_target, :wc_target, :op_style)
             RETURNING *
             """,
             uid=user_id,
@@ -921,6 +1112,11 @@ async def create_project(
             plugin=plugin,
             platform=payload.platform_id,
             tone=json_dumps(payload.tone),
+            pov=payload.pov_mode,
+            scale=payload.story_scale,
+            ch_target=payload.chapter_word_target,
+            wc_target=payload.word_count_target,
+            op_style=payload.opening_style,
         )
         project_id = str(project["id"])
 
@@ -935,11 +1131,34 @@ async def create_project(
         )
 
         # ---- world bible ---------------------------------------------------
+        # `rules` 是 Contract 的本书规则条目（文档 §6.2），不是另一套世界设定：
+        # 判定器能判的规则由契约派生，这里只放「这条世界是这么运转的」这种
+        # 只能语义评估的世界规则。早先这里塞的是 {rule_type, hard} 桩，与契约
+        # 默认条款重复，等于同一条规则有两个真相源。
         world = {
             "rules": [
-                {"rule_type": "thread_open", "params": {"thread": "main"}, "hard": True},
-                {"rule_type": "character_alive", "params": {}, "hard": True},
-                {"rule_type": "timeline_order", "params": {}, "hard": True},
+                {
+                    "id": "world.echo_reset",
+                    "name": "钟声重置会抹去记忆",
+                    "content": "钟声每十三声重置一次时间，每次重置都会抹去一个人的记忆。",
+                    "layer": "soft",
+                    "judge": "none",
+                    "category": "world",
+                    "scope": "global",
+                    "status": "confirmed",
+                    "source": "author",
+                },
+                {
+                    "id": "world.echo_perception",
+                    "name": "只有少数人能保留记忆",
+                    "content": "极少数人能在重置的瞬间保留记忆，这是「回声」的来源。",
+                    "layer": "soft",
+                    "judge": "none",
+                    "category": "world",
+                    "scope": "global",
+                    "status": "confirmed",
+                    "source": "author",
+                },
             ],
             "power_system": {
                 "name": "回声",
@@ -1405,21 +1624,26 @@ async def create_project(
             pid=project_id,
         )
 
-        # ---- baseline snapshot ---------------------------------------------
-        state = await load_state(session, project_id)
-        await _insert(
+        # 平台不变量契约 + Genesis：新项目从第一天起就有尺子和原点，
+        # 之后的闸门不需要为「老项目没契约」开特例。
+        #
+        # Genesis 只写一次（state_snapshots kind='initial' + frozen）。早先这里
+        # 还额外写一份 kind='baseline' 的行，那是同一份状态的两个副本——改了一边
+        # 忘另一边就是静默的脏读。
+        await contract_service.insert_contract(
             session,
-            """
-            INSERT INTO state_snapshots
-                (project_id, chapter_id, state_version, branch_no,
-                 snapshot_schema_version, checksum, snapshot, kind, plan_version_id)
-            VALUES
-                (:pid, NULL, 0, 1, 1, :checksum, CAST(:snapshot AS JSONB), 'baseline', :plan)
-            """,
-            pid=project_id,
-            checksum=checksum(state),
-            snapshot=json_dumps(state),
-            plan=plan_version_id,
+            project_id,
+            contract_service.default_clauses(),
+            source=contract_service.SOURCE_SYSTEM,
+            status=contract_service.STATUS_CONFIRMED,
+            user_id=user_id,
+        )
+        await runtime_service.insert_baseline(
+            session,
+            project_id,
+            user_id=user_id,
+            status="confirmed",
+            source_refs={"origin": "project_create", "plan_version_id": plan_version_id},
         )
 
     created = await get_project(session, project_id, user_id)

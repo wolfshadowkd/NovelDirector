@@ -59,7 +59,8 @@ async def test_bootstrap_state_and_baseline(project, session_factory):
                 {"pid": pid},
             )
         ).mappings().all()
-        assert [(s["kind"], s["state_version"]) for s in snapshots] == [("baseline", 0)]
+        # Genesis：kind='initial' + frozen，每项目唯一，且 state_version=0
+        assert [(s["kind"], s["state_version"]) for s in snapshots] == [("initial", 0)]
         report = await reconcile(session, pid)
         assert report.diffs == []
     assert len(project["character_ids"]) == 4
@@ -109,12 +110,12 @@ async def test_commit_projects_state_and_derives_spec(project, session_factory):
         items = (
             await session.execute(
                 text(
-                    "SELECT presentation_state FROM delta_items WHERE project_id = :pid"
+                    "SELECT must_present FROM delta_items WHERE project_id = :pid"
                 ),
                 {"pid": pid},
             )
         ).scalars().all()
-        assert items == ["assigned", "assigned"]
+        assert items == [True, True]
 
         primaries = (
             await session.execute(
@@ -289,6 +290,7 @@ async def test_cas_drift_rolls_back_transaction(project, session_factory):
 
 @pytest.mark.asyncio
 async def test_offstage_item_is_not_assigned_to_a_beat(project, session_factory):
+    """must_present=false 的明细是纯幕后事实：状态生效，但不占正文位置。"""
     result = await commit(
         session_factory,
         project,
@@ -298,7 +300,7 @@ async def test_offstage_item_is_not_assigned_to_a_beat(project, session_factory)
                 "entity_id": project["character_ids"]["苏晚"],
                 "field": "emotion",
                 "to_value": "疲惫",
-                "presentation_requirement": "offstage",
+                "must_present": False,
             }
         ],
         key="offstage",
@@ -308,13 +310,20 @@ async def test_offstage_item_is_not_assigned_to_a_beat(project, session_factory)
         row = (
             await session.execute(
                 text(
-                    "SELECT presentation_state FROM delta_items "
+                    "SELECT must_present FROM delta_items "
                     "WHERE project_id = :pid AND entity_type = 'character'"
                 ),
                 {"pid": project["project"]["id"]},
             )
         ).scalar_one()
-        assert row == "offstage"
+        assert row is False
+        assigned = (
+            await session.execute(
+                text("SELECT count(*) FROM beat_delta_items WHERE project_id = :pid"),
+                {"pid": project["project"]["id"]},
+            )
+        ).scalar_one()
+        assert assigned == 0
 
 
 @pytest.mark.asyncio

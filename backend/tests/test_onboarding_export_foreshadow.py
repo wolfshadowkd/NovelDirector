@@ -13,53 +13,19 @@ def force_fake_mode():
 
 @pytest.mark.asyncio
 async def test_onboarding_pipeline_full(client: AsyncClient):
-    # 1. Benchmarks list
-    r_bench = await client.get("/api/onboarding/benchmarks")
-    assert r_bench.status_code == 200
-    benchmarks = r_bench.json()
-    assert len(benchmarks) >= 5
-    assert any(b["title"] == "诡秘之主" for b in benchmarks)
-    assert any(b["platform_id"] == "fanqie" for b in benchmarks)
+    # 书名由作者确认，不取模型生成的建议。原始创意直接进圣经，
+    # 开书链路上没有独立的「创意解析」节点。
+    title = "赛博机修师"
 
-    # 2. Idea analysis
-    r_analyze = await client.post(
-        "/api/onboarding/analyze",
-        json={
-            "idea": "主角穿越到赛博修仙世界，觉醒万物解析之眼，靠机修破烂逆风翻盘",
-            "genre_primary": "scifi",
-            "platform_id": "fanqie",
-        },
-    )
-    assert r_analyze.status_code == 200
-    analysis = r_analyze.json()
-    assert len(analysis["titles"]) >= 1
-    assert "golden_finger" in analysis
-    assert "protagonist" in analysis
-
-    # 3. Market fit
-    r_fit = await client.post(
-        "/api/onboarding/market-fit",
-        json={
-            "idea_summary": "赛博修仙机修工逆袭",
-            "genre_primary": "scifi",
-            "platform_id": "fanqie",
-        },
-    )
-    assert r_fit.status_code == 200
-    fit = r_fit.json()
-    assert fit["benchmark_title"]
-    assert len(fit["toxic_warnings"]) >= 1
-
-    # 4. Generate world bible
+    # 1. Generate world bible
     r_bible = await client.post(
         "/api/onboarding/generate-bible",
         json={
-            "title": analysis["titles"][0],
+            "title": title,
             "seed_idea": "赛博修仙机修工逆袭",
             "genre_primary": "scifi",
             "platform_id": "fanqie",
-            "golden_finger": analysis["golden_finger"],
-            "protagonist_name": analysis["protagonist"]["name"],
+            "protagonist_name": "陆玄",
         },
     )
     assert r_bible.status_code == 200
@@ -67,11 +33,11 @@ async def test_onboarding_pipeline_full(client: AsyncClient):
     assert "power_system" in bible
     assert len(bible["characters"]) >= 2
 
-    # 5. Generate plan
+    # 3. Generate plan
     r_plan = await client.post(
         "/api/onboarding/generate-plan",
         json={
-            "title": analysis["titles"][0],
+            "title": title,
             "genre_primary": "scifi",
             "platform_id": "fanqie",
             "world_bible": bible,
@@ -83,15 +49,14 @@ async def test_onboarding_pipeline_full(client: AsyncClient):
     assert len(plan["chapters"]) == 3
     assert plan["chapters"][0]["chapter_no"] == 1
 
-    # 6. Complete onboarding instantiation
+    # 4. Complete onboarding instantiation
     r_complete = await client.post(
         "/api/onboarding/complete",
         json={
-            "title": analysis["titles"][0],
+            "title": title,
             "seed_idea": "赛博修仙机修工逆袭",
             "genre_primary": "scifi",
             "platform_id": "fanqie",
-            "tone": analysis["tone"],
             "world_bible": bible,
             "characters": bible["characters"],
             "factions": bible["factions"],
@@ -105,17 +70,17 @@ async def test_onboarding_pipeline_full(client: AsyncClient):
     assert project_id
     assert first_ch_id
 
-    # 7. Verify project and plan loaded
+    # 5. Verify project and plan loaded
     r_proj = await client.get(f"/api/projects/{project_id}")
     assert r_proj.status_code == 200
-    assert r_proj.json()["project"]["title"] == analysis["titles"][0]
+    assert r_proj.json()["project"]["title"] == title
 
     r_plan_db = await client.get(f"/api/projects/{project_id}/plan")
     assert r_plan_db.status_code == 200
     assert len(r_plan_db.json()["chapters"]) == 3
     assert len(r_plan_db.json()["beats"]) >= 3
 
-    # 8. Foreshadow board
+    # 6. Foreshadow board
     r_board = await client.get(f"/api/projects/{project_id}/foreshadows/board")
     assert r_board.status_code == 200
     board = r_board.json()
@@ -123,22 +88,22 @@ async def test_onboarding_pipeline_full(client: AsyncClient):
     assert board["metrics"]["total_foreshadows"] >= 1
     assert len(board["foreshadows"]) >= 1
 
-    # 9. Novel export preview and download
+    # 7. Novel export preview and download
     r_prev = await client.get(f"/api/projects/{project_id}/export/preview")
     assert r_prev.status_code == 200
     prev = r_prev.json()
-    assert prev["title"] == analysis["titles"][0]
+    assert prev["title"] == title
     assert prev["chapter_count"] == 3
 
     r_dl_txt = await client.get(f"/api/projects/{project_id}/export/download?format=txt")
     assert r_dl_txt.status_code == 200
     assert "text/plain" in r_dl_txt.headers["content-type"]
-    assert analysis["titles"][0] in r_dl_txt.text
+    assert title in r_dl_txt.text
 
     r_dl_md = await client.get(f"/api/projects/{project_id}/export/download?format=markdown")
     assert r_dl_md.status_code == 200
     assert "text/markdown" in r_dl_md.headers["content-type"]
-    assert f"# 《{analysis['titles'][0]}》" in r_dl_md.text
+    assert f"# 《{title}》" in r_dl_md.text
 
 
 @pytest.mark.asyncio

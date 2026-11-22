@@ -1,13 +1,25 @@
 from __future__ import annotations
 
 import json
+import logging
+import os
+import sys
 import time
+from pathlib import Path
 from typing import Any
 
 import httpx
 from pydantic import BaseModel, Field
 
-from app.core.config import settings
+from app.core.config import REPO_ROOT, settings
+
+logger = logging.getLogger("noveldirector.model_config")
+
+DEFAULT_MODEL_CONFIG_FILE = REPO_ROOT / ".model_config.json"
+
+
+def _is_testing() -> bool:
+    return "pytest" in sys.modules or bool(os.environ.get("PYTEST_CURRENT_TEST"))
 
 
 class ProviderProfile(BaseModel):
@@ -29,7 +41,7 @@ class ProviderProfile(BaseModel):
     reviewer_model: str = Field(default="", description="Optional override for Reviewer")
     timeout: float = Field(default=60.0, description="Request timeout in seconds")
     temperature: float = Field(default=0.7, description="Sampling temperature")
-    max_tokens: int = Field(default=2048, description="Max generated tokens")
+    max_tokens: int = Field(default=16384, description="Max generated tokens")
 
 
 class ModelConfigSchema(BaseModel):
@@ -47,7 +59,7 @@ class ModelConfigSchema(BaseModel):
     reviewer_model: str = Field(default="", description="Optional override for Reviewer")
     timeout: float = Field(default=60.0, description="Request timeout in seconds")
     temperature: float = Field(default=0.7, description="Sampling temperature")
-    max_tokens: int = Field(default=2048, description="Max generated tokens")
+    max_tokens: int = Field(default=16384, description="Max generated tokens")
     #: 保留给离线兜底，但不再暴露成配置项：模型不可用时是否降级由服务端决定。
     fallback_to_fake: bool = Field(
         default=True, description="Fallback to deterministic generator if model errors"
@@ -90,9 +102,18 @@ def _clean_profile_fields(fields: dict[str, Any]) -> dict[str, Any]:
 
 
 class ModelConfigManager:
-    """Manages active LLM configuration and runtime overrides."""
+    """Manages active LLM configuration and runtime overrides with persistent storage."""
 
-    def __init__(self) -> None:
+    def __init__(self, persistence_path: Path | None = None) -> None:
+        if persistence_path is not None:
+            self._persistence_path: Path | None = persistence_path
+        elif _is_testing():
+            self._persistence_path = None
+        else:
+            self._persistence_path = Path(
+                os.environ.get("MODEL_CONFIG_FILE") or str(DEFAULT_MODEL_CONFIG_FILE)
+            )
+
         bucket = _provider_bucket(settings.llm_provider, settings.llm_base_url)
         self._config = ModelConfigSchema(
             provider=bucket,
@@ -121,16 +142,38 @@ class ModelConfigManager:
             self._profiles[bucket] = ProviderProfile(**_profile_from(self._config))
         self._config.profiles = dict(self._profiles)
 
-    def get_config(self) -> ModelConfigSchema:
-        return self._config.model_copy()
+        # 启动时恢复作者先前保存的模型配置（避免重启服务或代码热重载后回滚）
+        self._load_from_disk()
 
-    def update_config(self, updates: dict[str, Any]) -> ModelConfigSchema:
-        """保存当前档位，并落盘提交上来的所有档位。
+    def _load_from_disk(self) -> None:
+        if not self._persistence_path or not self._persistence_path.exists():
+            return
+        try:
+            with open(self._persistence_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                self._apply_dict(data)
+                logger.info("已从持久化存储恢复模型配置: %s", self._persistence_path)
+        except Exception as exc:
+            logger.warning("读取持久化模型配置失败 (%s): %s，保留默认值", self._persistence_path, exc)
 
-        前端会把两个档位的草稿一起提交（`profiles`），所以作者可以「配本地 →
-        配远程 → 点一次保存」，不必为每个档位各保存一次。切换 provider 时另一档
-        的 base_url / Key / 模型名原样保留，不会被覆盖。
-        """
+    def _save_to_disk(self) -> None:
+        if not self._persistence_path:
+            return
+        try:
+            self._persistence_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_file = self._persistence_path.with_name(
+                f"{self._persistence_path.name}.tmp"
+            )
+            content = self._config.model_dump(mode="json")
+            with open(tmp_file, "w", encoding="utf-8") as f:
+                json.dump(content, f, ensure_ascii=False, indent=2)
+            tmp_file.replace(self._persistence_path)
+            logger.info("模型配置已持久化至: %s", self._persistence_path)
+        except Exception as exc:
+            logger.warning("写入持久化模型配置失败 (%s): %s", self._persistence_path, exc)
+
+    def _apply_dict(self, updates: dict[str, Any]) -> None:
         for name, raw in (updates.get("profiles") or {}).items():
             if isinstance(raw, BaseModel):
                 raw = raw.model_dump()
@@ -163,6 +206,19 @@ class ModelConfigManager:
             **profile.model_dump(),
             profiles=dict(self._profiles),
         )
+
+    def get_config(self) -> ModelConfigSchema:
+        return self._config.model_copy()
+
+    def update_config(self, updates: dict[str, Any]) -> ModelConfigSchema:
+        """保存当前档位，并落盘提交上来的所有档位。
+
+        前端会把两个档位的草稿一起提交（`profiles`），所以作者可以「配本地 →
+        配远程 → 点一次保存」，不必为每个档位各保存一次。切换 provider 时另一档
+        的 base_url / Key / 模型名原样保留，不会被覆盖。
+        """
+        self._apply_dict(updates)
+        self._save_to_disk()
         return self._config.model_copy()
 
     def get_model_for_node(self, node: str) -> str:
@@ -221,6 +277,8 @@ class ModelConfigManager:
         status_code: int | None = None
         detail = ""
         failure: dict[str, str] | None = None
+        #: `/models` 回了 200，但内容不是模型列表（见下面的 LM Studio 说明）。
+        answered_without_a_list = False
 
         # 1. OpenAI 兼容 /models：既能验连通，也能顺便把可用模型列出来。
         try:
@@ -232,7 +290,7 @@ class ModelConfigManager:
                 res = await client.get(models_url, headers=headers)
                 status_code = res.status_code
                 detail = _response_detail(res)
-                if res.status_code == 200:
+                if res.status_code == 200 and _has_model_list(res):
                     discovered = _extract_models(res)
                     return {
                         "ok": True,
@@ -241,14 +299,41 @@ class ModelConfigManager:
                         "target_url": target_url,
                         "probe_url": models_url,
                         "models": discovered,
-                        "message": _success_message(label, discovered, model_name, is_local),
+                        "message": _success_message(label, discovered, model_name),
                     }
-                failure = describe_probe_failure(
-                    target_url=target_url,
-                    provider=prov,
-                    status_code=res.status_code,
-                    detail=detail,
-                )
+                if res.status_code == 200:
+                    # 200 不等于「这里真的是模型列表接口」。LM Studio 对任何它不认识
+                    # 的路径都回 `200 {"error":"Unexpected endpoint or method…"}`——
+                    # 旧实现把这当成「连上了，但没返回模型列表」，于是把「base_url
+                    # 少写 /v1」报成「API Key 没有模型权限」，把人支去查一个根本
+                    # 无关的地方（真实故障 2026-11-14：本地 LM Studio :1234）。
+                    answered_without_a_list = True
+                    failure = {
+                        "error_kind": "path",
+                        "message": (
+                            f"{label}在 {models_url} 返回了 200，但内容不是模型列表"
+                            + (f"（服务端原话：「{detail}」）" if detail else "")
+                            + "。OpenAI 兼容接口的模型列表在 /v1/models，base_url 多半少了 /v1。"
+                        ),
+                    }
+                    # 先替作者把 /v1 补上再问一次：补得通就说明只是地址写法问题，
+                    # 补不通才轮到「生成接口能不能用」来下结论。
+                    retry = await self._probe_with_v1_suffix(
+                        target_url=target_url,
+                        headers=headers,
+                        label=label,
+                        trust_env=not is_local,
+                    )
+                    if retry is not None:
+                        retry["latency_ms"] = int((time.perf_counter() - start_time) * 1000)
+                        return retry
+                else:
+                    failure = describe_probe_failure(
+                        target_url=target_url,
+                        provider=prov,
+                        status_code=res.status_code,
+                        detail=detail,
+                    )
         except Exception as exc:  # noqa: BLE001 - 每个异常都要翻译成作者能读的句子
             failure = describe_probe_failure(target_url=target_url, provider=prov, exc=exc)
 
@@ -284,7 +369,7 @@ class ModelConfigManager:
         # 当成控制台接口（要求浏览器 Origin / 会话 Cookie），生成接口却接受
         # Bearer Key。`/models` 的 403 与 Key 无关，直接判「无权限」等于把一个
         # 能用的端点报成不可用——所以一律让真正会被调用的那个接口来下结论。
-        if status_code in (403, 404, 405):
+        if status_code in (403, 404, 405) or answered_without_a_list:
             probe = await self._chat_probe(
                 target_url=target_url,
                 headers=headers,
@@ -307,6 +392,50 @@ class ModelConfigManager:
             "probe_url": models_url,
             "models": [],
             "message": failure.get("message", f"{label}探测失败，但没有拿到可读的原因。"),
+        }
+
+    async def _probe_with_v1_suffix(
+        self,
+        *,
+        target_url: str,
+        headers: dict[str, str],
+        label: str,
+        trust_env: bool,
+    ) -> dict[str, Any] | None:
+        """base_url 少了 /v1 时，替作者补上再问一次模型列表。
+
+        LM Studio 与多数 OpenAI 兼容实现的列表在 `/v1/models`，根路径
+        `/models` 不是它们的接口（LM Studio 甚至回 200 + 一个 error 对象）。
+        补探一次能把两种完全不同的故障分开：
+
+        * 补得通 → 地址写法问题，告诉作者把 /v1 加上，一次点击就能改；
+        * 补不通 → 才轮到「Key 没权限」「服务没起」这些原因。
+        """
+        if target_url.rstrip("/").endswith("/v1"):
+            return None
+        v1_url = f"{target_url}/v1/models"
+        try:
+            async with httpx.AsyncClient(timeout=5.0, trust_env=trust_env) as client:
+                res = await client.get(v1_url, headers=headers)
+        except Exception:  # noqa: BLE001 - 补探失败不该盖掉原始诊断
+            return None
+        if res.status_code != 200 or not _has_model_list(res):
+            return None
+        found = _extract_models(res)
+        sample = "、".join(found[:5])
+        corrected = f"{target_url}/v1"
+        return {
+            "ok": True,
+            "status_code": 200,
+            "target_url": corrected,
+            "probe_url": v1_url,
+            "models": found,
+            # 让界面能一键把地址改成对的，而不是让作者自己回去补三个字符。
+            "resolved_base_url": corrected,
+            "message": (
+                f"已连接{label}，但模型列表只在 {v1_url} 才有：base_url 少了 /v1。"
+                f"发现 {len(found)} 个模型（{sample}）。请把地址改成 {corrected} 后保存。"
+            ),
         }
 
     async def _chat_probe(
@@ -345,12 +474,14 @@ class ModelConfigManager:
             # 会穿出 `test_connection` 变成探测接口的 500，把「超时」报成「服务内部错误」。
             failure = describe_probe_failure(target_url=target_url, exc=exc)
             return _failed_probe(failure, url, None)
-        if res.status_code == 200:
+        if res.status_code == 200 and _has_chat_completion(res):
             if models_status == 403:
                 note = (
                     "该端点的 /models 接口拒绝了这次请求（HTTP 403，常见原因是它只对"
                     "控制台会话开放），但生成接口正常"
                 )
+            elif models_status == 200:
+                note = "该端点的 /models 没有给出模型列表，但生成接口正常"
             else:
                 note = "该端点没有 /models 接口"
             return {
@@ -364,6 +495,21 @@ class ModelConfigManager:
                     f"一次最小生成（1 token）确认 {model_name} 可以调用。"
                 ),
             }
+        if res.status_code == 200:
+            # LM Studio 对不存在的路径同样回 200（正文是一个 error 对象），
+            # 只看状态码会把「路径写错」判成「生成接口正常」——比不报错更糟。
+            return _failed_probe(
+                {
+                    "error_kind": "path",
+                    "message": (
+                        f"{label}在 {url} 返回了 200，但内容不是一次生成结果"
+                        f"（服务端原话：「{_response_detail(res)}」）。"
+                        "base_url 多半少了 /v1：OpenAI 兼容接口是 /v1/chat/completions。"
+                    ),
+                },
+                url,
+                None,
+            )
         failure = describe_probe_failure(
             target_url=target_url,
             status_code=res.status_code,
@@ -404,6 +550,30 @@ def endpoint_label(target_url: str, provider: str | None = None) -> str:
     return "本地模型端点" if endpoint_kind(target_url, provider) == "local" else "远程模型端点"
 
 
+def _has_model_list(res: httpx.Response) -> bool:
+    """响应体里到底有没有模型列表。
+
+    只看状态码会误判：LM Studio 对未知路径返回
+    `200 {"error": "Unexpected endpoint or method. (GET /models)"}`。
+    """
+    try:
+        data = res.json()
+    except Exception:  # noqa: BLE001 - 非 JSON 一定不是模型列表
+        return False
+    if not isinstance(data, dict):
+        return False
+    return isinstance(data.get("data"), list) or isinstance(data.get("models"), list)
+
+
+def _has_chat_completion(res: httpx.Response) -> bool:
+    """响应体是不是一次真正的生成结果（有 `choices` 数组）。"""
+    try:
+        data = res.json()
+    except Exception:  # noqa: BLE001 - 同上
+        return False
+    return isinstance(data, dict) and isinstance(data.get("choices"), list)
+
+
 def _extract_models(res: httpx.Response) -> list[str]:
     try:
         data = res.json()
@@ -439,9 +609,12 @@ def _response_detail(res: httpx.Response) -> str:
     return json.dumps(data, ensure_ascii=False)[:200]
 
 
-def _success_message(label: str, discovered: list[str], model_name: str, is_local: bool) -> str:
+def _success_message(label: str, discovered: list[str], model_name: str) -> str:
     if not discovered:
-        return f"已连接{label}，但端点没有返回模型列表；请确认这个 API Key 有模型权限。"
+        return (
+            f"已连接{label}：端点的模型列表接口正常，但当前没有已加载的模型。"
+            "先到模型服务里加载一个模型，再点一次测试。"
+        )
 
     message = f"已连接{label}，发现 {len(discovered)} 个模型。"
     if model_name and model_name not in discovered:

@@ -20,6 +20,11 @@ _system_buffer: collections.deque[dict[str, Any]] = collections.deque(maxlen=MAX
 
 _llm_file_logger: logging.Logger | None = None
 _llm_jsonl_path: Path | None = None
+#: 已经发出、还在等回应的调用：id -> 条目（同一个 dict 对象也挂在 `_llm_buffer` 上，
+#: 收尾时原地补齐，面板里那一条从「等待中」直接变成结果，不会多出一条）。
+_llm_pending: dict[str, dict[str, Any]] = {}
+#: 同上，记的是发起时刻（monotonic），用来算「已经等了多久」。
+_llm_pending_started: dict[str, float] = {}
 # 落盘 handler 的引用：清理日志时必须通过它们截断，不能直接 open(path, "w")。
 _file_handlers: list[RotatingFileHandler] = []
 
@@ -106,6 +111,176 @@ def configure_logging(level: str = "INFO", log_dir: str | Path | None = None) ->
             root.warning(f"Could not initialize file logging in {log_dir}: {exc}")
 
 
+def _jsonl_append(entry: dict[str, Any]) -> None:
+    """Append one record to llm.jsonl; a write failure is reported, never swallowed."""
+    if _llm_jsonl_path is None:
+        return
+    try:
+        with open(_llm_jsonl_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except OSError as exc:
+        # The entry is still in the ring buffer; report instead of dropping
+        # it silently, otherwise the log viewer goes blank with no clue why.
+        logging.getLogger(__name__).warning(
+            "Could not append to LLM JSONL log %s: %s", _llm_jsonl_path, exc
+        )
+
+
+NODE_DEFAULT_TASK_NAMES: dict[str, str] = {
+    "onboarding": "建书阶段分析",
+    "kernel": "构建故事核心 (Kernel)",
+    "bible": "提炼世界设定 (Bible)",
+    "genesis": "生成开篇基线 (Genesis)",
+    "opening_conditions": "设计破局条件 (Opening)",
+    "architecture": "构建叙事架构 (Architecture)",
+    "contract": "立约叙事契约 (Contract)",
+    "director": "构思剧情走向",
+    "actor": "剧情走向试演",
+    "delta_extractor": "自定义剧情抽取",
+    "narrator": "正文分段渲染",
+    "reviewer": "正文质量校审",
+    "render": "正文渲染生成",
+    "chapter_direction": "章级走向设计",
+    "scene_design": "场次设计",
+    "beat_design": "节拍设计",
+    "delta": "状态增量分析",
+    "validation": "一致性校验",
+}
+
+
+def _text_log(entry: dict[str, Any], *, phase: str, output_preview: str) -> None:
+    """Write one human-readable block to llm.log.
+
+    A call produces two blocks: one when the request goes out (`REQUEST`) and one
+    when the answer lands (`RESPONSE`). Reading llm.log top to bottom is then the
+    same story the log panel tells, instead of one block appearing 129 seconds
+    after the request that caused it.
+    """
+    if not _llm_file_logger:
+        return
+    separator = "=" * 80
+    sub_sep = "-" * 40
+    input_preview = ""
+    for idx, m in enumerate(entry["input"]["messages"] or []):
+        role = str(m.get("role", "unknown")).upper()
+        input_preview += f"[{role} #{idx + 1}]\n{m.get('content', '')}\n"
+
+    metrics = entry.get("metrics") or {}
+    task_str = (
+        entry.get("task_name")
+        or NODE_DEFAULT_TASK_NAMES.get(str(entry.get("node") or "").lower())
+        or entry.get("node")
+        or "unknown"
+    )
+    # 回应那一段不再重复贴输入：同一份提示词写两遍会把 llm.log 撑成两倍，
+    # 而读的人刚在上面看过。请求段带着输入，回应段接着给结果。
+    input_section = (
+        f"{sub_sep} INPUT {sub_sep}\n{input_preview.strip()}\n" if phase == "REQUEST" else ""
+    )
+    params = entry.get("input", {}).get("parameters") or {}
+    params_line = ""
+    if params:
+        p_temp = params.get("temperature", "-")
+        p_max = params.get("max_tokens", "-")
+        p_rf = params.get("response_format")
+        if isinstance(p_rf, dict):
+            p_rf_str = p_rf.get("type") or "dict"
+        else:
+            p_rf_str = str(p_rf or "none")
+        p_think = params.get("enable_thinking")
+        p_think_str = "true" if p_think is True else ("false" if p_think is False else "default")
+        params_line = f"Params: temp={p_temp} max_tokens={p_max} response_format={p_rf_str} enable_thinking={p_think_str}\n"
+
+    r_tokens = metrics.get("reasoning_tokens")
+    c_tokens = metrics.get("content_tokens")
+    tokens_detail = ""
+    if r_tokens or c_tokens:
+        tokens_detail = f" (reasoning={r_tokens or 0}, content={c_tokens or 0})"
+
+    formatted = (
+        f"\n{separator}\n"
+        f"[LLM CALL {str(entry['id'])[:8]}] {phase} task=\"{task_str}\" node={entry['node']} "
+        f"provider={entry['provider']} model={entry['model']} "
+        f"latency={metrics.get('latency_ms', 0)}ms status={entry['status']}\n"
+        f"Project: {entry.get('project_id') or '-'} | "
+        f"Chapter: {entry.get('chapter_id') or '-'} | Beat: {entry.get('beat_id') or '-'}\n"
+        f"{params_line}"
+        f"{input_section}"
+        f"{sub_sep} OUTPUT {sub_sep}\n"
+        f"{output_preview.strip()}\n"
+        f"{sub_sep} METRICS {sub_sep}\n"
+        f"Tokens: in={metrics.get('input_tokens', 0)}, "
+        f"out={metrics.get('output_tokens', 0)}{tokens_detail} | Status={entry['status']}\n"
+        f"{separator}"
+    )
+    _llm_file_logger.info(formatted)
+
+
+def begin_llm_call(
+    *,
+    node: str,
+    provider: str,
+    model: str,
+    base_url: str | None = None,
+    project_id: str | None = None,
+    chapter_id: str | None = None,
+    beat_id: str | None = None,
+    round_no: int | None = None,
+    messages: list[dict[str, str]] | None = None,
+    parameters: dict[str, Any] | None = None,
+    task_name: str | None = None,
+) -> str:
+    """Record that a request has been sent; return the id used to finish it.
+
+    The old flow only wrote a log line after the HTTP response came back. A local
+    model call routinely takes tens of seconds (one real round took 129s before
+    timing out), so for that whole window the log panel showed nothing at all and
+    the only reasonable conclusion was "the backend is stuck".
+
+    Now the request is visible the moment it leaves: `status="PENDING"`, input
+    readable, and `latency_ms` re-computed on every read as the elapsed wait.
+    When the answer arrives, `log_llm_interaction(..., entry_id=...)` fills in the
+    same entry instead of adding a second one.
+    """
+    now_str = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime())
+    assigned_task = task_name or NODE_DEFAULT_TASK_NAMES.get(node.lower(), node.upper())
+    entry: dict[str, Any] = {
+        "id": str(uuid.uuid4()),
+        "timestamp": now_str,
+        "started_at": now_str,
+        "node": node,
+        "task_name": assigned_task,
+        "provider": provider,
+        "model": model,
+        "base_url": base_url or "",
+        "project_id": project_id,
+        "chapter_id": chapter_id,
+        "beat_id": beat_id,
+        "round_no": round_no,
+        "input": {
+            "messages": messages or [],
+            "parameters": parameters or {},
+        },
+        "output": {"raw_content": "", "parsed_json": None},
+        "metrics": {
+            "latency_ms": 0,
+            "input_tokens": sum(len(m.get("content", "")) for m in messages or []),
+            "output_tokens": 0,
+            "reasoning_tokens": 0,
+            "content_tokens": 0,
+        },
+        "status": "PENDING",
+        "error": None,
+    }
+    entry_id = entry["id"]
+    _llm_pending[entry_id] = entry
+    _llm_pending_started[entry_id] = time.monotonic()
+    _llm_buffer.append(entry)
+    _text_log(entry, phase="REQUEST", output_preview="（等待模型返回…）")
+    _jsonl_append(entry)
+    return entry_id
+
+
 def log_llm_interaction(
     *,
     node: str,
@@ -120,13 +295,67 @@ def log_llm_interaction(
     parameters: dict[str, Any] | None = None,
     raw_content: str = "",
     parsed_json: Any | None = None,
+    finish_reason: str | None = None,
     latency_ms: int = 0,
     input_tokens: int = 0,
     output_tokens: int = 0,
-    status: str = "SUCCESS",  # "SUCCESS" | "FALLBACK" | "ERROR"
+    reasoning_tokens: int = 0,
+    content_tokens: int = 0,
+    status: str = "SUCCESS",  # "SUCCESS" | "FALLBACK" | "ERROR" | "TRUNCATED"
     error: str | None = None,
+    entry_id: str | None = None,
+    task_name: str | None = None,
 ) -> dict[str, Any]:
-    """Records an LLM call: in-memory ring buffer, human-readable llm.log, and JSONL file."""
+    """Records an LLM call: in-memory ring buffer, human-readable llm.log, and JSONL file.
+
+    Pass `entry_id` (from `begin_llm_call`) to complete a call that is already on
+    screen: the pending entry is filled in place, so the panel shows one row going
+    from "等待中" to its result instead of a second row appearing out of nowhere.
+    """
+    pending = _llm_pending.pop(entry_id, None) if entry_id else None
+    if entry_id:
+        _llm_pending_started.pop(entry_id, None)
+
+    assigned_task = (
+        task_name
+        or (pending.get("task_name") if pending else None)
+        or NODE_DEFAULT_TASK_NAMES.get(node.lower(), node.upper())
+    )
+
+    if pending is not None:
+        entry = pending
+        entry["task_name"] = assigned_task
+        entry["status"] = status
+        entry["error"] = error
+        entry["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime())
+        entry["output"] = {
+            "raw_content": raw_content,
+            "parsed_json": parsed_json,
+            "finish_reason": finish_reason,
+        }
+        entry["metrics"] = {
+            "latency_ms": latency_ms,
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "reasoning_tokens": reasoning_tokens,
+            "content_tokens": content_tokens,
+        }
+        # Keep whatever the caller actually sent; the model side may rewrite it.
+        if messages:
+            entry["input"]["messages"] = messages
+        if parameters:
+            entry["input"]["parameters"] = parameters
+
+        output_preview = raw_content
+        if error:
+            output_preview += f"\n[ERROR]: {error}"
+        _text_log(entry, phase="RESPONSE", output_preview=output_preview)
+        # 第二行同 id 的完整记录：JSONL 是 append-only，就地改写要重写整个文件。
+        # `get_recent_llm_logs` 按 id 取最新一行，所以读者只会看到补齐后的版本，
+        # 而中途崩溃的调用会留下那行 PENDING，被标成「没等到回应」。
+        _jsonl_append(entry)
+        return entry
+
     record_id = str(uuid.uuid4())
     now_str = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime())
 
@@ -134,6 +363,7 @@ def log_llm_interaction(
         "id": record_id,
         "timestamp": now_str,
         "node": node,
+        "task_name": assigned_task,
         "provider": provider,
         "model": model,
         "base_url": base_url or "",
@@ -150,11 +380,14 @@ def log_llm_interaction(
         "output": {
             "raw_content": raw_content,
             "parsed_json": parsed_json,
+            "finish_reason": finish_reason,
         },
         "metrics": {
             "latency_ms": latency_ms,
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
+            "reasoning_tokens": reasoning_tokens,
+            "content_tokens": content_tokens,
         },
         "status": status,
         "error": error,
@@ -163,46 +396,12 @@ def log_llm_interaction(
     # 1. In-memory buffer
     _llm_buffer.append(entry)
 
-    # 2. Dedicated human-readable text log
-    if _llm_file_logger:
-        separator = "=" * 80
-        sub_sep = "-" * 40
-        input_preview = ""
-        for idx, m in enumerate(messages or []):
-            role = m.get("role", "unknown").upper()
-            content = m.get("content", "")
-            input_preview += f"[{role} #{idx+1}]\n{content}\n"
-
-        output_preview = raw_content
-        if error:
-            output_preview += f"\n[ERROR]: {error}"
-
-        formatted = (
-            f"\n{separator}\n"
-            f"[LLM CALL {record_id[:8]}] node={node} provider={provider} model={model} "
-            f"latency={latency_ms}ms status={status}\n"
-            f"Project: {project_id or '-'} | Chapter: {chapter_id or '-'} | Beat: {beat_id or '-'}\n"
-            f"{sub_sep} INPUT {sub_sep}\n"
-            f"{input_preview.strip()}\n"
-            f"{sub_sep} OUTPUT {sub_sep}\n"
-            f"{output_preview.strip()}\n"
-            f"{sub_sep} METRICS {sub_sep}\n"
-            f"Tokens: in={input_tokens}, out={output_tokens} | Status={status}\n"
-            f"{separator}"
-        )
-        _llm_file_logger.info(formatted)
-
-    # 3. JSONL structured log
-    if _llm_jsonl_path:
-        try:
-            with open(_llm_jsonl_path, "a", encoding="utf-8") as f:
-                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
-        except OSError as exc:
-            # The entry is still in the ring buffer; report instead of dropping
-            # it silently, otherwise the log viewer goes blank with no clue why.
-            logging.getLogger(__name__).warning(
-                "Could not append to LLM JSONL log %s: %s", _llm_jsonl_path, exc
-            )
+    # 2. Dedicated human-readable text log, 3. JSONL structured log
+    output_preview = raw_content
+    if error:
+        output_preview += f"\n[ERROR]: {error}"
+    _text_log(entry, phase="RESPONSE", output_preview=output_preview)
+    _jsonl_append(entry)
 
     return entry
 
@@ -286,13 +485,42 @@ def get_recent_llm_logs(
             items.append(it)
 
     filtered = []
+    now_monotonic = time.monotonic()
     for it in items:
         if node and it.get("node") != node:
             continue
         if project_id and it.get("project_id") != project_id:
             continue
+        # 落在文件里、进程里却已经没有对应请求的 PENDING：后端在等待期间被
+        # 重启了，或者连接断在半路。它永远不会自己变绿，所以不能继续显示
+        # 「进行中」——那会让人一直等一个已经死掉的调用。
+        if it.get("status") == "PENDING" and str(it.get("id") or "") not in _llm_pending:
+            it = {
+                **it,
+                "status": "ABANDONED",
+                "error": (
+                    "请求已发出，但没有等到模型回应：连接中断，或后端在等待期间重启。"
+                ),
+            }
+        elif it.get("status") == "PENDING":
+            started = _llm_pending_started.get(str(it.get("id") or ""))
+            if started is not None:
+                # 用服务端时钟算等待时长：浏览器与本机的时钟差会让「已等待 3 秒」
+                # 变成负数或几小时，而这里每次刷新都是同一个口径。
+                it = {
+                    **it,
+                    "metrics": {
+                        **(it.get("metrics") or {}),
+                        "latency_ms": int((now_monotonic - started) * 1000),
+                    },
+                }
         if status and it.get("status") != status:
             continue
+        task_name = it.get("task_name") or NODE_DEFAULT_TASK_NAMES.get(
+            str(it.get("node") or "").lower(), it.get("node") or "未知任务"
+        )
+        if it.get("task_name") != task_name:
+            it = {**it, "task_name": task_name}
         filtered.append(it)
         if len(filtered) >= limit:
             break
@@ -357,6 +585,10 @@ def clear_all_logs() -> dict[str, Any]:
     system_memory = len(_system_buffer)
     _llm_buffer.clear()
     _system_buffer.clear()
+    # 进行中的调用也清掉：作者点「清理」就是想要空面板；这些请求完成时会作为
+    # 一条新记录重新出现——那本来就是清理之后发生的事。
+    _llm_pending.clear()
+    _llm_pending_started.clear()
 
     freed = 0
     files: list[dict[str, Any]] = []

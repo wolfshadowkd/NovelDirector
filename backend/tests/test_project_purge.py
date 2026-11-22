@@ -361,3 +361,55 @@ async def test_purge_writes_no_analytics_trace(client, project, session_factory)
             pid=pid,
         )
     assert rows == []
+
+
+@pytest.mark.asyncio
+async def test_purge_all_archived_requires_exact_confirm_text(client, project):
+    pid = project["project"]["id"]
+    await _archive(client, pid)
+
+    # 错误确认文本应被拒绝
+    resp = await client.post(
+        "/api/projects/archived/purge-all", json={"confirm_text": "删除"}
+    )
+    assert resp.status_code == 422
+    assert "确认删除全部书籍" in resp.text
+
+    # 包含前后空格也能正常校验
+    resp2 = await client.post(
+        "/api/projects/archived/purge-all", json={"confirm_text": " 确认删除全部书籍 "}
+    )
+    assert resp2.status_code == 200
+    data = resp2.json()
+    assert data["purged_count"] == 1
+    assert data["titles"] == ["雾港试作"]
+
+
+@pytest.mark.asyncio
+async def test_purge_all_archived_only_deletes_archived(client, project, session_factory):
+    first = project["project"]["id"]
+    second = (
+        await client.post(
+            "/api/projects",
+            json={
+                "title": "赛博机修工",
+                "seed_idea": "宗门与财阀共治的赛博修仙世界。",
+                "genre_primary": "scifi",
+                "platform_id": "fanqie",
+            },
+        )
+    ).json()["project"]["id"]
+
+    # 只有 first 归档，second 未归档
+    await _archive(client, first)
+
+    resp = await client.post(
+        "/api/projects/archived/purge-all", json={"confirm_text": "确认删除全部书籍"}
+    )
+    assert resp.status_code == 200
+    assert resp.json()["purged_count"] == 1
+    assert resp.json()["titles"] == ["雾港试作"]
+
+    shelf = (await client.get("/api/projects")).json()
+    assert len(shelf) == 1
+    assert shelf[0]["id"] == second

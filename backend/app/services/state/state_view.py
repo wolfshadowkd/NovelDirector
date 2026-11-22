@@ -2,13 +2,15 @@ from __future__ import annotations
 
 import copy
 import uuid
+from collections.abc import Mapping
 from decimal import Decimal
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import fetch_all, fetch_one
-from app.services.state.row_ids import knowledge_row_id
+from app.services.state.enums import normalize_enum
+from app.services.state.row_ids import character_goal_row_id, knowledge_row_id
 
 STATE_TABLES = [
     "characters",
@@ -21,7 +23,22 @@ STATE_TABLES = [
     "timeline",
     "world",
     "goal_progress",
+    "character_goals",
 ]
+
+
+BEHAVIOR_KEYS = (
+    "characters",
+    "relationships",
+    "knowledge",
+    "holdings",
+    "threads",
+    "foreshadows",
+    "truth_fragments",
+    "timeline",
+    "goal_progress",
+    "character_goals",
+)
 
 
 def empty_state(project_id: str) -> dict[str, Any]:
@@ -39,6 +56,7 @@ def empty_state(project_id: str) -> dict[str, Any]:
         "timeline": [],
         "world": {},
         "goal_progress": [],
+        "character_goals": [],
     }
 
 
@@ -54,8 +72,9 @@ async def load_state(session: AsyncSession, project_id: str) -> dict[str, Any]:
     characters = await fetch_all(
         session,
         """
-        SELECT id, name, role, core_desire, core_fear, current_goal, emotion,
-               status, power_state, plugin_data
+        SELECT id, name, role, core_desire, core_fear, flaw, arc, traits, speech_style,
+               status, persona, agent_tier, current_emotion, first_chapter, plugin_data,
+               current_goal, emotion, power_state
         FROM characters WHERE project_id = :pid ORDER BY created_at, name
         """,
         pid=project_id,
@@ -141,6 +160,14 @@ async def load_state(session: AsyncSession, project_id: str) -> dict[str, Any]:
         """,
         pid=project_id,
     )
+    character_goals = await fetch_all(
+        session,
+        """
+        SELECT id, character_id, horizon, content, status, priority, source
+        FROM character_goals WHERE project_id = :pid ORDER BY created_at, id
+        """,
+        pid=project_id,
+    )
 
     return {
         "project_id": str(project["id"]),
@@ -156,6 +183,7 @@ async def load_state(session: AsyncSession, project_id: str) -> dict[str, Any]:
         "timeline": _jsonable(timeline),
         "world": _jsonable_dict(world or {}),
         "goal_progress": _jsonable(goals),
+        "character_goals": _jsonable(character_goals),
     }
 
 
@@ -221,6 +249,73 @@ def quantity_delta(payload: dict[str, Any] | None) -> int:
     return qty
 
 
+def emotion_value(value: Any) -> dict[str, Any]:
+    """Single definition of character current_emotion value.
+
+    Accepts:
+    - Mapping/dict -> dict(value)
+    - str -> {"label": value.strip()} (or {} if blank)
+    - None -> {}
+    - anything else -> ValueError
+    """
+    if value is None:
+        return {}
+    if isinstance(value, Mapping):
+        return dict(value)
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return {}
+        return {"label": stripped}
+    raise ValueError(f"character current_emotion must be a dict or string, got {type(value).__name__}")
+
+
+def snapshot_state(body: Any) -> dict[str, Any]:
+    """从快照字典提取状态本体。
+
+    Genesis 快照把状态本体保存在 `state` 键下，周围是 meta 和 source_refs；
+    周期性快照或老快照可能直接以状态字典存储。统一返回纯状态字典。
+    """
+    if isinstance(body, dict):
+        state = body.get("state")
+        if isinstance(state, dict):
+            return state
+        return body
+    return {}
+
+
+def backfill_state_columns(state: dict[str, Any]) -> None:
+    """Ensure older snapshots without new schema v2.0 columns have consistent defaults."""
+    state.setdefault("character_goals", [])
+    for char in state.get("characters", []):
+        if "traits" not in char or char["traits"] is None:
+            char["traits"] = []
+        if "current_emotion" not in char or char["current_emotion"] is None:
+            char["current_emotion"] = {}
+        if "flaw" not in char:
+            char["flaw"] = None
+        if "arc" not in char or char["arc"] is None:
+            char["arc"] = {}
+        if "speech_style" not in char:
+            char["speech_style"] = None
+        if "persona" not in char or char["persona"] is None:
+            char["persona"] = {}
+        if "agent_tier" not in char or char["agent_tier"] is None:
+            char["agent_tier"] = "none"
+        if "first_chapter" not in char:
+            char["first_chapter"] = None
+
+
+def ensure_state_defaults(state: dict[str, Any]) -> None:
+    """Give empty_state() the shapes that apply_item_pure() requires."""
+    for key in BEHAVIOR_KEYS:
+        if key not in state or state[key] is None:
+            state[key] = []
+    world = state.get("world")
+    if not isinstance(world, dict) or not world:
+        state["world"] = {"plugin_state": {}, "power_system": {}}
+
+
 def structural_for(progress: float) -> float:
     """Mirror of `goals.structural_completion NUMERIC(4,3)` for progress-derived values."""
     return round(min(1.0, max(0.0, float(progress)) / 100.0), 3)
@@ -246,6 +341,7 @@ def apply_item_pure(state: dict[str, Any], item: dict[str, Any]) -> None:
     This is the replay contract. DB projection must implement the same
     semantics; any divergence is caught by reconcile().
     """
+    ensure_state_defaults(state)
     et = item["entity_type"]
     field = item["field"]
     entity_id = str(item["entity_id"]) if item.get("entity_id") else None
@@ -257,6 +353,13 @@ def apply_item_pure(state: dict[str, Any], item: dict[str, Any]) -> None:
             raise ValueError(f"character not found: {entity_id}")
         if field == "power_state" and isinstance(to_value, dict):
             row["power_state"] = {**(row.get("power_state") or {}), **to_value}
+        elif field == "current_emotion":
+            row["current_emotion"] = emotion_value(to_value)
+        elif field.startswith("plugin_data."):
+            key = field[len("plugin_data.") :]
+            plugin_data = dict(row.get("plugin_data") or {})
+            plugin_data[key] = to_value
+            row["plugin_data"] = plugin_data
         else:
             row[field] = to_value
         return
@@ -277,6 +380,16 @@ def apply_item_pure(state: dict[str, Any], item: dict[str, Any]) -> None:
         fact_key = payload.get("fact_key")
         if not character_id or not fact_key:
             raise ValueError("knowledge/add requires entity_id=character_id and to_value.fact_key")
+        if field == "remove":
+            state["knowledge"] = [
+                k
+                for k in state["knowledge"]
+                if not (
+                    str(k.get("character_id")) == character_id
+                    and k.get("fact_key") == fact_key
+                )
+            ]
+            return
         existing = next(
             (
                 k
@@ -343,6 +456,8 @@ def apply_item_pure(state: dict[str, Any], item: dict[str, Any]) -> None:
             row["revealed_chapter"] = (to_value or {}).get("chapter_no")
         elif field == "close":
             row["state"] = "closed"
+        elif field == "abandon":
+            row["state"] = "abandoned"
         return
 
     if et == "truth_fragment":
@@ -376,7 +491,19 @@ def apply_item_pure(state: dict[str, Any], item: dict[str, Any]) -> None:
 
     if et == "world":
         world = state.setdefault("world", {})
-        if field == "danger":
+        if field == "rule_exception":
+            entry = to_value if isinstance(to_value, Mapping) else {"text": to_value}
+            plugin = dict(world.get("plugin_state") or {})
+            exceptions = list(plugin.get("rule_exceptions") or [])
+            exceptions.append(dict(entry))
+            plugin["rule_exceptions"] = exceptions
+            world["plugin_state"] = plugin
+        elif field.startswith("plugin_state."):
+            key = field[len("plugin_state.") :]
+            plugin = dict(world.get("plugin_state") or {})
+            plugin[key] = to_value
+            world["plugin_state"] = plugin
+        elif field == "danger":
             plugin = dict(world.get("plugin_state") or {})
             plugin["danger_index"] = to_value
             world["plugin_state"] = plugin
@@ -388,12 +515,58 @@ def apply_item_pure(state: dict[str, Any], item: dict[str, Any]) -> None:
         row = _find(state["goal_progress"], entity_id)
         if row is None:
             raise ValueError(f"goal not found: {entity_id}")
+        if field == "status":
+            row["status"] = normalize_enum("goal", field, to_value)
+            return
         # `goals.progress` is NUMERIC(5,2) in the DB: round here as well so the
         # replayed value compares equal to the projected one.
         progress = round(max(0.0, min(100.0, float(to_value or 0))), 2)
         row["progress"] = progress
         row["structural_completion"] = structural_for(progress)
         row["status"] = goal_status_for(progress, row.get("status"))
+        return
+
+    if et == "character_goal":
+        payload = to_value if isinstance(to_value, Mapping) else {}
+        if field == "add":
+            cid = str(payload.get("character_id") or "")
+            content = str(payload.get("content") or "")
+            horizon = str(payload.get("horizon") or "scene")
+            priority = int(payload.get("priority") or 3)
+            source = str(payload.get("source") or "author")
+            gid = character_goal_row_id(state.get("project_id"), cid, content[:500], horizon)
+            row = {
+                "id": gid,
+                "character_id": cid,
+                "content": content[:500],
+                "horizon": horizon,
+                "priority": priority,
+                "status": "active",
+                "source": source,
+            }
+            existing = _find(state.get("character_goals", []), gid)
+            if existing:
+                existing.update(row)
+            else:
+                state.setdefault("character_goals", []).append(row)
+            return
+
+        row = _find(state.get("character_goals", []), entity_id)
+        if row is None:
+            raise ValueError(f"character_goal not found: {entity_id}")
+        if field == "achieve":
+            row["status"] = "achieved"
+        elif field == "abandon":
+            row["status"] = "abandoned"
+        elif field == "update":
+            if "content" in payload:
+                row["content"] = str(payload["content"])[:500]
+            if "priority" in payload:
+                row["priority"] = int(payload["priority"])
+            if "horizon" in payload:
+                row["horizon"] = str(payload["horizon"])
+        else:
+            raise ValueError(f"unsupported character_goal field: {field}")
         return
 
     raise ValueError(f"unsupported entity_type: {et}")
@@ -474,4 +647,5 @@ def normalize_state(state: dict[str, Any]) -> dict[str, Any]:
             "plugin_state": state.get("world", {}).get("plugin_state"),
         },
         "goal_progress": goals,
+        "character_goals": norm_rows(state.get("character_goals", [])),
     }

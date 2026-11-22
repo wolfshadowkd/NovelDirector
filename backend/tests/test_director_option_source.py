@@ -170,3 +170,174 @@ async def test_knowledge_fact_to_value_is_an_object_not_a_string(client, project
         value = item["to_value"]
         assert isinstance(value, dict), value
         assert isinstance(value.get("fact"), str) and value["fact"].strip()
+
+
+@pytest.mark.asyncio
+async def test_normalize_items_infers_missing_entity_id_and_drops_unresolvable():
+    from app.services.director import _normalize_items
+    from app.services.director_context import DirectorContext
+
+    ctx = DirectorContext(
+        protagonist_id="11111111-1111-1111-1111-111111111111",
+        chapter_goal_id="22222222-2222-2222-2222-222222222222",
+        main_thread_id="33333333-3333-3333-3333-333333333333",
+        whitelist={
+            "character": [{"id": "11111111-1111-1111-1111-111111111111", "label": "林越"}],
+            "goal": [{"id": "22222222-2222-2222-2222-222222222222", "label": "第一章主线"}],
+            "thread": [{"id": "33333333-3333-3333-3333-333333333333", "label": "核心危机"}],
+        },
+    )
+
+    raw_items = [
+        # 省略 entity_id 的角色情绪
+        {
+            "entity_type": "character",
+            "field": "current_emotion",
+            "to_value": {"label": "冷静"},
+        },
+        # 省略 entity_id 的目标进度
+        {
+            "entity_type": "goal",
+            "field": "structural_progress",
+            "to_value": 45,
+        },
+        # 省略 entity_id 的剧情线进度
+        {
+            "entity_type": "thread",
+            "field": "progress",
+            "to_value": 0.5,
+        },
+        # 无法推断且没有 entity_id 的孤儿持有物条目（应该被自动过滤）
+        {
+            "entity_type": "item_holding",
+            "field": "lose",
+            "to_value": 1,
+        },
+    ]
+
+    normalized = _normalize_items(raw_items, ctx)
+    assert normalized is not None
+    assert len(normalized) == 3
+
+    assert normalized[0]["entity_type"] == "character"
+    assert normalized[0]["entity_id"] == "11111111-1111-1111-1111-111111111111"
+
+    assert normalized[1]["entity_type"] == "goal"
+    assert normalized[1]["entity_id"] == "22222222-2222-2222-2222-222222222222"
+
+    assert normalized[2]["entity_type"] == "thread"
+    assert normalized[2]["entity_id"] == "33333333-3333-3333-3333-333333333333"
+
+
+@pytest.mark.asyncio
+async def test_select_option_with_missing_entity_id_succeeds(client, project, session_factory):
+    """验证历史遗留/模型缺少 entity_id 的选项在用户点击时能够成功提交，不抛 422。"""
+    import uuid
+
+    from app.db.session import execute
+    from app.services.common import json_dumps
+
+    pid = project["project"]["id"]
+    cid = project["chapter_id"]
+
+    session = (await client.post(f"/api/projects/{pid}/chapters/{cid}/sessions")).json()
+    sid = session["id"]
+
+    opt_id = str(uuid.uuid4())
+    # 模拟一个存量选项，其中 character.current_emotion 缺少 entity_id
+    predicted_delta = {
+        "chapter_id": cid,
+        "summary": "自动补全主角测试",
+        "items": [
+            {
+                "seq": 1,
+                "entity_type": "character",
+                "entity_id": None,
+                "field": "current_emotion",
+                "to_value": {"label": "冷静"},
+                "reason": "主角调整了心态",
+            }
+        ],
+    }
+    action_contract = {
+        "actors": [],
+        "required_knowledge": [],
+        "referenced_threads": [],
+        "target_entities": [],
+        "rule_refs": [],
+    }
+
+    async with session_factory() as db:
+        await execute(
+            db,
+            """
+            INSERT INTO choice_options
+                (id, project_id, session_id, type, title, description,
+                 scores, predicted_delta, action_contract, source, passed_filter)
+            VALUES
+                (:id, :pid, :sid, 'advance_main', '沉着应对', '主角调整心态',
+                 '{}', CAST(:delta AS JSONB), CAST(:contract AS JSONB), 'llm', true)
+            """,
+            id=opt_id,
+            pid=pid,
+            sid=sid,
+            delta=json_dumps(predicted_delta),
+            contract=json_dumps(action_contract),
+        )
+        await db.commit()
+
+    res = await client.post(
+        f"/api/projects/{pid}/sessions/{sid}/select",
+        json={"option_id": opt_id},
+    )
+    assert res.status_code == 200, res.text
+    assert res.json()["state_version"] == 1
+
+
+def test_normalize_items_recovers_stringified_json():
+    """测试 items 为 JSON 字符串时能自动解析恢复。"""
+    raw_str = (
+        '[{"seq": 1, "entity_type": "character", "entity_id": "c1", '
+        '"field": "current_emotion", "to_value": {"label": "冷静"}, "reason": "心绪平复"}]'
+    )
+    items = director_service._normalize_items(raw_str)
+    assert items is not None
+    assert len(items) == 1
+    assert items[0]["entity_type"] == "character"
+    assert items[0]["to_value"] == {"label": "冷静"}
+
+
+def test_normalize_items_recovers_flat_token_stream():
+    """测试从模型输出退化的扁平 token 序列中解包并重建 items、contract 和 intent。"""
+    raw_tokens = [
+        {"seq": 1, "entity_type": "character", "entity_id": "c1", "field": "current_emotion", "to_value": {"label": "冷静"}, "reason": "确认能力"},
+        "{", "seq", 2, "entity_type", "character", "entity_id", "c1", "field", "plugin_data.current_time", "to_value", "21:00", "reason", "时间锚点",
+        "entity_type", "goal", "entity_id", "g1", "field", "structural_progress", "to_value", "25", "reason", "进度25%",
+        "action_contract", '{"actors":["c1"],"required_knowledge":[],"referenced_threads":[],"target_entities":[{"type":"character","id":"c1"}],"rule_refs":[]}',
+        "dramatic_intent", '{"dramatic_goal":"试探","emotional_shift":"冷静","information_gap":"","dialogue_subtext":"","forbidden_reveals":[]}'
+    ]
+    extras: dict = {}
+    items = director_service._normalize_items(raw_tokens, extra_out=extras)
+    assert items is not None
+    assert len(items) == 3
+    assert items[0]["seq"] == 1
+    assert items[1]["seq"] == 2
+    assert items[1]["field"] == "plugin_data.current_time"
+    assert items[2]["entity_type"] == "goal"
+    assert items[2]["field"] == "structural_progress"
+
+    # 验证 action_contract 与 dramatic_intent 被正确提取到 extras
+    assert "action_contract" in extras
+    assert extras["action_contract"]["actors"] == ["c1"]
+    assert "dramatic_intent" in extras
+    assert extras["dramatic_intent"]["dramatic_goal"] == "试探"
+
+
+def test_normalize_contract_handles_json_string():
+    """测试 action_contract 为 JSON 字符串时能自动解析。"""
+    raw_contract_str = '{"actors":["c1"],"required_knowledge":[],"referenced_threads":[],"target_entities":[],"rule_refs":[]}'
+    contract, errors = director_service._normalize_contract(raw_contract_str)
+    assert contract is not None, f"contract={contract}, errors={errors}"
+    assert errors == []
+    assert contract["actors"] == ["c1"]
+

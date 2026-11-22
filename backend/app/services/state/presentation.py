@@ -1,9 +1,16 @@
 """Presentation layer: BeatRenderSpec derivation and Beat assignment.
 
 PRD 7.6 splits the narrative contract into three layers. This module owns the
-third one: after a Delta is committed, every `must_enact` / `may_mention` item
+third one: after a Delta is committed, every item with `must_present = true`
 is assigned to a Beat, and each Beat gets a *cumulative* spec containing every
 fact it still has to present in this chapter.
+
+`must_present` is a boolean, not a three-state enum (文档 v2.0 §6.7): `true`
+means "there is exactly one place in the prose where this fact is enacted",
+`false` means "behind-the-scenes fact, it may never surface". The *how* of a
+presentation lives in `beat_delta_items.mode`, which is the single record of an
+assignment; `delta_items` itself stays append-only and is never updated by this
+module.
 
 The spec is cumulative on purpose. `beat_render_specs` is documented as "the
 only input contract for rendering a Beat" (schema comment), and a chapter is
@@ -102,12 +109,20 @@ async def _presentation_beat(
 async def _beat_facts(
     session: AsyncSession, project_id: str, beat_id: str, branch_no: int
 ) -> list[dict[str, Any]]:
-    """Every fact still owed by this Beat, across all committed Deltas."""
+    """Every fact still owed by this Beat, across all committed Deltas.
+
+    "Owed" is exactly "assigned to this Beat with a mode that reaches the page":
+    `enact` / `mention` / `consequence` all have to appear in the prose in some
+    form, `offstage` by definition does not. The mode is read from the
+    assignment row (`beat_delta_items`), never from `delta_items`, so a Beat
+    cannot end up with a fact whose stated mode contradicts how it was assigned.
+    """
     rows = await fetch_all(
         session,
         """
         SELECT i.id AS delta_item_id, i.entity_type, i.entity_id, i.field,
-               i.from_value, i.to_value, i.reason, i.presentation_requirement,
+               i.from_value, i.to_value, i.reason, i.must_present,
+               bdi.mode AS presentation_mode,
                d.id AS delta_id, d.seq AS delta_seq
         FROM delta_items i
         JOIN state_deltas d ON d.id = i.delta_id
@@ -116,7 +131,7 @@ async def _beat_facts(
           AND d.project_id = :pid
           AND d.branch_no = :branch
           AND d.status = 'committed'
-          AND i.presentation_requirement <> 'offstage'
+          AND bdi.mode <> 'offstage'
         ORDER BY d.seq, i.seq
         """,
         pid=project_id,
@@ -133,7 +148,7 @@ async def _beat_facts(
             "from_value": row["from_value"],
             "to_value": row["to_value"],
             "reason": row["reason"],
-            "presentation": row["presentation_requirement"],
+            "mode": row["presentation_mode"],
         }
         for row in rows
     ]
@@ -199,8 +214,31 @@ async def _write_spec(
     # 作者手工改过的两样东西不能被重建冲掉：呈现顺序（按 delta_item_id）与
     # 禁写项。事实本身仍然只由 Delta 决定（FR-DIR-12「不可改事实」）。
     previous_spec = (previous or {}).get("spec") or {}
-    must_not_include = previous_spec.get("must_not_include") or []
+    must_not_include = list(previous_spec.get("must_not_include") or [])
     presentation_order = previous_spec.get("presentation_order")
+
+    # 双轨制集成：提取对应的戏剧意图（dramatic_intent），作为正文戏剧化渲染主干
+    dramatic_intent: dict[str, Any] = {}
+    if delta_id:
+        opt_row = await fetch_one(
+            session,
+            "SELECT dramatic_intent FROM choice_options WHERE project_id = :pid AND state_delta_id = :did LIMIT 1",
+            pid=project_id,
+            did=delta_id,
+        )
+        if opt_row and opt_row.get("dramatic_intent"):
+            dramatic_intent = opt_row["dramatic_intent"]
+
+    dramatic_goal = dramatic_intent.get("dramatic_goal") or scene.get("conflict") or ""
+    emotional_shift = dramatic_intent.get("emotional_shift") or scene.get("outcome") or ""
+    dialogue_subtext = dramatic_intent.get("dialogue_subtext") or ""
+    info_gap = dramatic_intent.get("information_gap") or ""
+    forbidden = dramatic_intent.get("forbidden_reveals") or []
+    if isinstance(forbidden, list):
+        for f in forbidden:
+            if f and f not in must_not_include:
+                must_not_include.append(str(f))
+
     body = {
         "beat_id": str(beat["id"]),
         "chapter_id": str(chapter["id"]),
@@ -212,9 +250,17 @@ async def _write_spec(
         "emotion_turn": {
             "conflict": scene.get("conflict"),
             "outcome": scene.get("outcome"),
+            "shift": emotional_shift,
+        },
+        "dramatic_intent": {
+            "dramatic_goal": dramatic_goal,
+            "emotional_shift": emotional_shift,
+            "information_gap": info_gap,
+            "dialogue_subtext": dialogue_subtext,
+            "forbidden_reveals": forbidden,
         },
         "actions": actions,
-        "dialogue_intents": [],
+        "dialogue_intents": [dialogue_subtext] if dialogue_subtext else [],
         "facts_to_present": facts,
         "presentation_order": presentation_order
         if presentation_order is not None
@@ -432,6 +478,35 @@ async def rebuild_beat_specs(
     return spec_ids
 
 
+async def _assert_must_present_coverage(
+    session: AsyncSession, delta_id: str
+) -> None:
+    """文档 §889 第 6 条：must_present 的明细必须有且仅有一个 enact 主呈现。
+
+    `uq_delta_item_primary` 已经保证「最多一个」，这里补的是「至少一个」——
+    跨行约束只能靠事务内校验，`ON CONFLICT DO NOTHING` 悄悄跳过一条也不会
+    被发现，除非当场数一遍。
+    """
+    rows = await fetch_all(
+        session,
+        """
+        SELECT i.id,
+               count(bdi.id) FILTER (WHERE bdi.is_primary AND bdi.mode = 'enact') AS primaries
+        FROM delta_items i
+        LEFT JOIN beat_delta_items bdi ON bdi.delta_item_id = i.id
+        WHERE i.delta_id = :did AND i.must_present
+        GROUP BY i.id
+        """,
+        did=delta_id,
+    )
+    uncovered = [str(row["id"]) for row in rows if int(row["primaries"] or 0) != 1]
+    if uncovered:
+        raise HardValidationFailed(
+            "every must-present item needs exactly one enact primary presentation",
+            details={"delta_id": delta_id, "delta_item_ids": uncovered},
+        )
+
+
 async def assign_presentation(
     session: AsyncSession,
     project_id: str,
@@ -440,12 +515,19 @@ async def assign_presentation(
     delta_id: str,
     state_version: int,
 ) -> list[str]:
-    """Assign a Delta's visible items to a Beat and refresh the chapter's specs."""
-    target_items = [
-        item
-        for item in items
-        if item["presentation_requirement"] in {"must_enact", "may_mention"}
-    ]
+    """Assign a Delta's must-present items to a Beat and refresh the specs.
+
+    Only `must_present = true` items are assigned. A `false` item is a pure
+    behind-the-scenes fact: it still moves state, but the prose owes it no
+    position, so forcing it onto a Beat would make the renderer write it out
+    (Narrator is told to present every `facts_to_present` entry).
+
+    The obligation is checked here, in the assignment transaction, rather than
+    left to the gate: 文档 §889 第 6 条 says every must-present item has exactly
+    one `enact` primary. A gate-time check would only surface it on a chapter
+    the author is already trying to render.
+    """
+    target_items = [item for item in items if item.get("must_present", True)]
     if not target_items:
         return []
 
@@ -460,29 +542,24 @@ async def assign_presentation(
     beat_id = str(beat["id"])
 
     for item in target_items:
-        is_primary = item["presentation_requirement"] == "must_enact"
         await session.execute(
             text(
                 """
                 INSERT INTO beat_delta_items
                     (beat_id, delta_item_id, mode, is_primary, project_id, chapter_id)
-                VALUES (:bid, :diid, :mode, :primary, :pid, :cid)
+                VALUES (:bid, :diid, 'enact', TRUE, :pid, :cid)
                 ON CONFLICT (beat_id, delta_item_id) DO NOTHING
                 """
             ),
             {
                 "bid": beat_id,
                 "diid": item["id"],
-                "mode": "enact" if is_primary else "mention",
-                "primary": is_primary,
                 "pid": project_id,
                 "cid": str(chapter["id"]),
             },
         )
-        await session.execute(
-            text("UPDATE delta_items SET presentation_state = 'assigned' WHERE id = :id"),
-            {"id": item["id"]},
-        )
+
+    await _assert_must_present_coverage(session, delta_id)
 
     chapter_beats = await fetch_all(
         session,

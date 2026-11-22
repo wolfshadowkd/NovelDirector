@@ -82,7 +82,9 @@ async def test_director_option_flow_and_render_review_finalize(client, project):
     response = await client.get(f"/api/projects/{pid}/state")
     state = response.json()
     assert state["state_version"] == 1
-    assert "停摆的钟" in state["characters"][0]["current_goal"]
+    # advance_main 模板给主角加一条目标栈条目（文档 §6.10 的 character_goal）。
+    goals = [g for g in state["character_goals"] if g["status"] == "active"]
+    assert any("停摆的钟" in g["content"] for g in goals), goals
 
     response = await client.get(f"/api/projects/{pid}/state/reconcile")
     assert response.json()["diffs"] == []

@@ -14,7 +14,9 @@ from app.core.config import settings
 from app.core.errors import Conflict, HardValidationFailed, NotFound
 from app.core.model_config import model_config_manager
 from app.db.session import fetch_all, fetch_one
+from app.services import contract as contract_service
 from app.services import fake_llm, length
+from app.services import runtime as runtime_service
 from app.services.analytics import record_event
 from app.services.common import (
     checksum,
@@ -188,21 +190,23 @@ def _format_character_fingerprints(state: dict[str, Any], actors: list[Any] | No
 
 
 async def render_gate_report(
-    session: AsyncSession, project_id: str, chapter_id: str
+    session: AsyncSession,
+    project_id: str,
+    chapter_id: str,
+    *,
+    persist: bool = False,
 ) -> dict[str, Any]:
     """渲染闸门的**只读判定**，返回结构化缺项而不是直接抛错。
 
     评审 D3：旧闸门只判 `status == 'directing'` 与「每条 must_enact 恰一个主
     呈现」，既不判完成度也不给缺项清单，前端只能「点了才 409」。现在把判定
     拆出来，UI 在按钮上直接列还差什么。
+
+    `persist` 只有**真正跨越闸门**（`_prepare_render` 里那次）才为 True。
+    同一段判定还挂在 `GET /render-gate` 上给前端轮询用，读接口写审计制品等于
+    每刷新一次页面就多一条「当时的判定」——制品立刻失去「一次决策一份证据」
+    的含义，而且把 GET 变成了写操作。
     """
-    active_session = await fetch_one(
-        session,
-        "SELECT id FROM director_sessions WHERE project_id = :pid AND chapter_id = :cid "
-        "AND status = 'active'",
-        pid=project_id,
-        cid=chapter_id,
-    )
     chapter = await fetch_one(
         session,
         """
@@ -219,6 +223,28 @@ async def render_gate_report(
 
     detail = chapter.get("completion_detail") or {}
     manual = detail.get("manual_conclude") if isinstance(detail, dict) else None
+
+    active_session = await fetch_one(
+        session,
+        "SELECT id FROM director_sessions WHERE project_id = :pid AND chapter_id = :cid "
+        "AND status = 'active'",
+        pid=project_id,
+        cid=chapter_id,
+    )
+    # 只要章节已显式收束（manual_conclude）或状态不再是 directing，遗留的未关闭会话均为历史孤儿会话，
+    # 闸门判定时自动收敛归档，绝不阻断后续正文渲染。
+    if active_session and (
+        manual
+        or chapter.get("status") in {"goal_reached", "ready_to_render", "rendered", "reviewing"}
+    ):
+        await session.execute(
+            text(
+                "UPDATE director_sessions SET status = 'closed', closed_at = now() "
+                "WHERE project_id = :pid AND chapter_id = :cid AND status = 'active'"
+            ),
+            {"pid": project_id, "cid": chapter_id},
+        )
+        active_session = None
     coverage = float(detail.get("must_happen_coverage") or 0.0) if isinstance(detail, dict) else 0.0
     completion = float(chapter.get("structural_completion") or 0.0)
     hook_planned = bool(detail.get("hook_planned")) if isinstance(detail, dict) else False
@@ -229,7 +255,7 @@ async def render_gate_report(
     rows = await fetch_all(
         session,
         """
-        SELECT i.id, i.entity_type, i.field, i.presentation_state,
+        SELECT i.id, i.entity_type, i.field,
                count(bdi.id) FILTER (WHERE bdi.is_primary AND bdi.mode = 'enact') AS primaries
         FROM delta_items i
         JOIN state_deltas d ON d.id = i.delta_id
@@ -237,8 +263,8 @@ async def render_gate_report(
         WHERE d.project_id = :pid AND d.chapter_id = :cid
           AND d.status = 'committed'
           AND d.branch_no = (SELECT current_branch FROM projects WHERE id = :pid)
-          AND i.presentation_requirement = 'must_enact'
-        GROUP BY i.id, i.entity_type, i.field, i.presentation_state
+          AND i.must_present
+        GROUP BY i.id, i.entity_type, i.field
         """,
         pid=project_id,
         cid=chapter_id,
@@ -248,29 +274,36 @@ async def render_gate_report(
             "delta_item_id": str(r["id"]),
             "entity_type": r["entity_type"],
             "field": r["field"],
-            "presentation_state": r["presentation_state"],
             "primaries": int(r["primaries"] or 0),
         }
         for r in rows
-        if r["presentation_state"] != "assigned" or int(r["primaries"] or 0) != 1
+        if int(r["primaries"] or 0) != 1
     ]
+
+    # G4-A：确定性预检（契约四档强度 + 豁免）。这里只拦事实，不评质量；
+    # 质量归 G5，语义预检归 G4-B。
+    gate = await contract_service.evaluate_gate(
+        session, project_id, chapter_id, gate="G4-A", persist=persist
+    )
 
     missing: list[str] = []
     if active_session:
         missing.append("session_active")
-    # 结构完成度只对「已经进入推进流程」的章节强制。一章从大纲直接渲染（demo、
-    # 或作者用规划稿直接成章）没有推进轮，完成度天然是 0；把它一并拦掉会让
-    # 「没走导演台就不能渲染」变成硬规则，而 PRD 只要求「推进阶段达标才解锁」。
-    strict = chapter.get("status") in {"directing", "goal_reached"} or bool(rows)
-    if strict and not manual:
-        if completion < 0.9:
-            missing.append(f"structural_completion:{completion:.2f}/0.90")
-        if coverage < 1.0:
+    for violation in gate["hard_failures"] + gate["structural_failures"]:
+        rule_key = str(violation.get("rule_key"))
+        if rule_key == "structural.completion":
+            threshold = _rule_threshold(gate, "structural.completion", 0.9)
+            missing.append(f"structural_completion:{completion:.2f}/{threshold:.2f}")
+        elif rule_key == "goal.must_happen_coverage":
             missing.append(f"must_happen:{covered}/{total_must}")
-        if not hook_planned:
+        elif rule_key == "hook.planned":
             missing.append("hook_spec")
-    if problems:
-        missing.append(f"spec_assignment:{len(problems)}")
+        elif rule_key == "spec.coverage":
+            missing.append(f"spec_assignment:{len(problems)}")
+        else:
+            missing.append(rule_key)
+    # 去重但保序：同一规则只报一次，避免前端把同一个缺项列三遍。
+    missing = list(dict.fromkeys(missing))
 
     return {
         "chapter_id": chapter_id,
@@ -284,7 +317,24 @@ async def render_gate_report(
         "goal_reached_at": chapter.get("goal_reached_at"),
         "active_session_id": str(active_session["id"]) if active_session else None,
         "problems": problems,
+        "g4a": gate,
+        "contract": {
+            "version": gate["contract_version"],
+            "confirmed": gate["contract_confirmed"],
+        },
     }
+
+
+def _rule_threshold(gate: dict[str, Any], rule_key: str, default: float) -> float:
+    for violation in gate.get("violations") or []:
+        if violation.get("rule_key") == rule_key:
+            text_value = str(violation.get("reason") or "")
+            if "/" in text_value:
+                try:
+                    return float(text_value.split("/")[-1].strip())
+                except ValueError:
+                    return default
+    return default
 
 
 async def list_script_cards(
@@ -428,7 +478,8 @@ async def patch_beat_spec(
 
 
 async def _render_gate(session: AsyncSession, project_id: str, chapter_id: str) -> None:
-    report = await render_gate_report(session, project_id, chapter_id)
+    # 这里是真的要过闸门（渲染马上开始），判定结果必须留制品。
+    report = await render_gate_report(session, project_id, chapter_id, persist=True)
     if report["ready"]:
         return
     if "session_active" in report["missing"]:
@@ -733,27 +784,39 @@ async def _execute_render(
             fingerprints = _format_character_fingerprints(state, spec_body.get("actors"))
             word_guide = length.word_guide(beat_length)
 
+            dramatic = spec_body.get("dramatic_intent") or {}
+            dramatic_goal = dramatic.get("dramatic_goal") or beat.get("goal_text") or ""
+            info_gap = dramatic.get("information_gap") or ""
+            subtext = dramatic.get("dialogue_subtext") or ""
+            forbidden = dramatic.get("forbidden_reveals") or spec_body.get("must_not_include") or []
+            emotional_shift = dramatic.get("emotional_shift") or (spec_body.get("emotion_turn") or {}).get("shift") or ""
+
             messages = [
                 {
                     "role": "system",
                     "content": (
                         "你是商业网文共创系统的Narrator节点。\n"
                         "写作铁律：\n"
-                        "1. 严格只呈现BeatRenderSpec中指定的facts_to_present，严禁把未安排或offstage的情节写出来；\n"
-                        f"2. {word_guide}；\n"
-                        "3. 保持设定的POV视角，严禁上帝视角说教；\n"
-                        "4. 严格遵循各出场角色的语言指纹与性格，严禁千人一面或产生OOC；\n"
-                        "5. 若提供了【上一拍结尾衔接】，必须顺承其语境、动作与情绪气口，保证段落行云流水。"
+                        "1. 核心任务是戏剧化呈现人物行动与心理，通过潜台词、动作掩饰与情绪转折展现情节张力；\n"
+                        "2. 严禁把【禁止透露事项(forbidden_reveals)】提前写出，严格保留信息差与悬念；\n"
+                        "3. 【事实清单(facts_to_present)】仅作为世界状态锚点与事实约束，严禁写成机械的事实汇报与清单翻译；\n"
+                        f"4. {word_guide}；\n"
+                        "5. 保持设定的POV视角，严禁上帝视角说教；\n"
+                        "6. 严格遵循各出场角色的语言指纹与性格，严禁千人一面或产生OOC；\n"
+                        "7. 若提供了【上一拍结尾衔接】，必须顺承其语境、动作与情绪气口，保证段落行云流水。"
                     ),
                 },
                 {
                     "role": "user",
                     "content": (
                         f"【场景环境】{beat.get('location_name', '当前场景')}\n"
-                        f"【场景目标】{beat.get('goal_text', '')}\n"
-                        f"【场景冲突】{beat.get('conflict', '')}\n"
-                        f"【本Beat序号与类型】Beat #{beat.get('seq')}, {beat.get('beat_type')}\n"
-                        f"【本Beat概要】{beat.get('delta_summary') or ''}\n"
+                        f"【戏剧目标】{dramatic_goal}\n"
+                        + (f"【情绪转折】{emotional_shift}\n" if emotional_shift else "")
+                        + (f"【信息差与认知】{info_gap}\n" if info_gap else "")
+                        + (f"【潜台词与行动掩饰】{subtext}\n" if subtext else "")
+                        + (f"【严禁提前透露】{', '.join(forbidden)}\n" if forbidden else "")
+                        + f"【本Beat序号与类型】Beat #{beat.get('seq')}, {beat.get('beat_type')}\n"
+                        + f"【本Beat概要】{beat.get('delta_summary') or ''}\n"
                         + (f"【出场角色语言指纹】\n{fingerprints}\n" if fingerprints else "")
                         + (
                             f"【上一拍结尾衔接】\n...{prev_tail}\n"
@@ -769,6 +832,7 @@ async def _execute_render(
 
             res = await model_gateway.invoke(
                 node="narrator",
+                task_name="正文分段渲染 (Narrator)",
                 messages=messages,
                 project_id=project_id,
                 chapter_id=chapter_id,
@@ -1454,40 +1518,66 @@ async def review_chapter(
             },
         ]
 
-    res = await model_gateway.invoke(
-        node="reviewer",
-        messages=messages,
-        project_id=project_id,
-        chapter_id=chapter_id,
-        user_id=user_id,
-        session=session,
-        prompt_template="chapter_review",
-        prompt_version="v1",
-        response_format="json_object",
-        fallback_fn=lambda: fake_llm.review_scores(content_text, [b for b in beat_types if b]),
-    )
-    # Release the connection the usage insert opened before entering Tx2.
-    await session.commit()
+    from app.services.chapter_execution import _EXECUTION_STATE_CACHE
+    cache_ctx = _EXECUTION_STATE_CACHE.get(f"{project_id}:{chapter_id}")
+    rev_v2 = cache_ctx.get("review_result") if cache_ctx else None
 
-    is_fake_provider = model_config_manager.get_config().provider == "fake"
     degraded_review = False
-    validated: ReviewScores | None = None
-    if isinstance(res.parsed_json, dict):
-        try:
-            validated = ReviewScores.model_validate(res.parsed_json)
-        except ValidationError as exc:
-            logger.warning(
-                "reviewer returned malformed scores chapter=%s errors=%s",
-                chapter_id,
-                exc.errors()[:3],
-            )
-    if validated is None:
-        # PRD 15.14: fallback must be visible. A fake provider is expected;
-        # a real provider producing nothing valid is a degraded review.
-        degraded_review = not is_fake_provider
-        validated = ReviewScores.model_validate(
-            fake_llm.review_scores(content_text, [b for b in beat_types if b])
+    if rev_v2:
+        dims = rev_v2.scores.model_dump()
+        # 将 v2 的 10 分制标准统一换算成百分制
+        converted_dims = {
+            "hook": float(dims.get("hook_and_cliffhanger", 8) * 10),
+            "emotion_fit": float(dims.get("tone_and_emotion_fit", 8) * 10),
+            "pacing": float(dims.get("pacing_and_anti_water", 8) * 10),
+            "payoff_density": float(dims.get("payoff_and_tension", 8) * 10),
+            "ooc": float(dims.get("character_voice_and_ooc", 8) * 10),
+            "water": float(dims.get("pacing_and_anti_water", 8) * 10),
+            "pov": float(dims.get("pov_consistency", 8) * 10),
+        }
+        total = sum(converted_dims.values()) / len(converted_dims)
+        hard_checks_dict = {
+            "no_contract_violations": len(rev_v2.contract_violations) == 0,
+        }
+        validated = ReviewScores(
+            dimensions=converted_dims,
+            total_score=round(total, 1),
+            hard_checks=hard_checks_dict,
+            text_checks={
+                "actionable_fix_instructions": rev_v2.actionable_fix_instructions,
+                "contract_violations": rev_v2.contract_violations,
+            },
         )
+    else:
+        res = await model_gateway.invoke(
+            node="reviewer",
+            messages=messages,
+            project_id=project_id,
+            chapter_id=chapter_id,
+            user_id=user_id,
+            session=session,
+            prompt_template="chapter_review",
+            prompt_version="v1",
+            response_format="json_object",
+            fallback_fn=lambda: fake_llm.review_scores(content_text, [b for b in beat_types if b]),
+        )
+        await session.commit()
+        is_fake_provider = model_config_manager.get_config().provider == "fake"
+        validated = None
+        if isinstance(res.parsed_json, dict):
+            try:
+                validated = ReviewScores.model_validate(res.parsed_json)
+            except ValidationError as exc:
+                logger.warning(
+                    "reviewer returned malformed scores chapter=%s errors=%s",
+                    chapter_id,
+                    exc.errors()[:3],
+                )
+        if validated is None:
+            degraded_review = not is_fake_provider
+            validated = ReviewScores.model_validate(
+                fake_llm.review_scores(content_text, [b for b in beat_types if b])
+            )
     scores = validated.model_dump()
 
     async with transaction(session):
@@ -1743,12 +1833,16 @@ async def finalize_chapter(
     project_id: str,
     chapter_id: str,
     user_id: str,
+    expected_version_vector: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     async with transaction(session):
         await session.execute(
             text("SELECT pg_advisory_xact_lock(hashtext(:pid))"), {"pid": project_id}
         )
         chapter = await _chapter(session, project_id, chapter_id)
+        # 老项目（迁移前创建）没有契约版本；补一份平台不变量契约，
+        # 而不是让 G6 因为「历史没有尺子」永远过不去。
+        await contract_service.ensure_system_contract(session, project_id, user_id)
         if chapter["status"] == "finalized":
             raise Conflict("chapter is already finalized", details={"chapter_id": chapter_id})
         if chapter["status"] == "invalidated":
@@ -1802,6 +1896,36 @@ async def finalize_chapter(
             "FROM projects WHERE id = :pid",
             pid=project_id,
         )
+
+        # G6 定稿闸：硬规则全过 + 结构要求达标或已豁免 + 软问题已记录 + 版本向量一致。
+        # 顺序上先校验版本向量：依赖变了就不该继续写定稿记录，否则会留下
+        # 「正文、Canon、契约三者不同版本」的假证据。
+        vector = await runtime_service.assert_version_vector(
+            session, project_id, chapter_id, expected_version_vector
+        )
+        gate = await contract_service.evaluate_gate(
+            session, project_id, chapter_id, gate="G6", persist=True
+        )
+        if gate["hard_failures"]:
+            raise Conflict(
+                "定稿被硬规则拦截：" + "、".join(
+                    sorted({str(v.get("rule_key")) for v in gate["hard_failures"]})
+                ),
+                details={"gate": gate, "version_vector": vector},
+            )
+        if gate["structural_failures"]:
+            raise Conflict(
+                "定稿被结构要求拦截（可申请豁免）：" + "、".join(
+                    sorted({str(v.get("rule_key")) for v in gate["structural_failures"]})
+                ),
+                details={"gate": gate, "version_vector": vector},
+            )
+        if not gate["contract_confirmed"]:
+            raise Conflict(
+                "尚未确认叙事契约，无法按 G6 定稿",
+                details={"version_vector": vector},
+            )
+
         state = await load_state(session, project_id)
         snapshot = await fetch_one(
             session,
@@ -1812,7 +1936,7 @@ async def finalize_chapter(
             VALUES
                 (:pid, :cid, :version, :branch, 1, :checksum, CAST(:snapshot AS JSONB),
                  'chapter_finalize', :plan)
-            ON CONFLICT (project_id, branch_no, state_version) DO NOTHING
+            ON CONFLICT (project_id, branch_no, state_version, kind) DO NOTHING
             RETURNING id
             """,
             pid=project_id,
@@ -1853,6 +1977,83 @@ async def finalize_chapter(
         )
         await touch_project(session, project_id)
 
+        # 写定稿记录之前，先让「当前章节将进入 finalized」对投影可见：
+        # 定稿记录的校验和必须等于提交后的一次真实重算。
+        await session.execute(
+            text(
+                "SELECT set_config('noveldirector.in_finalize', 'on', true), "
+                "set_config('noveldirector.finalize_chapter_no', :no, true)"
+            ),
+            {"no": str(vector.get("chapter_no") or "")},
+        )
+        runtime = await runtime_service.get_runtime(
+            session,
+            project_id,
+            ensure=False,
+            chapter_no_hint=vector.get("chapter_no"),
+        )
+        runtime_checksum = runtime["meta"]["checksum"]
+        # 这里不是「本次求值恰好命中哪几条」，而是「本章受哪些豁免保护」——
+        # 一张没被触发到的豁免也是解释这章为什么能过的证据，必须一起留档。
+        governing = await contract_service.governing_waivers(session, project_id, chapter_id)
+        finalization = await fetch_one(
+            session,
+            """
+            INSERT INTO chapter_finalizations
+                (project_id, chapter_id, chapter_version_id, chapter_no,
+                 state_version, branch_no, contract_version, baseline_version,
+                 reducer_version, narrative_reducer_version, runtime_checksum,
+                 review_round, gate_result, gate_result_id, waivers, created_by)
+            VALUES
+                (:pid, :cid, :vid, :chapter_no, :sv, :branch, :contract,
+                 :baseline, :reducer, :nreducer, :checksum, :round,
+                 CAST(:gate AS JSONB), :gate_result_id, CAST(:waivers AS JSONB), :uid)
+            ON CONFLICT (project_id, chapter_id, chapter_version_id) DO NOTHING
+            RETURNING id
+            """,
+            pid=project_id,
+            cid=chapter_id,
+            vid=version["id"],
+            chapter_no=vector.get("chapter_no"),
+            sv=int(project["state_version"]),
+            branch=int(project["current_branch"]),
+            contract=int(vector["contract_version"]),
+            baseline=int(vector["baseline_version"]),
+            reducer=int(vector["reducer_version"]),
+            nreducer=int(vector["narrative_reducer_version"]),
+            checksum=runtime_checksum,
+            round=int(report["round"]),
+            gate=json_dumps(gate),
+            gate_result_id=gate.get("gate_result_id"),
+            waivers=json_dumps([str(row["id"]) for row in governing]),
+            uid=user_id,
+        )
+
+        # 事务内 outbox：看板/索引/向量库由消费者重建，允许重复消费。
+        # 不用「提交后再发通知」——那正是「库成功、通知丢了」的来源。
+        await session.execute(
+            text(
+                """
+                INSERT INTO outbox_events (project_id, topic, payload)
+                VALUES (:pid, 'chapter.finalized', CAST(:payload AS JSONB))
+                """
+            ),
+            {
+                "pid": project_id,
+                "payload": json_dumps(
+                    {
+                        "chapter_id": chapter_id,
+                        "chapter_version_id": str(version["id"]),
+                        "state_version": int(project["state_version"]),
+                        "branch_no": int(project["current_branch"]),
+                        "contract_version": int(vector["contract_version"]),
+                        "baseline_version": int(vector["baseline_version"]),
+                        "runtime_checksum": runtime_checksum,
+                    }
+                ),
+            },
+        )
+
         await record_event(
             session,
             event_type="chapter_finalized",
@@ -1874,6 +2075,19 @@ async def finalize_chapter(
         "status": "finalized",
         "chapter_version_id": str(version["id"]),
         "snapshot_id": str(snapshot["id"]) if snapshot else None,
+        "finalization_id": str(finalization["id"]) if finalization else None,
+        "version_vector": vector,
+        "waived": gate.get("waived") or [],
+        # 本次定稿受哪些豁免保护（理由另存在定稿记录里）。
+        "waiver_ids": sorted({str(row["id"]) for row in governing}),
+        "checksum": runtime_checksum,
+        "state_version": int(project["state_version"]),
+        "chapter_no": vector.get("chapter_no"),
+        "baseline_version": vector["baseline_version"],
+        "reducer_version": vector["reducer_version"],
+        "narrative_reducer_version": vector["narrative_reducer_version"],
+        "branch_no": vector["branch_no"],
+        "last_event_seq": vector["last_event_seq"],
     }
 
 
@@ -2187,23 +2401,35 @@ async def rerender_beat(
     state = await load_state(session, project_id)
     fingerprints = _format_character_fingerprints(state, spec_body.get("actors"))
 
+    dramatic = spec_body.get("dramatic_intent") or {}
+    dramatic_goal = dramatic.get("dramatic_goal") or beat.get("goal_text") or ""
+    info_gap = dramatic.get("information_gap") or ""
+    subtext = dramatic.get("dialogue_subtext") or ""
+    forbidden = dramatic.get("forbidden_reveals") or spec_body.get("must_not_include") or []
+    emotional_shift = dramatic.get("emotional_shift") or (spec_body.get("emotion_turn") or {}).get("shift") or ""
+
     system_prompt = (
         "你是商业网文共创系统的Narrator节点。\n"
         "写作铁律：\n"
-        "1. 严格只呈现BeatRenderSpec中指定的facts_to_present，严禁把未安排的情节写出来；\n"
-        f"2. 修辞风格调整：{style_guide}\n"
-        "3. 字数控制在250-500字之间，符合中文商业网文习惯；\n"
-        "4. 严格遵循各出场角色的语言指纹与性格，严禁千人一面或产生OOC；\n"
-        "5. 若提供了【上一拍结尾衔接】，必须顺承其语境、动作与情绪气口，保证段落行云流水。\n"
+        "1. 核心任务是戏剧化呈现人物行动与心理，通过潜台词、动作掩饰与情绪转折展现情节张力；\n"
+        "2. 严禁把【禁止透露事项(forbidden_reveals)】提前写出，严格保留信息差与悬念；\n"
+        "3. 【事实清单(facts_to_present)】仅作为世界状态锚点与事实约束，严禁写成机械的事实汇报；\n"
+        f"4. 修辞风格调整：{style_guide}\n"
+        "5. 字数控制在250-500字之间，符合中文商业网文习惯；\n"
+        "6. 严格遵循各出场角色的语言指纹与性格，严禁千人一面或产生OOC；\n"
+        "7. 若提供了【上一拍结尾衔接】，必须顺承其语境、动作与情绪气口，保证段落行云流水。\n"
         "请直接输出正文段落，不要包含任何前缀或解释。"
     )
 
     user_prompt = (
         f"【场景环境】{beat.get('location_name', '当前场景')}\n"
-        f"【场景目标】{beat.get('goal_text', '')}\n"
-        f"【场景冲突】{beat.get('conflict', '')}\n"
-        f"【本Beat序号与类型】Beat #{beat.get('seq')}, {beat.get('beat_type')}\n"
-        f"【本Beat概要】{beat.get('delta_summary', '')}\n"
+        f"【戏剧目标】{dramatic_goal}\n"
+        + (f"【情绪转折】{emotional_shift}\n" if emotional_shift else "")
+        + (f"【信息差与认知】{info_gap}\n" if info_gap else "")
+        + (f"【潜台词与行动掩饰】{subtext}\n" if subtext else "")
+        + (f"【严禁提前透露】{', '.join(forbidden)}\n" if forbidden else "")
+        + f"【本Beat序号与类型】Beat #{beat.get('seq')}, {beat.get('beat_type')}\n"
+        + f"【本Beat概要】{beat.get('delta_summary', '')}\n"
         + (f"【出场角色语言指纹】\n{fingerprints}\n" if fingerprints else "")
         + (f"【上一拍结尾衔接】\n...{prev_tail}\n（请顺承上一拍语境与动作，自然衔接，严禁产生镜头断层）\n" if prev_tail else "")
         + f"【BeatRenderSpec】\n{json_dumps(spec_body)}"
@@ -2216,6 +2442,7 @@ async def rerender_beat(
 
     res = await model_gateway.invoke(
         node="narrator",
+        task_name="正文单段重写 (Narrator)",
         messages=messages,
         project_id=project_id,
         chapter_id=chapter_id,

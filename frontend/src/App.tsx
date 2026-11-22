@@ -9,23 +9,63 @@ import type {
   StateView,
 } from "./types";
 import { Bookshelf } from "./components/Bookshelf";
+import { ContractPanel } from "./components/ContractPanel";
 import { CreateProject } from "./components/CreateProject";
 import { DirectorDesk } from "./components/DirectorDesk";
 import { ExportModal } from "./components/ExportModal";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { ForeshadowBoardModal } from "./components/ForeshadowBoardModal";
+import { ArchitecturePanel } from "./components/ArchitecturePanel";
+import { GenesisPanel } from "./components/GenesisPanel";
 import { LogViewerModal } from "./components/LogViewerModal";
 import { Manuscript } from "./components/Manuscript";
 import { ModelConfigModal } from "./components/ModelConfigModal";
-import { OnboardingPage } from "./components/OnboardingPage";
+import { ArchitectureV2Panel, ValidationHistoryPanel } from "./components/ArchitectureV2Panel";
+import { CanonPanel, UnknownPanel, SignalPanel } from "./components/FoundationV2Panels";
+import { OnboardingV2Page } from "./components/OnboardingV2Page";
+import { OpeningPanel } from "./components/OpeningPanel";
 import { RollbackPanel } from "./components/RollbackPanel";
 import { StatePanel } from "./components/StatePanel";
 import { Badge, Empty, errorText, Spinner, statusTone } from "./components/ui";
 
-type Tab = "state" | "director" | "manuscript" | "rollback";
+type Tab =
+  | "state"
+  | "contract"
+  | "opening"
+  | "genesis"
+  | "architecture"
+  | "pipeline"
+  | "canon"
+  | "unknown"
+  | "signals"
+  | "director"
+  | "manuscript"
+  | "rollback";
 type View = "shelf" | "workspace";
 
 const TAB_LABEL: Record<Tab, string> = {
   state: "圣经与状态",
+  // 契约与圣经分两栏：圣经是「世界长什么样」，契约是「哪些不许违反」。
+  // 合成一栏时，作者会以为契约只是设定的一部分，改设定顺手就把尺子改了。
+  contract: "叙事契约",
+  // 开局条件单独一栏：它回答的是「从哪一刻开始」，既不是设定也不是规则，
+  // 而 Genesis 就按它冻结——藏进圣经里，作者就找不到「这本书为什么这样开局」。
+  opening: "开局条件",
+  // Genesis 与开局条件同样要分开：那一栏是「从哪一刻开始」，这一栏是
+  // 「那一刻是什么样」。合成一栏时，作者会把「未来才会发生的事」读成初始状态。
+  genesis: "初始状态",
+  // 架构再单独一栏：它是「故事怎么走完」，是设计而不是状态。
+  // 和 Genesis 合并的话，作者会以为改架构等于改初始状态——两者一个可重做、
+  // 一个冻结，混在一起就分不清哪些改动会波及已经写好的章节。
+  architecture: "叙事架构",
+  // 创作流水线是「这一章现在走到哪」：细纲、事实草案、正文、正典四段。
+  // 它替代的是原来「一键生成」的黑箱，所以单独一栏而不是藏进导演台。
+  pipeline: "创作流水线",
+  // 正典与依赖：事实层的只读视图 + 上游改动影响。
+  canon: "正典与依赖",
+  // 未决与叙事信号都是派生索引：可以重建，永远不阻断提交。
+  unknown: "未决问题",
+  signals: "叙事信号",
   director: "导演台",
   manuscript: "正文与校审",
   rollback: "回滚与分支",
@@ -174,6 +214,12 @@ export default function App() {
   );
 
   function openProject(id: string, targetChapterId?: string | null) {
+    if (id !== projectId) {
+      setDetail(null);
+      setChapters([]);
+      setState(null);
+      setChapterId(null);
+    }
     if (targetChapterId) setChapterId(targetChapterId);
     setProjectId(id);
     setView("workspace");
@@ -187,6 +233,11 @@ export default function App() {
       if (target.kind === "wizard") {
         openOnboarding(book.id);
         return;
+      }
+      if (book.id !== projectId) {
+        setDetail(null);
+        setChapters([]);
+        setState(null);
       }
       setChapterId(target.chapter_id);
       setProjectId(book.id);
@@ -329,23 +380,28 @@ export default function App() {
       )}
 
       {onboarding.open ? (
-        <OnboardingPage
-          key={onboarding.id ?? "new"}
-          projectId={onboarding.id}
-          onClose={() => {
-            closeOnboarding();
-            reloadProjects();
-          }}
-          onCreated={(newProjectId, firstChapterId) => {
-            closeOnboarding();
-            reloadProjects();
-            setChapterId(firstChapterId);
-            setProjectId(newProjectId);
-            setView("workspace");
-            setTab("director");
-          }}
-        />
-      ) : view === "shelf" || !projectId || !detail ? (
+        <ErrorBoundary label="开书流程" key={onboarding.id ?? "new"}>
+          <OnboardingV2Page
+            key={onboarding.id ?? "new"}
+            projectId={onboarding.id}
+            onClose={() => {
+              closeOnboarding();
+              reloadProjects();
+            }}
+            onCreated={(newProjectId, firstChapterId) => {
+              setDetail(null);
+              setChapters([]);
+              setState(null);
+              setChapterId(firstChapterId);
+              setProjectId(newProjectId);
+              closeOnboarding();
+              reloadProjects();
+              setView("workspace");
+              setTab("director");
+            }}
+          />
+        </ErrorBoundary>
+      ) : view === "shelf" || !projectId || !detail || detail.project.id !== projectId ? (
         <Bookshelf
           genres={genres}
           onOpen={(book) => openProject(book.id)}
@@ -413,7 +469,20 @@ export default function App() {
                   key={key}
                   className={tab === key ? "tab tab-active" : "tab"}
                   onClick={() => setTab(key)}
-                  disabled={key !== "state" && key !== "rollback" && !chapter}
+                  // 契约、开局、初始状态、架构都属于全书，不挂在某一章上：
+                  // 没有章节时它们照样该能打开。
+                  disabled={
+                    key !== "state" &&
+                    key !== "contract" &&
+                    key !== "opening" &&
+                    key !== "genesis" &&
+                    key !== "architecture" &&
+                    key !== "canon" &&
+                    key !== "unknown" &&
+                    key !== "signals" &&
+                    key !== "rollback" &&
+                    !chapter
+                  }
                 >
                   {TAB_LABEL[key]}
                 </button>
@@ -426,8 +495,50 @@ export default function App() {
               </div>
             )}
 
+            {/* 按 tab 挂边界：一块面板的渲染异常不该让整个工作区消失，
+                切换 tab 时也会自动重挂，不必刷新整页。 */}
+            <ErrorBoundary key={tab} label={TAB_LABEL[tab]}>
             {tab === "state" && (
               <StatePanel projectId={detail.project.id} refreshKey={refreshKey} />
+            )}
+
+            {tab === "contract" && (
+              <ContractPanel projectId={detail.project.id} refreshKey={refreshKey} />
+            )}
+
+            {tab === "opening" && (
+              <OpeningPanel projectId={detail.project.id} refreshKey={refreshKey} />
+            )}
+
+            {tab === "genesis" && (
+              <GenesisPanel projectId={detail.project.id} refreshKey={refreshKey} />
+            )}
+
+            {tab === "architecture" && (
+              <ArchitecturePanel projectId={detail.project.id} refreshKey={refreshKey} />
+            )}
+
+            {tab === "pipeline" && (
+              <div style={{ display: "grid", gap: 12 }}>
+                <ArchitectureV2Panel projectId={detail.project.id} refreshKey={refreshKey} />
+                <ValidationHistoryPanel projectId={detail.project.id} />
+              </div>
+            )}
+
+            {tab === "canon" && (
+              <CanonPanel projectId={detail.project.id} refreshKey={refreshKey} />
+            )}
+
+            {tab === "unknown" && (
+              <UnknownPanel projectId={detail.project.id} refreshKey={refreshKey} />
+            )}
+
+            {tab === "signals" && (
+              <SignalPanel
+                projectId={detail.project.id}
+                refreshKey={refreshKey}
+                chapterId={chapterId}
+              />
             )}
 
             {tab === "director" &&
@@ -467,6 +578,7 @@ export default function App() {
               ) : (
                 <Empty>正在加载状态…</Empty>
               ))}
+            </ErrorBoundary>
           </main>
         </div>
       )}

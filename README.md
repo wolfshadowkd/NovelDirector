@@ -3,10 +3,11 @@
 状态优先的 AI 网文共创平台。**正文是叙事状态的渲染产物**：LLM 只提议与渲染，
 确定性引擎负责约束、记账、校验与回放。改剧情先改状态，再重新渲染。
 
-> 当前版本：**v0.1 可运行 MVP**（2026-10-30 更新）。
-> 已实现冷启动引导、书架、世界圣经/计划基线、导演台（多轮选项 + 自定义推进）、
-> Delta 提交、状态重放与回滚、逐 Beat 正文渲染、域审校、定稿、伏笔看板、导出，
-> 以及 React 工作台。
+> 当前版本：**v0.2 架构重构**（2026-11-12 更新）。
+> 开书改为四道服务端确认门（内核 → 圣经 → 初始状态 → 规划与契约），章节写作改为
+> Spec → 事实草案 → 正文 → 正典提交的流水线；每段可单独重跑，blocking 只由确定性
+> 检查产生。书架、导演台、状态重放与回滚、逐 Beat 渲染、域审校、定稿、伏笔证据链、
+> 导出与 React 工作台均保留。
 >
 > LLM 走统一网关（`app/services/model_gateway.py`）：可接本地 Ollama/vLLM 或任意
 > OpenAI 兼容端点，模型不可用时按 `LLM_FALLBACK_TO_FAKE` 降级到确定性 Fake。
@@ -27,8 +28,8 @@
 7. 定稿后正文与状态冻结；要改剧情只能回滚。
 8. 降级（Fake 兜底）或空输出的渲染不得定稿；采纳单拍只会追加新版本，不改写历史。
 
-详细契约见 [`docs/contracts/`](docs/contracts/)，架构取舍见
-[`docs/architecture/DECISIONS.md`](docs/architecture/DECISIONS.md)。
+详细契约见 [`docs/产品系统设计文档-v2.0.md`](docs/产品系统设计文档-v2.0.md)（唯一设计文档），
+数据结构以 [`docs/schema-v2.sql`](docs/schema-v2.sql) 为唯一事实源。
 
 ---
 
@@ -56,6 +57,7 @@ NovelDirector/
 │   │   ├── schemas/             # Pydantic 契约
 │   │   └── services/
 │   │       ├── state/           # committer / projector / rules / replay / rollback
+│   │       ├── arch_v2/         # 架构 v2：四道开书门 + Spec/Delta/Render/Canon
 │   │       ├── director.py      # 会话、选项、试演
 │   │       ├── director_context.py  # 上下文装配（状态 + 钩子 + must_happen）
 │   │       ├── render.py        # 渲染、校审、定稿、采纳
@@ -66,16 +68,13 @@ NovelDirector/
 │   │       ├── fake_llm.py      # 确定性降级文本与评分
 │   │       ├── export.py        # 导出预览与下载
 │   │       └── projects.py      # 项目创建 + Demo fixture
-│   ├── migrations/              # Alembic 0001–0010
-│   └── tests/                   # 222 个测试
+│   ├── migrations/              # Alembic 0001–0027
+│   └── tests/                   # 606 个测试
 ├── frontend/
-│   └── src/                     # App、书架、冷启动、导演台、正文、状态、回滚、导出
+│   └── src/                     # App、书架、开书四步、导演台、正文、状态、回滚、导出
 ├── docs/
-│   ├── PRD-AI商业网文共创平台.pdf
-│   ├── schema.sql               # 原始设计基线（未修改）
-│   ├── contracts/               # 字段字典、枚举、状态机、版本语义
-│   ├── architecture/            # ADR、实施计划、系统架构
-│   └── review/                  # PRD/Schema 复审
+│   ├── 产品系统设计文档-v2.0.md   # 唯一设计文档（含 .pdf 版）
+│   └── schema-v2.sql            # 数据结构唯一事实源（66 表，空库可执行）
 ├── infra/
 │   ├── compose.yaml             # pgvector/pg16 + 可选 Redis
 │   └── initdb/                  # 扩展初始化
@@ -203,7 +202,7 @@ npm run dev
 
 ```bash
 cd backend
-alembic current          # 0010 (head)
+alembic current          # 0027 (head)
 alembic upgrade head
 alembic downgrade -1     # 仅本地开发使用
 ```
@@ -220,10 +219,51 @@ alembic downgrade -1     # 仅本地开发使用
 | `0008_prd_v132_columns` | PRD v1.3.2：作者意图、章节篇幅档位、正文版本来源 |
 | `0009_director_rounds` | 导演台多轮：`round_no`、选项来源 |
 | `0010_usage_round` | 用量记录归属到导演轮次 |
+| `0011_project_purge` | 彻底删除已归档小说：append-only 触发器的显式逃生阀 |
+| `0012_narrativeos_p0` | NarrativeOS v3.2 P0：独立契约、T=0 运行时基线、豁免、Canon 事件类型、定稿记录、outbox |
 
-原始 `docs/schema.sql` 保持不动；所有结构性修正都在
-`backend/app/db/contract_fixes*.sql` 与迁移中。当前 head 下公共 schema 共
-**43 张表**（41 设计表 + `narrative_branches` + `alembic_version`）。
+上表只记到 `0012`。之后的迁移把库整体对齐到《产品系统设计文档 v2.0》：
+
+| 迁移 | 内容 |
+|---|---|
+| `0013_gate_results` | 门禁结果落成可引用制品（三态判定） |
+| `0014_story_kernels` | 故事内核独立成表 |
+| `0015_kernel_fields_v2` | 内核字段按 v2.0 口径调整 |
+| `0016_schema_v2_align` | 全库对齐 `schema-v2.sql` |
+| `0017_kernel_to_projects` | 内核并入 `projects` 当前值，门禁放开为字符串 |
+| `0018_contract_to_bible` | 契约并入圣经，`narrative_contracts` 退场 |
+| `0019_baseline_to_genesis` | 运行时基线收敛为 Genesis 快照 |
+| `0020_must_present` | 呈现义务收敛为一个布尔 |
+| `0021_narrative_dual_track_and_working_state` | 叙事意图与事实状态双轨：`narrative_arcs`、章节工作态沙盒、`beat_plans`、`choice_options.dramatic_intent` |
+| `0022_kernel_document` | 故事内核文档化（字段包装 `{value,status,source}`） |
+| `0023_contract_document` | 契约文档化：两段编译（baseline / structural）与判定器绑定 |
+| `0024_opening_conditions` | 开局条件独立成文档（「故事从哪一刻开始」） |
+| `0025_genesis` | 初始状态独立成文档：域清单、未决项、确认门 |
+| `0026_narrative_architecture` | 叙事架构：主线/支线、因果链、结局要求 |
+| `0027_architecture_v2` | 架构 v2：`story_bibles`、`canon_events`、`delta_drafts(+items)`、`chapter_specs`、`validation_runs`、`dependency_edges`、`unknown_items`、`foreshadow_events`、`canon_commits`；`projects.bible_version`；`foreshadows` 扩列；`foreshadow_state` 增 `planned` |
+
+当前 head 是 `0027`。公共 schema 共 **66 张表**（`alembic_version` 另计），与
+`docs/schema-v2.sql` 逐列一致；`narrative_contracts` / `runtime_baselines` /
+`story_kernels` 已在 0018–0019 退场。
+
+`0027` 的十张新表分三层，别混着读：
+
+| 层 | 表 | 谁是权威 |
+|---|---|---|
+| 上游文档 | `story_bibles` | 每次写入都是新版本；只有确认才推进 `projects.bible_version` |
+| 事实层 | `canon_events`、`canon_commits` | 事实权威仍是 `state_deltas` + `delta_items`（append-only）；`canon_events` 只是已提交事实的语义索引 |
+| 工作态 | `delta_drafts`、`delta_draft_items`、`chapter_specs`、`validation_runs` | 可重跑、可丢弃；只有提交才写事实层 |
+| 派生索引 | `dependency_edges`、`unknown_items`、`foreshadow_events` | 可重建，**永不阻断**提交 |
+
+0012 引入的 4 张运行时表逐一对应 v3.2 的四条不变量（前两张已在 v2.0 中并走）：
+
+| 表 | 守什么 | 现状 |
+|---|---|---|
+| `narrative_contracts` | 契约是**尺子**：版本化、四档强度、只有 `confirmed` 参与闸门 | 0018 并入圣经 |
+| `runtime_baselines` | 运行时是**投影**：T=0 基线不可变、带校验和与归约器版本 | 0019 收敛为 Genesis |
+| `gate_waivers` | 豁免是**一等制品**：规则、范围、理由、批准人、过期时间一个都不能少 | 保留 |
+| `chapter_finalizations` | 定稿是**原子**：正文版本、Canon 版本、基线/契约版本、闸门结果与豁免快照同事务 | 保留 |
+
 
 ---
 
@@ -234,7 +274,7 @@ cd backend
 .venv/bin/python -m pytest -q
 ```
 
-最近一次运行结果（2026-11-01）：**222 passed, 0 warnings in 17.1s**。
+最近一次运行结果（2026-11-12）：**606 passed in 63.2s**。
 
 测试使用独立数据库 `noveldirector_test`。fixture 会执行：
 
@@ -278,7 +318,6 @@ make lint         # 等价于 ruff check app tests && npx tsc -b
 | `GET` | `/api/platforms` | 平台配置（含校审通过线） |
 | `GET` | `/api/craft/taxonomy` | 钩子 / 爽点 / 拍子词表（前后端共用） |
 | `GET` | `/api/onboarding/benchmarks` | 冷启动对标作品 |
-| `POST` | `/api/onboarding/analyze` | 题材与卖点分析 |
 | `POST` | `/api/onboarding/market-fit` | 市场匹配评估 |
 | `POST` | `/api/onboarding/generate-bible` | 生成世界圣经 |
 | `POST` | `/api/onboarding/generate-plan` | 生成计划与章节目标 |
@@ -330,6 +369,39 @@ make lint         # 等价于 ruff check app tests && npx tsc -b
 | `GET` | `/api/projects/{id}/chapters/{cid}/versions/{vid}` | 正文全文 |
 | `GET` | `/api/projects/{id}/export/preview` | 导出预览 |
 | `GET` | `/api/projects/{id}/export/download?format=txt\|markdown` | 导出下载 |
+| `GET` | `/api/projects/{id}/architecture/authority` | 权威归属表（谁说了算 / 谁不许越权） |
+| `GET` | `/api/projects/{id}/architecture/conflicts` | 冲突矩阵与模型 severity 上限 |
+| `GET` | `/api/projects/{id}/architecture/onboarding` | 四道开书门的状态与下一步 |
+| `POST` | `/api/projects/{id}/architecture/onboarding/kernel/confirm` | 第 1 步确认：写内核并派生 Baseline 契约 |
+| `POST` | `/api/projects/{id}/architecture/onboarding/bible/confirm` | 第 2 步确认：写 Bible 新版本并推进 `bible_version` |
+| `POST` | `/api/projects/{id}/architecture/onboarding/opening/draft` | 推导开局条件草案（不落库，可换锚点重来） |
+| `POST` | `/api/projects/{id}/architecture/onboarding/genesis/confirm` | 第 3 步确认：服务端跑完整自检后冻结 Genesis |
+| `POST` | `/api/projects/{id}/architecture/onboarding/finalize` | 第 4 步：规划 + 结构性契约同事务建书 |
+| `POST` | `/api/projects/{id}/architecture/contract/compile` | 编译契约（`baseline` / `structural`，可只预览） |
+| `GET` / `PUT` | `/api/projects/{id}/architecture/bible` | 读当前 Bible / 写新版本（草案） |
+| `POST` | `/api/projects/{id}/architecture/bible/confirm` | 确认当前 Bible 草案 |
+| `GET` | `/api/projects/{id}/architecture/specs` | 已编译的 Chapter Spec 列表 |
+| `GET` | `/api/projects/{id}/architecture/specs/{cid}` | 读某章 Spec |
+| `POST` | `/api/projects/{id}/architecture/specs/{cid}/compile` | 编译 Direction → Scene → Beat |
+| `POST` | `/api/projects/{id}/architecture/specs/{cid}/approve` | 批准 Spec |
+| `GET` / `PUT` | `/api/projects/{id}/architecture/drafts/{did}` | 读 / 改事实草案明细 |
+| `POST` | `/api/projects/{id}/architecture/drafts/{did}/approve` | 批准草案（还不写事实） |
+| `POST` | `/api/projects/{id}/architecture/drafts/{did}/commit` | 原子提交：Delta + Canon + 正文 + 派生索引 |
+| `GET` | `/api/projects/{id}/architecture/validations` | 校验历史（最近 N 次） |
+| `GET` | `/api/projects/{id}/architecture/validations/{id}` | 单次校验明细（blocking 由代码计算） |
+| `GET` | `/api/projects/{id}/architecture/pipeline/pending` | 待推进章节与断点 |
+| `GET` | `/api/projects/{id}/architecture/pipeline/{cid}` | 一章四阶段状态与可续跑位置 |
+| `POST` | `/api/projects/{id}/architecture/pipeline/run` | 跑流水线（`stop_after=spec\|draft\|render\|commit`） |
+| `GET` | `/api/projects/{id}/architecture/canon/events` | 已提交的正典事件（语义索引） |
+| `GET` | `/api/projects/{id}/architecture/provenance` | 依赖边与过期下游对象 |
+| `GET` | `/api/projects/{id}/architecture/unknown` | 未决问题（可按状态过滤） |
+| `POST` | `/api/projects/{id}/architecture/unknown/refresh` | 重建未决索引 |
+| `POST` | `/api/projects/{id}/architecture/unknown/{uid}/resolve` | 裁决未决问题 |
+| `GET` | `/api/projects/{id}/architecture/narrative` | 叙事信号快照（派生，永不阻断） |
+| `POST` | `/api/projects/{id}/architecture/narrative/recompute` | 重算叙事信号 |
+| `GET` / `POST` | `/api/projects/{id}/architecture/foreshadows` | 伏笔列表 / 规划一条新伏笔 |
+| `POST` | `/api/projects/{id}/architecture/foreshadows/{fid}/advance` | 推进生命周期（必须带证据） |
+| `GET` | `/api/projects/{id}/architecture/foreshadows/{fid}/evidence` | 伏笔证据链 |
 | `GET` / `PUT` | `/api/system/model-config` | 查看 / 切换 LLM 配置（运行期生效） |
 | `POST` | `/api/system/model-config/test` | 连通性测试 |
 | `GET` | `/api/system/logs/llm`、`/api/system/logs/system` | 日志 |
@@ -342,26 +414,61 @@ Delta、导演选项与渲染等写接口支持 `X-Idempotency-Key` 请求头。
 
 ## 8. 一次完整闭环
 
-1. **冷启动**（或一键 Demo）：题材分析 → 世界圣经 → 计划 → 章节目标（含章末钩子
-   与规划爽点）→ 场景与 Beat。
-2. **导演会话**：生成 4 个候选（推进主线、角色成长、冲突升级、反转），可多轮重roll。
-3. **试演**：只生成预览文本，不改状态。
-4. **确认选项**：校验 ActionContract → 写 Delta/items → 投影状态 →
-   `state_version+1` → 章节 `directing` → 派生 Spec。
-5. **渲染**：门禁检查 → 网关逐 Beat 渲染（模型不可用则降级并打标记）→
-   组装 `chapter_versions`。可用 `?background=true` 轮询 `/render-jobs/{job_id}`。
-6. **改单拍**：重渲染某拍 → 查看候选拍 → 采纳（追加新版本，旧版本保留）。
-7. **校审**：硬检查 + 七维评分，按平台通过线判定。
-8. **定稿**：要求当前正文版本 + 非降级 + 通过报告，写 `chapter_finalize` 快照。
-9. **回滚**：预览影响面 → fork 新分支 → superseded 旧 Delta → 章节
-   `invalidated` → 旧正文非当前。
-10. **重新推进**：在新分支提交新 Delta → 重新渲染，生成新版本。
-11. **滚动开卷**：本卷全部定稿后 `POST /plan/volumes` 追加下一卷的章节、场景与拍。
-12. **导出**：预览 → 下载（`txt` / `md`）。
+### 8.1 开书四道门
 
-浏览器手工验证记录：创建 → 4 选项 → 试演 → 提交 v1 → 渲染 2164 字 →
-校审 70.6 通过 → 定稿 → 回滚到 v0（分支 #2、章节 invalidated）→ 渲染 409 →
-新 Delta → 重新渲染 v2。
+开书不是一个表单，而是四道**有服务端确认门的产物**。生成完成不等于通过：只有确认
+接口才会写权威文档。
+
+1. **故事内核**：原始创意直接进 Story Kernel Generator → 提炼内核 →
+   `POST /architecture/onboarding/kernel/confirm` 写 `projects.kernel`，
+   同时派生 Baseline 契约的第一段（身份 / 世界 / 规则）。
+2. **世界圣经**：按已确认的内核生成 Bible 草案 → 确认时写 `story_bibles` 新版本并
+   推进 `projects.bible_version`，把引用它的下游标成 stale；建书时再登记
+   Bible → Contract / Planning / Spec 的依赖边。
+3. **初始状态**：生成开局条件并确认时间锚点 → 生成 Genesis 草案 → 确认接口在服务端
+   跑完整自检（未来事件泄漏、人物存在状态与锚点冲突、未初始化域），才把
+   `lifecycle_status` 写成 `confirmed` 并冻结。
+4. **规划与契约**：生成叙事架构与前三章细纲 → 编译结构性契约 → 建书事务一次性写
+   内核 / 圣经 / Genesis / 规划 / 契约，返回第一章节 id。
+   结构性契约必须非空：模型给不出任何规则时按已确认的内核与 Bible 回落到确定性
+   基线（并在 `problems` 里说明），空契约不能作为已确认契约落库。
+   落库的契约只用**服务端这次编译**的产物：同一批规则投影成两份——文档
+   `world_bibles.contract`（`statement` / `scope: str` / `source_refs`，给作者读）
+   与条款 `world_bibles.rules`（`judge` / `params` / `scope`，给闸门查）。
+   页面上的「编译并预览」只是预览，不接受作者编辑，因此不会出现两套契约。
+
+`GET /architecture/onboarding` 随时回答「现在卡在哪一步」：四道门各自的 `done`、
+`next_step`、`bible_version`、`state_version` 都由服务端算，前端不猜。
+
+### 8.2 章节流水线：Spec → Draft → Render → Commit
+
+每一章都走同一套四段，**每段都能单独重跑**（真实创作里最常见的不是从零生成）：
+
+1. **Spec**：`POST /architecture/specs/{cid}/compile` 把 Bible / 契约 / 规划 / 当前状态
+   编成 Direction → Scene → Beat 三段。Spec 是渲染的唯一输入契约。
+2. **Draft**：`POST /architecture/pipeline/run?stop_after=draft` 从 Spec 提取事实草案
+   （`delta_drafts` + `delta_draft_items`），每条写明主体、域、路径、操作、前后值与
+   `must_present`。`before_value` 由投影器按当前状态填，不由模型编。
+3. **Render**：正文按 Spec 逐 Beat 渲染。校验没过就不写正文——流水线在草案存在
+   blocking 时直接停在这一段。模型降级会在正文版本上打 `render_params.degraded`
+   标记，并在定稿时被拦下。
+4. **Commit**：草案必须由作者批准；提交时重新跑确定性校验 → 复用
+   `state_service.commit_delta`（乐观锁 + 幂等）→ 写 `canon_events` / `canon_commits`，
+   再刷新伏笔证据链、叙事信号与依赖边。派生层失败不阻断提交，索引下次重建补齐。
+
+blocking 只由**确定性检查**产生（版本过期、章节已定稿、重复序号、缺失主体…）。
+模型输出的问题一律经 `authority.monotonic_severity(..., ceiling="warning")` 压到
+warning/advisory，`validation_runs.blocking_issue_ids` 只读代码算出的集合。
+
+### 8.3 写完之后
+
+- **回滚**：预览影响面 → fork 新分支 → superseded 旧 Delta → 章节 `invalidated` →
+  旧正文非当前；在新分支重新提交与渲染。
+- **上游改动**：改 Bible 后 `GET /architecture/provenance` 给出过期的下游对象
+  （stale 不是错误，但必须复核）。
+- **伏笔**：规划期只能创建 `planned`；每次转移必须带证据（章节或 Canon 事件），
+  证据链在 `foreshadow_events`。
+- **导出**：预览 → 下载（`txt` / `md`）。
 
 ---
 
@@ -376,14 +483,16 @@ Delta、导演选项与渲染等写接口支持 `X-Idempotency-Key` 请求头。
 - **回滚范围**：只能回滚当前分支上的历史版本；不能直接切到其他分支继续写。
 - **发布**：`published` 状态与平台回写未实现；导出（txt/markdown）已可用。
 - **快照校验**：`checksum` 已写入，但失败时不会自动降级重放。
-- **契约细节**：实体/字段集合已由测试与 YAML 自动比对；`to_value` 形状、
+- **契约细节**：实体/字段集合已由测试对真库触发器自动比对；`to_value` 形状、
   CAS 规则仍需人工同步。
 - **鉴权**：仅 `dev` 模式固定用户；生产鉴权未实现。
+- **架构 v2 的边界**：确定性检查覆盖版本、序号、主体存在性与章节状态；语义级
+  （人物动机是否成立、伏笔是否自然）仍依赖模型 warning，不做自动拦截。
+  `unknown_items` / `narrative_state_entries` / `dependency_edges` 都是派生索引，
+  可随时重建，**不参与闸门**。
 
 设计与偏离的完整清单见
-[`docs/architecture/DECISIONS.md`](docs/architecture/DECISIONS.md) 的
-「实现结果与偏离」和
-[`docs/architecture/IMPLEMENTATION_PLAN.md`](docs/architecture/IMPLEMENTATION_PLAN.md)。
+[`docs/产品系统设计文档-v2.0.md`](docs/产品系统设计文档-v2.0.md)。
 
 ---
 
@@ -391,25 +500,18 @@ Delta、导演选项与渲染等写接口支持 `X-Idempotency-Key` 请求头。
 
 | 路径 | 说明 |
 |---|---|
-| `docs/PRD-AI商业网文共创平台.pdf` | PRD |
-| `docs/schema.sql` | 原始 DDL 设计基线（未修改） |
-| `docs/002_to_v1.3.sql` | v1.3 增量设计脚本 |
-| `docs/M1-StateService接口与模块设计.pdf` | M1 设计 |
-| `docs/单章推进时序说明（整改对照件）.pdf` | 单章推进时序整改对照 |
-| `docs/review/PRD_SCHEMA_REVIEW.md` | P0/P1/P2 复审 |
-| `docs/review/PRD_V132_REVIEW.md` | PRD v1.3.2 复审 |
-| `docs/review/PRD_V13_UI_REVIEW.md` | UI 复审 |
-| `docs/review/DIRECTOR_DESK_REVIEW.md` | 导演台复审 |
-| `docs/review/CODE_VS_DESIGN_REVIEW.md` | 代码与设计一致性复审 |
-| `docs/contracts/README.md` | 契约索引 |
-| `docs/contracts/delta_field_dictionary.yaml` | Delta 字段字典 |
-| `docs/contracts/enums.md` | 枚举清单 |
-| `docs/contracts/chapter_state_machine.md` | 章节状态机 |
-| `docs/contracts/project_lifecycle.md` | 项目生命周期 |
-| `docs/contracts/versioning.md` | 版本/分支/重放 |
-| `docs/architecture/SYSTEM_ARCHITECTURE.md` | 目标架构与数据流 |
-| `docs/architecture/DECISIONS.md` | ADR 与结论 |
-| `docs/architecture/IMPLEMENTATION_PLAN.md` | 实施结果与后续计划 |
+| `docs/产品系统设计文档-v2.0.md` | 唯一设计文档（产品定位、流程、模块、数据定义、校验、接口、实施顺序） |
+| `docs/产品系统设计文档-v2.0.pdf` | 同上，PDF 版 |
+| `docs/schema-v2.sql` | 数据结构唯一事实源（66 表 / 26 枚举，空库可直接 `psql -f`） |
+
+文档与实现的一致性不是靠人工维护的：
+
+- `backend/tests/test_schema_doc_contract.py` 逐表逐列比对 `schema-v2.sql` 与迁移到 head 的库
+  （表 / 列 / 类型 / 可空性 / 枚举取值 / 唯一与外键约束），任一侧多出或缺少都失败。
+- `backend/tests/test_field_vocabulary.py` 把应用层字段词表钉在真库触发器口径上。
+- `backend/tests/test_contracts.py` 锁住枚举取值与 Delta 明细的呈现义务口径。
+
+改结构的顺序：迁移 → 同步 `schema-v2.sql` → 跑上述测试；三步缺一即视为漂移。
 
 ---
 

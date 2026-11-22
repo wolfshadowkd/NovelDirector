@@ -52,7 +52,7 @@ async def get_model_config() -> ModelConfigSchema:
 
 @router.put("/model-config", response_model=ModelConfigSchema)
 async def update_model_config(payload: UpdateModelConfigRequest) -> ModelConfigSchema:
-    """保存档位并切换生效 provider（进程内，重启后回到 .env 的值）。"""
+    """保存档位并切换生效 provider（持久化落盘，服务重启或重编译后保持不变）。"""
     updates = payload.model_dump(exclude_unset=True)
     return model_config_manager.update_config(updates)
 

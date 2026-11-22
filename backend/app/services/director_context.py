@@ -26,7 +26,8 @@ from app.db.session import fetch_all
 from app.services import craft
 from app.services.common import uuid_or_none
 from app.services.state.enums import enum_value_hint
-from app.services.state.field_dictionary import FIELD_DICTIONARY
+from app.services.state.field_dictionary import FIELD_DICTIONARY, FIELD_PREFIXES
+from app.services.state.value_shape import shape_hints
 
 #: 未回收/未彻底废弃的伏笔状态。与 drift.py 的口径保持一致。
 OPEN_FORESHADOW_STATES = {"planted", "reinforced", "misdirected"}
@@ -61,6 +62,11 @@ _HANDLE_PREFIX: dict[str, str] = {
     "item_holding": "i",
     "goal": "g",
 }
+
+#: 少数 entity_type 借用另一种类型的代号：`knowledge.add` 的 entity_id 就是
+#: 角色 id（`ENTITY_TABLE` 里 knowledge -> characters）。别名只影响「去哪张
+#: 代号表里找」，不改变实体类型本身。
+_HANDLE_TYPE_ALIASES: dict[str, str] = {"knowledge": "character"}
 
 #: prompt 里最多列多少个实体，避免上下文无限膨胀。
 _MAX_ROWS = 12
@@ -115,8 +121,16 @@ class DirectorContext:
     previous_titles: list[str] = field(default_factory=list)
     #: 短代号 -> 真 UUID（"c1" -> "69c78cbe-..."）。
     handles: dict[str, str] = field(default_factory=dict)
+    #: (entity_type, 短代号) -> UUID。光有 `handles` 是不够的：`g3` 是 goal 的
+    #: 代号，模型把它写进 `{"type":"world","id":"g3"}` 时，只看全局表会换出一个
+    #: **goal** 的 UUID，硬过滤随后拿它去查 world_bibles 必然查不到，一个本来
+    #: 合法的选项就这样被判死。
+    handles_by_type: dict[tuple[str, str], str] = field(default_factory=dict)
     #: (entity_type, 标签) -> UUID，只登记标签在该类型内唯一的那些。
     labels: dict[tuple[str, str], str] = field(default_factory=dict)
+    protagonist_id: str | None = None
+    chapter_goal_id: str | None = None
+    main_thread_id: str | None = None
 
     def block(self) -> str:
         if not self.lines:
@@ -129,6 +143,9 @@ class DirectorContext:
         三种写法都接受，按可靠性排序：
 
         1. 短代号（`c1`）——prompt 现在只给这个，模型复制 2-3 个字符是可靠的；
+           给了 `entity_type` 就**只在该类型的代号里找**（`knowledge` 借用角色
+           代号，见 `_HANDLE_TYPE_ALIASES`）。跨类型命中一律算认不出：把 `g3`
+           当 world 用，只会换出一个注定过不了校验的 id。
         2. 完整 UUID——模型偶尔会照抄成功，或来自 fake provider / 旧 prompt；
         3. 标签（`林越`）——模型很擅长抄名字，但名字可能重名，所以只认唯一的。
 
@@ -138,13 +155,23 @@ class DirectorContext:
         raw = str(value or "").strip()
         if not raw:
             return None
-        if raw in self.handles:
+        if entity_type:
+            owner = _HANDLE_TYPE_ALIASES.get(entity_type, entity_type)
+            handle = raw if (owner, raw) in self.handles_by_type else raw.lower()
+            if (owner, handle) in self.handles_by_type:
+                return self.handles_by_type[(owner, handle)]
+        elif raw in self.handles:
             return self.handles[raw]
+        elif raw.lower() in self.handles:
+            return self.handles[raw.lower()]
         exact = uuid_or_none(raw)
         if exact:
             return exact
         if entity_type and (entity_type, raw) in self.labels:
             return self.labels[(entity_type, raw)]
+        clean_raw = raw.strip("\"'“”‘’ ")
+        if entity_type and (entity_type, clean_raw) in self.labels:
+            return self.labels[(entity_type, clean_raw)]
         return None
 
 
@@ -157,6 +184,7 @@ def _index_handles(ctx: DirectorContext) -> None:
             handle = f"{prefix}{index}"
             row["handle"] = handle
             ctx.handles[handle] = row["id"]
+            ctx.handles_by_type[(entity_type, handle)] = row["id"]
             key = (entity_type, row["label"])
             label_counts[key] = label_counts.get(key, 0) + 1
             ctx.labels[key] = row["id"]
@@ -284,10 +312,15 @@ def _must_happen_rows(chapter: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _field_hint() -> str:
-    parts = [
-        f"{entity_type}: {'|'.join(sorted(fields))}"
-        for entity_type, fields in sorted(FIELD_DICTIONARY.items())
-    ]
+    """prompt 里的【允许的组合】：直接由 `FIELD_DICTIONARY` 拼，不另抄一份。
+
+    命名空间字段（`plugin_data.*` / `plugin_state.*`）以前缀形式出现，模型才知道
+    可以自己造后缀。
+    """
+    parts = []
+    for entity_type, fields in sorted(FIELD_DICTIONARY.items()):
+        names = sorted(fields) + [f"{p}*" for p in FIELD_PREFIXES.get(entity_type, ())]
+        parts.append(f"{entity_type}: {'|'.join(names)}")
     return "；".join(parts)
 
 
@@ -312,15 +345,63 @@ async def build(
     ctx.previous_titles = await _previous_titles(session, session_id, previous_limit)
 
     protagonist = _protagonist(state)
+    if protagonist and protagonist.get("id"):
+        ctx.protagonist_id = str(protagonist["id"])
+
+    # 解析当前章节目标 ID 供智能兜底
+    c_goal_id = chapter.get("goal_id")
+    if c_goal_id:
+        ctx.chapter_goal_id = str(c_goal_id)
+    else:
+        cno = chapter.get("chapter_no")
+        for g in state.get("goal_progress") or []:
+            if g.get("level") == "chapter" and (cno is None or g.get("ref_no") == cno) and g.get("id"):
+                ctx.chapter_goal_id = str(g["id"])
+                break
+        if not ctx.chapter_goal_id:
+            for g in state.get("goal_progress") or []:
+                if g.get("id"):
+                    ctx.chapter_goal_id = str(g["id"])
+                    break
+
+    # 解析主线/活跃剧情线 ID 供智能兜底
+    for t in state.get("threads") or []:
+        if t.get("is_main") and t.get("id"):
+            ctx.main_thread_id = str(t["id"])
+            break
+    if not ctx.main_thread_id:
+        open_ths = _open_threads(state)
+        if open_ths and open_ths[0].get("id"):
+            ctx.main_thread_id = str(open_ths[0]["id"])
+        elif state.get("threads") and state["threads"][0].get("id"):
+            ctx.main_thread_id = str(state["threads"][0]["id"])
+
     if protagonist:
+        emotion = protagonist.get("current_emotion")
+        label = emotion.get("label") if isinstance(emotion, dict) else None
         ctx.lines.append(
             "【主角】"
             f"{protagonist.get('name')}"
             f"（{protagonist.get('status')}）"
-            f" 当前目标={_clip(protagonist.get('current_goal') or '未设定', 60)}"
-            f" 情绪={_clip(protagonist.get('emotion') or '未设定', 16)}"
+            f" 核心欲望={_clip(protagonist.get('core_desire') or '未设定', 60)}"
+            f" 情绪={_clip(label or protagonist.get('emotion') or '未设定', 16)}"
         )
-        power = protagonist.get("power_state")
+        # 人物目标栈（文档 §6.10）：主角「此刻想要什么」由 character_goals 回答，
+        # `characters.current_goal` 只是旧口径的遗留列。
+        stack = [
+            g
+            for g in state.get("character_goals", [])
+            if str(g.get("character_id")) == str(protagonist.get("id"))
+            and g.get("status") == "active"
+        ]
+        if stack:
+            ctx.lines.append(
+                "【主角目标栈】"
+                + "；".join(
+                    f"{g.get('horizon')}·{_clip(g.get('content'), 30)}" for g in stack[:4]
+                )
+            )
+        power = protagonist.get("plugin_data") or protagonist.get("power_state")
         if isinstance(power, dict) and power:
             ctx.lines.append(f"【主角状态量】{_clip(power, 90)}")
 
@@ -334,7 +415,7 @@ async def build(
             "【其他角色】"
             + "；".join(
                 f"{c.get('name')}（{c.get('role')}/{c.get('status')}）"
-                f" 目标={_clip(c.get('current_goal') or '未设定', 28)}"
+                f" 欲望={_clip(c.get('core_desire') or c.get('current_goal') or '未设定', 28)}"
                 for c in others[:6]
             )
         )
@@ -463,12 +544,24 @@ def whitelist_block(ctx: DirectorContext) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _shape_hint_block() -> str:
+    hints = shape_hints()
+    if not hints:
+        return ""
+    return "【取值长度与范围】" + "；".join(hints) + "。超出会被截断或拒绝。\n"
+
+
 def field_block() -> str:
     return (
         "【允许的 entity_type.field 组合】"
         + _field_hint()
         + "\n【枚举字段只能取这些值】"
         + enum_value_hint()
+        # `world` 是项目级单例（`world_bibles` 按 project_id 定位），白名单里
+        # 根本没有它的 id。不说清楚，模型会随手编一个（实测写了 `g3`，那其实
+        # 是目标代号），硬过滤拿它去查 world_bibles 必然查不到。
+        + "\n【单例实体】world 没有 id：items 里写 entity_type=world 时 entity_id "
+        '留空即可；target_entities 里写 {"type":"world"} 就行，不要编代号。\n'
         +         "\n【只能新增、不需要 entity_id 的】timeline.add_event（新事件）、"
         "knowledge.add（entity_id 填角色代号，如 c1）\n"
         # 模型很容易把 knowledge.add 的 to_value 写成一句人话；提交时才要求
@@ -480,4 +573,7 @@ def field_block() -> str:
         # 写 25 会直接 numeric field overflow（NUMERIC(4,3) 上限 9.999）。
         "【to_value 的量纲】thread.progress 是 0~1 的小数（25% 写 0.25）；"
         "goal.progress 是 0~100 的数（25% 写 25）。两者不要混用。\n"
+        # 列限制（VARCHAR 长度、SMALLINT 范围）来自 `state/value_shape.py`，
+        # 与校验共用同一份注册表——提示词写死一份、代码里再写一份，两份就会漂。
+        + _shape_hint_block()
     )

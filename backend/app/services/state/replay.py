@@ -11,12 +11,17 @@ from app.schemas.contracts import ReconcileReport
 from app.services.state.state_view import (
     STATE_TABLES,
     apply_item_pure,
+    backfill_state_columns,
     clone_state,
     empty_state,
     load_state,
     normalize_state,
     recompute_goal_rollups,
+    snapshot_state,
 )
+
+#: 回滚标记行走的这些行不是「事实」：它们是世代的分界。
+ROLLBACK_EVENT_KIND = "rollback"
 
 
 async def replay_branch(
@@ -47,7 +52,8 @@ async def replay_branch(
     )
 
     if snapshot:
-        state = clone_state(snapshot["snapshot"])
+        state = clone_state(snapshot_state(snapshot["snapshot"]))
+        backfill_state_columns(state)
         base_version = int(snapshot["state_version"])
     else:
         # A forked branch always starts from a snapshot written at its fork
@@ -125,7 +131,7 @@ async def replay_branch(
 async def replay_current(session: AsyncSession, project_id: str) -> dict[str, Any]:
     project = await fetch_one(
         session,
-        "SELECT id, state_version, current_branch FROM projects WHERE id = :pid",
+        "SELECT state_version, current_branch FROM projects WHERE id = :pid",
         pid=project_id,
     )
     if not project:
@@ -133,7 +139,7 @@ async def replay_current(session: AsyncSession, project_id: str) -> dict[str, An
     return await replay_branch(
         session,
         project_id,
-        branch_no=int(project["current_branch"]),
+        branch_no=int(project["current_branch"] or 1),
         target_version=int(project["state_version"]),
     )
 
@@ -483,3 +489,4 @@ def _json(value: Any) -> str:
     import json
 
     return json.dumps(value, ensure_ascii=False, default=str)
+

@@ -39,7 +39,7 @@ const emptyProfile = (provider: string): ProviderProfile => ({
   reviewer_model: "",
   timeout: 60,
   temperature: 0.7,
-  max_tokens: 2048,
+  max_tokens: 16384,
 });
 
 export function ModelConfigModal({ open, onClose, onSaved }: Props) {
