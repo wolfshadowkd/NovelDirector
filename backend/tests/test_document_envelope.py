@@ -2,19 +2,16 @@ from __future__ import annotations
 
 import pytest
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import text
 
-from app.core.errors import Conflict, Forbidden, HardValidationFailed
+from app.core.errors import Forbidden
 from app.main import app
 from app.schemas.document_envelope import (
     AiReviseRequest,
     ApplyRevisionRequest,
-    AuditIssue,
     ConfirmDocRequest,
     FieldPatchRequest,
 )
 from app.services import document_envelope as doc_service
-from app.services.model_gateway import GatewayResponse, model_gateway
 
 
 @pytest.fixture

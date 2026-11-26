@@ -12,7 +12,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import Conflict, Forbidden, HardValidationFailed, NotFound
-from app.db.session import fetch_all, fetch_one
+from app.db.session import fetch_one
 from app.schemas.document_envelope import (
     AiReviseRequest,
     ApplyRevisionRequest,
@@ -21,14 +21,13 @@ from app.schemas.document_envelope import (
     AuditReport,
     CascadeSuggestion,
     ConfirmDocRequest,
-    DocLifecycleStatus,
     DocType,
     DocumentVersionEnvelope,
     FieldPatchRequest,
     ProjectDocPointer,
     RevisionPreview,
 )
-from app.services.common import json_dumps, transaction
+from app.services.common import json_dumps
 from app.services.model_gateway import model_gateway
 
 logger = logging.getLogger("noveldirector.document_envelope")
@@ -226,8 +225,10 @@ async def get_working_envelope(
             "SELECT seed_idea, setup_state FROM projects WHERE id = :project_id",
             project_id=project_id,
         )
-        data: Dict[str, Any] = {}
-        field_sources: Dict[str, FieldSource] = {}
+        data: dict[str, Any] = {}
+        # `FieldSource` 这个类型从来不存在（注解因 `from __future__ import annotations`
+        # 从不求值，所以一直没炸）。这里就是 `compute_initial_field_sources` 的返回形状。
+        field_sources: dict[str, Any] = {}
         if row:
             setup = row.get("setup_state") or {}
             drafts = setup.get("drafts") or {} if isinstance(setup, dict) else {}

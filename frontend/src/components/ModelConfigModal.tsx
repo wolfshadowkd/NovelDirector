@@ -20,7 +20,11 @@ const pickProfile = (config: ModelConfig): ProviderProfile => ({
   reviewer_model: config.reviewer_model,
   timeout: config.timeout,
   temperature: config.temperature,
-  max_tokens: config.max_tokens,
+  // 允许作者清空输入框（会变成 0），但保存时不能真的发 0——那会让每次调用都
+  // 零输出。1024 是「至少能写出半页」的下限。
+  max_tokens: Math.max(1024, Math.round(Number(config.max_tokens) || 0)),
+  reasoning_effort: config.reasoning_effort ?? "auto",
+  thinking_mode: config.thinking_mode ?? "auto",
 });
 
 /** 把当前编辑内容写回它自己的档位，再返回整个配置（切换与保存共用）。 */
@@ -40,6 +44,8 @@ const emptyProfile = (provider: string): ProviderProfile => ({
   timeout: 60,
   temperature: 0.7,
   max_tokens: 16384,
+  reasoning_effort: "auto",
+  thinking_mode: "auto",
 });
 
 export function ModelConfigModal({ open, onClose, onSaved }: Props) {
@@ -283,7 +289,8 @@ export function ModelConfigModal({ open, onClose, onSaved }: Props) {
                             </span>
                             <span
                               style={{ color: "#58a6ff", cursor: "pointer", textDecoration: "underline" }}
-                              onClick={() => setConfig({ ...config, base_url: "http://127.0.0.1:8000/v1" })}
+                              title="vLLM 常用端口 8001（避开 NovelDirector 后端默认使用的 8000 端口）"
+                              onClick={() => setConfig({ ...config, base_url: "http://127.0.0.1:8001/v1" })}
                             >
                               vLLM
                             </span>
@@ -360,6 +367,122 @@ export function ModelConfigModal({ open, onClose, onSaved }: Props) {
                         boxSizing: "border-box",
                       }}
                     />
+                  </div>
+
+                  {/* Thinking Mode */}
+                  <div>
+                    <label style={{ display: "block", fontSize: 13, fontWeight: 500, marginBottom: 6 }}>
+                      思考链模式 (Thinking)
+                    </label>
+                    <select
+                      value={config.thinking_mode ?? "auto"}
+                      onChange={(e) =>
+                        setConfig({
+                          ...config,
+                          thinking_mode: e.target.value as "auto" | "on" | "off",
+                        })
+                      }
+                      style={{
+                        width: "100%",
+                        padding: "8px 10px",
+                        borderRadius: 6,
+                        border: "1px solid #30363d",
+                        backgroundColor: "#0d1117",
+                        color: "#c9d1d9",
+                        fontSize: 13,
+                        boxSizing: "border-box",
+                      }}
+                    >
+                      <option value="auto">自动（推荐）：白名单命中或本地端点按思考模型处理</option>
+                      <option value="on">强制开启：总是注入思考收敛指令</option>
+                      <option value="off">强制关闭：不注入任何思考相关参数</option>
+                    </select>
+                    <div style={{ marginTop: 4, fontSize: 11, color: "#8b949e" }}>
+                      本地跑的新模型常常不在名称白名单里（如 Qwen3.8-27B）。自动模式下本地端点
+                      一律按思考模型处理，并注入「思考收敛硬约束」——漏判会让思考链无上限膨胀，
+                      把 max_tokens 吃光。
+                    </div>
+                  </div>
+
+                  {/* Thinking Effort */}
+                  <div>
+                    <label style={{ display: "block", fontSize: 13, fontWeight: 500, marginBottom: 6 }}>
+                      思考强度 (Reasoning Effort)
+                    </label>
+                    <select
+                      value={config.reasoning_effort ?? "auto"}
+                      disabled={config.thinking_mode === "off"}
+                      onChange={(e) =>
+                        setConfig({
+                          ...config,
+                          reasoning_effort: e.target.value as
+                            | "auto"
+                            | "high"
+                            | "medium"
+                            | "low"
+                            | "minimal",
+                        })
+                      }
+                      style={{
+                        width: "100%",
+                        padding: "8px 10px",
+                        borderRadius: 6,
+                        border: "1px solid #30363d",
+                        backgroundColor: "#0d1117",
+                        color: "#c9d1d9",
+                        fontSize: 13,
+                        boxSizing: "border-box",
+                        opacity: config.thinking_mode === "off" ? 0.5 : 1,
+                        cursor: config.thinking_mode === "off" ? "not-allowed" : "pointer",
+                      }}
+                    >
+                      <option value="auto">跟随服务端默认（不发送该参数）</option>
+                      <option value="high">高 (high)：想得最久，适合架构/大纲</option>
+                      <option value="medium">中 (medium)：折中</option>
+                      <option value="low">低 (low)：更快，适合执笔/校审</option>
+                      <option value="minimal">最低 (minimal)：几乎不思考</option>
+                    </select>
+                    <div style={{ marginTop: 4, fontSize: 11, color: "#8b949e" }}>
+                      只在确认是思考模型时下发（思考链关闭时不发）。它是<strong>起点不是上限</strong>：输出被截断时
+                      仍会自动往下挪一档，「思考吃掉正文」时仍会强压到 minimal——否则「设了 high 就永远
+                      high」，思考链吃光预算的问题会回来。
+                    </div>
+                  </div>
+
+                  {/* Max tokens */}
+                  <div>
+                    <label style={{ display: "block", fontSize: 13, fontWeight: 500, marginBottom: 6 }}>
+                      最大输出 tokens (max_tokens)
+                    </label>
+                    <input
+                      type="number"
+                      min={1024}
+                      max={131072}
+                      step={1024}
+                      value={config.max_tokens}
+                      onChange={(e) => {
+                        const next = Number(e.target.value);
+                        setConfig({
+                          ...config,
+                          max_tokens: Number.isFinite(next) ? next : 0,
+                        });
+                      }}
+                      style={{
+                        width: "100%",
+                        padding: "8px 10px",
+                        borderRadius: 6,
+                        border: "1px solid #30363d",
+                        backgroundColor: "#0d1117",
+                        color: "#c9d1d9",
+                        fontSize: 13,
+                        boxSizing: "border-box",
+                      }}
+                    />
+                    <div style={{ marginTop: 4, fontSize: 11, color: "#8b949e" }}>
+                      思考链和正文<strong>共用</strong>这个预算。开启思考的调用不会低于 32768
+                      （16384 实测被思考吃光、正文零产出）；这里设得更大时按这里来，但不要超过模型的
+                      上下文窗口，否则请求会直接报错。
+                    </div>
                   </div>
 
                   {/* Test Connection Button */}

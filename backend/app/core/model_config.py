@@ -6,7 +6,7 @@ import os
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 from pydantic import BaseModel, Field
@@ -42,6 +42,29 @@ class ProviderProfile(BaseModel):
     timeout: float = Field(default=60.0, description="Request timeout in seconds")
     temperature: float = Field(default=0.7, description="Sampling temperature")
     max_tokens: int = Field(default=16384, description="Max generated tokens")
+    #: 思考强度（`reasoning_effort`）。
+    #:
+    #: `auto` = **不发送**这个字段，交给服务端默认——这也是唯一安全的默认值：
+    #: 远程端点上的非思考模型收到 `reasoning_effort` 可能直接 400，而本机服务
+    #: 认 high/medium/low/minimal 四档（见 `model_gateway._EFFORT_LADDER`）。
+    #:
+    #: 只在**确认是思考模型**的调用上下发（与 `enable_thinking` 同一个条件）。
+    #: 它是**起点不是上限**：截断重试仍会往下挪一档，`reasoning_heavy` 仍会强压
+    #: 到 minimal——否则「设了 high 就一直 high」，思考链吃光预算的问题会回来。
+    reasoning_effort: Literal["auto", "high", "medium", "low", "minimal"] = Field(
+        default="auto", description="Thinking effort: auto | high | medium | low | minimal"
+    )
+    #: 是否按「自带思考链」的模型对待。`auto` 的判定见
+    #: `model_gateway.resolve_thinking()`：名称白名单命中、或端点是本地地址，
+    #: 都按思考模型处理。
+    #:
+    #: 真实故障（2026-11-24）：作者把模型换成 `Qwen3.8-27B-…`，名称不含
+    #: r1/think/reason/qwq/inkling 任一关键词，于是被判成非思考模型——「思考收敛
+    #: 硬约束」不再注入，而这个模型默认就在思考，没人约束它。漏判的代价远大于
+    #: 误判：多注入一段提示词是无害的，少注入会让思考链无上限膨胀。
+    thinking_mode: Literal["auto", "on", "off"] = Field(
+        default="auto", description="Thinking mode: auto | on | off"
+    )
 
 
 class ModelConfigSchema(BaseModel):
@@ -60,6 +83,14 @@ class ModelConfigSchema(BaseModel):
     timeout: float = Field(default=60.0, description="Request timeout in seconds")
     temperature: float = Field(default=0.7, description="Sampling temperature")
     max_tokens: int = Field(default=16384, description="Max generated tokens")
+    #: 思考强度，随档位保存。`auto` = 不下发，交给服务端默认。
+    reasoning_effort: Literal["auto", "high", "medium", "low", "minimal"] = Field(
+        default="auto", description="Thinking effort: auto | high | medium | low | minimal"
+    )
+    #: 思考链开关，随档位保存（本地模型与远程端点可以各自不同）。
+    thinking_mode: Literal["auto", "on", "off"] = Field(
+        default="auto", description="Thinking mode: auto | on | off"
+    )
     #: 保留给离线兜底，但不再暴露成配置项：模型不可用时是否降级由服务端决定。
     fallback_to_fake: bool = Field(
         default=True, description="Fallback to deterministic generator if model errors"

@@ -6,7 +6,7 @@ Step 3A：开局锚点提案（OpeningAnchorProposal）
 
 from __future__ import annotations
 
-from typing import Any, Literal, Optional
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -54,14 +54,6 @@ class OpeningAnchorProposal(BaseModel):
                     f"{opt.occurred_milestone_ids} + {opt.excluded_milestone_ids} != {ordered_ids}"
                 )
         return self
-
-
-class OpeningProposalResponse(BaseModel):
-    """`POST /onboarding/opening/draft` 的返回体。"""
-
-    proposal: OpeningAnchorProposal
-    source: Literal["model", "fallback"] = "model"
-    problems: list[str] = Field(default_factory=list)
 
 
 # ===========================================================================

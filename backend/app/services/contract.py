@@ -32,7 +32,6 @@
 from __future__ import annotations
 
 import hashlib
-import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -928,35 +927,6 @@ async def insert_contract(
     }
 
 
-async def save_contract(
-    session: AsyncSession,
-    project_id: str,
-    clauses: list[dict[str, Any]],
-    *,
-    source: str = SOURCE_AUTHOR,
-    user_id: str | None = None,
-    mode: str = "merge",
-    change_reason: str | None = None,
-) -> dict[str, Any]:
-    """原地改圣经里的规则，**不升版**。
-
-    作者每敲一次「保存」就升一版，会把版本历史变成输入历史；版本只在确认时
-    才有意义。所以保存不写快照，版本号原地不动。
-    """
-    async with transaction(session):
-        await insert_contract(
-            session,
-            project_id,
-            clauses,
-            source=source,
-            status=STATUS_PROPOSED,
-            user_id=user_id,
-            mode=mode,
-            change_reason=change_reason,
-        )
-        return await current_contract(session, project_id)
-
-
 async def create_system_contract(
     session: AsyncSession, project_id: str, user_id: str | None = None
 ) -> dict[str, Any]:
@@ -1792,23 +1762,3 @@ async def list_waivers(session: AsyncSession, project_id: str) -> list[dict[str,
     )
 
 
-def waiver_snapshot(waivers: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """定稿记录里只留必要字段：谁、哪条规则、为什么、到期时间。"""
-    return [
-        {
-            "waiver_id": str(row.get("id")),
-            "gate": row.get("gate"),
-            "rule_key": row.get("rule_key"),
-            "scope": row.get("scope") or {},
-            "reason": row.get("reason"),
-            "approved_by": str(row["approved_by"]) if row.get("approved_by") else None,
-            "expires_at": row.get("expires_at").isoformat()
-            if hasattr(row.get("expires_at"), "isoformat")
-            else row.get("expires_at"),
-        }
-        for row in waivers
-    ]
-
-
-def new_clause_id(prefix: str = "clause") -> str:
-    return f"{prefix}.{uuid.uuid4().hex[:12]}"

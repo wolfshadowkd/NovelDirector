@@ -106,6 +106,31 @@ class DirectorScoresV3(BaseModel):
     novelty: float = Field(default=8.0, ge=0.0, le=10.0)
 
 
+class OppositionV3(BaseModel):
+    """本方案的对抗结构：谁在拦、用什么方式。取自 L1 压力包的组合矩阵。"""
+
+    actor: str = Field(default="", description="谁在拦：对手名或环境压力源（断电/坍塌/感染体）")
+    method: str = Field(default="", description="怎么拦：正面拦截/提前设伏/断退路/制造假象/延迟兑现/针对同伴")
+    target: str = Field(default="", description="它这一拍要拿到什么")
+
+
+class CostPaidV3(BaseModel):
+    """本方案让主角付出的代价。必须具体到可拍。"""
+
+    cost_id: str = ""
+    cost: str = Field(default="", description="付出什么：忘记顾言的名字，而不是「消耗生命力」")
+    irreversible: bool = False
+
+
+class DivergenceV3(BaseModel):
+    """选择的意义。三案如果 `three_turns_later` 相同，交互就是装饰。"""
+
+    fulfills: list[str] = Field(default_factory=list, description="本方案达成的路标（可以不同）")
+    immediate_cost: str = Field(default="", description="当场付出的代价")
+    new_pressure: str = Field(default="", description="引入的新压力/新敌人")
+    three_turns_later: str = Field(default="", description="选它，3 回合后世界有什么不同")
+
+
 class DirectorOptionV3(BaseModel):
     """单次回合场景推进方案"""
     option_id: str = Field(description="A | B | C 或自定义标识")
@@ -121,6 +146,11 @@ class DirectorOptionV3(BaseModel):
     dramatic_intent: DramaticIntentV3
     state_deltas: StateDeltasV3
     scores: DirectorScoresV3 = Field(default_factory=DirectorScoresV3)
+    # v4.0：从组合矩阵取值的三个维度。可选是为了兼容降级选项与历史数据，
+    # 但真实模型输出缺任一项都会被 services/story_pressure.validate_matrix 拦下重试。
+    opposition: OppositionV3 | None = None
+    cost_paid: CostPaidV3 | None = None
+    divergence: DivergenceV3 | None = None
 
 
 class DirectorOptionsOutputV3(BaseModel):
@@ -178,15 +208,6 @@ class ActorPreviewResponse(BaseModel):
 # 3. Narrator v3.0: 场景执笔与防复读
 # ===========================================================================
 
-class TurnRenderRequest(BaseModel):
-    chapter_no: int
-    current_turn: int
-    estimated_turns: int
-    selected_option: DirectorOptionV3
-    target_word_count: int = Field(default=2500)
-    current_chars: int = Field(default=0)
-
-
 class TurnRenderResponse(BaseModel):
     chapter_no: int
     turn_no: int
@@ -208,6 +229,51 @@ class ReviewerScoresV2(BaseModel):
     payoff_and_tension: int = Field(ge=0, le=10)
     character_voice_and_ooc: int = Field(ge=0, le=10)
     pov_consistency: int = Field(ge=0, le=10)
+
+
+class CheckItem(BaseModel):
+    """一条二值检查项。
+
+    为什么不打分：日志里 Reviewer 给了 6→7 的"进步"，而正文一个字没变。
+    0~10 的分数是可漂移的，`passed: bool` 加上可验证的原文证据才不可辩驳。
+    """
+
+    check_id: str
+    question: str = ""
+    passed: bool
+    evidence: str = Field(default="", description="passed=false 必填，必须是正文原文片段")
+    fix: str = Field(default="", description="passed=false 必填，可执行的修改指令")
+
+
+class ChapterReviewOutputV3(BaseModel):
+    """Reviewer v3.0：二值清单 + 失败路由。
+
+    `verdict` 由 `services/quality/gate.decide()` 在代码层判定，不交给模型——
+    模型只负责回答 9 个"是/否"并给出证据。
+    """
+
+    verdict: Literal["PASS", "REWRITE", "REJECT"] = "REJECT"
+    checks: list[CheckItem] = Field(default_factory=list)
+    rewrite_brief: dict[str, Any] = Field(
+        default_factory=dict,
+        description='{"must_add": [...], "must_cut": [...], "must_change": [...]}',
+    )
+    #: 仅作趋势参考，不参与判定
+    scores: Optional[ReviewerScoresV2] = None
+    #: 代码层算出来的路由（blueprint / director / editor），供前端展示
+    route: str = ""
+    #: 兼容旧调用方（含前端）。**必须是真实字段**：写成 @property 时
+    #: `model_dump()` 不会序列化它，前端拿到的永远是 undefined（§19.3 收尾时发现）。
+    overall_pass: bool = False
+
+    @model_validator(mode="after")
+    def _sync_overall_pass(self) -> "ChapterReviewOutputV3":
+        object.__setattr__(self, "overall_pass", self.verdict == "PASS")
+        return self
+
+    @property
+    def failed_ids(self) -> set[str]:
+        return {c.check_id for c in self.checks if not c.passed}
 
 
 class ChapterReviewOutputV2(BaseModel):
@@ -241,13 +307,7 @@ class ChapterEditorResult(BaseModel):
 # 5. Chapter Execution & Autopilot 交互契约
 # ===========================================================================
 
-from app.schemas.runtime_state import (
-    CharReconciliation,
-    EmergentInventoryChange,
-    EmergentKnowledgeGain,
-    EmergentNamedEntity,
-    ChapterReconciliationOutput,
-)
+from app.schemas.runtime_state import ChapterReconciliationOutput
 
 
 class TurnExecutionRecord(BaseModel):
@@ -269,7 +329,10 @@ class ChapterExecutionContextView(BaseModel):
     current_turn: int
     estimated_turns: int
     target_word_count: int
+    #: 平台口径（含标点、去空白），与 target_word_count 同一把尺子
     current_chars: int
+    #: 读者口径（汉字数）。两个都返回，前端才不会拿一个数当另一个数用。
+    current_hanzi: int = 0
     turn_budget: int
     pending_waypoints: list[dict[str, Any]] = Field(default_factory=list)
     completed_waypoints: list[dict[str, Any]] = Field(default_factory=list)
@@ -277,9 +340,20 @@ class ChapterExecutionContextView(BaseModel):
     exit_hook: dict[str, Any] = Field(default_factory=dict)
     current_options: list[DirectorOptionV3] = Field(default_factory=list)
     turn_history: list[TurnExecutionRecord] = Field(default_factory=list)
+    #: 本章已演过的拍（P1-7 节拍账本）。前端可以拿它做"本章剧情线"侧栏，
+    #: 也是提交时 `expected_state_version` 的对照物。
+    beats: list[dict[str, Any]] = Field(default_factory=list)
+    #: 本章执行上下文版本：每完成一回合 +1。提交时回传做乐观锁，防双击渲染两遍。
+    state_version: int = 0
     full_prose: str = ""
-    status: Literal["in_progress", "turns_completed", "reviewed", "finalized"] = "in_progress"
-    review_result: Optional[ChapterReviewOutputV2] = None
+    #: `needs_human` 是 v4.0 新增：闸门两轮不过时停在这里，等作者重出或人工放行。
+    #: 不扩这个 Literal，赋值当场就是 ValidationError（§18-B4）。
+    status: Literal[
+        "in_progress", "turns_completed", "reviewed", "finalized", "needs_human"
+    ] = "in_progress"
+    review_result: Optional[ChapterReviewOutputV3] = None
+    #: 闸门结果快照：{verdict, route, failed_checks, must_add, override}
+    gate_detail: Optional[dict[str, Any]] = None
     editor_result: Optional[ChapterEditorResult] = None
     reconciliation_result: Optional[ChapterReconciliationOutput] = None
     chapter_snapshot: Optional[dict[str, Any]] = None
@@ -290,6 +364,9 @@ class SelectAndRenderTurnRequest(BaseModel):
     """选择导演方案（或提交自定义方案）并生成本回合正文"""
     option_id: Optional[str] = None
     custom_option: Optional[DirectorOptionV3] = None
+    #: 乐观锁：上一次 `ChapterExecutionContextView.state_version`。
+    #: 不传则退化为旧行为（不做幂等校验），老前端不受影响。
+    expected_state_version: Optional[int] = None
 
 
 class AutopilotRunRequest(BaseModel):
@@ -303,8 +380,12 @@ class AutopilotRunResponse(BaseModel):
     chapter_no: int
     turns_executed: int
     final_word_count: int
+    #: 汉字数（读者感知的字数）与可直接展示的标签
+    #: `1791 字（平台计 2193，含标点）`。final_word_count 保持平台口径不变。
+    final_hanzi_count: int = 0
+    final_word_count_label: str = ""
     final_prose: str
-    review_result: ChapterReviewOutputV2
+    review_result: ChapterReviewOutputV3
     editor_result: Optional[ChapterEditorResult] = None
     turn_history: list[TurnExecutionRecord] = Field(default_factory=list)
     reconciliation_result: Optional[ChapterReconciliationOutput] = None

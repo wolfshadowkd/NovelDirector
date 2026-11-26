@@ -229,14 +229,6 @@ def payoff_catalog() -> list[dict[str, Any]]:
     ]
 
 
-def describe_hook(code: str | None) -> dict[str, Any] | None:
-    normalized = normalize_hook_type(code)
-    if not normalized:
-        return None
-    row = HOOK_TYPES[normalized]
-    return {"code": normalized, **row}
-
-
 def repeated_hook_warning(
     previous: list[str | None], hook_type: str | None
 ) -> str | None:
@@ -254,9 +246,3 @@ def repeated_hook_warning(
     return None
 
 
-def hook_prompt_block() -> str:
-    """给导演/规划模型的一段约束，避免它每次都给同一个钩子。"""
-    lines = ["章末钩子可选类型（必须选一个，并按指引写具体）："]
-    for code, row in HOOK_TYPES.items():
-        lines.append(f"- {code}（{row['label']}）：{row['guidance']}")
-    return "\n".join(lines)

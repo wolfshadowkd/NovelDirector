@@ -263,7 +263,16 @@ async def finalize_chapter_atomic(
         if latest_closed:
             # 已经定稿过，返回空列表，保持幂等性
             return []
-        raise NotFound("no active working session for chapter", details={"chapter_id": chapter_id})
+        chap = await fetch_one(
+            session,
+            "SELECT status FROM chapters WHERE project_id = :pid AND id = :cid",
+            pid=project_id,
+            cid=chapter_id,
+        )
+        if not chap:
+            raise NotFound("chapter not found", details={"chapter_id": chapter_id})
+        # 章节存在但没有活动工作会话（例如已通过 Director v3.0 推演或已定稿），幂等返回空列表，绝不抛出 404
+        return []
 
     working_deltas = await get_working_deltas(session, str(ws["id"]))
     results: list[CommitResult] = []

@@ -85,14 +85,6 @@ CONFLICT_MATRIX: Final[dict[str, str]] = {
 }
 
 
-def authority_for(domain: str) -> str:
-    """返回某个数据域的权威载体；未知域直接报错，避免静默按「谁最后写」处理。"""
-    try:
-        return AUTHORITY[domain]
-    except KeyError as exc:  # pragma: no cover - 编程错误
-        raise KeyError(f"未登记的数据域：{domain}") from exc
-
-
 def resolve_conflict(conflict_type: str) -> dict[str, Any]:
     """按冲突类型给出处理动作，而不是给一个全局优先级。
 
@@ -140,6 +132,3 @@ def monotonic_severity(proposed: str | None, ceiling: str = "warning") -> str:
     return SEVERITY_BY_RANK[min(rank, cap)]
 
 
-def is_blocking_authority(domain: str) -> bool:
-    """只有事实现场才允许阻断：投影、信号、索引都不许。"""
-    return domain in {"committed_facts", "committed_semantics", "constraints", "initial_state"}

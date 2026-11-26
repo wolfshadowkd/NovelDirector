@@ -14,7 +14,7 @@ from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.errors import HardValidationFailed, NotFound
+from app.core.errors import HardValidationFailed
 from app.db.session import fetch_one
 from app.schemas.genesis import (
     CharacterInitState,
@@ -23,11 +23,9 @@ from app.schemas.genesis import (
     GenesisView,
     InventoryInitItem,
     KnowledgeInitState,
-    ManifestEntry,
     RelationshipInitState,
     StartingLocation,
     build_genesis_with_validation,
-    document_summary,
 )
 from app.services.model_gateway import GatewayResponse, model_gateway
 
@@ -686,10 +684,6 @@ def validate_document(raw: Any) -> tuple[Any, list[dict[str, str]]]:
         except Exception as e:
             return raw, [{"field": "genesis", "issue": str(e)}]
     return raw, []
-
-
-def assign_state_ids(document: dict[str, Any]) -> dict[str, Any]:
-    return document
 
 
 def fill_metadata(document: dict[str, Any], **kwargs) -> dict[str, Any]:

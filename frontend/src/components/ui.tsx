@@ -66,6 +66,20 @@ export function errorText(error: unknown): string {
   return String(error);
 }
 
+/**
+ * 作者主动终止（后端返回 499 / `TASK_CANCELLED`）。
+ *
+ * 这不是故障，别塞进红色报错框——否则「我按了终止」会被界面说成「任务失败」，
+ * 作者会以为是自己弄坏了什么。调用方据此改走中性的「已终止，可重新执行」提示。
+ */
+export function isTaskCancelled(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    (error as { code?: string }).code === "TASK_CANCELLED"
+  );
+}
+
 export function formatTime(value: string | null | undefined): string {
   if (!value) return "—";
   const date = new Date(value);

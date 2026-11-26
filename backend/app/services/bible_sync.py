@@ -101,7 +101,9 @@ BIBLE_SYNC_SYSTEM_PROMPT = """你是商业网络小说创作系统的 Bible Expa
       "mystery_id": "string",
       "question": "string",
       "truth_summary": "string | null",
-      "reveal_stage": "early | mid | late | finale",
+      "reveal_stage": "early | mid | late | climax | finale",
+      "decision_deadline_chapter": "integer | null（晚期谜题必须填）",
+      "reveal_plan": ["layer_01 表象", "layer_02 机制", "layer_03 代价"],
       "must_hide_until_reveal": ["string"]
     }
   ],
@@ -235,6 +237,9 @@ def apply_bible_patch(
                 character_id=nc.character_id,
                 name=nc.name,
                 role_tier=nc.role_tier,
+                gender=nc.gender or "",
+                age=nc.age or "",
+                appearance=nc.appearance or "",
                 identity=nc.identity,
                 personality=nc.personality,
                 speech_style=nc.speech_style,
@@ -340,6 +345,8 @@ def apply_bible_patch(
                 truth_summary=nm.truth_summary,
                 reveal_stage=nm.reveal_stage,
                 must_hide_until_reveal=nm.must_hide_until_reveal,
+                decision_deadline_chapter=nm.decision_deadline_chapter,
+                reveal_plan=list(nm.reveal_plan),
             )
         )
         existing_mystery_ids.add(nm.mystery_id)

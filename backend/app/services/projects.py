@@ -6,7 +6,7 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.errors import Conflict, HardValidationFailed, NotFound
+from app.core.errors import Conflict, Forbidden, HardValidationFailed, NotFound
 from app.db.session import fetch_all, fetch_one
 from app.schemas.contracts import ProjectCreate
 from app.services import contract as contract_service
@@ -908,18 +908,39 @@ async def list_projects(session: AsyncSession, user_id: str) -> list[dict[str, A
 async def get_project(
     session: AsyncSession, project_id: str, user_id: str | None = None
 ) -> dict[str, Any]:
+    """取项目并校验归属。
+
+    v4.0：区分 404 与 403。旧实现把"存在但不属于你"也报成 404，前端于是当成
+    可重试错误连点 6 次（日志里 `finalize-atomic` 8ms 返回 404、零次 LLM 调用，
+    就是这么来的）。归属问题重试一百次也不会好，必须让前端认出来。
+    """
     sql = """
         SELECT p.*, u.nickname AS owner_nickname
         FROM projects p JOIN users u ON u.id = p.user_id
         WHERE p.id = :pid AND p.archived_at IS NULL
     """
     params: dict[str, Any] = {"pid": project_id}
-    if user_id:
-        sql += " AND p.user_id = :uid"
-        params["uid"] = user_id
     row = await fetch_one(session, sql, **params)
     if not row:
         raise NotFound("project not found", details={"project_id": project_id})
+
+    owner_id = row.get("user_id")
+    if user_id and str(owner_id) != str(user_id):
+        # 脱敏后记日志：能对上人就行，不要把完整 UUID 写进日志
+        logger.warning(
+            "project ownership mismatch: project=%s owner=%s… current=%s…",
+            project_id,
+            str(owner_id)[:6],
+            str(user_id)[:6],
+        )
+        raise Forbidden(
+            "project belongs to another user",
+            details={
+                "project_id": project_id,
+                "reason": "ownership_mismatch",
+                "retryable": False,
+            },
+        )
     return row
 
 

@@ -17,8 +17,10 @@ import type {
   AuditReport,
   DocumentVersionEnvelope,
   ProjectDocPointer,
+  VolumePlanDocument,
 } from "../types";
-import { Badge, Empty, errorText, Spinner } from "./ui";
+import { Badge, Empty, errorText, isTaskCancelled, Spinner } from "./ui";
+import { StageBlock, StageNav } from "./onboarding/StageBlock";
 import { ArchitectureCard, isArchitectureDocument } from "./ArchitectureCard";
 import { BibleCard } from "./BibleCard";
 import { ContractCard, isContractV2 } from "./ContractCard";
@@ -159,6 +161,28 @@ const STEPS: {
   },
 ];
 
+/** 折叠状态下用一句话交代当前配置，不必展开也知道自己选了什么。 */
+const POV_LABEL: Record<string, string> = {
+  third_limited: "第三人称有限视角",
+  first_person: "第一人称视角",
+  third_multiple: "第三人称多视角",
+  third_omniscient: "第三人称全知视角",
+};
+
+const SCALE_LABEL: Record<string, string> = {
+  short_1_5w: "短篇 1~5 万字",
+  novella_5_15w: "中短篇 5~15 万字",
+  medium_15_50w: "中长篇 15~50 万字",
+  long_50w_plus: "长篇连载 50 万字以上",
+};
+
+const OPENING_LABEL: Record<string, string> = {
+  auto: "AI 智能推荐开局",
+  chronological_from_zero: "顺叙·从零展开",
+  crisis_in_medias_res: "突发危机·半路杀入",
+  flashback_suspense: "倒叙悬念·预告逆转",
+};
+
 function isKernelDocument(value: unknown): value is StoryKernel {
   if (!value || typeof value !== "object") return false;
   const record = value as Record<string, unknown>;
@@ -226,6 +250,9 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
   const [architecture, setArchitecture] = useState<ArchitectureDocument | null>(null);
   const [architectureProblems, setArchitectureProblems] = useState<Array<{ field?: string; issue: string }>>([]);
   const [plan, setPlan] = useState<OnboardingPlanResult | null>(null);
+  const [volumePlan, setVolumePlan] = useState<VolumePlanDocument | null>(null);
+  /** 卷结构生成的失败原因，就地显示（与 planError 同理）。 */
+  const [volumePlanError, setVolumePlanError] = useState<string | null>(null);
   const [baselineContract, setBaselineContract] = useState<StoryContractV2 | null>(null);
   const [contractProblems, setContractProblems] = useState<string[]>([]);
   const [structuralContract, setStructuralContract] = useState<StoryContractV2 | ContractDocument | null>(null);
@@ -244,6 +271,26 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
 
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  /** 黄金三章的失败原因，就地显示在生成按钮下方（见 generatePlan）。 */
+  const [planError, setPlanError] = useState<string | null>(null);
+  /** 降级交付提示条是否已被作者关掉。每拿到新一份细纲就重置。 */
+  const [planWarningsDismissed, setPlanWarningsDismissed] = useState(false);
+  /** 作者终止任务后的中性提示。和 error 分开：终止不是故障。 */
+  const [cancelNotice, setCancelNotice] = useState<string | null>(null);
+
+  /**
+   * 一步之内的阶段。`null` 表示「跟着数据自动走」——默认永远停在作者此刻该动手
+   * 的那一个阶段；点了阶段切换条才会临时锁定成作者选的那个。
+   */
+  const [stage4Pick, setStage4Pick] = useState<"opening" | "genesis" | null>(null);
+  const [stage6Pick, setStage6Pick] = useState<
+    "architecture" | "plan" | "volume" | "build" | null
+  >(null);
+  /** 展开的章卡。默认只开第 1 章，避免三章细纲同时摊开。 */
+  const [openChapters, setOpenChapters] = useState<number[]>([1]);
+  /** 第 1 步的创作控制配置：默认收起，摘要行已交代当前取值。 */
+  const [showAdvConfig, setShowAdvConfig] = useState(false);
+
   const [loading, setLoading] = useState(false);
   const [saveState, setSaveState] = useState<"idle" | "saving" | "saved" | "error">("idle");
   const [savedAt, setSavedAt] = useState<number | null>(null);
@@ -402,6 +449,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
         if (isGenesisDocument(drafts.genesis)) setGenesis(drafts.genesis);
         if (isArchitectureDocument(drafts.architecture)) setArchitecture(drafts.architecture);
         if (drafts.plan) setPlan(drafts.plan as OnboardingPlanResult);
+        if (drafts.volume_plan) setVolumePlan(drafts.volume_plan as VolumePlanDocument);
 
         const steps = state.steps as Record<string, { done?: boolean }>;
         const hasKernel = isKernelDocument(drafts.kernel);
@@ -502,10 +550,16 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
     busyRef.current = label;
     setBusy(label);
     setError(null);
+    setCancelNotice(null);
     try {
       await fn();
     } catch (err) {
-      setError(errorText(err));
+      // 作者在任务面板里点了终止：这不是失败，别把它染成红色。
+      if (isTaskCancelled(err)) {
+        setCancelNotice("已终止，模型调用已中断。可以直接重新执行。");
+      } else {
+        setError(errorText(err));
+      }
     } finally {
       busyRef.current = null;
       setBusy(null);
@@ -872,27 +926,74 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
 
   const generatePlan = () =>
     run("plan", async () => {
+      setPlanError(null);
       if (!bible) throw new Error("先确认圣经。");
       if (!architecture || architecture.design_status !== "confirmed") {
         throw new Error("叙事架构还没确认：细纲只能落在已确认的结构里。");
       }
       const id = await ensureDraft();
-      const res = await api.generateStoryPlan({
-        title: (kernel?.story_premise ?? "").slice(0, 60),
-        genre_primary: genrePrimary,
-        platform_id: platformId,
-        world_bible: (syncedBible || bible) as typeof bible,
-        characters: ((syncedBible?.characters as typeof bible.characters) || bible.characters),
-        length_preset: lengthPreset,
-        project_id: id,
-        opening_conditions: (opening ?? {}) as unknown as Record<string, unknown>,
-        genesis: (genesis ?? {}) as unknown as Record<string, unknown>,
-        architecture: architecture as unknown as Record<string, unknown>,
-        contract: (baselineContract ?? {}) as unknown as Record<string, unknown>,
-      });
+      let res;
+      try {
+        res = await api.generateStoryPlan({
+          title: (kernel?.story_premise ?? "").slice(0, 60),
+          genre_primary: genrePrimary,
+          platform_id: platformId,
+          world_bible: (syncedBible || bible) as typeof bible,
+          characters: ((syncedBible?.characters as typeof bible.characters) || bible.characters),
+          length_preset: lengthPreset,
+          project_id: id,
+          opening_conditions: (opening ?? {}) as unknown as Record<string, unknown>,
+          genesis: (genesis ?? {}) as unknown as Record<string, unknown>,
+          architecture: architecture as unknown as Record<string, unknown>,
+          contract: (baselineContract ?? {}) as unknown as Record<string, unknown>,
+        });
+      } catch (e) {
+        // 这一步常常要跑十几分钟，失败时错误横幅在页面最上方，而按钮在很下面——
+        // 作者的观感是「点了没反应」。所以就地再显示一份。
+        // 作者主动终止的除外：那不是「规划失败」，顶部会走中性提示。
+        if (!isTaskCancelled(e)) setPlanError(errorText(e));
+        throw e;
+      }
       setPlan(res);
+      setPlanWarningsDismissed(false);
+      // 停在 6B：作者刚拿到三章细纲，默认应该看得见它，而不是被自动跳到 6C。
+      setStage6Pick("plan");
       await persist({ plan: res, length_preset: lengthPreset }, 6);
       void performBibleSync(architecture, res);
+    });
+
+  /**
+   * 卷结构与第一卷章节骨架。
+   *
+   * 必须排在细纲之后：骨架要从「第一个没有细纲的章」起，也要避免和前三章打架。
+   * 它只吃已确认的架构——卷划分的依据是弧，不是模型对创意的二次想象。
+   */
+  const generateVolumePlan = () =>
+    run("volume-plan", async () => {
+      setVolumePlanError(null);
+      if (!architecture || architecture.design_status !== "confirmed") {
+        throw new Error("叙事架构还没确认：卷划分必须基于已确认的单元弧。");
+      }
+      try {
+        const res = await api.generateVolumePlan({
+          architecture: architecture as unknown as Record<string, unknown>,
+          planned_chapters: (plan?.chapters ?? []).map((ch) => ({
+            chapter_no: ch.chapter_no,
+            title: ch.title || (ch as { working_title?: string }).working_title,
+            goal: ch.goal_text || (ch as { chapter_goal?: string }).chapter_goal,
+          })),
+          story_scale: storyScale,
+          word_count_target: wordCountTarget,
+          chapter_word_target: chapterWordTarget,
+          project_id: draftIdRef.current,
+        });
+        setVolumePlan(res);
+        setStage6Pick("volume");
+        await persist({ volume_plan: res }, 6);
+      } catch (e) {
+        setVolumePlanError(errorText(e));
+        throw e;
+      }
     });
 
   const compileBaselineContract = () =>
@@ -993,6 +1094,9 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
         opening_conditions: opening,
         genesis,
         architecture,
+        // 卷结构没生成也能建书（服务端退回「一卷 + plan.volume_goal」），
+        // 但生成了就按它逐卷写 goals，后续每章才有真正的父目标可挂。
+        volume_plan: volumePlan,
         contract: (structuralContract || baselineContract) as unknown as ContractDocument,
       });
       localStorage.removeItem("noveldirector.active-draft");
@@ -1016,10 +1120,35 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
 
   const visitStep = (target: Gate) => {
     if (busyRef.current || !canVisit(target)) return;
+    // 换步就把阶段选择清空：重新进来时默认停在此刻该动手的那一阶段。
+    setStage4Pick(null);
+    setStage6Pick(null);
     setGate(target);
   };
 
   const currentStep = STEPS.find((s) => s.num === gate) ?? STEPS[0];
+
+  // -----------------------------------------------------------------------
+  // 阶段化：一步之内只展开「此刻该动手的那一个」
+  // -----------------------------------------------------------------------
+  const anchorReady = Boolean(opening && anchorConfirmed(opening));
+
+  const autoStage4: "opening" | "genesis" = anchorReady ? "genesis" : "opening";
+  const stage4 = stage4Pick ?? autoStage4;
+
+  const archConfirmed = architecture?.design_status === "confirmed";
+  const autoStage6: "architecture" | "plan" | "volume" | "build" = !archConfirmed
+    ? "architecture"
+    : !plan
+      ? "plan"
+      : !volumePlan
+        ? "volume"
+        : "build";
+  const stage6 = stage6Pick ?? autoStage6;
+
+  const toggleChapter = (no: number) =>
+    setOpenChapters((prev) => (prev.includes(no) ? prev.filter((n) => n !== no) : [...prev, no]));
+
   const saving = busy !== null;
   const saveLabel =
     saveState === "saving"
@@ -1279,83 +1408,63 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
               </div>
             )}
 
+            {/* 终止是作者的选择，不是故障：用中性色，并明确告诉他可以重跑。 */}
+            {cancelNotice && !error && (
+              <div
+                style={{
+                  backgroundColor: "var(--warn-soft)",
+                  border: "1px solid var(--warn)",
+                  color: "var(--warn)",
+                  padding: "10px 14px",
+                  borderRadius: "6px",
+                  marginBottom: "16px",
+                }}
+              >
+                ⏹ {cancelNotice}
+              </div>
+            )}
+
             {loading && <Spinner label="读取立项进度…" />}
 
             {/* 第 1 步：创意 → 内核 */}
             {!loading && gate === 1 && (
               <div style={{ display: "grid", gap: 16 }}>
                 <div>
-                  <label
-                    style={{
-                      display: "block",
-                      marginBottom: "6px",
-                      fontWeight: 600,
-                      color: "#f0f6fc",
-                    }}
-                  >
-                    📝 故事创意 / 核心脑洞：
-                  </label>
+                  <label className="ob-field-label">📝 故事创意 / 核心脑洞</label>
                   <textarea
+                    className="ob-textarea"
                     value={ideaText}
                     onChange={(e) => setIdeaText(e.target.value)}
                     rows={4}
-                    style={{
-                      width: "100%",
-                      boxSizing: "border-box",
-                      backgroundColor: "#0d1117",
-                      border: "1px solid #30363d",
-                      borderRadius: "6px",
-                      padding: "10px",
-                      color: "#f0f6fc",
-                      fontSize: "13px",
-                      lineHeight: 1.5,
-                    }}
                     placeholder="描述您的核心主角、生存困境、主要冲突或核心悬念..."
                   />
                 </div>
 
                 <div>
-                  <label style={{ display: "block", marginBottom: "6px", color: "#8b949e" }}>
-                    创作约束（可选）：
+                  <label className="ob-field-label" style={{ color: "var(--muted)", fontWeight: 400 }}>
+                    创作约束（可选）
                   </label>
                   <textarea
+                    className="ob-textarea"
                     value={constraints}
                     onChange={(e) => setConstraints(e.target.value)}
                     rows={2}
-                    style={{
-                      width: "100%",
-                      boxSizing: "border-box",
-                      backgroundColor: "#0d1117",
-                      border: "1px solid #30363d",
-                      borderRadius: "6px",
-                      padding: "8px 10px",
-                      color: "#f0f6fc",
-                      fontSize: "13px",
-                      lineHeight: 1.5,
-                    }}
                     placeholder="例如：好友最终必须死，不许复活；过程要幽默，不能写成苦大仇深。"
                   />
-                  <div style={{ fontSize: "11px", color: "#6e7681", marginTop: "4px" }}>
+                  <div className="ob-field-hint">
                     写在这里的内容会被当作硬约束，AI 推断不得覆盖；留空表示未提供。
                   </div>
                 </div>
 
-                <div style={{ display: "flex", gap: "16px" }}>
-                  <div style={{ flex: 1 }}>
-                    <label style={{ display: "block", marginBottom: "6px", color: "#8b949e" }}>
-                      首发投放平台：
+                <div className="ob-grid-2">
+                  <div>
+                    <label className="ob-field-label" style={{ color: "var(--muted)", fontWeight: 400 }}>
+                      首发投放平台
                     </label>
                     <select
+                      className="ob-select"
                       value={platformId}
                       onChange={(e) => handlePlatformChange(e.target.value)}
-                      style={{
-                        width: "100%",
-                        backgroundColor: "#0d1117",
-                        border: "1px solid #30363d",
-                        borderRadius: "6px",
-                        padding: "8px 10px",
-                        color: "#f0f6fc",
-                      }}
                     >
                       <option value="fanqie">
                         番茄小说（快节奏、前三章极速打脸爽感、高情绪反馈）
@@ -1374,58 +1483,46 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                       </option>
                     </select>
                   </div>
-                  <div style={{ flex: 1 }}>
-                    <label style={{ display: "block", marginBottom: "6px", color: "#8b949e" }}>
-                      核心题材（可选）：
+                  <div>
+                    <label className="ob-field-label" style={{ color: "var(--muted)", fontWeight: 400 }}>
+                      核心题材（可选）
                     </label>
                     <select
+                      className="ob-select"
                       value={genrePrimary}
                       onChange={(e) => setGenrePrimary(e.target.value)}
-                      style={{
-                        width: "100%",
-                        backgroundColor: "#0d1117",
-                        border: "1px solid #30363d",
-                        borderRadius: "6px",
-                        padding: "8px 10px",
-                        color: "#f0f6fc",
-                      }}
                     >
                       <option value="">由系统根据创意判断</option>
                       <option value="scifi">科幻 / 赛博朋克</option>
                       <option value="apocalypse">末世危机 / 安全屋囤货</option>
                       <option value="xianxia">传统仙侠 / 凡人流</option>
+                      <option value="xuanhuan">东方玄幻 / 升级逆袭</option>
+                      <option value="modern_city">都市异能 / 神豪职场</option>
                       <option value="suspense">悬疑克苏鲁 / 调查员</option>
                       <option value="time_loop">时间循环 / 智斗生死游戏</option>
+                      <option value="infinite_flow">无限流 / 规则副本</option>
                       <option value="light_comedy">轻喜剧 / 反套路爽文</option>
+                      <option value="romance">言情甜宠 / 情感拉扯</option>
+                      <option value="revenge">复仇爽文 / 强强打脸</option>
+                      <option value="history">历史架空 / 权谋争霸</option>
+                      <option value="game">游戏竞技 / 全息网游</option>
+                      <option value="hot_blooded">热血冒险 / 群像升级</option>
+                      <option value="slice_of_life">日常种田 / 温馨经营</option>
                     </select>
                   </div>
                 </div>
 
                 {/* 创作控制配置（人称视角、体量、字数预算、开局偏好） */}
-                <div
-                  style={{
-                    backgroundColor: "#161b22",
-                    border: "1px solid #30363d",
-                    borderRadius: "8px",
-                    padding: "14px 16px",
-                    marginTop: "14px",
-                  }}
+                <StageBlock
+                  code="1B"
+                  title="创作控制配置"
+                  status="optional"
+                  summary={`${POV_LABEL[povMode] ?? "第三人称有限视角"} · ${SCALE_LABEL[storyScale] ?? "长篇连载"} · 单章 ${chapterWordTarget} 字 · ${OPENING_LABEL[openingStyle] ?? "AI 智能推荐"}`}
+                  open={showAdvConfig}
+                  onToggle={() => setShowAdvConfig((v) => !v)}
                 >
-                  <div
-                    style={{
-                      fontSize: "13px",
-                      fontWeight: 600,
-                      color: "#58a6ff",
-                      marginBottom: "12px",
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                    }}
-                  >
-                    <span>⚙️ 创作控制配置（已根据所选平台智能预设，可自由微调）</span>
-                    <span style={{ fontSize: "11px", color: "#8b949e", fontWeight: "normal" }}>
-                      精准控制叙事视角、全书体量与开篇节奏
-                    </span>
+                  <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 12, lineHeight: 1.6 }}>
+                    已根据所选平台智能预设，可自由微调。这些参数会作为硬约束喂给内核与后续所有节点。
                   </div>
 
                   <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "14px" }}>
@@ -1569,7 +1666,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                       </div>
                     </div>
                   </div>
-                </div>
+                </StageBlock>
 
                 {kernel && (
                   <div
@@ -1814,140 +1911,139 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
             )}
 
             {/* 第 4 步：开局切入点（Step 3A） + 初始世界基线（Step 3B） */}
+            {/* 第 4 步：开局锚点（4A） + 初始世界基线（4B） */}
             {!loading && gate === 4 && (
-              <div style={{ display: "grid", gap: 20 }}>
-                {/* Step 3A：开局锚点提案 */}
-                <div
-                  style={{
-                    backgroundColor: "#1c2128",
-                    border: "1px solid #30363d",
-                    borderRadius: 8,
-                    padding: "14px 18px",
-                  }}
+              <div>
+                <StageNav
+                  items={[
+                    { key: "opening", label: "4A 开局锚点", done: anchorReady },
+                    { key: "genesis", label: "4B 初始世界基线", done: gateDone[4], locked: !anchorReady },
+                  ]}
+                  value={stage4}
+                  onChange={setStage4Pick}
+                />
+
+                <StageBlock
+                  code="4A"
+                  title="开局锚点提案"
+                  status={anchorReady ? "done" : "active"}
+                  summary={
+                    opening ? (
+                      <>
+                        切入点：<b>{opening.opening_anchor?.relative_position?.value || "尚未锁定"}</b>
+                        {opening.anchor_options?.length
+                          ? ` · 候选 ${opening.anchor_options.length} 个`
+                          : ""}
+                      </>
+                    ) : (
+                      "先排因果时间轴，再给出 2~4 个节奏不同的切入点供你拍板"
+                    )
+                  }
+                  open={stage4 === "opening"}
+                  onToggle={() => setStage4Pick("opening")}
                 >
-                  <div
-                    style={{
-                      fontSize: 15,
-                      fontWeight: 700,
-                      color: "#58a6ff",
-                      marginBottom: 4,
-                    }}
-                  >
-                    ⏱️ Step 3A：开局锚点提案（轻量因果时间轴切分）
-                  </div>
-                  <div style={{ fontSize: 12, color: "#8b949e", lineHeight: 1.6 }}>
-                    先排因果时间轴，再给出 2~4 个叙事节奏不同的开局切入点供作者拍板。
-                  </div>
-                </div>
-
-                {!opening && (
-                  <div style={{ display: "grid", gap: 12, justifyItems: "start" }}>
-                    <Empty>还没有开局锚点提案。</Empty>
-                    <button
-                      className="primary"
-                      onClick={() => proposeOpening()}
-                      disabled={saving}
-                      style={{ padding: "8px 20px", fontSize: 14 }}
-                    >
-                      {busy === "opening" ? "正在推导时间轴与候选切入点..." : "🚀 生成开局锚点提案（Step 3A）"}
-                    </button>
-                  </div>
-                )}
-
-                {opening && (
-                  <OpeningConditionsCard
-                    document={opening}
-                    problems={openingProblems}
-                    onConfirm={gateDone[4] ? undefined : confirmAnchor}
-                    onUnlock={gateDone[4] ? undefined : unlockAnchor}
-                    busy={busy === "opening"}
-                  />
-                )}
-
-                {opening && !gateDone[4] && (
-                  <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
-                    <button
-                      className="ghost"
-                      onClick={() => proposeOpening()}
-                      disabled={saving}
-                      style={{ padding: "4px 12px", fontSize: 12 }}
-                    >
-                      {busy === "opening" ? "重新推导中..." : "重新生成开局锚点提案"}
-                    </button>
-                  </div>
-                )}
-
-                {/* Step 3B：初始世界基线 Genesis v2.0 */}
-                <div
-                  style={{
-                    backgroundColor: "#1c2128",
-                    border: "1px solid #30363d",
-                    borderRadius: 8,
-                    padding: "14px 18px",
-                    marginTop: 8,
-                  }}
-                >
-                  <div
-                    style={{
-                      fontSize: 15,
-                      fontWeight: 700,
-                      color: "#3fb950",
-                      marginBottom: 4,
-                    }}
-                  >
-                    🌍 Step 3B：初始世界基线 Genesis v2.0（唯一真相源）
-                  </div>
-                  <div style={{ fontSize: 12, color: "#8b949e", lineHeight: 1.6 }}>
-                    根据锁定的开局时刻实例化 t=0 客观世界状态。由后端确定性计算状态清单，杜绝未来事件泄漏。
-                  </div>
-                </div>
-
-                {!genesis && (
-                  <div style={{ display: "grid", gap: 12, justifyItems: "start" }}>
-                    <Empty>
-                      {opening && anchorConfirmed(opening)
-                        ? "切入时刻已锁定，请点击下方按钮生成 Genesis 初始世界基线。"
-                        : "请先在上方 Step 3A 选定并锁定开局切入点。"}
-                    </Empty>
-                    {opening && anchorConfirmed(opening) && (
+                  {!opening && (
+                    <div style={{ display: "grid", gap: 12, justifyItems: "start" }}>
+                      <div className="ob-empty-hint">
+                        还没有开局锚点提案。系统会先把主线因果时间轴排开，再给出几个叙事节奏不同的切入点。
+                      </div>
                       <button
                         className="primary"
-                        onClick={generateGenesis}
+                        onClick={() => proposeOpening()}
                         disabled={saving}
-                        style={{ padding: "8px 24px", fontSize: 14 }}
+                        style={{ padding: "8px 20px", fontSize: 14 }}
                       >
-                        {busy === "genesis" ? "正在实例化初始世界基线..." : "⚡ 实例化初始世界基线 Genesis v2.0"}
+                        {busy === "opening" ? "正在推导时间轴与候选切入点..." : "🚀 生成开局锚点提案"}
                       </button>
-                    )}
-                  </div>
-                )}
+                    </div>
+                  )}
 
-                {genesis && (
-                  <GenesisCard
-                    document={genesis}
-                    problems={genesisProblems}
-                    characters={bible?.characters || []}
-                    onConfirm={gateDone[4] ? undefined : confirmGenesis}
-                    busy={busy === "confirm-genesis"}
-                  />
-                )}
+                  {opening && (
+                    <OpeningConditionsCard
+                      document={opening}
+                      problems={openingProblems}
+                      onConfirm={gateDone[4] ? undefined : confirmAnchor}
+                      onUnlock={gateDone[4] ? undefined : unlockAnchor}
+                      busy={busy === "opening"}
+                    />
+                  )}
 
-                {genesis && !gateDone[4] && (
-                  <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
-                    <button
-                      className="ghost"
-                      onClick={generateGenesis}
-                      disabled={saving || !opening || !anchorConfirmed(opening)}
-                      title={opening && anchorConfirmed(opening) ? "" : "先确认开局时间点"}
-                      style={{ padding: "4px 12px", fontSize: 12 }}
-                    >
-                      {busy === "genesis" ? "重新推导中..." : "重新生成草案"}
-                    </button>
-                    <span style={{ fontSize: 11, color: "#6e7681", lineHeight: 1.7 }}>
-                      Genesis 确认后即冻结；之后所有状态都是「它 + 已提交的 Delta」。
-                    </span>
-                  </div>
-                )}
+                  {opening && !gateDone[4] && (
+                    <div className="ob-actions">
+                      <button
+                        className="ghost"
+                        onClick={() => proposeOpening()}
+                        disabled={saving}
+                        style={{ padding: "4px 12px", fontSize: 12 }}
+                      >
+                        {busy === "opening" ? "重新推导中..." : "换一批候选切入点"}
+                      </button>
+                      <span className="ob-note">锁定切入点后才能实例化初始世界。</span>
+                    </div>
+                  )}
+                </StageBlock>
+
+                <StageBlock
+                  code="4B"
+                  title="初始世界基线 Genesis v2.0"
+                  status={gateDone[4] ? "done" : anchorReady ? "active" : "locked"}
+                  summary={
+                    genesis
+                      ? "t=0 客观世界状态已实例化，确认后冻结为唯一真相源"
+                      : anchorReady
+                        ? "切入点已锁定，可以实例化 t=0 的世界状态"
+                        : "需先在 4A 锁定开局切入点"
+                  }
+                  open={stage4 === "genesis"}
+                  onToggle={() => setStage4Pick("genesis")}
+                >
+                  {!genesis && (
+                    <div style={{ display: "grid", gap: 12, justifyItems: "start" }}>
+                      <div className="ob-empty-hint">
+                        {anchorReady
+                          ? "切入时刻已锁定。点击下方按钮实例化 t=0 客观世界状态（由后端确定性计算，杜绝未来事件泄漏）。"
+                          : "请先在上方 4A 选定并锁定开局切入点。"}
+                      </div>
+                      {anchorReady && (
+                        <button
+                          className="primary"
+                          onClick={generateGenesis}
+                          disabled={saving}
+                          style={{ padding: "8px 24px", fontSize: 14 }}
+                        >
+                          {busy === "genesis" ? "正在实例化初始世界基线..." : "⚡ 实例化初始世界基线"}
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  {genesis && (
+                    <GenesisCard
+                      document={genesis}
+                      problems={genesisProblems}
+                      characters={bible?.characters || []}
+                      onConfirm={gateDone[4] ? undefined : confirmGenesis}
+                      busy={busy === "confirm-genesis"}
+                    />
+                  )}
+
+                  {genesis && !gateDone[4] && (
+                    <div className="ob-actions">
+                      <button
+                        className="ghost"
+                        onClick={generateGenesis}
+                        disabled={saving || !anchorReady}
+                        title={anchorReady ? "" : "先确认开局时间点"}
+                        style={{ padding: "4px 12px", fontSize: 12 }}
+                      >
+                        {busy === "genesis" ? "重新推导中..." : "重新生成草案"}
+                      </button>
+                      <span className="ob-note">
+                        Genesis 确认后即冻结；之后所有状态都是「它 + 已提交的 Delta」。
+                      </span>
+                    </div>
+                  )}
+                </StageBlock>
               </div>
             )}
 
@@ -2032,268 +2128,105 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
             )}
 
             {/* 第 6 步：规划与建书 */}
+            {/* 第 6 步：战略架构（6A） → 章节路标（6B） → 建书（6C） */}
             {!loading && gate === 6 && (
-              <div style={{ display: "grid", gap: 16 }}>
-                <div
-                  style={{
-                    backgroundColor: "#1c2128",
-                    border: "1px solid #30363d",
-                    borderRadius: 8,
-                    padding: "12px 16px",
-                  }}
+              <div>
+                <StageNav
+                  items={[
+                    { key: "architecture", label: "6A 战略架构", done: archConfirmed },
+                    { key: "plan", label: "6B 黄金三章", done: Boolean(plan), locked: !archConfirmed },
+                    { key: "volume", label: "6C 卷结构", done: Boolean(volumePlan), locked: !plan },
+                    { key: "build", label: "6D 建书入库", done: gateDone[6], locked: !plan },
+                  ]}
+                  value={stage6}
+                  onChange={setStage6Pick}
+                />
+
+                {/* 6A 全书战略架构 */}
+                <StageBlock
+                  code="6A"
+                  title="全书战略架构（因果链 · 剧情弧 · 伏笔）"
+                  status={archConfirmed ? "done" : "active"}
+                  summary={
+                    architecture
+                      ? archConfirmed
+                        ? "已确认：章节路标必须服从这份战略，不得另起主线"
+                        : "草案已生成，逐项核对后确认才能规划章节"
+                      : "尚未生成：全书主线因果链、单元剧情弧、伏笔与升级时钟都在这一步定下来"
+                  }
+                  open={stage6 === "architecture"}
+                  onToggle={() => setStage6Pick("architecture")}
                 >
-                  <div
-                    style={{
-                      fontSize: 14,
-                      fontWeight: 600,
-                      color: "#a371f7",
-                      marginBottom: 4,
-                    }}
-                  >
-                    🧭 全书战略架构与章节路标规划（Blueprint v3.0）
-                  </div>
-                  <div style={{ fontSize: 12, color: "#8b949e", lineHeight: 1.6 }}>
-                    依循已确认的内核、圣经、初始状态与创作契约，推演全书战略蓝图与开篇章节必达路标。规划完成后将自动受控同步世界设定，并直接建书进入导演台。
-                  </div>
-                </div>
-
-                {!architecture && <Empty>还没有叙事架构草案。</Empty>}
-
-                {architecture && (
-                  <ArchitectureCard
-                    document={architecture}
-                    problems={architectureProblems}
-                    characters={bible?.characters || []}
-                    onConfirm={
-                      architecture.design_status === "confirmed"
-                        ? undefined
-                        : confirmArchitecture
-                    }
-                    busy={busy === "confirm-architecture"}
-                  />
-                )}
-
-                {architecture && architecture.design_status !== "confirmed" && (
-                  <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
-                    <button
-                      className="ghost"
-                      onClick={generateArchitecture}
-                      disabled={saving}
-                      style={{ padding: "4px 12px", fontSize: 12 }}
-                    >
-                      {busy === "architecture"
-                        ? "重新生成中..."
-                        : "重新生成草案（会丢掉当前这份）"}
-                    </button>
-                    <span style={{ fontSize: 11, color: "#6e7681", lineHeight: 1.7 }}>
-                      确认后才能生成前三章章节路标：路标不能另起主线，也不能替你决定结局。
-                    </span>
-                  </div>
-                )}
-
-
-                {plan && (
-                  <div>
-                    <div
-                      style={{
-                        backgroundColor: "#1c2128",
-                        padding: "12px 16px",
-                        borderRadius: "8px",
-                        border: "1px solid #30363d",
-                        marginBottom: "16px",
-                        display: "flex",
-                        justifyContent: "space-between",
-                        alignItems: "center",
-                        flexWrap: "wrap",
-                        gap: 12,
-                      }}
-                    >
-                      <div>
-                        <div
-                          style={{
-                            fontSize: "14px",
-                            fontWeight: 600,
-                            color: "#58a6ff",
-                            marginBottom: "4px",
-                          }}
-                        >
-                          📖 {plan.volume_title}
-                        </div>
-                        <div style={{ fontSize: "12px", color: "#8b949e" }}>
-                          <strong>本卷核心主线矛盾：</strong>
-                          {plan.volume_goal}
-                        </div>
+                  {!architecture && (
+                    <div style={{ display: "grid", gap: 12, justifyItems: "start" }}>
+                      <div className="ob-empty-hint">
+                        依据已确认的内核、圣经、初始状态与创作契约，推演全书因果链、单元剧情弧、
+                        伏笔埋设与回收窗口、世界升级时钟。
                       </div>
                       <button
+                        className="primary"
+                        onClick={generateArchitecture}
+                        disabled={saving}
+                        style={{ padding: "8px 24px", fontSize: 14 }}
+                      >
+                        {busy === "architecture" ? "正在设计叙事架构..." : "🧭 生成全书战略架构"}
+                      </button>
+                    </div>
+                  )}
+
+                  {architecture && (
+                    <ArchitectureCard
+                      document={architecture}
+                      problems={architectureProblems}
+                      characters={bible?.characters || []}
+                      onConfirm={archConfirmed ? undefined : confirmArchitecture}
+                      busy={busy === "confirm-architecture"}
+                    />
+                  )}
+
+                  {architecture && !archConfirmed && (
+                    <div className="ob-actions">
+                      <button
                         className="ghost"
-                        onClick={generatePlan}
+                        onClick={generateArchitecture}
                         disabled={saving}
                         style={{ padding: "4px 12px", fontSize: 12 }}
                       >
-                        {busy === "plan" ? "重新规划中..." : "重新规划路标蓝图"}
+                        {busy === "architecture" ? "重新生成中..." : "重新生成草案（会丢掉当前这份）"}
                       </button>
+                      <span className="ob-note">
+                        确认后才能生成前三章章节路标：路标不能另起主线，也不能替你决定结局。
+                      </span>
                     </div>
+                  )}
+                </StageBlock>
 
-                    <h4 style={{ margin: "0 0 10px 0", color: "#f0f6fc" }}>
-                      🔥 黄金前三章路标蓝图（Arc & Chapter Blueprint v3.0）：
-                    </h4>
-                    <div style={{ display: "flex", flexDirection: "column", gap: "14px" }}>
-                      {plan.chapters.map((ch: any) => (
-                        <div
-                          key={ch.chapter_no}
-                          style={{
-                            backgroundColor: "#0d1117",
-                            border: "1px solid #30363d",
-                            borderRadius: "8px",
-                            padding: "14px",
-                          }}
-                        >
-                          <div
-                            style={{
-                              display: "flex",
-                              justifyContent: "space-between",
-                              alignItems: "center",
-                              marginBottom: "8px",
-                            }}
-                          >
-                            <strong style={{ color: "#f0f6fc", fontSize: "14px" }}>
-                              第 {ch.chapter_no} 章：{ch.working_title || ch.title}
-                            </strong>
-                            <div style={{ display: "flex", gap: "6px" }}>
-                              <Badge tone="accent">
-                                {ch.estimated_turns ? `动态 ${ch.estimated_turns} 回合` : "动态回合"}
-                              </Badge>
-                              <Badge tone={ch.chapter_no === 1 ? "good" : "neutral"}>
-                                {ch.chapter_no === 1 ? "立即开篇" : "蓝图就绪"}
-                              </Badge>
-                            </div>
-                          </div>
-                          <div style={{ fontSize: "12px", color: "#c9d1d9", marginBottom: "4px" }}>
-                            <strong>🎯 核心叙事意图：</strong>
-                            {ch.chapter_goal || ch.goal_text}
-                          </div>
-                          {ch.entry_premise && (
-                            <div style={{ fontSize: "12px", color: "#8b949e", marginBottom: "4px" }}>
-                              <strong>🏁 承接处境：</strong>
-                              {ch.entry_premise}
-                            </div>
-                          )}
-                          <div style={{ fontSize: "12px", color: "#c9d1d9", marginBottom: "8px" }}>
-                            <strong>⚡ 局势对抗与时钟压力：</strong>
-                            {ch.active_conflict_and_pressure || ch.conflict}
-                          </div>
-
-                          {/* 2~4 个有序必达路标 */}
-                          {Array.isArray(ch.waypoints) && ch.waypoints.length > 0 && (
-                            <div style={{ marginBottom: "8px" }}>
-                              <div style={{ fontSize: "11px", color: "#58a6ff", fontWeight: 600, marginBottom: "4px" }}>
-                                📍 必达路标清单（Waypoints · 取代固定Beat）：
-                              </div>
-                              <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
-                                {ch.waypoints.map((wp: any, wIdx: number) => (
-                                  <div
-                                    key={wp.waypoint_id || wIdx}
-                                    style={{
-                                      backgroundColor: "#161b22",
-                                      padding: "6px 10px",
-                                      borderRadius: "4px",
-                                      borderLeft: "3px solid #58a6ff",
-                                      fontSize: "11px",
-                                    }}
-                                  >
-                                    <div style={{ color: "#f0f6fc" }}>
-                                      <strong>路标 {wp.order || wIdx + 1}：</strong>
-                                      {typeof wp === "string" ? wp : wp.objective}
-                                    </div>
-                                    {typeof wp === "object" && wp.tone_checkpoint && (
-                                      <div style={{ color: "#d29922", marginTop: "2px" }}>
-                                        🎭 调剂提示：{wp.tone_checkpoint}
-                                      </div>
-                                    )}
-                                    {typeof wp === "object" && wp.unlocks_timeline_guard && (
-                                      <div style={{ color: "#3fb950", marginTop: "2px" }}>
-                                        🔓 触发解锁时间线禁区：{wp.unlocks_timeline_guard}
-                                      </div>
-                                    )}
-                                  </div>
-                                ))}
-                              </div>
-                            </div>
-                          )}
-
-                          {ch.director_freedom_space && (
-                            <div
-                              style={{
-                                backgroundColor: "#1f242c",
-                                padding: "6px 10px",
-                                borderRadius: "4px",
-                                fontSize: "11px",
-                                color: "#7ee787",
-                                marginBottom: "8px",
-                              }}
-                            >
-                              💡 <strong>导演自由发挥空间：</strong>
-                              {ch.director_freedom_space}
-                            </div>
-                          )}
-
-                          <div
-                            style={{
-                              backgroundColor: "#21262d",
-                              padding: "6px 10px",
-                              borderRadius: "4px",
-                              fontSize: "12px",
-                              color: "#e3b341",
-                            }}
-                          >
-                            🪝 <strong>章末收敛钩子 (Exit Hook)：</strong>
-                            {typeof ch.exit_hook === "object" && ch.exit_hook?.hook_target
-                              ? `[${ch.exit_hook.hook_type}] ${ch.exit_hook.hook_target}`
-                              : ch.hook_text}
-                          </div>
-                        </div>
-                      ))}
+                {/* 6B 黄金三章路标蓝图 */}
+                <StageBlock
+                  code="6B"
+                  title="黄金三章路标蓝图（Blueprint v3.0）"
+                  status={plan ? "done" : archConfirmed ? "active" : "locked"}
+                  summary={
+                    plan
+                      ? `${plan.volume_title} · ${plan.chapters.length} 章 · 每章 2~4 个必达路标`
+                      : archConfirmed
+                        ? "围绕开篇单元规划前三章的必达路标、回合预算与章末钩子"
+                        : "需先在 6A 确认战略架构"
+                  }
+                  open={stage6 === "plan"}
+                  onToggle={() => setStage6Pick("plan")}
+                >
+                  {!plan && !archConfirmed && (
+                    <div className="ob-empty-hint">
+                      🔒 请先在 6A 确认全书战略架构，确认锁定后系统才开放章节路标规划。
                     </div>
-                  </div>
-                )}
+                  )}
 
-                {!plan && (
-                  architecture?.design_status !== "confirmed" ? (
-                    <div
-                      style={{
-                        border: "1px dashed #30363d",
-                        borderRadius: 8,
-                        padding: "16px 20px",
-                        textAlign: "center",
-                        color: "#8b949e",
-                        fontSize: 13,
-                      }}
-                    >
-                      🔒 请先在上方确认全书战略蓝图（叙事架构），确认锁定后系统将开放「黄金前三章路标蓝图」规划。
-                    </div>
-                  ) : (
-                    <div
-                      style={{
-                        border: "1px dashed #30363d",
-                        borderRadius: 8,
-                        padding: "24px 20px",
-                        textAlign: "center",
-                      }}
-                    >
-                      <div style={{ fontSize: 14, fontWeight: 600, color: "#f0f6fc", marginBottom: 6 }}>
-                        🔥 黄金前三章路标蓝图（Arc & Chapter Blueprint v3.0）
-                      </div>
-                      <div
-                        style={{
-                          fontSize: 12,
-                          color: "#8b949e",
-                          marginBottom: 16,
-                          lineHeight: 1.6,
-                          maxWidth: 640,
-                          margin: "0 auto 16px auto",
-                        }}
-                      >
-                        废除固定 7 Beat 微剧本。围绕开篇第一剧情单元（Arc 1），为前三章规划 2~4 个必达路标、动态场景回合预算、明确的导演自由发挥空间与商业收敛钩子。
+                  {!plan && archConfirmed && (
+                    <div style={{ display: "grid", gap: 12, justifyItems: "start" }}>
+                      <div className="ob-empty-hint">
+                        废除固定 7 Beat 微剧本：围绕开篇单元规划 2~4 个必达路标、动态回合预算、
+                        导演自由发挥空间与章末收敛钩子。
                       </div>
                       <button
                         className="primary"
@@ -2303,81 +2236,487 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                       >
                         {busy === "plan" ? "正在规划黄金三章..." : "✨ 生成黄金三章路标蓝图"}
                       </button>
+                      {planError && (
+                        <div className="ob-error" style={{ width: "100%" }}>
+                          <div style={{ fontWeight: 600, marginBottom: 4 }}>
+                            规划失败（本次模型调用可能已经完成，但被契约闸门拦下了）
+                          </div>
+                          {planError}
+                        </div>
+                      )}
                     </div>
-                  )
-                )}
+                  )}
 
-                {/* Bible Sync 增量补丁卡片 */}
-                {biblePatch && (
-                  <div
-                    style={{
-                      backgroundColor: "#161b22",
-                      border: "1px solid #30363d",
-                      borderRadius: 8,
-                      padding: "14px 16px",
-                    }}
-                  >
-                    <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 8 }}>
-                      <span style={{ fontSize: 14, fontWeight: 600, color: "#58a6ff" }}>
-                        🔄 Bible 受控增量同步（Bible Sync Patch）
-                      </span>
-                      <Badge tone="good">已自动合并</Badge>
-                    </div>
-                    <div style={{ fontSize: 12, color: "#8b949e", marginBottom: 10, lineHeight: 1.6 }}>
-                      规划引入了新实体，已自动补录入圣经并生成了对应的人物护栏与规则。
-                    </div>
-                    <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))", gap: 8, fontSize: 12 }}>
-                      <div style={{ background: "#0d1117", padding: "6px 10px", borderRadius: 4, border: "1px solid #21262d" }}>
-                        👤 新增人物: <strong style={{ color: "#f0f6fc" }}>{biblePatch.new_characters?.length ?? 0}</strong>
+                  {plan && (
+                    <div>
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "flex-start",
+                          justifyContent: "space-between",
+                          gap: 12,
+                          flexWrap: "wrap",
+                          marginBottom: 12,
+                        }}
+                      >
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontSize: 14, fontWeight: 600, color: "var(--text)", marginBottom: 4 }}>
+                            📖 {plan.volume_title}
+                          </div>
+                          <div style={{ fontSize: 12, color: "var(--muted)", lineHeight: 1.7 }}>
+                            <strong>本卷核心主线矛盾：</strong>
+                            {plan.volume_goal}
+                          </div>
+                        </div>
+                        <button
+                          className="ghost"
+                          onClick={generatePlan}
+                          disabled={saving}
+                          style={{ padding: "4px 12px", fontSize: 12 }}
+                        >
+                          {busy === "plan" ? "重新规划中..." : "重新规划路标蓝图"}
+                        </button>
                       </div>
-                      <div style={{ background: "#0d1117", padding: "6px 10px", borderRadius: 4, border: "1px solid #21262d" }}>
-                        🏰 新增势力: <strong style={{ color: "#f0f6fc" }}>{biblePatch.new_factions?.length ?? 0}</strong>
-                      </div>
-                      <div style={{ background: "#0d1117", padding: "6px 10px", borderRadius: 4, border: "1px solid #21262d" }}>
-                        📍 新增地点: <strong style={{ color: "#f0f6fc" }}>{biblePatch.new_locations?.length ?? 0}</strong>
-                      </div>
-                      <div style={{ background: "#0d1117", padding: "6px 10px", borderRadius: 4, border: "1px solid #21262d" }}>
-                        🗡️ 新增道具: <strong style={{ color: "#f0f6fc" }}>{biblePatch.new_key_items?.length ?? 0}</strong>
-                      </div>
-                    </div>
-                  </div>
-                )}
 
-                {/* 建书就绪状态卡片 */}
-                {plan && (
-                  <div
-                    style={{
-                      backgroundColor: "#161b22",
-                      border: "1px solid #238636",
-                      borderRadius: 8,
-                      padding: "16px 20px",
-                    }}
-                  >
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
-                      <div style={{ fontSize: 15, fontWeight: 600, color: "#3fb950" }}>
-                        🚀 规划就绪，准备建书入库
-                      </div>
-                      <Badge tone="good">全部前置条件齐备</Badge>
+                      {planError && (
+                        <div className="ob-error">
+                          <div style={{ fontWeight: 600, marginBottom: 4 }}>上一次规划被拦下</div>
+                          {planError}
+                        </div>
+                      )}
+
+                      {/* 降级交付提示：细纲能用，但压力包/开篇契约有已知缺陷。
+                          后端不再 422 了，缺陷就得在这里让作者看见——
+                          降级可以，静默不行。 */}
+                      {!planWarningsDismissed && (plan.warnings?.length ?? 0) > 0 && (
+                        <div className="ob-warn">
+                          <div className="ob-warn-head">
+                            <span>
+                              ⚠️ 细纲已交付，但有 {plan.warnings!.length} 处不达标（不影响继续往下走）
+                            </span>
+                            <button
+                              className="ghost ob-warn-dismiss"
+                              onClick={() => setPlanWarningsDismissed(true)}
+                            >
+                              知道了
+                            </button>
+                          </div>
+                          <ul className="ob-warn-list">
+                            {plan.warnings!.map((w, i) => (
+                              <li key={i}>{w}</li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+
+                      {plan.chapters.map((ch: any) => {
+                        const isOpen = openChapters.includes(ch.chapter_no);
+                        return (
+                          <div
+                            key={ch.chapter_no}
+                            className={`chapter-row${isOpen ? " is-open" : ""}`}
+                          >
+                            <div
+                              className="chapter-row-head"
+                              role="button"
+                              tabIndex={0}
+                              onClick={() => toggleChapter(ch.chapter_no)}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter" || e.key === " ") {
+                                  e.preventDefault();
+                                  toggleChapter(ch.chapter_no);
+                                }
+                              }}
+                            >
+                              <span className="chapter-row-no">
+                                CH{String(ch.chapter_no).padStart(2, "0")}
+                              </span>
+                              <span className="chapter-row-title">
+                                {ch.working_title || ch.title}
+                              </span>
+                              <span className="chapter-row-meta">
+                                <span>{ch.estimated_turns ? `${ch.estimated_turns} 回合` : "动态回合"}</span>
+                                <span>{Array.isArray(ch.waypoints) ? ch.waypoints.length : 0} 路标</span>
+                                {ch.chapter_no === 1 && <Badge tone="accent">立即开篇</Badge>}
+                              </span>
+                              <span className="stage-caret">{isOpen ? "▾" : "▸"}</span>
+                            </div>
+
+                            {isOpen && (
+                              <div className="chapter-row-body">
+                                <div>
+                                  <strong>🎯 核心叙事意图：</strong>
+                                  {ch.chapter_goal || ch.goal_text}
+                                </div>
+                                {ch.entry_premise && (
+                                  <div>
+                                    <strong>🏁 承接处境：</strong>
+                                    {ch.entry_premise}
+                                  </div>
+                                )}
+                                <div>
+                                  <strong>⚡ 局势对抗与时钟压力：</strong>
+                                  {ch.active_conflict_and_pressure || ch.conflict}
+                                </div>
+
+                                {Array.isArray(ch.waypoints) && ch.waypoints.length > 0 && (
+                                  <>
+                                    <h5>📍 必达路标（取代固定 Beat）</h5>
+                                    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                                      {ch.waypoints.map((wp: any, wIdx: number) => (
+                                        <div
+                                          key={wp.waypoint_id || wIdx}
+                                          style={{
+                                            padding: "6px 10px",
+                                            borderRadius: 5,
+                                            borderLeft: "2px solid var(--accent)",
+                                            background: "var(--panel-2)",
+                                            fontSize: 12,
+                                          }}
+                                        >
+                                          <div>
+                                            <strong>路标 {wp.order || wIdx + 1}：</strong>
+                                            {typeof wp === "string" ? wp : wp.objective}
+                                          </div>
+                                          {typeof wp === "object" && wp.tone_checkpoint && (
+                                            <div style={{ color: "var(--warn)", marginTop: 2 }}>
+                                              🎭 调剂提示：{wp.tone_checkpoint}
+                                            </div>
+                                          )}
+                                          {typeof wp === "object" && wp.unlocks_timeline_guard && (
+                                            <div style={{ color: "var(--good)", marginTop: 2 }}>
+                                              🔓 触发解锁时间线禁区：{wp.unlocks_timeline_guard}
+                                            </div>
+                                          )}
+                                        </div>
+                                      ))}
+                                    </div>
+                                  </>
+                                )}
+
+                                {ch.director_freedom_space && (
+                                  <>
+                                    <h5>💡 导演自由发挥空间</h5>
+                                    <div style={{ color: "var(--muted)" }}>{ch.director_freedom_space}</div>
+                                  </>
+                                )}
+
+                                <h5>🪝 章末收敛钩子</h5>
+                                <div style={{ color: "var(--accent)" }}>
+                                  {typeof ch.exit_hook === "object" && ch.exit_hook?.hook_target
+                                    ? `[${ch.exit_hook.hook_type}] ${ch.exit_hook.hook_target}`
+                                    : ch.hook_text}
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
                     </div>
-                    <div style={{ fontSize: 12, color: "#8b949e", lineHeight: 1.6, marginBottom: 12 }}>
-                      建书时将在同一数据库事务中持久化内核、圣经、初始状态、架构战略蓝图与章节路标蓝图，并确定性初始化运行时状态机（Runtime State v2.0，版本 0），随后直接进入导演台。
+                  )}
+                </StageBlock>
+
+                {/* 6C 卷结构与第一卷章节骨架 */}
+                <StageBlock
+                  code="6C"
+                  title="卷结构与第一卷章节骨架"
+                  status={
+                    volumePlan ? "done" : plan ? "active" : "locked"
+                  }
+                  summary={
+                    volumePlan
+                      ? `全书 ${volumePlan.volumes.length} 卷 · ${volumePlan.volumes
+                          .map((v) => v.title)
+                          .join(" / ")}${
+                          volumePlan.volume_one_chapters.length
+                            ? ` · 第一卷已排 ${volumePlan.volume_one_chapters.length} 章骨架`
+                            : ""
+                        }`
+                      : plan
+                        ? "定下全书分几卷、每卷目标，以及第一卷还没细纲的章怎么排"
+                        : "需先生成黄金三章路标蓝图"
+                  }
+                  open={stage6 === "volume"}
+                  onToggle={() => setStage6Pick("volume")}
+                >
+                  {!plan && (
+                    <div className="ob-empty-hint">
+                      🔒 先生成黄金三章路标蓝图：骨架要从「第一个没有细纲的章」往后排，
+                      否则会和前三章打架。
                     </div>
-                    <div style={{ display: "flex", gap: 10, flexWrap: "wrap", fontSize: 12 }}>
-                      <div style={{ background: "#0d1117", padding: "6px 12px", borderRadius: 4, border: "1px solid #30363d", color: "#c9d1d9" }}>
-                        🏛️ 架构战略蓝图: <strong style={{ color: "#58a6ff" }}>已确认</strong>
+                  )}
+
+                  {plan && !volumePlan && (
+                    <div style={{ display: "grid", gap: 12, justifyItems: "start" }}>
+                      <div className="ob-empty-hint">
+                        架构回答了「全书往哪走」，细纲回答了「前三章怎么写」，
+                        中间还缺一层：全书分几卷、每卷要干什么、第一卷剩下的章怎么排。
+                        这一层只给方向和阻力，不写场景与台词——具体怎么演仍然是导演台的事。
                       </div>
-                      <div style={{ background: "#0d1117", padding: "6px 12px", borderRadius: 4, border: "1px solid #30363d", color: "#c9d1d9" }}>
-                        📋 章节路标: <strong style={{ color: "#58a6ff" }}>{plan.chapters.length} 章蓝图就绪</strong>
+                      <button
+                        className="primary"
+                        onClick={generateVolumePlan}
+                        disabled={saving || !archConfirmed}
+                        title={archConfirmed ? "" : "先确认叙事架构"}
+                        style={{ padding: "8px 24px", fontSize: 13 }}
+                      >
+                        {busy === "volume-plan" ? "正在规划卷结构..." : "📚 生成卷结构与章节骨架"}
+                      </button>
+                      {volumePlanError && (
+                        <div className="ob-error" style={{ width: "100%" }}>
+                          <div style={{ fontWeight: 600, marginBottom: 4 }}>卷结构规划失败</div>
+                          {volumePlanError}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {volumePlan && (
+                    <div>
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 12,
+                          flexWrap: "wrap",
+                          marginBottom: 12,
+                        }}
+                      >
+                        <div style={{ fontSize: 12, color: "var(--muted)", lineHeight: 1.7 }}>
+                          共 <b style={{ color: "var(--text)" }}>{volumePlan.volumes.length}</b> 卷
+                          {volumePlan.volume_one_chapters.length > 0 && (
+                            <>
+                              ，第一卷已排到第{" "}
+                              <b style={{ color: "var(--text)" }}>
+                                {volumePlan.volume_one_chapters[
+                                  volumePlan.volume_one_chapters.length - 1
+                                ].chapter_no}{" "}
+                                章
+                              </b>
+                            </>
+                          )}
+                        </div>
+                        <button
+                          className="ghost"
+                          onClick={generateVolumePlan}
+                          disabled={saving}
+                          style={{ padding: "4px 12px", fontSize: 12 }}
+                        >
+                          {busy === "volume-plan" ? "重新规划中..." : "重新规划卷结构"}
+                        </button>
                       </div>
-                      <div style={{ background: "#0d1117", padding: "6px 12px", borderRadius: 4, border: "1px solid #30363d", color: "#7ee787" }}>
-                        ⚖️ 结构性契约: <strong style={{ color: "#7ee787" }}>{structuralContract ? "已增量升级" : "基础契约就绪"}</strong>
+
+                      {volumePlanError && (
+                        <div className="ob-error">
+                          <div style={{ fontWeight: 600, marginBottom: 4 }}>上一次规划被拦下</div>
+                          {volumePlanError}
+                        </div>
+                      )}
+
+                      {volumePlan.volumes.map((vol) => (
+                        <div
+                          key={vol.volume_no}
+                          style={{
+                            border: "1px solid var(--line-soft)",
+                            borderRadius: 8,
+                            background: "var(--bg-soft)",
+                            padding: "10px 14px",
+                            marginBottom: 8,
+                          }}
+                        >
+                          <div
+                            style={{
+                              display: "flex",
+                              alignItems: "baseline",
+                              gap: 8,
+                              flexWrap: "wrap",
+                              marginBottom: 4,
+                            }}
+                          >
+                            <span
+                              style={{
+                                fontFamily: "var(--mono)",
+                                fontSize: 11,
+                                color: "var(--accent)",
+                              }}
+                            >
+                              VOL{String(vol.volume_no).padStart(2, "0")}
+                            </span>
+                            <b style={{ fontSize: 13, color: "var(--text)" }}>{vol.title}</b>
+                            {vol.chapter_range && (
+                              <span style={{ fontSize: 11, color: "var(--muted)" }}>
+                                第 {vol.chapter_range} 章
+                              </span>
+                            )}
+                            <span style={{ fontSize: 11, color: "var(--muted)" }}>
+                              {vol.arc_ids.length} 个单元
+                            </span>
+                          </div>
+                          <div style={{ fontSize: 12, lineHeight: 1.75, color: "var(--text)" }}>
+                            <div>
+                              <span style={{ color: "var(--muted)" }}>目标：</span>
+                              {vol.goal}
+                            </div>
+                            <div>
+                              <span style={{ color: "var(--muted)" }}>核心冲突：</span>
+                              {vol.central_conflict}
+                            </div>
+                            {vol.exit_state && (
+                              <div>
+                                <span style={{ color: "var(--muted)" }}>收束状态：</span>
+                                <span style={{ color: "var(--accent)" }}>{vol.exit_state}</span>
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+
+                      {volumePlan.volume_one_chapters.length > 0 && (
+                        <>
+                          <h5
+                            style={{
+                              margin: "14px 0 6px",
+                              fontSize: 12,
+                              color: "var(--accent)",
+                            }}
+                          >
+                            第一卷章节骨架（只给目标与阻力，场景由导演台定）
+                          </h5>
+                          {volumePlan.volume_one_chapters.map((ch) => (
+                            <div
+                              key={ch.chapter_no}
+                              style={{
+                                display: "flex",
+                                gap: 10,
+                                alignItems: "baseline",
+                                padding: "6px 10px",
+                                borderRadius: 5,
+                                borderLeft: "2px solid var(--line)",
+                                background: "var(--panel-2)",
+                                marginBottom: 4,
+                                fontSize: 12,
+                              }}
+                            >
+                              <span
+                                style={{
+                                  fontFamily: "var(--mono)",
+                                  fontSize: 11,
+                                  color: "var(--muted)",
+                                  flex: "none",
+                                }}
+                              >
+                                CH{String(ch.chapter_no).padStart(2, "0")}
+                              </span>
+                              <span style={{ flex: "none", color: "var(--text)" }}>
+                                {ch.title}
+                              </span>
+                              <span style={{ color: "var(--muted)", lineHeight: 1.7 }}>
+                                {ch.goal}
+                                {ch.conflict ? `｜阻力：${ch.conflict}` : ""}
+                              </span>
+                            </div>
+                          ))}
+                        </>
+                      )}
+
+                      {volumePlan.notes && (
+                        <div
+                          style={{
+                            marginTop: 10,
+                            fontSize: 11,
+                            lineHeight: 1.7,
+                            color: "var(--muted)",
+                          }}
+                        >
+                          💡 {volumePlan.notes}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </StageBlock>
+
+                {/* 6D 建书入库 */}
+                <StageBlock
+                  code="6D"
+                  title="建书入库"
+                  status={plan ? (gateDone[6] ? "done" : "active") : "locked"}
+                  summary={
+                    plan
+                      ? volumePlan
+                        ? `前置条件齐备：内核 / 圣经 / 初始状态 / 契约 / 架构 / ${plan.chapters.length} 章路标 / ${volumePlan.volumes.length} 卷目标，将在一个事务里落库`
+                        : "前置条件齐备（未做卷结构，将按「一卷」写入 goals）"
+                      : "需先生成黄金三章路标蓝图"
+                  }
+                  open={stage6 === "build"}
+                  onToggle={() => setStage6Pick("build")}
+                >
+                  {biblePatch && (
+                    <div
+                      style={{
+                        background: "var(--bg-soft)",
+                        border: "1px solid var(--line-soft)",
+                        borderRadius: 8,
+                        padding: "12px 14px",
+                        marginBottom: 12,
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 6 }}>
+                        <span style={{ fontSize: 13, fontWeight: 600, color: "var(--text)" }}>
+                          🔄 Bible 受控增量同步
+                        </span>
+                        <Badge tone="good">已自动合并</Badge>
                       </div>
-                      <div style={{ background: "#0d1117", padding: "6px 12px", borderRadius: 4, border: "1px solid #30363d", color: "#7ee787" }}>
-                        ⚡ 运行时状态机: <strong style={{ color: "#7ee787" }}>版本 0 待初始化</strong>
+                      <div style={{ fontSize: 12, color: "var(--muted)", marginBottom: 10, lineHeight: 1.6 }}>
+                        规划引入了新实体，已自动补录入圣经并生成对应的人物护栏与规则。
+                      </div>
+                      <div style={{ display: "flex", flexWrap: "wrap", gap: 8, fontSize: 12 }}>
+                        <span>👤 新增人物 <b>{biblePatch.new_characters?.length ?? 0}</b></span>
+                        <span>🏰 新增势力 <b>{biblePatch.new_factions?.length ?? 0}</b></span>
+                        <span>📍 新增地点 <b>{biblePatch.new_locations?.length ?? 0}</b></span>
+                        <span>🗡️ 新增道具 <b>{biblePatch.new_key_items?.length ?? 0}</b></span>
                       </div>
                     </div>
-                  </div>
-                )}
+                  )}
+
+                  {plan ? (
+                    <div
+                      style={{
+                        border: "1px solid rgba(116, 191, 156, 0.35)",
+                        background: "var(--good-soft)",
+                        borderRadius: 8,
+                        padding: "14px 16px",
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 6 }}>
+                        <span style={{ fontSize: 14, fontWeight: 600, color: "var(--good)" }}>
+                          🚀 规划就绪，准备建书
+                        </span>
+                        <Badge tone="good">前置齐备</Badge>
+                      </div>
+                      <div style={{ fontSize: 12, color: "var(--muted)", lineHeight: 1.7 }}>
+                        建书时将在同一事务中持久化内核、圣经、初始状态、架构战略蓝图与章节路标，
+                        并确定性初始化运行时状态机（Runtime State v2.0，版本 0），随后直接进入导演台。
+                      </div>
+                      <div className="ob-actions">
+                        <button
+                          className="primary"
+                          onClick={finalize}
+                          disabled={saving || !genesis || !architecture}
+                          style={{ padding: "8px 22px" }}
+                        >
+                          {busy === "finalize" ? "正在同步设定并建书..." : "确认并建书 →"}
+                        </button>
+                        <span className="ob-note">
+                          {structuralContract ? "结构性契约已增量升级" : "基础契约就绪"}
+                          {" · 运行时状态机版本 0 待初始化"}
+                        </span>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="ob-empty-hint">先生成黄金三章路标蓝图，才能建书。</div>
+                  )}
+                </StageBlock>
               </div>
             )}
           </div>

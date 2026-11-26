@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import time
+from typing import Any
 
 from fastapi import FastAPI, Request
 from fastapi.encoders import jsonable_encoder
@@ -23,9 +24,11 @@ from app.api.routes_projects import router as projects_router
 from app.api.routes_render import router as render_router
 from app.api.routes_state import router as state_router
 from app.api.routes_system import router as system_router
+from app.api.routes_tasks import router as tasks_router
 from app.core.config import settings
 from app.core.errors import AppError, error_body
 from app.core.logging import configure_logging
+from app.core.task_middleware import TaskContextMiddleware
 from app.core.model_config import model_config_manager
 from app.db.session import fetch_one
 
@@ -50,6 +53,21 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# 顺序很重要，而且不是靠「看起来」决定的：`add_middleware` 每次插到栈顶，
+# 所以**后注册的在更外层**。这里的注册顺序是 CORS → 任务 → 日志，实际执行
+# 顺序是 日志 → 任务 → CORS。
+#
+# 任务中间件必须夹在日志中间件**里面**。实测（2026-11-24 23:51）把它放在最外层
+# 会这样：`TaskCancelled` 从路由抛上来，先撞上 `BaseHTTPMiddleware`（日志中间件
+# 就是它）的 anyio task group，被包成 `RuntimeError: No response returned.`，
+# 再被 `except Exception` 当成 500 处理——取消变成了服务器错误。
+# 夹在里面，任务中间件先把它收成 499 响应，日志中间件看到的就只是一个普通的
+# 499，日志行也正常。
+#
+# 放在 CORS 外面则是为了让 499 响应带上 CORS 头：否则跨域部署时浏览器读不到
+# 响应体，前端只能看到「请求失败」而认不出 `TASK_CANCELLED`。
+app.add_middleware(TaskContextMiddleware)
+
 
 @app.middleware("http")
 async def log_requests(request: Request, call_next):
@@ -69,8 +87,14 @@ async def log_requests(request: Request, call_next):
             )
         raise
     duration_ms = int((time.perf_counter() - start) * 1000)
-    # Don't clutter with log polling endpoints
-    if not request.url.path.startswith("/api/logs/"):
+    # 过滤高频轮询、探活与外部 IDE/模型探针等无关干扰日志（除非发生异常 >= 400）
+    silenced_paths = ("/health", "/v1/models", "/favicon.ico")
+    normalized_path = request.url.path.rstrip("/") or "/"
+    is_silenced = (
+        request.url.path.startswith("/api/logs/")
+        or (normalized_path in silenced_paths and response.status_code < 400)
+    )
+    if not is_silenced:
         logger.info(
             f"{request.method} {request.url.path} -> {response.status_code} ({duration_ms}ms)"
         )
@@ -144,6 +168,7 @@ app.include_router(state_router)
 app.include_router(director_router)
 app.include_router(render_router)
 app.include_router(system_router)
+app.include_router(tasks_router)
 app.include_router(onboarding_router)
 app.include_router(export_router)
 app.include_router(foreshadow_router)
@@ -198,4 +223,35 @@ async def root() -> dict:
         "version": "0.1.0",
         "docs": "/docs",
         "health": "/health",
+    }
+
+
+@app.get("/v1/models")
+async def list_v1_models() -> dict[str, Any]:
+    """兼容 OpenAI 规范的 /v1/models 探针接口。
+
+    承接来自 IDE、Continue、Cursor 或本地其他客户端的模型探活轮询，
+    动态返回当前系统中配置启用的主模型及角色特化模型，避免 404 脏日志污染控制台。
+    """
+    config = model_config_manager.get_config()
+    current_model = (config.model or "").strip() or "noveldirector-default"
+    model_ids: set[str] = {current_model}
+    for sub in (config.director_model, config.actor_model, config.narrator_model, config.reviewer_model):
+        if sub and sub.strip():
+            model_ids.add(sub.strip())
+
+    return {
+        "object": "list",
+        "data": [
+            {
+                "id": mid,
+                "object": "model",
+                "created": 1700000000,
+                "owned_by": "noveldirector",
+                "permission": [],
+                "root": mid,
+                "parent": None,
+            }
+            for mid in sorted(model_ids)
+        ],
     }

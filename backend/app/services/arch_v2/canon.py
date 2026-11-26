@@ -12,14 +12,44 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from typing import Any
-from uuid import uuid4
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import fetch_all, fetch_one
 from app.services.common import json_dumps
+
+
+async def ensure_finalized_events(session: AsyncSession, project_id: str) -> None:
+    """自动将已定稿章节对齐补齐为 committed 正典事件（幂等保证）。"""
+    finalized_chapters = await fetch_all(
+        session,
+        """
+        SELECT c.id, c.chapter_no, c.recap, cv.content
+        FROM chapters c
+        LEFT JOIN chapter_versions cv ON cv.chapter_id = c.id AND cv.is_current = TRUE
+        WHERE c.project_id = :pid AND c.status IN ('finalized', 'published')
+        AND NOT EXISTS (
+            SELECT 1 FROM canon_events ce
+            WHERE ce.project_id = :pid AND ce.chapter_id = c.id AND ce.status = 'committed'
+        )
+        ORDER BY c.chapter_no ASC
+        """,
+        pid=project_id,
+    )
+    for chap in finalized_chapters:
+        recap = (chap.get("recap") or "").strip() or (chap.get("content") or "").strip()[:150] or f"第{chap['chapter_no']}章已定稿"
+        await record_event(
+            session,
+            project_id,
+            chapter_no=int(chap["chapter_no"]),
+            chapter_id=str(chap["id"]),
+            event_type="chapter_finalize",
+            description=f"第{chap['chapter_no']}章正式定稿入库：{recap}...",
+            status="committed",
+        )
 
 
 async def list_events(
@@ -29,6 +59,7 @@ async def list_events(
     chapter_no: int | None = None,
     limit: int = 100,
 ) -> list[dict[str, Any]]:
+    await ensure_finalized_events(session, project_id)
     clauses = ["project_id = :pid", "status = 'committed'"]
     params: dict[str, Any] = {"pid": project_id, "limit": limit}
     if chapter_no is not None:
@@ -71,6 +102,7 @@ async def record_event(
     status: str = "proposed",
 ) -> dict[str, Any]:
     """登记一条 Canon Event。**不自己开事务**：提交管线要和 delta 同生共死。"""
+    committed_at = datetime.now(timezone.utc) if status == "committed" else None
     return await fetch_one(
         session,
         """
@@ -84,8 +116,7 @@ async def record_event(
              :event_type, :description, CAST(:participants AS JSONB), :location_id,
              CAST(:causes AS JSONB), CAST(:plan_nodes AS JSONB),
              CAST(:delta_items AS JSONB), CAST(:knowledge AS JSONB),
-             :story_time, :sort, :status,
-             CASE WHEN :status = 'committed' THEN now() ELSE NULL END)
+             :story_time, :sort, :status, :committed_at)
         RETURNING *
         """,
         pid=project_id,
@@ -105,6 +136,7 @@ async def record_event(
         story_time=story_time,
         sort=story_time_sort,
         status=status,
+        committed_at=committed_at,
     )
 
 
@@ -160,16 +192,13 @@ async def event_from_items(
 
 
 async def event_count(session: AsyncSession, project_id: str) -> int:
+    await ensure_finalized_events(session, project_id)
     row = await fetch_one(
         session,
         "SELECT count(*) AS n FROM canon_events WHERE project_id = :pid AND status = 'committed'",
         pid=project_id,
     )
     return int((row or {}).get("n") or 0)
-
-
-def new_event_key() -> str:
-    return f"evt_{uuid4().hex[:10]}"
 
 
 async def apply_knowledge_changes(

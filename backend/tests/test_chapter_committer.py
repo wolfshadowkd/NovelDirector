@@ -1,6 +1,5 @@
 """Unit tests for ChapterStateCommitter and Post-Chapter Commit & Rollover."""
 
-import pytest
 
 from app.schemas.arc_blueprint import ChapterBlueprint, ChapterWaypoint, ExitHookSpec, GravityPull
 from app.schemas.runtime_state import (
@@ -21,7 +20,6 @@ from app.schemas.runtime_state import (
 )
 from app.services.chapter_committer import (
     _fallback_reconciliation,
-    build_committer_prompts,
     commit_chapter_and_rollover,
 )
 

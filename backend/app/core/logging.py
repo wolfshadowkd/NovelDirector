@@ -25,6 +25,16 @@ _llm_jsonl_path: Path | None = None
 _llm_pending: dict[str, dict[str, Any]] = {}
 #: 同上，记的是发起时刻（monotonic），用来算「已经等了多久」。
 _llm_pending_started: dict[str, float] = {}
+
+
+def is_pending(entry_id: str | None) -> bool:
+    """这条调用是否还在等回应。
+
+    网关收尾时要先问一句：取消/中断可能发生在两次尝试之间，那时手里那个
+    `entry_id` 已经补齐过了，再写一次会凭空多出一条记录（`log_llm_interaction`
+    找不到 pending 就新建）。
+    """
+    return bool(entry_id) and entry_id in _llm_pending
 # 落盘 handler 的引用：清理日志时必须通过它们截断，不能直接 open(path, "w")。
 _file_handlers: list[RotatingFileHandler] = []
 
@@ -189,7 +199,12 @@ def _text_log(entry: dict[str, Any], *, phase: str, output_preview: str) -> None
             p_rf_str = str(p_rf or "none")
         p_think = params.get("enable_thinking")
         p_think_str = "true" if p_think is True else ("false" if p_think is False else "default")
-        params_line = f"Params: temp={p_temp} max_tokens={p_max} response_format={p_rf_str} enable_thinking={p_think_str}\n"
+        # 思考档位要单独看得见：它是截断重试时唯一被改动的旋钮，不记就没法复盘
+        p_effort = params.get("reasoning_effort") or "-"
+        params_line = (
+            f"Params: temp={p_temp} max_tokens={p_max} response_format={p_rf_str} "
+            f"enable_thinking={p_think_str} reasoning_effort={p_effort}\n"
+        )
 
     r_tokens = metrics.get("reasoning_tokens")
     c_tokens = metrics.get("content_tokens")
@@ -197,9 +212,17 @@ def _text_log(entry: dict[str, Any], *, phase: str, output_preview: str) -> None
     if r_tokens or c_tokens:
         tokens_detail = f" (reasoning={r_tokens or 0}, content={c_tokens or 0})"
 
+    # 重试的尝试要在文本日志里一眼看得出来：否则同一件事的 3 次请求在文件里
+    # 长得一模一样，只能靠时间戳猜哪次是哪次。
+    attempt_no = int(entry.get("attempt") or 1)
+    attempt_tag = f" #{attempt_no}" if attempt_no > 1 else ""
+    chain_tag = (
+        f" chain={str(entry.get('chain_id') or '')[:8]}" if attempt_no > 1 else ""
+    )
+
     formatted = (
         f"\n{separator}\n"
-        f"[LLM CALL {str(entry['id'])[:8]}] {phase} task=\"{task_str}\" node={entry['node']} "
+        f"[LLM CALL {str(entry['id'])[:8]}{attempt_tag}] {phase}{chain_tag} task=\"{task_str}\" node={entry['node']} "
         f"provider={entry['provider']} model={entry['model']} "
         f"latency={metrics.get('latency_ms', 0)}ms status={entry['status']}\n"
         f"Project: {entry.get('project_id') or '-'} | "
@@ -229,6 +252,8 @@ def begin_llm_call(
     messages: list[dict[str, str]] | None = None,
     parameters: dict[str, Any] | None = None,
     task_name: str | None = None,
+    chain_id: str | None = None,
+    attempt: int = 1,
 ) -> str:
     """Record that a request has been sent; return the id used to finish it.
 
@@ -241,6 +266,10 @@ def begin_llm_call(
     readable, and `latency_ms` re-computed on every read as the elapsed wait.
     When the answer arrives, `log_llm_interaction(..., entry_id=...)` fills in the
     same entry instead of adding a second one.
+
+    `chain_id` / `attempt`：一次逻辑调用可能被重试，**每次尝试都落一条**（文件
+    必须如实：哪一次截断了、烧了多少 token、花了多久），但任务与面板只显示一行
+    ——读侧按 `chain_id` 聚合，见 `get_recent_llm_logs`。
     """
     now_str = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime())
     assigned_task = task_name or NODE_DEFAULT_TASK_NAMES.get(node.lower(), node.upper())
@@ -257,6 +286,10 @@ def begin_llm_call(
         "chapter_id": chapter_id,
         "beat_id": beat_id,
         "round_no": round_no,
+        # 同一次逻辑调用的所有尝试共用一个 chain_id；第一次尝试的 chain_id 就是
+        # 它自己的 id，于是「链」和「任务」共用同一个稳定标识，取消/轮询不会换 id。
+        "chain_id": chain_id or "",
+        "attempt": max(1, int(attempt or 1)),
         "input": {
             "messages": messages or [],
             "parameters": parameters or {},
@@ -273,6 +306,7 @@ def begin_llm_call(
         "error": None,
     }
     entry_id = entry["id"]
+    entry["chain_id"] = entry["chain_id"] or entry_id
     _llm_pending[entry_id] = entry
     _llm_pending_started[entry_id] = time.monotonic()
     _llm_buffer.append(entry)
@@ -301,7 +335,7 @@ def log_llm_interaction(
     output_tokens: int = 0,
     reasoning_tokens: int = 0,
     content_tokens: int = 0,
-    status: str = "SUCCESS",  # "SUCCESS" | "FALLBACK" | "ERROR" | "TRUNCATED"
+    status: str = "SUCCESS",  # "SUCCESS" | "FALLBACK" | "ERROR" | "TRUNCATED" | "CANCELLED"
     error: str | None = None,
     entry_id: str | None = None,
     task_name: str | None = None,
@@ -373,6 +407,9 @@ def log_llm_interaction(
         # 导演台的一「轮」可能触发多次调用（3 个选项 + 试演 + 抽取），成本要能
         # 按轮汇总，否则「生成次数」会被当成轮次成本（评审 D6）。
         "round_no": round_no,
+        # 没有先 `begin_llm_call` 的记录（fake 兜底、补记）自成一条链。
+        "chain_id": record_id,
+        "attempt": 1,
         "input": {
             "messages": messages or [],
             "parameters": parameters or {},
@@ -450,6 +487,28 @@ def _read_jsonl_tail(
     return entries
 
 
+def _attempt_summary(entry: dict[str, Any]) -> dict[str, Any]:
+    """一次尝试的压缩摘要：哪一次、什么结果、烧了多少、为什么失败。
+
+    面板上「第 2 次重试」那一行需要的就是这几个数——正文不必进摘要，正文在
+    行主体里（最新那次尝试的 `output`）。
+    """
+    metrics = entry.get("metrics") or {}
+    output = entry.get("output") or {}
+    return {
+        "attempt": int(entry.get("attempt") or 1),
+        "status": entry.get("status"),
+        "timestamp": entry.get("timestamp"),
+        "finish_reason": output.get("finish_reason"),
+        "input_tokens": metrics.get("input_tokens", 0),
+        "output_tokens": metrics.get("output_tokens", 0),
+        "reasoning_tokens": metrics.get("reasoning_tokens", 0),
+        "content_tokens": metrics.get("content_tokens", 0),
+        "latency_ms": metrics.get("latency_ms", 0),
+        "error": entry.get("error"),
+    }
+
+
 def get_recent_llm_logs(
     limit: int = 50,
     node: str | None = None,
@@ -463,6 +522,11 @@ def get_recent_llm_logs(
     used to make this endpoint return an empty list while `logs/llm.jsonl` still
     held every call. The JSONL file is the durable record, so the buffer is
     merged with its tail and de-duplicated by entry id.
+
+    **一行 = 一次逻辑调用，不是一次 HTTP 请求。** 重试会落多条记录（文件必须
+    如实：哪次截断、烧了多少 token、花了多久），这里按 `chain_id` 折成一行，
+    并把每次尝试压成 `attempts` 摘要。行 `id` 用 `chain_id`——它同时也是任务
+    的 id，所以第 2 次尝试开始时「终止」按钮不会指向一个不存在的任务。
     """
     # Order is preserved rather than re-sorted: timestamps only have second
     # resolution, so sorting on them would shuffle calls made in the same
@@ -478,23 +542,25 @@ def get_recent_llm_logs(
             seen.add(entry_id)
             items.append(it)
 
-    for it in reversed(_read_jsonl_tail(_llm_jsonl_path, max_lines=limit * 4)):
+    # 一条链最多 4 次尝试（1 + max_retries），读窗口按这个倍数放宽，
+    # 否则尾部读到的可能只有半条链。
+    for it in reversed(_read_jsonl_tail(_llm_jsonl_path, max_lines=limit * 8)):
         entry_id = str(it.get("id") or "")
         if entry_id and entry_id not in seen:
             seen.add(entry_id)
             items.append(it)
 
-    filtered = []
+    # 第一遍：区分「还在等」和「等不到了」，并补上已等待时长。
+    # 必须用**尝试级** id：下面聚合时行 id 会改写成 chain_id，
+    # 而 `_llm_pending` 里存的是尝试级 id。
     now_monotonic = time.monotonic()
+    enriched: list[dict[str, Any]] = []
     for it in items:
-        if node and it.get("node") != node:
-            continue
-        if project_id and it.get("project_id") != project_id:
-            continue
+        raw_id = str(it.get("id") or "")
         # 落在文件里、进程里却已经没有对应请求的 PENDING：后端在等待期间被
         # 重启了，或者连接断在半路。它永远不会自己变绿，所以不能继续显示
         # 「进行中」——那会让人一直等一个已经死掉的调用。
-        if it.get("status") == "PENDING" and str(it.get("id") or "") not in _llm_pending:
+        if it.get("status") == "PENDING" and raw_id not in _llm_pending:
             it = {
                 **it,
                 "status": "ABANDONED",
@@ -503,7 +569,7 @@ def get_recent_llm_logs(
                 ),
             }
         elif it.get("status") == "PENDING":
-            started = _llm_pending_started.get(str(it.get("id") or ""))
+            started = _llm_pending_started.get(raw_id)
             if started is not None:
                 # 用服务端时钟算等待时长：浏览器与本机的时钟差会让「已等待 3 秒」
                 # 变成负数或几小时，而这里每次刷新都是同一个口径。
@@ -514,14 +580,54 @@ def get_recent_llm_logs(
                         "latency_ms": int((now_monotonic - started) * 1000),
                     },
                 }
-        if status and it.get("status") != status:
+        enriched.append(it)
+
+    # 第二遍：按 chain_id 聚合。新到旧遍历，第一条即该链最新的一次尝试。
+    rows: list[dict[str, Any]] = []
+    by_chain: dict[str, dict[str, Any]] = {}
+    for it in enriched:
+        chain = str(it.get("chain_id") or it.get("id") or "")
+        if not chain:
             continue
-        task_name = it.get("task_name") or NODE_DEFAULT_TASK_NAMES.get(
-            str(it.get("node") or "").lower(), it.get("node") or "未知任务"
+        summary = _attempt_summary(it)
+        row = by_chain.get(chain)
+        if row is None:
+            row = {
+                **it,
+                "id": chain,
+                "chain_id": chain,
+                "attempt": summary["attempt"],
+                "attempts": [summary],
+                "previous_error": None,
+            }
+            by_chain[chain] = row
+            rows.append(row)
+            continue
+        row["attempts"].append(summary)
+        row["attempt"] = max(int(row.get("attempt") or 1), summary["attempt"])
+        # 第一次遇到「更旧的那次尝试」就是上一次失败：它的 error 正是作者在
+        # 「正在进行第 N 次重试」时要看的原因。
+        if row["previous_error"] is None and len(row["attempts"]) == 2:
+            row["previous_error"] = summary.get("error")
+
+    filtered = []
+    for row in rows:
+        # 更旧的尝试是倒着收集的，展示要按时间正序
+        row["attempts"].reverse()
+        if node and row.get("node") != node:
+            continue
+        if project_id and row.get("project_id") != project_id:
+            continue
+        # 过滤按**最新一次**的状态（也就是行上显示的那个），不是「任一次命中」：
+        # 否则筛「输出被截断」会把已经重试成功的链也筛出来。
+        if status and row.get("status") != status:
+            continue
+        task_name = row.get("task_name") or NODE_DEFAULT_TASK_NAMES.get(
+            str(row.get("node") or "").lower(), row.get("node") or "未知任务"
         )
-        if it.get("task_name") != task_name:
-            it = {**it, "task_name": task_name}
-        filtered.append(it)
+        if row.get("task_name") != task_name:
+            row = {**row, "task_name": task_name}
+        filtered.append(row)
         if len(filtered) >= limit:
             break
     return filtered

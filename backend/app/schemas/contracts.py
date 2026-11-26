@@ -144,13 +144,6 @@ from app.schemas.creative_config import (
     POVMode,
     StoryScale,
     OpeningStyle,
-    PovPerson,
-    PovFocalization,
-    PovPerspectiveMode,
-    PovConfig,
-    ProjectCreativeConfig,
-    normalize_story_scale,
-    normalize_opening_style,
 )
 
 
@@ -254,34 +247,8 @@ class OnboardingDraftRequest(BaseModel):
     opening_style: OpeningStyle | None = None
 
 
-class OptionOut(BaseModel):
-    id: UUID
-    type: str
-    title: str
-    description: str | None = None
-    predicted_delta: Any
-    action_contract: dict[str, Any]
-    dramatic_intent: dict[str, Any] = Field(default_factory=dict)
-    risk_warning: str | None = None
-    scores: dict[str, Any]
-    passed_filter: bool
-    filter_reason: str | None = None
-    is_chosen: bool
-
-
 class CustomInput(BaseModel):
     text: str = Field(min_length=1, max_length=2000)
-
-
-class PreviewOut(BaseModel):
-    text: str
-
-
-class FinalizeResult(BaseModel):
-    chapter_id: UUID
-    status: str
-    chapter_version_id: UUID
-    snapshot_id: UUID | None = None
 
 
 # ---- Extended Feature Schemas -----------------------------------------------
@@ -358,82 +325,6 @@ class BibleField(BaseModel):
         return self
 
 
-class BibleWorldSetting(BaseModel):
-    setting: BibleField = Field(default_factory=BibleField)
-    #: 故事开始时世界的宏观状态（不是 Genesis 的逐项状态）。
-    world_state_premise: BibleField = Field(default_factory=BibleField)
-
-
-class BibleApocalypse(BaseModel):
-    cause: BibleField = Field(default_factory=BibleField)
-    characteristics: list[BibleField] = Field(default_factory=list)
-    survival_environment: BibleField = Field(default_factory=BibleField)
-
-
-class BibleWorld(BaseModel):
-    setting: BibleField = Field(default_factory=BibleField)
-    world_state_premise: BibleField = Field(default_factory=BibleField)
-    apocalypse: BibleApocalypse = Field(default_factory=BibleApocalypse)
-
-
-class BibleWorldRule(BaseModel):
-    """一条世界客观运行规则：规则是什么 + 它管到哪儿（scope）。"""
-
-    rule: BibleField = Field(default_factory=BibleField)
-    scope: BibleField = Field(default_factory=BibleField)
-
-
-class BibleAbilitySystem(BaseModel):
-    name: BibleField = Field(default_factory=BibleField)
-    #: 能力概念（是什么）。不等于规则（怎么算、到哪为止）。
-    core_function: BibleField = Field(default_factory=BibleField)
-    activation: BibleField = Field(default_factory=BibleField)
-    limitations: list[BibleField] = Field(default_factory=list)
-    costs: list[BibleField] = Field(default_factory=list)
-    exceptions: list[BibleField] = Field(default_factory=list)
-
-
-class BibleCharacter(BaseModel):
-    #: 引用 Kernel 里的角色，不是新造 id；只用于串起 relationships。
-    character_id: str
-    identity: BibleField = Field(default_factory=BibleField)
-    role: BibleField = Field(default_factory=BibleField)
-    #: 稳定特征——不得写「此刻受了伤」这类 Runtime 状态。
-    stable_traits: list[BibleField] = Field(default_factory=list)
-    goals: list[BibleField] = Field(default_factory=list)
-    knowledge: list[BibleField] = Field(default_factory=list)
-
-
-class BibleRelationship(BaseModel):
-    character_ids: list[str] = Field(default_factory=list)
-    relationship: BibleField = Field(default_factory=BibleField)
-    emotional_basis: BibleField = Field(default_factory=BibleField)
-    conflicts: list[BibleField] = Field(default_factory=list)
-
-
-class BibleMystery(BaseModel):
-    mystery_id: str
-    question: BibleField = Field(default_factory=BibleField)
-    #: 谜底当前是否已知。允许 unknown——悬疑本来就靠「还不知道」活着。
-    truth_status: BibleField = Field(default_factory=BibleField)
-    #: 何时、对谁、以什么程度揭露；不写谜底本身。
-    reveal_boundary: BibleField = Field(default_factory=BibleField)
-
-
-class BibleKnowledgeBoundaries(BaseModel):
-    """三份认知分开存：写进 objective_truth 就等于替作者定了世界真相。"""
-
-    objective_truth: list[BibleField] = Field(default_factory=list)
-    protagonist_knowledge: list[BibleField] = Field(default_factory=list)
-    reader_knowledge: list[BibleField] = Field(default_factory=list)
-
-
-class BibleUnresolvedItem(BaseModel):
-    field: str
-    importance: Literal["high", "medium", "low"] = "medium"
-    reason: str = ""
-
-
 # ---------------------------------------------------------------------------
 # Novel Bible v2.0 纯值本体模型
 # ---------------------------------------------------------------------------
@@ -489,8 +380,8 @@ class WorldRule(BaseModel):
     description: str
     scope: Any = "universal"
     absolute_limits: str | None = None
-    rule_status: str = "proposed"
-    rule_source: str | None = "ai_inferred"
+    rule_status: str = Field(default="proposed", exclude=True)
+    rule_source: str | None = Field(default="ai_inferred", exclude=True)
 
     @property
     def rule(self) -> PureValueStr:
@@ -506,8 +397,8 @@ class WorldRule(BaseModel):
 
 class WorldSetting(BaseModel):
     background: str = ""
-    era_and_tech_level: str | None = None
-    macro_environment: str = ""
+    era_and_tech_level: str | None = Field(default=None, exclude=True)
+    macro_environment: str = Field(default="", exclude=True)
     world_rules: list[WorldRule] = Field(default_factory=list)
 
     @property
@@ -633,10 +524,10 @@ class KeyItem(BaseModel):
     item_id: str
     name: str
     item_type: ItemType = "artifact"
-    physical_appearance: str = ""
+    physical_appearance: str | None = None
     inherent_properties: str = ""
-    linked_system_id: str | None = None
-    origin_lore: str | None = None
+    linked_system_id: str | None = Field(default=None, exclude=True)
+    origin_lore: str | None = Field(default=None, exclude=True)
 
     @property
     def description(self) -> str:
@@ -654,6 +545,12 @@ class KeyItem(BaseModel):
 
     @model_validator(mode="after")
     def normalize_nulls(self) -> KeyItem:
+        if self.physical_appearance is not None:
+            s = str(self.physical_appearance).strip()
+            if s.lower() in PLACEHOLDER_STRINGS:
+                self.physical_appearance = None
+            else:
+                self.physical_appearance = s
         self.linked_system_id = _clean_nullable_str(self.linked_system_id)
         self.origin_lore = _clean_nullable_str(self.origin_lore)
         return self
@@ -663,6 +560,9 @@ class CharacterProfile(BaseModel):
     character_id: str
     name: str
     role_tier: RoleTier = "supporting"
+    gender: str = ""
+    age: str = ""
+    appearance: str = ""
     public_identity: str = ""
     personality: str = ""
     speech_style: str = ""
@@ -685,6 +585,11 @@ class CharacterProfile(BaseModel):
             if "identity" in data and not data.get("public_identity"):
                 data["public_identity"] = data["identity"]
             data.pop("identity", None)
+            if not data.get("appearance"):
+                for app_key in ("physical_appearance", "visual_appearance", "visual_anchor", "visual_features"):
+                    if data.get(app_key):
+                        data["appearance"] = data[app_key]
+                        break
             skills = data.get("initial_abilities_or_skills")
             if isinstance(skills, str):
                 parts = [s.strip() for s in re.split(r"[,，、\n]+", skills) if s.strip()]
@@ -748,6 +653,32 @@ class MysteryEntry(BaseModel):
     truth_summary: str | None = None
     reveal_stage: RevealStage = "mid"
     must_hide_until_reveal: list[str] = Field(default_factory=list)
+    # v4.0：晚期谜题允许"先挂账，定死期限"。没有这两个字段，模型写出来的值会被
+    # extra="ignore" 静默丢弃，check_bible 就永远判它没写（§18-B6）。
+    decision_deadline_chapter: int | None = None
+    reveal_plan: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def coerce_loose_shapes(cls, data: Any) -> Any:
+        """先把模型的松散写法收敛掉，再进字段校验。
+
+        模型经常写 `"decision_deadline_chapter": "第40章"`、`reveal_plan` 写成一段
+        带换行的字符串。直接按 `int | None` / `list[str]` 校验会抛 ValidationError，
+        整份 Bible 解析失败——比丢一个字段更糟。
+        """
+        if not isinstance(data, dict):
+            return data
+        raw_deadline = data.get("decision_deadline_chapter")
+        if isinstance(raw_deadline, str):
+            digits = re.findall(r"\d+", raw_deadline)
+            data["decision_deadline_chapter"] = int(digits[0]) if digits else None
+        raw_plan = data.get("reveal_plan")
+        if isinstance(raw_plan, str):
+            data["reveal_plan"] = [
+                p.strip() for p in re.split(r"[\n；;]+", raw_plan) if p.strip()
+            ]
+        return data
 
     @model_validator(mode="after")
     def normalize_nulls(self) -> MysteryEntry:
@@ -756,6 +687,12 @@ class MysteryEntry(BaseModel):
             self.title = self.question[:30]
         elif not self.question and self.title:
             self.question = self.title
+        if isinstance(self.decision_deadline_chapter, str):
+            digits = re.findall(r"\d+", self.decision_deadline_chapter)
+            self.decision_deadline_chapter = int(digits[0]) if digits else None
+        if self.decision_deadline_chapter is not None and self.decision_deadline_chapter <= 0:
+            self.decision_deadline_chapter = None
+        self.reveal_plan = [str(p).strip() for p in self.reveal_plan if str(p).strip()]
         return self
 
     @property
@@ -788,7 +725,7 @@ class NovelBibleV2(BaseModel):
 
     bible_version: Literal["2.0", "0.1"] = "2.0"
     world: WorldSetting = Field(
-        default_factory=lambda: WorldSetting(setting="", macro_environment="")
+        default_factory=lambda: WorldSetting(setting="", background="")
     )
     power_systems: list[PowerSystem] = Field(default_factory=list)
     factions: list[Faction] = Field(default_factory=list)
@@ -799,8 +736,8 @@ class NovelBibleV2(BaseModel):
     mystery_registry: list[MysteryEntry] = Field(default_factory=list)
     common_knowledge_baseline: list[str] = Field(default_factory=list)
     unresolved_items: list[UnresolvedItem] = Field(default_factory=list)
-    misplaced_abilities: int = 0
-    unconfirmed_truths: list[str] = Field(default_factory=list)
+    misplaced_abilities: int = Field(default=0, exclude=True)
+    unconfirmed_truths: list[str] = Field(default_factory=list, exclude=True)
 
 
     @model_validator(mode="after")
@@ -808,7 +745,7 @@ class NovelBibleV2(BaseModel):
         sys_ids = {s.system_id for s in self.power_systems}
         for item in self.key_items:
             if item.linked_system_id and item.linked_system_id not in sys_ids:
-                raise ValueError(f"key_items 引用了不存在的 system_id: {item.linked_system_id}")
+                item.linked_system_id = None
         return self
 
     @property
@@ -842,6 +779,213 @@ class BibleProposalResponse(BaseModel):
 
 # 保持别名对齐以平滑兼容既有导入与 FastAPI 路由 response_model
 OnboardingBibleResponse = NovelBibleV2
+
+
+# ---------------------------------------------------------------------------
+# Novel Bible v2.0 规范 JSON Schema（唯一权威结构定义，禁止额外非受控属性）
+# ---------------------------------------------------------------------------
+BIBLE_V2_JSON_SCHEMA: dict[str, Any] = {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "NovelBibleV2",
+    "type": "object",
+    "additionalProperties": False,
+    "required": [
+        "bible_version",
+        "world",
+        "power_systems",
+        "factions",
+        "locations",
+        "key_items",
+        "characters",
+        "relationships",
+        "mystery_registry",
+        "common_knowledge_baseline",
+        "unresolved_items",
+    ],
+    "properties": {
+        "bible_version": {"type": "string", "enum": ["2.0", "0.1"]},
+        "world": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["background", "world_rules"],
+            "properties": {
+                "background": {"type": "string"},
+                "world_rules": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": ["rule_id", "name", "description", "scope"],
+                        "properties": {
+                            "rule_id": {"type": "string"},
+                            "name": {"type": "string"},
+                            "description": {"type": "string"},
+                            "scope": {"type": "string"},
+                            "absolute_limits": {"type": ["string", "null"]},
+                        },
+                    },
+                },
+            },
+        },
+        "power_systems": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["system_id", "name", "category", "core_mechanic"],
+                "properties": {
+                    "system_id": {"type": "string"},
+                    "name": {"type": "string"},
+                    "category": {"type": "string"},
+                    "core_mechanic": {"type": "string"},
+                    "core_function": {"type": "string"},
+                    "tier_system": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "properties": {
+                                "tier_level": {"type": ["integer", "null"]},
+                                "tier_name": {"type": "string"},
+                                "description": {"type": "string"},
+                                "cost_or_limits": {"type": ["string", "null"]},
+                            },
+                        },
+                    },
+                    "tiers_or_stages": {"type": "array", "items": {"type": "string"}},
+                    "hard_rules": {"type": "array", "items": {"type": "string"}},
+                    "activation_and_rules": {"type": ["string", "null"]},
+                    "limitations_and_costs": {"type": "array", "items": {"type": "string"}},
+                },
+            },
+        },
+        "factions": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["faction_id", "name"],
+                "properties": {
+                    "faction_id": {"type": "string"},
+                    "name": {"type": "string"},
+                    "nature": {"type": "string"},
+                    "faction_type": {"type": "string"},
+                    "doctrine": {"type": "string"},
+                    "stance_and_goal": {"type": "string"},
+                    "social_status": {"type": "string"},
+                    "influence_scope": {"type": ["string", "null"]},
+                },
+            },
+        },
+        "locations": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["location_id", "name"],
+                "properties": {
+                    "location_id": {"type": "string"},
+                    "name": {"type": "string"},
+                    "location_type": {"type": "string"},
+                    "terrain_and_climate": {"type": "string"},
+                    "strategic_value": {"type": "string"},
+                    "features": {"type": "string"},
+                },
+            },
+        },
+        "key_items": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["item_id", "name", "item_type"],
+                "properties": {
+                    "item_id": {"type": "string"},
+                    "name": {"type": "string"},
+                    "item_type": {"type": "string"},
+                    "physical_appearance": {"type": ["string", "null"]},
+                    "inherent_properties": {"type": "string"},
+                },
+            },
+        },
+        "characters": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["character_id", "name", "role_tier"],
+                "properties": {
+                    "character_id": {"type": "string"},
+                    "name": {"type": "string"},
+                    "role_tier": {"type": "string"},
+                    "gender": {"type": "string"},
+                    "age": {"type": "string"},
+                    "appearance": {"type": "string"},
+                    "public_identity": {"type": "string"},
+                    "personality": {"type": "string"},
+                    "speech_style": {"type": "string"},
+                    "stable_traits": {"type": "array", "items": {"type": "string"}},
+                    "initial_abilities_or_skills": {"type": "array", "items": {"type": "string"}},
+                    "baseline_goal": {"type": "string"},
+                },
+            },
+        },
+        "relationships": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["relationship_id", "party_a_id", "party_b_id"],
+                "properties": {
+                    "relationship_id": {"type": "string"},
+                    "character_ids": {"type": "array", "items": {"type": "string"}},
+                    "party_a_id": {"type": "string"},
+                    "party_b_id": {"type": "string"},
+                    "relation_label": {"type": "string"},
+                    "emotional_foundation": {"type": "string"},
+                    "interaction_chemistry": {"type": "string"},
+                },
+            },
+        },
+        "mystery_registry": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["mystery_id", "title", "question", "reveal_stage"],
+                "properties": {
+                    "mystery_id": {"type": "string"},
+                    "title": {"type": "string"},
+                    "question": {"type": "string"},
+                    "truth_summary": {"type": ["string", "null"]},
+                    "reveal_stage": {"type": "string"},
+                    "must_hide_until_reveal": {"type": "array", "items": {"type": "string"}},
+                    "decision_deadline_chapter": {"type": ["integer", "null"]},
+                    "reveal_plan": {"type": "array", "items": {"type": "string"}},
+                },
+            },
+        },
+        "common_knowledge_baseline": {
+            "type": "array",
+            "items": {"type": "string"},
+        },
+        "unresolved_items": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["domain", "item", "importance"],
+                "properties": {
+                    "domain": {"type": "string"},
+                    "item": {"type": "string"},
+                    "field": {"type": "string"},
+                    "importance": {"type": "string"},
+                    "reason": {"type": "string"},
+                },
+            },
+        },
+    },
+}
 
 
 
@@ -923,6 +1067,9 @@ class GenesisGenerateRequest(BaseModel):
     opening_conditions: dict[str, Any] | None = None
     #: Step 3A 选定的开局锚点
     selected_anchor: dict[str, Any] | None = None
+    #: v4.0：作者明确知道 Bible 有空白仍要生成初始状态（会写进审计日志）。
+    #: 不给这个开关，闸门就只能靠改代码绕过；给了它，绕过就是一次可见的选择。
+    force: bool = False
 
 
 class GenesisConfirmRequest(BaseModel):
@@ -1000,6 +1147,23 @@ class OnboardingPlanResponse(BaseModel):
     volume_title: str
     volume_goal: str
     chapters: list[dict[str, Any]]
+    #: 闸门降级说明。非空 = 这份细纲是「带缺陷交付」的，前端要显示成提示条，
+    #: 而不是当成失败——失败会把已经生成好的三章细纲一起扔掉。
+    warnings: list[str] = Field(default_factory=list)
+
+
+class VolumePlanGenerateRequest(BaseModel):
+    """卷结构与第一卷章节骨架。只吃已确认的架构与已有细纲，不吃创意。"""
+
+    #: 第 7 步已确认的叙事架构。story_arcs 是卷划分的唯一依据。
+    architecture: dict[str, Any]
+    #: 已有细纲的章节（通常就是黄金三章）。骨架从它的最大章号 +1 开始。
+    planned_chapters: list[dict[str, Any]] = Field(default_factory=list)
+    #: 体量档位只用于给「几卷」一个合理区间，不参与情节。
+    story_scale: str = "long_50w_plus"
+    word_count_target: int = 500000
+    chapter_word_target: int = 2000
+    project_id: UUID | None = None
 
 
 class OnboardingCompleteRequest(BaseModel):
@@ -1043,6 +1207,9 @@ class OnboardingCompleteRequest(BaseModel):
     #: 每条带 `judge` / `params` / `scope`。给了就不再用内核重新派生一套——
     #: 否则作者确认的文档与闸门实际检查的规则会对不上。
     contract_clauses: list[dict[str, Any]] | None = None
+    #: 卷结构与第一卷章节骨架。给了就把每一卷写成 `goals` 的 volume 行，
+    #: 章节 goal 挂到第一卷下；不给则退回「一卷 + plan.volume_goal」的老行为。
+    volume_plan: dict[str, Any] | None = None
     #: 第 5 步作者确认过的 OpeningConditions 文档（提示词 §4 Schema）。
     #: 时间锚点必须是 `confirmed`；没确认的会被 `enforce_anchor_confirmed` 挡在建书
     #: 之外——Genesis 不可重写，不能在「不知道从哪一刻开始」的情况下冻结它。
@@ -1074,16 +1241,6 @@ class BeatSpecPatch(BaseModel):
     must_not_include: list[str] | None = None
 
 
-class BeatTakeOut(BaseModel):
-    run_id: UUID
-    beat_id: UUID
-    spec_version: int | None = None
-    content: str
-    model: str | None = None
-    is_current: bool
-    created_at: str
-
-
 class ExportPreviewOut(BaseModel):
     project_id: UUID
     title: str
@@ -1105,11 +1262,6 @@ class ChapterSettingsUpdate(BaseModel):
 class ChapterPolishRequest(BaseModel):
     content: str = Field(min_length=1)
     reason: str = "manual_polish"
-
-
-class ChapterPolishResponse(BaseModel):
-    chapter_version: dict[str, Any]
-    facts_check: dict[str, Any]
 
 
 class TransitionBeatCreateRequest(BaseModel):
@@ -1257,29 +1409,4 @@ class FinalizeRequest(BaseModel):
 
 
 # Re-export Contract v2.0 schemas
-from app.schemas.contract_v2 import (
-    ChapterObligation,
-    CharacterVoiceGuard,
-    EnforcementPhase,
-    ForeshadowWindow,
-    RuleCeiling,
-    RuleSeverity,
-    SecrecyGuard,
-    SemanticGuardrailsLLMOutput,
-    StoryContractV2,
-    StructuralObligations,
-    StyleAndToneGuard,
-    TimelineGuard,
-)
-
-# Re-export Blueprint v3.0 schemas
-from app.schemas.arc_blueprint import (
-    ArcBlueprintV3,
-    ChapterBlueprint,
-    ChapterWaypoint,
-    ExitHookSpec,
-    ForeshadowOp,
-    ForeshadowWindowSpec,
-    GravityPull,
-)
 

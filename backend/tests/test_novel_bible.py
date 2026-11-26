@@ -13,7 +13,8 @@ from __future__ import annotations
 import pytest
 
 from app.core.errors import HardValidationFailed
-from app.schemas.contracts import BibleField, NovelBibleV2
+from app.schemas import contracts
+from app.schemas.contracts import BibleField
 from app.services import bible
 
 
@@ -269,8 +270,16 @@ def test_build_prompt_marks_missing_inputs_instead_of_leaving_holes():
 def test_prompt_carries_the_confirmation_discipline():
     text = bible.BIBLE_SYSTEM_PROMPT
     assert "严格静动态分离" in text
-    assert "纯值与按需填充" in text
-    assert "严禁擅自编造悬疑答案" in text
+    # v4.0：从"按需填充"改成"按需建满"。旧口径允许"未明确的规则/谜底设为 null"，
+    # 于是 power_systems/locations/factions 全空，正文只能现编。
+    assert "纯值与按需建满" in text
+    assert "留白" in text and "占位符" in text
+    # v4.0：真相必须存在，只是暂时不说。悬念靠下游 secrecy_guards 保护，
+    # 不靠"作者也不知道"——否则伏笔永远无法回收。
+    assert "真相必须存在" in text
+    assert "truth_summary" in text
+    # 代价与边界必须落到真实字段名（PowerSystem 里没有 costs/limitations）
+    assert "limitations_and_costs" in text
     assert "杜绝千人一面" in text
 
 
@@ -323,3 +332,220 @@ def test_blank_bible_and_novel_bible_v2_have_no_inner_lifecycle_status():
     dump = b.model_dump()
     assert "lifecycle_status" not in dump
     assert not hasattr(b, "lifecycle_status")
+
+
+def test_ghost_fields_are_excluded_from_bible_v2_model_dump():
+    """8 个历史幽灵字段必须从持久化模型中彻底排除，不得污染 DB 或下游 Prompt。"""
+    raw_payload = {
+        "bible_version": "2.0",
+        "world": {
+            "background": "末日废土",
+            "macro_environment": "极寒极暗",
+            "era_and_tech_level": "前电气时代",
+            "world_rules": [
+                {
+                    "rule_id": "rule_01",
+                    "name": "严寒法则",
+                    "description": "体温低于零度即冻结",
+                    "scope": "universal",
+                    "rule_status": "confirmed",
+                    "rule_source": "user_input",
+                },
+                {
+                    "name": "时间回溯能力",
+                    "core_function": "重置时间",
+                },
+            ],
+        },
+        "power_systems": [
+            {
+                "system_id": "sys_time",
+                "name": "时间序列",
+                "category": "supernatural",
+                "core_mechanic": "时间逆流",
+            }
+        ],
+        "key_items": [
+            {
+                "item_id": "item_watch",
+                "name": "黄铜怀表",
+                "item_type": "artifact",
+                "physical_appearance": None,
+                "inherent_properties": "时间回溯一小时",
+                "linked_system_id": "sys_time",
+                "origin_lore": "初代遗物",
+            }
+        ],
+        "knowledge_boundaries": {
+            "objective_truth": [
+                {"value": "末世是外星实验", "status": "proposed", "source": "ai_inferred"}
+            ]
+        },
+    }
+    b = bible.normalize_bible(raw_payload)
+
+    # 1. Python 属性保持兼容（供自检与诊断逻辑读取）
+    assert b.misplaced_abilities == 1
+    assert len(b.unconfirmed_truths) == 1
+    assert b.world.macro_environment == "极寒极暗"
+    assert b.world.era_and_tech_level == "前电气时代"
+
+    # 2. 序列化为 JSON / Dict 时，8 个幽灵字段必须 100% 排除
+    dumped = b.model_dump(mode="json")
+    assert "misplaced_abilities" not in dumped
+    assert "unconfirmed_truths" not in dumped
+    assert "macro_environment" not in dumped["world"]
+    assert "era_and_tech_level" not in dumped["world"]
+    assert "apocalypse" not in dumped["world"]
+
+    rule_dump = dumped["world"]["world_rules"][0]
+    assert "rule_source" not in rule_dump
+    assert "rule_status" not in rule_dump
+
+    item_dump = dumped["key_items"][0]
+    assert "linked_system_id" not in item_dump
+    assert "origin_lore" not in item_dump
+
+
+def test_null_semantics_preserved_in_key_items():
+    """精确区分：null（未确定/未生成）vs ""（明确为空）vs 实体描述。"""
+    # Case A: null / None -> None (JSON 序列化为 null)
+    b_none = bible.normalize_bible(
+        {"key_items": [{"item_id": "i1", "name": "怀表", "physical_appearance": None}]}
+    )
+    assert b_none.key_items[0].physical_appearance is None
+    dump_none = b_none.model_dump(mode="json")
+    assert dump_none["key_items"][0]["physical_appearance"] is None
+
+    # Case B: 占位符字符串 ("未知", "待定", "null") -> None
+    b_ph = bible.normalize_bible(
+        {"key_items": [{"item_id": "i1", "name": "怀表", "physical_appearance": "待定"}]}
+    )
+    assert b_ph.key_items[0].physical_appearance is None
+    assert b_ph.model_dump(mode="json")["key_items"][0]["physical_appearance"] is None
+
+    # Case C: 明确为空字符串 "" -> ""
+    b_empty = bible.normalize_bible(
+        {"key_items": [{"item_id": "i1", "name": "怀表", "physical_appearance": ""}]}
+    )
+    assert b_empty.key_items[0].physical_appearance == ""
+    assert b_empty.model_dump(mode="json")["key_items"][0]["physical_appearance"] == ""
+
+    # Case D: 明确内容 -> 完整保留
+    b_desc = bible.normalize_bible(
+        {"key_items": [{"item_id": "i1", "name": "怀表", "physical_appearance": "外壳斑驳带裂痕"}]}
+    )
+    assert b_desc.key_items[0].physical_appearance == "外壳斑驳带裂痕"
+    assert b_desc.model_dump(mode="json")["key_items"][0]["physical_appearance"] == "外壳斑驳带裂痕"
+
+
+def test_standardize_bible_document_purges_ghost_fields():
+    """测试入库前的标准化函数彻底移除所有幽灵字段。"""
+    dirty_doc = {
+        "bible_version": "2.0",
+        "world": {
+            "background": "未来水世界",
+            "macro_environment": "旧世界废墟",
+            "era_and_tech_level": "蒸汽时代",
+            "world_rules": [
+                {
+                    "rule_id": "r1",
+                    "name": "浮力定律",
+                    "description": "水压随深度递增",
+                    "scope": "universal",
+                    "rule_status": "proposed",
+                    "rule_source": "ai_inferred",
+                }
+            ],
+        },
+        "power_systems": [
+            {
+                "system_id": "sys_time",
+                "name": "时间序列",
+                "category": "supernatural",
+                "core_mechanic": "时间逆流",
+            }
+        ],
+        "key_items": [
+            {
+                "item_id": "i1",
+                "name": "潜水钟",
+                "physical_appearance": None,
+                "linked_system_id": "sys_dive",
+                "origin_lore": "先民造物",
+            }
+        ],
+        "misplaced_abilities": 1,
+        "unconfirmed_truths": ["深渊之下有海兽"],
+    }
+    clean = bible.standardize_bible_document(dirty_doc)
+
+    assert "misplaced_abilities" not in clean
+    assert "unconfirmed_truths" not in clean
+    assert "macro_environment" not in clean["world"]
+    assert "era_and_tech_level" not in clean["world"]
+    assert "rule_status" not in clean["world"]["world_rules"][0]
+    assert "rule_source" not in clean["world"]["world_rules"][0]
+    assert "linked_system_id" not in clean["key_items"][0]
+    assert "origin_lore" not in clean["key_items"][0]
+    assert clean["key_items"][0]["physical_appearance"] is None
+
+
+def test_character_gender_age_appearance_normalized_and_serialized():
+    """验证 Bible.characters 中性别、年龄、外貌特征与视觉锚点的规范化与序列化。"""
+    raw_payload = {
+        "characters": [
+            {
+                "character_id": "char_protagonist",
+                "name": "陆成",
+                "role_tier": "protagonist",
+                "gender": "男",
+                "age": "26岁",
+                "appearance": "体格消瘦挺拔，右眼角有一道浅褐色细疤，常年穿洗得发白的深蓝作训夹克",
+                "public_identity": "前急诊科医生",
+                "personality": "内敛隐忍，对变故具有极高警惕与逻辑推演习惯",
+                "speech_style": "短句为主，极少使用情绪化副词",
+                "stable_traits": ["谨慎", "逻辑冷静"],
+                "initial_abilities_or_skills": ["急救医疗", "应急器械组装"],
+                "baseline_goal": "在断电废土中找到妹妹",
+            },
+            {
+                "character_id": "char_mentor",
+                "name": "老陈",
+                "role_tier": "primary_support",
+                "gender": "男",
+                "age": "约50岁",
+                "visual_appearance": "右耳微残缺，留山羊胡，右手食指缠着磨破的黄铜胶布",
+                "public_identity": "无线电站老技工",
+            },
+        ]
+    }
+    b = bible.normalize_bible(raw_payload)
+
+    # 1. 主角字段提取与校验
+    protagonist = b.characters[0]
+    assert protagonist.gender == "男"
+    assert protagonist.age == "26岁"
+    assert "右眼角有一道浅褐色细疤" in protagonist.appearance
+    assert "洗得发白的深蓝作训夹克" in protagonist.appearance
+
+    # 2. 配角别名强制转换与提取
+    mentor = b.characters[1]
+    assert mentor.gender == "男"
+    assert mentor.age == "约50岁"
+    assert "右耳微残缺" in mentor.appearance
+
+    # 3. 序列化检查
+    dumped = b.model_dump(mode="json")
+    char_dump = dumped["characters"][0]
+    assert char_dump["gender"] == "男"
+    assert char_dump["age"] == "26岁"
+    assert "浅褐色细疤" in char_dump["appearance"]
+
+    # 4. JSON Schema 包含新字段
+    schema_props = contracts.BIBLE_V2_JSON_SCHEMA["properties"]["characters"]["items"]["properties"]
+    assert "gender" in schema_props
+    assert "age" in schema_props
+    assert "appearance" in schema_props
+
+

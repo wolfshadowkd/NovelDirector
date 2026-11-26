@@ -441,6 +441,16 @@ export const BibleCard: React.FC<{
                         ? "主要对手"
                         : "重要配角"}
                     </Badge>
+                    {c.gender && (
+                      <span style={{ fontSize: 11, color: "#8b949e", backgroundColor: "#21262d", padding: "1px 6px", borderRadius: 4 }}>
+                        {c.gender}
+                      </span>
+                    )}
+                    {c.age && (
+                      <span style={{ fontSize: 11, color: "#8b949e", backgroundColor: "#21262d", padding: "1px 6px", borderRadius: 4 }}>
+                        {c.age}
+                      </span>
+                    )}
                   </div>
                   {c.stable_traits && c.stable_traits.length > 0 && (
                     <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
@@ -465,6 +475,51 @@ export const BibleCard: React.FC<{
 
                 {projectId ? (
                   <>
+                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginBottom: 10 }}>
+                      <EditableFieldCard
+                        projectId={projectId}
+                        docType="bible"
+                        fieldPath={`characters.${c.character_id}.gender`}
+                        label="性别"
+                        value={c.gender ?? ""}
+                        sourceType={fieldSources[`characters.${c.character_id}.gender`]}
+                        isConfirmedDoc={isConfirmed}
+                        workingVersion={workingVersion}
+                        hint="男 | 女 | 其他"
+                        onUpdated={onRefreshEnvelope}
+                        style={{ marginBottom: 0 }}
+                      />
+                      <EditableFieldCard
+                        projectId={projectId}
+                        docType="bible"
+                        fieldPath={`characters.${c.character_id}.age`}
+                        label="年龄"
+                        value={c.age ?? ""}
+                        sourceType={fieldSources[`characters.${c.character_id}.age`]}
+                        isConfirmedDoc={isConfirmed}
+                        workingVersion={workingVersion}
+                        hint="准确年龄或大约年龄，如24岁/30岁出头"
+                        onUpdated={onRefreshEnvelope}
+                        style={{ marginBottom: 0 }}
+                      />
+                    </div>
+
+                    <EditableFieldCard
+                      projectId={projectId}
+                      docType="bible"
+                      fieldPath={`characters.${c.character_id}.appearance`}
+                      label="外貌特征与视觉锚点"
+                      value={c.appearance ?? ""}
+                      sourceType={fieldSources[`characters.${c.character_id}.appearance`]}
+                      isConfirmedDoc={isConfirmed}
+                      workingVersion={workingVersion}
+                      hint="常规外貌，含1~2个视觉锚点让读者一眼记住"
+                      multiline
+                      rows={2}
+                      onUpdated={onRefreshEnvelope}
+                      style={{ marginBottom: 10 }}
+                    />
+
                     <EditableFieldCard
                       projectId={projectId}
                       docType="bible"
@@ -541,6 +596,11 @@ export const BibleCard: React.FC<{
                   </>
                 ) : (
                   <>
+                    <div style={{ display: "flex", gap: 16, marginBottom: 4 }}>
+                      {c.gender && <FieldRow label="性别" value={c.gender} style={{ marginTop: 0 }} />}
+                      {c.age && <FieldRow label="年龄" value={c.age} style={{ marginTop: 0 }} />}
+                    </div>
+                    {c.appearance && <FieldRow label="外貌与视觉锚点" value={c.appearance} />}
                     <FieldRow label="社会身份" value={c.public_identity || c.identity} />
                     <FieldRow label="初始目标" value={c.baseline_goal} />
                     <FieldRow

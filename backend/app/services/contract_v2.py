@@ -99,8 +99,15 @@ def build_guardrails_prompt(
     story_identity = _dict_get(kernel, "story_identity")
     identity_str = json.dumps(story_identity, ensure_ascii=False) if isinstance(story_identity, dict) else str(story_identity or "")
     tone_execution = _dict_get(kernel, "story_identity.tone_execution", "")
+    if not tone_execution:
+        tones = _dict_get(kernel, "story_identity.narrative_tone", [])
+        tone_execution = ", ".join(tones) if isinstance(tones, list) else str(tones or "")
     protagonist_temperament = _dict_get(kernel, "protagonist_core.temperament", "")
+    if not protagonist_temperament:
+        protagonist_temperament = _dict_get(kernel, "protagonist_core.core_motivation", "")
     execution_risks = _dict_get(kernel, "commercial_positioning.execution_risks", [])
+    if not execution_risks:
+        execution_risks = _dict_get(kernel, "creative_boundaries.must_avoid", [])
     must_avoid = _dict_get(kernel, "creative_boundaries.must_avoid", [])
 
     # 提取 Bible 人物与关系

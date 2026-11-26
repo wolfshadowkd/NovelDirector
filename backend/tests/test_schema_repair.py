@@ -3,9 +3,7 @@ from pydantic import BaseModel, Field
 
 from app.core.schema_repair import align_dict_to_schema
 from app.schemas.contract_v2 import (
-    CharacterVoiceGuard,
     SemanticGuardrailsLLMOutput,
-    StyleAndToneGuard,
 )
 
 

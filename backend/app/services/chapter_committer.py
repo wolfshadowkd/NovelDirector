@@ -19,9 +19,6 @@ from app.schemas.arc_blueprint import ChapterBlueprint
 from app.schemas.runtime_state import (
     ChapterReconciliationOutput,
     CharReconciliation,
-    EmergentInventoryChange,
-    EmergentKnowledgeGain,
-    EmergentNamedEntity,
     InventoryRuntimeItem,
     KnowledgeFact,
     MustHappenCheckItem,

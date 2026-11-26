@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Any, Optional
+from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -20,6 +20,13 @@ from app.schemas.arc_blueprint import (
     GravityPull,
 )
 from app.services.model_gateway import GatewayResponse, model_gateway
+from app.services.quality.opening_gate import check_opening_contract
+from app.schemas.pressure import PressureCanon
+from app.services.story_pressure import (
+    build_l1_instruction,
+    parse_chapter_pressure,
+    validate_chapter_pressure,
+)
 
 logger = logging.getLogger("noveldirector.arc_blueprint")
 
@@ -49,9 +56,25 @@ ARC_PLANNER_SYSTEM_PROMPT = """你是商业网络小说系统的单元剧情弧�
 7. 思考与推演收敛硬约束（Thinking Directive）：
    - 聚焦路标与钩子设计：思考过程紧扣各章核心战略目标、章末钩子与推进边界，上限控制在 2000~3500 字以内，严禁脑内大段复述上游架构背景。
    - 严禁提前起草完整 JSON：严禁在思考过程中提前编写完整 JSON 蓝图草稿或伪代码；路标清晰即定案收敛并结束思考（输出 </think>），直接全力输出合法规范 JSON。
+8. 开篇三章契约（arc_01 专属，必须用 waypoint.contract_slots 标注，缺项即作废）：
+   - 第 1 章（留存章），estimated_turns 必须 ≥3：
+     W1 首屏 300 字内出现"已发生的坏结果"或"正在倒计时的威胁"，必须是具体可感物，
+        不得是"气氛不对""隐隐不安"。
+     W2 核心机制显形一次（看见/使用/被提及其后果），不得解释规则。
+        ⚠ 若系统提示"机制被时间线禁区锁定"，则不得规划 W2，改为在 W1 里强化威胁。
+     W3 主角做出一个选择，并当场付出可见代价（丢东西/受伤/欠人情/失去时间）。
+     W4 章末钩子 = 读者已经知道的威胁 + 明确的时间压力（例：应急灯还剩 40 分钟）。
+   - 第 2 章（代价章）：机制被使用一次，代价当场兑现，且代价不可逆。
+   - 第 3 章（主动章）：主角主动使用机制去改变结果，部分成功或失败，制造"再来一次"的欲望。
+   - 每章 waypoints 3~4 个；四个槽位必须全部被覆盖（可由同一 waypoint 承载多个槽位）。
+9. 章型与压力包：
+   - 每章必须声明 chapter_type（action | dialogue | mixed），它决定质量阈值，不允许连续三章都填 mixed。
+   - 每章必须输出 pressure（章级压力包）：本章主对手、它的意图、倒计时剩余、本章可用代价、
+     本章必须出现的具体物（≥3 个）、本章可用升级阶梯。严禁使用上一章已消耗的代价。
 
 ## 输出 JSON Schema
-只输出合法 JSON 对象（首字符 `{`，尾字符 `}`，禁止 Markdown 围栏或额外解释）：
+只输出合法 JSON 对象（首字符 `{`，尾字符 `}`，禁止 Markdown 围栏或额外解释）。
+下面的 `chapters` 是**数组**：arc_01 必须放 3 个对象，chapter_no 依次为 1、2、3。
 
 {
   "blueprint_version": "3.0",
@@ -76,6 +99,7 @@ ARC_PLANNER_SYSTEM_PROMPT = """你是商业网络小说系统的单元剧情弧�
       "active_conflict_and_pressure": "string（本章驱动局势的主要对抗与外部时钟压力）",
       "target_word_count": 2500,
       "estimated_turns": 3,
+      "chapter_type": "action | dialogue | mixed",
       "involved_character_ids": ["string（本章预计出场的核心角色 ID）"],
       "waypoints": [
         {
@@ -84,9 +108,18 @@ ARC_PLANNER_SYSTEM_PROMPT = """你是商业网络小说系统的单元剧情弧�
           "objective": "string（25~50字，只写必须达成的状态位移或关键转折事件，不锁死具体实现手段）",
           "tone_checkpoint": "string | null（本路标需体现的风格/幽默反差/情绪张力提示）",
           "unlocks_timeline_guard": null,
-          "foreshadow_op": null
+          "foreshadow_op": null,
+          "contract_slots": ["W1（仅第 1~3 章需要；W1/W2/W3/W4 见原则 8）"]
         }
       ],
+      "pressure": {
+        "active_antagonist_id": "string（引用 PressureCanon.antagonists[].antagonist_id）",
+        "antagonist_intent": "string（本章它要达成什么）",
+        "clock_remaining_hours": 0,
+        "available_cost_ids": ["string（引用 PressureCanon.cost_table[].cost_id，2~3 条）"],
+        "required_material": ["string（本章必须出现的 ≥3 个具体物）"],
+        "escalation": ["string（本章可用的 1~2 级升级：触发条件 → 新增压力 → 新增代价）"]
+      },
       "gravity_pull": {
         "advance_thread_ids": ["t1"],
         "target_character_arc_stage_id": "string | null（本章节推进到的人物弧光阶段ID）"
@@ -158,7 +191,9 @@ def build_arc_blueprint_prompt(
     # 提取上游字段
     p_fit = (kernel or {}).get("commercial_positioning", {}).get("platform_fit", "番茄/起点双平台")
     n_tone = (kernel or {}).get("story_identity", {}).get("narrative_tone", "商业悬疑")
-    t_exec = (kernel or {}).get("story_identity", {}).get("tone_execution", "快节奏，高压迫感，适度反差")
+    t_exec = (kernel or {}).get("story_identity", {}).get("tone_execution")
+    if not t_exec:
+        t_exec = ", ".join(n_tone) if isinstance(n_tone, list) else str(n_tone or "快节奏，高压迫感，适度反差")
 
     power_sys = (bible or {}).get("power_systems", [])
     key_items = (bible or {}).get("key_items", [])
@@ -174,6 +209,53 @@ def build_arc_blueprint_prompt(
     style_guard = (contract or {}).get("style_and_tone_guard", {})
 
     state_payload = starting_state or genesis
+
+    # 机制到底能不能显形，**先算好再明确告诉模型**。
+    #
+    # 系统提示词第 8 条写的是「若系统提示"机制被时间线禁区锁定"，则不得规划
+    # W2」，但提示词此前从没真的"提示"过：模型要自己把 timeline_guards 的
+    # event_description 与 Bible 里的道具名做字符串对齐，才推得出"机制还没解锁"。
+    # 2026-11-24 实测：模型连着两次在第 1 章规划 W2，闸门拒收，14.7 分钟白跑
+    # 一次 422。闸门用的就是这套关键词匹配，那就把同一个结论直接写进提示词。
+    mechanism_words = _mechanism_keywords(bible)
+    locked_guards = _locking_guards(contract, mechanism_words)
+    lock_note = ""
+    if locked_guards:
+        names = "、".join(mechanism_words) or "核心机制"
+        # 2026-11-24 22:51 故障：这段原本写的是「第 1~3 章一律不得规划 W2」，
+        # 而原则 8 又要求「第 2 章机制被使用一次、第 3 章主角主动使用机制」。
+        # 两条硬约束正面冲突，模型唯一自洽的出路就是——只交第 1 章然后收尾，
+        # 于是撞上「规划章数不足」直接 422。闸门本身只检查第 1 章
+        # （见 quality/opening_gate.check_opening_contract），所以禁令也只该管第 1 章。
+        lock_note = (
+            "\n\n## ⚠ 机制锁定提示（只约束第 1 章，优先级高于上面的 W2 规则）\n"
+            f"核心机制「{names}」目前被时间线禁区锁定：{'；'.join(locked_guards)}。\n"
+            "- **第 1 章**一律不得规划 W2（机制显形：看见/使用/被提及其后果）。"
+            "把原本属于 W2 的戏份并进 W1：用具体可感的威胁物强化压迫感，"
+            "机制只允许作为「尚未被理解的异象」存在（例如道具的异常反应），"
+            "不得解释规则、不得产生效果。\n"
+            "- **第 1 章必须当场解锁这道禁区**：在某个 waypoint 的 "
+            "unlocks_timeline_guard 里标出对应的 guard_id。这是第 2、3 章能写机制的前提。\n"
+            "- **第 2、3 章必须写机制**，不受本条禁令约束——原则 8 的代价章/主动章"
+            "本来就是这么定义的：第 2 章用一次、代价当场不可逆兑现；"
+            "第 3 章主角主动用它改变结果。\n"
+            "- 闸门只逐条检查第 1 章。第 1 章碰了机制，整份蓝图作废；"
+            "第 2、3 章不碰机制，才是真正的缺陷。\n"
+        )
+
+    # 闸门判据直接抄给模型。这些规则原本只存在于 `check_opening_contract()` 里，
+    # 模型看不到，只能靠系统提示词的抽象描述去猜「钩子里要有时间压力」到底算不算。
+    # 2026-11-24 的实测输出就是「危险即将爆发」——读起来像有压力，正则匹配不上。
+    slots = "W1、W3、W4" + ("（机制已解锁，W2 也必填）" if not locked_guards else "")
+    gate_checklist = (
+        "\n\n## 开篇契约自检清单（任一条不满足，整份蓝图会被拒收）\n"
+        f"- 第 1 章 waypoints 的 contract_slots 必须覆盖 {slots}。\n"
+        "- 第 1 章 estimated_turns 不得小于 3。\n"
+        "- 第 1 章 exit_hook.hook_target 必须写出**可见倒计时**：出现具体数字 + 时间单位，"
+        "或「还剩 / 只剩 / 倒计时」这类词（例：「应急灯只剩 40 分钟」）。"
+        "只写「危险即将爆发」「危机逼近」会被判为不合格。\n"
+        "- 第 1 章 chapter_goal 不得写成「铺垫 / 介绍 / 建立关系 / 日常」这类开场。"
+    )
 
     user_text = f"""## 本次规划目标单元
 <target_arc>
@@ -197,7 +279,7 @@ def build_arc_blueprint_prompt(
 ## 基线契约红线（必须严格遵守）
 - 时间线禁区（未解锁前严禁使用其结果）：{_json_block(timeline_guards)}
 - 谜题保密区：{_json_block(secrecy_guards)}
-- 禁止事项与文风护栏：{_json_block(must_avoid)} | {_json_block(style_guard)}
+- 禁止事项与文风护栏：{_json_block(must_avoid)} | {_json_block(style_guard)}{lock_note}{gate_checklist}
 
 请生成该 Story Arc 的章节路标蓝图 JSON。"""
 
@@ -343,6 +425,74 @@ def _fallback_blueprint(target_arc_id: str, bible: Any) -> ArcBlueprintV3:
     )
 
 
+def _mechanism_keywords(bible: Any) -> list[str]:
+    """从 Bible 里提取"核心机制"的可检索词。
+
+    优先用核心道具名（手表、怀表、系统面板）与力量体系名——它们会原样出现在
+    timeline_guards 的 event_description 里，便于做字符串对齐。
+    """
+    b = bible if isinstance(bible, dict) else (bible or {})
+    words: list[str] = []
+    for item in b.get("key_items") or []:
+        if not isinstance(item, dict):
+            continue
+        if item.get("item_type") in ("artifact", "goldfinger_carrier", "key_artifact", "relic"):
+            name = str(item.get("name") or "").strip()
+            if name:
+                words.append(name)
+    for system in b.get("power_systems") or []:
+        if isinstance(system, dict):
+            name = str(system.get("name") or "").strip()
+            if name:
+                words.append(name)
+    return words[:6]
+
+
+def _mechanism_visible(contract: Any, keywords: list[str]) -> bool:
+    """机制是否已解锁。没有任何禁区覆盖它 → 可见。"""
+    if not keywords:
+        return True
+    c = contract if isinstance(contract, dict) else {}
+    for guard in c.get("timeline_guards") or []:
+        if not isinstance(guard, dict) or guard.get("unlocked"):
+            continue
+        desc = str(guard.get("event_description") or "")
+        if any(k in desc for k in keywords):
+            return False
+    return True
+
+
+def _locking_guards(contract: Any, keywords: list[str]) -> list[str]:
+    """哪些未解锁的禁区把核心机制锁住了，返回可直接读的清单。"""
+    c = contract if isinstance(contract, dict) else {}
+    locked: list[str] = []
+    for guard in c.get("timeline_guards") or []:
+        if not isinstance(guard, dict) or guard.get("unlocked"):
+            continue
+        desc = str(guard.get("event_description") or "")
+        if any(k in desc for k in keywords):
+            gid = str(guard.get("guard_id") or "").strip()
+            locked.append(f"{gid}「{desc}」" if gid else f"「{desc}」")
+    return locked
+
+
+def _opening_gate_errors(
+    bp_obj: ArcBlueprintV3,
+    *,
+    bible: Any,
+    contract: Any,
+) -> list[str]:
+    """开篇三章契约的违规清单；空列表表示可以进 Director。"""
+    keywords = _mechanism_keywords(bible)
+    visible = _mechanism_visible(contract, keywords)
+    return check_opening_contract(
+        bp_obj,
+        mechanism_visible=visible,
+        contract=contract,
+        mechanism_keywords=keywords,
+    )
+
+
 async def generate_arc_blueprint_v3(
     session: AsyncSession,
     *,
@@ -355,8 +505,14 @@ async def generate_arc_blueprint_v3(
     chapter_word_target: int = 2500,
     user_id: str | None = None,
     starting_state: Any = None,
+    pressure_canon: PressureCanon | None = None,
 ) -> ArcBlueprintV3:
-    """生成单元剧情弧与章节路标蓝图 (Arc & Chapter Blueprint v3.0)。"""
+    """生成单元剧情弧与章节路标蓝图 (Arc & Chapter Blueprint v3.0)。
+
+    `pressure_canon` 非空时，同一次调用顺带产出每章的 L1 压力包（`ChapterBlueprint.pressure`）。
+    这是 P0-2 的成本设计：L1 塞进这次输出只多约 600 token，比另起一次调用便宜得多，
+    也避免了"蓝图换了、压力包还是旧的"这种双真相源。
+    """
     system_prompt, user_prompt = build_arc_blueprint_prompt(
         kernel=kernel,
         bible=bible,
@@ -367,46 +523,216 @@ async def generate_arc_blueprint_v3(
         starting_state=starting_state,
         chapter_word_target=chapter_word_target,
     )
+    if pressure_canon is not None and pressure_canon.antagonists:
+        user_prompt = user_prompt + "\n\n" + build_l1_instruction(pressure_canon)
 
-    response: GatewayResponse | None = await model_gateway.chat_completion(
-        node="onboarding",
-        task_name="制定单元剧情弧与章节路标蓝图 (Blueprint v3.0)",
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
-        session=session,
-        user_id=user_id,
-        prompt_template="arc_blueprint_v3",
-        prompt_version="v3.0",
-        temperature=0.7,
-        max_tokens=16384,
-        response_format={"type": "json_object"},
-        schema_validator=ArcBlueprintV3,
-    )
-    if response and response.parsed_json:
-        bp_obj = None
-        if isinstance(response.parsed_json, ArcBlueprintV3):
-            bp_obj = response.parsed_json
-        else:
-            try:
-                bp_obj = ArcBlueprintV3.model_validate(response.parsed_json)
-            except Exception:
-                repaired, _ = align_dict_to_schema(response.parsed_json, ArcBlueprintV3)
-                try:
-                    bp_obj = ArcBlueprintV3.model_validate(repaired)
-                except Exception as val_err:
-                    raise HardValidationFailed(f"分章蓝图结构校验失败: {val_err}") from val_err
+    # 三次而不是两次：章数不足和开篇契约是两道独立的闸，各留一次修正机会。
+    # 一次带思考的蓝图调用约 20~40 秒，三次封顶两分钟；比起让作者对着
+    # 「请点击重新生成」反复撞同一个坑，这个代价可以接受。
+    max_attempts = 3
+    extra = ""
+    #: 最后一次「结构完整但有缺陷」的蓝图。重试用尽后要把它交出去，不能扔。
+    last_blueprint: ArcBlueprintV3 | None = None
+    last_problems: list[str] = []
+    last_gate_errors: list[str] = []
+    for attempt in range(max_attempts):
+        response: GatewayResponse | None = None
+        try:
+            response = await model_gateway.chat_completion(
+                node="onboarding",
+                task_name="制定单元剧情弧与章节路标蓝图 (Blueprint v3.0)",
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt + extra},
+                ],
+                session=session,
+                user_id=user_id,
+                prompt_template="arc_blueprint_v3",
+                prompt_version="v3.0",
+                temperature=0.7,
+                max_tokens=16384,
+                response_format={"type": "json_object"},
+                schema_validator=ArcBlueprintV3,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("arc_blueprint: 模型调用失败：%s", exc)
+            response = None
 
-        if bp_obj:
-            if target_arc_id == "arc_01" and len(bp_obj.chapters) < 3 and response.provider != "fake":
-                raise HardValidationFailed(
-                    f"分章蓝图: 黄金开篇单元 (arc_01) 规划章数不足（当前仅生成 {len(bp_obj.chapters)} 章，至少需要出满前 3 章），请点击重新生成"
+        bp_obj = _parse_blueprint(response)
+        if bp_obj is None:
+            extra = "\n\n【重试】上一次输出不是合法的蓝图 JSON，请重新输出完整 JSON。"
+            continue
+
+        if target_arc_id == "arc_01" and len(bp_obj.chapters) < 3 and response is not None and response.provider != "fake":
+            # 2026-11-24 22:51 真实故障：模型交了一章完整路标（3 个 waypoint + 章末钩子）
+            # 就干净收尾，这里当场 422。页面只显示「规划章数不足，请点击重新生成」，
+            # 作者点一次错一次——因为提示词里的矛盾没解决，重跑还是同一份输出。
+            # 现在先把矛盾改掉（见 lock_note），再给它一次带具体指令的补写机会。
+            #
+            # 这一道**保留 fail-closed**：只出 1 章的蓝图不是「有瑕疵」，是结构上
+            # 就不成立——黄金开篇单元少了第 2、3 章，Director 无从下手，交出去等于
+            # 让作者拿一份假的三章细纲。
+            got = len(bp_obj.chapters)
+            if attempt < max_attempts - 1:
+                logger.info("arc_blueprint: 只输出 %s 章，要求补齐第 2、3 章后重试", got)
+                extra = (
+                    f"\n\n【重试】上一次只输出了 {got} 章，黄金开篇单元必须出满第 1、2、3 章。"
+                    "请补齐缺少的章节后重新输出**完整** JSON：chapters 数组里必须依次有 "
+                    "chapter_no = 1、2、3 三个对象，不要只写第 1 章就收尾。"
+                    "第 2 章写机制被使用一次、代价当场不可逆兑现；"
+                    "第 3 章写主角主动使用机制改变结果。"
                 )
+                continue
+            raise HardValidationFailed(
+                f"分章蓝图: 黄金开篇单元 (arc_01) 规划章数不足（当前仅生成 {got} 章，至少需要出满前 3 章），请点击重新生成"
+            )
+
+        # 两道闸一次跑完，一次把话说全。原来压力包有问题就 `continue`，开篇契约
+        # 根本没机会被检查——作者重试一轮（20~40 秒）才发现真正该改的是契约。
+        problems: list[str] = []
+        if pressure_canon is not None and pressure_canon.antagonists:
+            bp_obj, problems = _attach_chapter_pressure(bp_obj, pressure_canon)
+
+        gate_errors: list[str] = []
+        if target_arc_id == "arc_01" and response is not None and response.provider != "fake":
+            gate_errors = _opening_gate_errors(bp_obj, bible=bible, contract=contract)
+
+        if not problems and not gate_errors:
             return bp_obj
 
-    # 仅离线测试模式允许测试桩
-    if response and response.provider == "fake":
+        # 记住这份「结构完整、但有缺陷」的蓝图：重试用尽后交出去，而不是扔掉。
+        last_blueprint = bp_obj
+        if problems:
+            last_problems = problems
+        if gate_errors:
+            last_gate_errors = gate_errors
+
+        if attempt < max_attempts - 1:
+            logger.info(
+                "arc_blueprint: 第 %s 轮不合格（压力包 %s 处 / 契约 %s 处），定向重试",
+                attempt + 1,
+                len(problems),
+                len(gate_errors),
+            )
+            extra = _retry_note(problems, gate_errors)
+            continue
+
+    if response is not None and response.provider == "fake":
         return _fallback_blueprint(target_arc_id, bible)
 
+    if last_blueprint is not None:
+        # 走到这里说明：蓝图结构完整、章数够，只是压力包/开篇契约有瑕疵。
+        # 原来这里 raise → 422，把作者等了 9 分钟的成果连同错误一起扔掉。
+        return _degrade(last_blueprint, last_problems, last_gate_errors)
+
     raise HardValidationFailed("分章蓝图: 模型未返回有效剧情蓝图结构，请点击重试")
+
+
+def _retry_note(problems: list[str], gate_errors: list[str]) -> str:
+    """把两道闸的缺陷合成一条重试指令。"""
+    lines: list[str] = []
+    if problems:
+        lines.append("pressure 字段（逐章压力包）有以下问题：")
+        lines.extend(f"- {p}" for p in problems)
+    if gate_errors:
+        lines.append("开篇三章契约有以下违规：")
+        lines.extend(f"- {e}" for e in gate_errors)
+    return (
+        f"\n\n【重试】上一次输出有 {len(problems) + len(gate_errors)} 处不合格，"
+        "请逐条修正后重新输出**完整** JSON：\n" + "\n".join(lines)
+    )
+
+
+def _degrade(
+    bp: ArcBlueprintV3,
+    problems: list[str],
+    gate_errors: list[str],
+) -> ArcBlueprintV3:
+    """带着已知缺陷交付，并把缺陷写进 `warnings`。
+
+    2026-11-25 的判断：压力包和开篇契约是**质量加成**，不是「这章能不能写」的
+    前提。它们不合格时，交一份带警告的蓝图，比让作者对着 422 反复重跑有用得多
+    ——尤其是当缺陷来自解析器而不是模型时，重跑永远得到同一份东西。
+
+    唯一仍然 fail-closed 的是「章数不足」和「输出不是合法 JSON」，那两种情况下
+    交出去的东西是假的。
+    """
+    warnings: list[str] = []
+    if problems:
+        warnings.append(
+            f"压力包有 {len(problems)} 处不达标，已按现有数据降级交付："
+            "导演台仍可开写，但这一章可打的牌比预期少。"
+        )
+        warnings.extend(f"- {p}" for p in problems[:8])
+        if len(problems) > 8:
+            warnings.append(f"- （其余 {len(problems) - 8} 处略）")
+    if gate_errors:
+        warnings.append(f"开篇三章契约有 {len(gate_errors)} 处未通过，已放行交付：")
+        warnings.extend(f"- {e}" for e in gate_errors[:8])
+    bp.warnings = warnings
+    logger.warning(
+        "arc_blueprint: 降级交付 %s（压力包 %s 处 / 契约 %s 处）",
+        bp.target_arc_id,
+        len(problems),
+        len(gate_errors),
+    )
+    return bp
+
+
+def _parse_blueprint(response: GatewayResponse | None) -> ArcBlueprintV3 | None:
+    if response is None or not response.parsed_json:
+        return None
+    if isinstance(response.parsed_json, ArcBlueprintV3):
+        return response.parsed_json
+    try:
+        return ArcBlueprintV3.model_validate(response.parsed_json)
+    except Exception:
+        repaired, _ = align_dict_to_schema(response.parsed_json, ArcBlueprintV3)
+        try:
+            return ArcBlueprintV3.model_validate(repaired)
+        except Exception as val_err:
+            raise HardValidationFailed(f"分章蓝图结构校验失败: {val_err}") from val_err
+
+
+def _pressure_playable(cp: Any) -> bool:
+    """这一章到底有没有牌可打。
+
+    判据只有两条：知道谁在拦（对手）、手上有牌（代价）。具体物、倒计时信号、
+    升级阶梯缺了会掉质量，但 Director 仍然写得下去——把它们当阻断条件，
+    代价就是作者对着 422 反复重跑，而这三样恰恰是最容易靠 canon 兜住的。
+    """
+    return bool(cp.active_antagonist_id) and bool(cp.available_costs)
+
+
+def _attach_chapter_pressure(
+    bp: ArcBlueprintV3,
+    canon: PressureCanon,
+) -> tuple[ArcBlueprintV3, list[str]]:
+    """把模型给的 `pressure` 块收敛成 ChapterPressure 并逐章校验。
+
+    返回 `(蓝图, 缺陷清单)`。**缺陷清单不再是阻断条件**，而是重试提示 + 交付警告：
+
+    - 有缺陷时先喂回模型重写一次（提示词层面能修的都修得掉）；
+    - 重试用尽仍然有缺陷，就带着这份压力包交付，把缺陷写进 `bp.warnings`。
+
+    原来的做法是 fail-closed 直接 422（2026-11-25 实测：模型把代价写成
+    `available_cost_ids`，解析出 0 条，连报三次不合格，作者等 9 分钟只拿到
+    「请点击重新生成」，而重跑还是同一份输出）。压力包是「这章更有戏」的加成，
+    不是「这章能不能写」的前提——它不该有拦住建书的权力。
+    """
+    problems: list[str] = []
+    for chapter in bp.chapters:
+        raw = chapter.pressure
+        cp = parse_chapter_pressure(raw, canon=canon, chapter_no=chapter.chapter_no)
+        errs = validate_chapter_pressure(cp, canon)
+        if _pressure_playable(cp):
+            # 能打就挂上。哪怕具体物只有 1 个，有牌也比没牌强。
+            chapter.pressure = cp.model_dump(mode="json")
+        else:
+            # 连对手或代价都拿不到：宁可让它空着（Director 自由发挥），
+            # 也不要塞一个查不到人的对手 id 进去。
+            chapter.pressure = None
+            errs = errs or ["压力包完全不可用（既没有对手也没有代价）"]
+        if errs:
+            problems.extend(f"第 {chapter.chapter_no} 章：{e}" for e in errs)
+    return bp, problems

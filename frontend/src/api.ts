@@ -4,6 +4,46 @@ function idempotency(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
+/**
+ * 请求关联 id。
+ *
+ * 带上 `X-Task-Id`，服务端就能把这次请求里发出的**每一次模型调用**登记成
+ * 独立任务（右下角面板显示「现在在跑什么、跑了多久」，任务日志里能逐条终止），
+ * 并在作者终止任意一条之后拦住同一请求里后续的调用。
+ *
+ * 由 `request()` 给**所有写操作**统一加，而不是各个方法自己加——手写会漏，
+ * 而漏掉的那个恰好是自动巡航这种最该能停的（它一次请求连发 N 次调用）。
+ *
+ * 只传 id、不传标题：HTTP 头必须是 ASCII，而任务名是中文。标题由后端用网关里的
+ * `task_name` 填——那本来就是「制定单元剧情弧与章节路标蓝图」这种给人看的名字，
+ * 比前端猜一个准。
+ */
+function taskHeaders(): Record<string, string> {
+  // 先叫醒任务面板，再发请求。否则作者点完按钮，面板要等下一个轮询周期
+  // （空闲时 10 秒）才出现，观感上就是「点了没反应」。
+  for (const listener of taskStartListeners) listener();
+  return {
+    "X-Task-Id": `t-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+  };
+}
+
+type TaskStartListener = () => void;
+
+const taskStartListeners = new Set<TaskStartListener>();
+
+/**
+ * 订阅「有长任务开始了」。返回取消订阅的函数。
+ *
+ * 只解决一件事：把「点了按钮」和「面板出现」之间的延迟压到一次请求的时间。
+ * 光靠轮询做不到——空闲时的轮询间隔是 10 秒，而任务通常 20 秒就跑完了。
+ */
+export function onTaskStarted(listener: TaskStartListener): () => void {
+  taskStartListeners.add(listener);
+  return () => {
+    taskStartListeners.delete(listener);
+  };
+}
+
 export class ApiError extends Error {
   status: number;
   code?: string;
@@ -33,7 +73,44 @@ function parseError(body: unknown): ErrorEnvelope | undefined {
   return undefined;
 }
 
-async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+// ---------------------------------------------------------------------------
+// Request Deduplication & SWR / Short-TTL Cache
+// ---------------------------------------------------------------------------
+
+interface RequestOptions extends RequestInit {
+  bypassCache?: boolean;
+}
+
+let cacheEpoch = 0;
+const inFlightGetRequests = new Map<string, Promise<unknown>>();
+const shortTtlGetCache = new Map<string, { data: unknown; timestamp: number }>();
+
+// 默认 1500ms 缓存：吸收 React 18 StrictMode 两次挂载与多子组件同屏并发 GET，
+// 同时保证切换页面时即时呈现且后台无重复双发。
+const DEFAULT_GET_CACHE_TTL_MS = 1500;
+
+// 不走缓存的实时轮询接口
+const NO_CACHE_PREFIXES = ["/api/logs/", "/api/tasks"];
+
+/**
+ * 清除 GET 缓存与在途请求。所有 POST/PUT/DELETE 写操作成功前后会自动清空，
+ * 也可以在需要强制刷新数据时手动调用。
+ */
+export function clearApiCache(pathPrefix?: string): void {
+  cacheEpoch++;
+  inFlightGetRequests.clear();
+  if (!pathPrefix) {
+    shortTtlGetCache.clear();
+    return;
+  }
+  for (const key of shortTtlGetCache.keys()) {
+    if (key.includes(pathPrefix)) {
+      shortTtlGetCache.delete(key);
+    }
+  }
+}
+
+async function doFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers);
   if (init.body && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
@@ -63,8 +140,95 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   return body as T;
 }
 
+async function request<T>(path: string, init: RequestOptions = {}): Promise<T> {
+  const method = (init.method || "GET").toUpperCase();
+
+  // 所有非 GET 的变更操作（POST/PUT/DELETE/PATCH）：
+  // 1. 绝不缓存，不走合流去重
+  // 2. 发起前及完成后双重清理，防止在途 GET 脏数据回填导致读到写前旧状态
+  // 3. 一律带上请求关联 id：后端据此在作者终止后拦住同一请求里**后续**的模型
+  //    调用。不在这里统一加的话，只有零星几个方法带票，自动巡航那种连发
+  //    多次调用的动作会「停一拍、下一拍接着跑」。
+  if (method !== "GET") {
+    const headers = new Headers(init.headers as HeadersInit | undefined);
+    for (const [key, value] of Object.entries(taskHeaders())) {
+      headers.set(key, value);
+    }
+    clearApiCache();
+    try {
+      return await doFetch<T>(path, { ...init, headers });
+    } finally {
+      clearApiCache();
+    }
+  }
+
+  const isNoCache = init.bypassCache || NO_CACHE_PREFIXES.some((p) => path.startsWith(p));
+  const cacheKey = path;
+
+  // 1. 若在短 TTL 缓存期内且未要求绕过，返回深拷贝数据（保障不可变性）
+  if (!isNoCache && shortTtlGetCache.has(cacheKey)) {
+    const cached = shortTtlGetCache.get(cacheKey)!;
+    if (Date.now() - cached.timestamp < DEFAULT_GET_CACHE_TTL_MS) {
+      return (typeof cached.data === "object" && cached.data !== null
+        ? structuredClone(cached.data)
+        : cached.data) as T;
+    }
+    shortTtlGetCache.delete(cacheKey);
+  }
+
+  // 2. 若当前有相同路径的 GET 请求正在飞行中且允许缓存，合流复用同一个 Promise
+  if (!isNoCache && inFlightGetRequests.has(cacheKey)) {
+    return inFlightGetRequests.get(cacheKey) as Promise<T>;
+  }
+
+  // 3. 发起真实请求并登记在飞行映射中
+  const currentEpoch = cacheEpoch;
+  const fetchPromise = (async () => {
+    try {
+      const data = await doFetch<T>(path, init);
+      // 仅在飞行期间未发生过 mutation 写操作时才沉淀入缓存
+      if (!isNoCache && currentEpoch === cacheEpoch) {
+        if (shortTtlGetCache.size > 50) {
+          const now = Date.now();
+          for (const [k, v] of shortTtlGetCache.entries()) {
+            if (now - v.timestamp >= DEFAULT_GET_CACHE_TTL_MS) {
+              shortTtlGetCache.delete(k);
+            }
+          }
+        }
+        shortTtlGetCache.set(cacheKey, { data, timestamp: Date.now() });
+      }
+      return data;
+    } finally {
+      if (!isNoCache) {
+        inFlightGetRequests.delete(cacheKey);
+      }
+    }
+  })();
+
+  if (!isNoCache) {
+    inFlightGetRequests.set(cacheKey, fetchPromise);
+  }
+  return fetchPromise;
+}
+
 export const api = {
+  clearCache: (pathPrefix?: string) => clearApiCache(pathPrefix),
+  invalidate: (pathPrefix?: string) => clearApiCache(pathPrefix),
   health: () => request<Record<string, unknown>>("/health"),
+
+  /** 当前进程里登记的长任务（含刚结束几秒的，好让「已终止」看得见）。 */
+  listTasks: (includeFinished = true) =>
+    request<import("./types").TaskListResponse>(
+      `/api/tasks?include_finished=${includeFinished ? "true" : "false"}`,
+      { bypassCache: true },
+    ),
+  /** 终止一个任务：只掐这次请求里的模型调用，不撕开写库事务。 */
+  cancelTask: (taskId: string) =>
+    request<{ task: import("./types").TaskView }>(
+      `/api/tasks/${encodeURIComponent(taskId)}/cancel`,
+      { method: "POST" },
+    ),
   genres: () => request<import("./types").Genre[]>("/api/genres"),
   platforms: () => request<import("./types").Platform[]>("/api/platforms"),
 
@@ -211,12 +375,18 @@ export const api = {
   generateOptions: (projectId: string, sessionId: string) =>
     request<import("./types").DirectorOptionBatch>(
       `/api/projects/${projectId}/sessions/${sessionId}/options`,
-      { method: "POST", headers: { "X-Idempotency-Key": idempotency("options") } },
+      {
+        method: "POST",
+        headers: { "X-Idempotency-Key": idempotency("options") },
+      },
     ),
   rerollOptions: (projectId: string, sessionId: string) =>
     request<import("./types").DirectorOptionBatch>(
       `/api/projects/${projectId}/sessions/${sessionId}/reroll`,
-      { method: "POST", headers: { "X-Idempotency-Key": idempotency("reroll") } },
+      {
+        method: "POST",
+        headers: { "X-Idempotency-Key": idempotency("reroll") },
+      },
     ),
   /** PRD 15.6：被过滤的选项不展示，但保留「已过滤 N 项」的抽屉入口。 */
   getFilteredOptions: (projectId: string, sessionId: string) =>
@@ -387,10 +557,10 @@ export const api = {
   listVersions: (projectId: string, chapterId: string) =>
     request<import("./types").ChapterVersion[]>(
       `/api/projects/${projectId}/chapters/${chapterId}/versions`,
-    ),  getVersion: (projectId: string, chapterId: string, versionId: string) =>
-    request<import("./types").ChapterVersion>(
-      `/api/projects/${projectId}/chapters/${chapterId}/versions/${versionId}`,
-    ),
+    ), getVersion: (projectId: string, chapterId: string, versionId: string) =>
+      request<import("./types").ChapterVersion>(
+        `/api/projects/${projectId}/chapters/${chapterId}/versions/${versionId}`,
+      ),
   render: (projectId: string, chapterId: string) =>
     request<{
       chapter_version: import("./types").ChapterVersion;
@@ -556,6 +726,22 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  /**
+   * 卷结构与第一卷章节骨架。只吃已确认的架构与已有细纲——
+   * 卷划分的依据必须是弧，而不是模型对创意的二次想象。
+   */
+  generateVolumePlan: (payload: {
+    architecture: Record<string, unknown>;
+    planned_chapters?: Array<Record<string, unknown>>;
+    story_scale?: string;
+    word_count_target?: number;
+    chapter_word_target?: number;
+    project_id?: string | null;
+  }) =>
+    request<import("./types").VolumePlanDocument>("/api/onboarding/volume-plan", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   completeOnboarding: (payload: {
     /** 书名。可有可无：第 1 步不再让作者确认书名，缺省时服务端用「未命名」占位。 */
     title?: string;
@@ -603,6 +789,11 @@ export const api = {
      * 挡下来：细纲是照着它写的，不能拿一份没人看过的设计当既定事实。
      */
     architecture?: import("./types").ArchitectureDocument | null;
+    /**
+     * 卷结构与第一卷章节骨架。给了就按它逐卷写 `goals`（volume 行），
+     * 不给则退回「一卷 + plan.volume_goal」的老行为。
+     */
+    volume_plan?: import("./types").VolumePlanDocument | null;
     pov_mode?: import("./types").POVMode;
     story_scale?: import("./types").StoryScale;
     chapter_word_target?: number;
@@ -1267,8 +1458,7 @@ export const api = {
 
   listUnknown: (projectId: string, status: string | null = "open") =>
     request<{ items: import("./types").UnknownItem[] }>(
-      `/api/projects/${projectId}/architecture/unknown${
-        status ? `?status=${status}` : ""
+      `/api/projects/${projectId}/architecture/unknown${status ? `?status=${status}` : ""
       }`,
     ),
 
@@ -1442,6 +1632,8 @@ export const api = {
     payload: {
       option_id?: string;
       custom_option?: import("./types").DirectorOptionV3;
+      /** 乐观锁：上一次执行上下文的 `state_version`。防双击渲染两遍。 */
+      expected_state_version?: number;
     },
   ) =>
     request<import("./types").ChapterExecutionContextView>(
@@ -1457,6 +1649,37 @@ export const api = {
       `/api/projects/${projectId}/chapters/${chapterId}/execution/finalize-gate?max_edits=${maxEdits}`,
       { method: "POST" },
     ),
+
+  /** 人工放行未过闸的章节。没有这个入口，`needs_human` 就是死胡同。 */
+  overrideChapterGate: (projectId: string, chapterId: string, reason: string) =>
+    request<Record<string, unknown>>(
+      `/api/projects/${projectId}/chapters/${chapterId}/execution/override-gate`,
+      {
+        method: "POST",
+        body: JSON.stringify({ reason }),
+      },
+    ),
+
+  /** 重出本章 L1 压力包（对抗者/手段/代价/倒计时）。
+   * 返回 `{chapter_no, pressure, persisted, options_cleared}`；选项会作废，需重新拉取。
+   */
+  regenerateChapterPressure: (
+    projectId: string,
+    chapterId: string,
+    payload: { reason?: string; keep_spent?: boolean } = {},
+  ) =>
+    request<{
+      chapter_no: number;
+      pressure: Record<string, unknown>;
+      persisted: boolean;
+      options_cleared: boolean;
+    }>(`/api/projects/${projectId}/chapters/${chapterId}/pressure/regenerate`, {
+      method: "POST",
+      body: JSON.stringify({
+        reason: payload.reason ?? "",
+        keep_spent: payload.keep_spent ?? true,
+      }),
+    }),
 
   commitAndRolloverChapter: (projectId: string, chapterId: string) =>
     request<import("./types").ChapterExecutionContextView>(

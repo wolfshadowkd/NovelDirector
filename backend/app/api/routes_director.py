@@ -42,6 +42,19 @@ class CustomCommitBody(BaseModel):
     expected_state_version: int | None = None
 
 
+class RegeneratePressureBody(BaseModel):
+    """重出本章压力包。`keep_spent=True` 沿用已消耗记录，避免又从第一张牌开始打。"""
+
+    reason: str = ""
+    keep_spent: bool = True
+
+
+class OverrideGateBody(BaseModel):
+    """人工放行。reason 是必填的：放行可以，但要留下为什么。"""
+
+    reason: str = Field(min_length=2, max_length=500)
+
+
 @router.post("/chapters/{chapter_id}/sessions", status_code=201)
 async def create_session(
     project_id: str, chapter_id: str, session: SessionDep, user: UserDep
@@ -295,6 +308,32 @@ async def generate_turn_options(
     )
 
 
+@router.post("/chapters/{chapter_id}/pressure/regenerate")
+async def regenerate_chapter_pressure(
+    project_id: str,
+    chapter_id: str,
+    session: SessionDep,
+    user: UserDep,
+    payload: RegeneratePressureBody | None = None,
+) -> dict:
+    """重出本章压力包（P0-2）。
+
+    `PressureExhausted` 说明本章的牌打完了、升级阶梯也用完了。这不是模型故障，
+    是可观测的工程事件：该换一批牌，而不是让 Director 硬编或重复上一张。
+    只重出这一章，不动同 arc 的其他章——否则一次耗尽会连带作废 5 章。
+    """
+    await project_service.get_project(session, project_id, str(user["id"]))
+    body = payload or RegeneratePressureBody()
+    return await chapter_execution_service.regenerate_chapter_pressure(
+        session,
+        project_id,
+        chapter_id,
+        reason=body.reason,
+        keep_spent=body.keep_spent,
+        user_id=str(user["id"]),
+    )
+
+
 @router.post("/chapters/{chapter_id}/execution/actor-preview")
 async def actor_preview_option(
     project_id: str,
@@ -342,6 +381,26 @@ async def finalize_chapter_gate(
     await project_service.get_project(session, project_id, str(user["id"]))
     return await chapter_execution_service.finalize_chapter_quality_gate(
         session, project_id, chapter_id, user_id=str(user["id"]), max_edits=max_edits
+    )
+
+
+@router.post("/chapters/{chapter_id}/execution/override-gate")
+async def override_chapter_gate(
+    project_id: str,
+    chapter_id: str,
+    payload: OverrideGateBody,
+    session: SessionDep,
+    user: UserDep,
+) -> dict:
+    """人工放行未过闸的章节。
+
+    没有这个入口，`needs_human` 就是死胡同。放行会写进
+    `chapters.gate_detail.override = {by, at, reason}`，并把该版本置为
+    `is_current=true`、`gate_status='overridden'`。
+    """
+    await project_service.get_project(session, project_id, str(user["id"]))
+    return await chapter_execution_service.override_chapter_gate(
+        session, project_id, chapter_id, reason=payload.reason, user_id=str(user["id"])
     )
 
 

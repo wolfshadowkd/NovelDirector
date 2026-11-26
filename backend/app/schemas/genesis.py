@@ -9,10 +9,10 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Literal, Optional, Union
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field
 
 if TYPE_CHECKING:
-    from app.schemas.contracts import NovelBibleV2
+    pass
 
 ExistenceState = Literal[
     "active_on_stage", "alive_off_stage", "dead_before_opening", "not_yet_introduced"

@@ -18,6 +18,7 @@ import { ForeshadowBoardModal } from "./components/ForeshadowBoardModal";
 import { ArchitecturePanel } from "./components/ArchitecturePanel";
 import { GenesisPanel } from "./components/GenesisPanel";
 import { LogViewerModal } from "./components/LogViewerModal";
+import { TaskPanel } from "./components/TaskPanel";
 import { Manuscript } from "./components/Manuscript";
 import { ModelConfigModal } from "./components/ModelConfigModal";
 import { ArchitectureV2Panel, ValidationHistoryPanel } from "./components/ArchitectureV2Panel";
@@ -354,9 +355,9 @@ export default function App() {
             className="ghost"
             onClick={() => setShowLogViewer(true)}
             style={{ fontSize: 13, display: "flex", alignItems: "center", gap: 4 }}
-            title="查看系统运行日志及大模型输入输出交互"
+            title="查看每一次模型调用任务的执行状态、输入输出，并可直接终止"
           >
-            📋 运行日志
+            📋 任务日志
           </button>
           <span className={`health ${health?.ok ? "health-ok" : "health-bad"}`}>
             <i />
@@ -623,6 +624,9 @@ export default function App() {
         onClose={() => setShowLogViewer(false)}
         projectId={view === "workspace" ? projectId : null}
       />
+
+      {/* 长任务的「看见 + 终止」。放在最外层，切页面时不中断轮询。 */}
+      <TaskPanel />
     </div>
   );
 }

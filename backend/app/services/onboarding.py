@@ -24,6 +24,7 @@ from app.services import kernel as kernel_service
 from app.services import opening_conditions as opening_conditions_service
 from app.services import projects as project_service
 from app.services import runtime as runtime_service
+from app.services.character_roles import normalize_character_role
 from app.services.common import clip_text, json_dumps, transaction
 from app.services.model_gateway import GatewayResponse, model_gateway
 
@@ -1258,6 +1259,25 @@ async def generate_story_plan(
                 except Exception:
                     contract_data = None
 
+        # L0 压力法则：没有它 ArcBlueprint 出不了 L1 压力包，第 1 章就只剩
+        # "摸索 → 发现东西 → 自嘲"这一种骨架。生成失败只降级不阻断（canon=None），
+        # 因为拦住建书的代价比少一层压力更大——但会留下一条 warning。
+        try:
+            from app.services.story_pressure import load_or_create_canon
+
+            pressure_canon = await load_or_create_canon(
+                session,
+                project_id=project_id,
+                kernel=kernel_data,
+                bible=world_bible,
+                contract=contract_data,
+                genre_primary=genre_primary,
+                user_id=user_id,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("pressure_canon: 获取失败，本次按无压力包规划：%s", exc)
+            pressure_canon = None
+
         blueprint = await generate_arc_blueprint_v3(
             session=session,
             kernel=kernel_data or {},
@@ -1267,6 +1287,7 @@ async def generate_story_plan(
             architecture=architecture,
             target_arc_id="arc_01",
             user_id=user_id,
+            pressure_canon=pressure_canon,
         )
 
         bp_chapters = []
@@ -1308,12 +1329,16 @@ async def generate_story_plan(
                 "gravity_pull": gravity_pull_val,
                 "director_freedom_space": freedom_space,
                 "entry_premise": entry_premise,
+                # L1 压力包随章走：Director 靠它拿"这一拍打哪张牌"
+                "pressure": getattr(ch, "pressure", None) if not isinstance(ch, dict) else ch.get("pressure"),
             })
 
         return OnboardingPlanResponse(
             volume_title=f"第 1 卷：{blueprint.target_arc_id}",
             volume_goal=blueprint.arc_summary,
             chapters=bp_chapters,
+            # 闸门降级说明必须一路透到前端：降级可以，静默不行。
+            warnings=list(getattr(blueprint, "warnings", []) or []),
         )
 
     p_name = "主角"
@@ -1399,6 +1424,46 @@ async def generate_story_plan(
         volume_goal=sample["volume_goal"],
         chapters=_plan_chapters(beat_count, hints=False, genre_primary=genre_primary),
     )
+
+
+def _volume_goal_rows(
+    payload: Any, plan_data: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """建书时要写进 `goals(level='volume')` 的卷行。
+
+    作者在规划阶段定过 `volume_plan` 就逐卷写；没定过就退回老行为（一卷）。
+    两种输入都归一成同一个形状，后面的 INSERT 循环不必分支——分支写两遍
+    SQL 是这类「兼容旧草稿」需求最容易出错的地方。
+    """
+    raw = getattr(payload, "volume_plan", None) or {}
+    volumes = raw.get("volumes") if isinstance(raw, dict) else None
+
+    rows: list[dict[str, Any]] = []
+    for idx, vol in enumerate(volumes or [], start=1):
+        if not isinstance(vol, dict):
+            continue
+        title = str(vol.get("title") or "").strip() or f"第 {idx} 卷"
+        goal = str(vol.get("goal") or "").strip()
+        rows.append(
+            {
+                "volume_no": int(vol.get("volume_no") or idx),
+                "title": title,
+                "goal": goal or plan_data.get("volume_goal", ""),
+                "exit_state": str(vol.get("exit_state") or "").strip(),
+            }
+        )
+
+    if rows:
+        return rows
+
+    return [
+        {
+            "volume_no": 1,
+            "title": plan_data.get("volume_title") or "第一卷：起势",
+            "goal": plan_data.get("volume_goal") or "击败前期阻碍，完成立足",
+            "exit_state": "",
+        }
+    ]
 
 
 async def upsert_protagonist(
@@ -1568,8 +1633,26 @@ async def complete_onboarding(
             {"pid": project_id},
         )
 
-        # 2. World bible
-        world_data = payload.world_bible
+        # 2. World bible (兼容旧顶层字段与 NovelBibleV2 嵌套字段)
+        world_data = payload.world_bible or {}
+        nested_world = world_data.get("world") if isinstance(world_data.get("world"), dict) else {}
+        resolved_rules = world_data.get("world_rules") or nested_world.get("world_rules") or []
+        resolved_power = world_data.get("power_system") or (
+            {"systems": world_data.get("power_systems")}
+            if world_data.get("power_systems")
+            else {}
+        )
+        resolved_geo = world_data.get("geography") or world_data.get("locations") or []
+        resolved_truth = world_data.get("hidden_truth")
+        if not resolved_truth and isinstance(world_data.get("mystery_registry"), list):
+            mysteries = [
+                str(m.get("truth_answer") or m.get("question") or "").strip()
+                for m in world_data.get("mystery_registry") or []
+                if isinstance(m, dict)
+            ]
+            resolved_truth = "；".join([m for m in mysteries if m][:3])
+        resolved_truth = resolved_truth or "世界的深层秘密"
+
         await session.execute(
             text(
                 """
@@ -1578,7 +1661,7 @@ async def complete_onboarding(
                      plugin_state, loop_policy, hidden_truth)
                 VALUES
                     (:pid, 1, CAST(:rules AS JSONB), CAST(:power AS JSONB),
-                     '[]'::jsonb, CAST(:factions AS JSONB),
+                     CAST(:geography AS JSONB), CAST(:factions AS JSONB),
                      '{}'::jsonb, '{"enabled": false}'::jsonb, :truth)
                 -- 四道门流程里内核/契约确认时已经补建过这一行（写契约需要它），
                 -- 建书是「用最终的 Bible 覆盖」，不是「第一次创建」。裸 INSERT
@@ -1586,6 +1669,7 @@ async def complete_onboarding(
                 ON CONFLICT (project_id) DO UPDATE
                    SET rules = EXCLUDED.rules,
                        power_system = EXCLUDED.power_system,
+                       geography = EXCLUDED.geography,
                        factions = EXCLUDED.factions,
                        hidden_truth = EXCLUDED.hidden_truth,
                        updated_at = now()
@@ -1593,10 +1677,11 @@ async def complete_onboarding(
             ),
             {
                 "pid": project_id,
-                "rules": json_dumps(world_data.get("world_rules") or []),
-                "power": json_dumps(world_data.get("power_system") or {}),
+                "rules": json_dumps(resolved_rules),
+                "power": json_dumps(resolved_power),
+                "geography": json_dumps(resolved_geo),
                 "factions": json_dumps(payload.factions or world_data.get("factions") or []),
-                "truth": world_data.get("hidden_truth") or "世界的深层秘密",
+                "truth": resolved_truth,
             },
         )
         await session.execute(
@@ -1621,7 +1706,14 @@ async def complete_onboarding(
         protagonist_id: str | None = None
         for c in payload.characters:
             c_name = c.get("name", "未命名")
-            c_role = c.get("role", "supporting")
+            # 写库边界上的最后一道收敛：`characters.role` 是枚举，
+            # `role_tier` 的 primary_support / recurring_guest、旧 Bible 的
+            # mentor / foil 都不是枚举值，直接写会 500。详见 character_roles。
+            c_cid = str(c.get("character_id") or c.get("id") or "").strip()
+            c_role = normalize_character_role(
+                c.get("role") or c.get("role_tier"), character_id=c_cid
+            )
+            c_traits = c.get("traits") or c.get("stable_traits") or c.get("persona_tags") or []
             res = await session.execute(
                 text(
                     """
@@ -1650,10 +1742,10 @@ async def complete_onboarding(
                     "pid": project_id,
                     "name": c_name,
                     "role": c_role,
-                    "desire": c.get("core_desire", ""),
+                    "desire": c.get("core_desire") or c.get("baseline_goal") or "",
                     "fear": c.get("core_fear", ""),
-                    "flaw": c.get("flaw", ""),
-                    "traits": c.get("traits", []),
+                    "flaw": c.get("flaw") or c.get("personality") or "",
+                    "traits": c_traits,
                     "speech": c.get("speech_style", ""),
                     "goal": f"推进{c_name}的目标",
                     "power": json_dumps({"level": c.get("initial_level", 1)}),
@@ -1693,6 +1785,11 @@ async def complete_onboarding(
 
         # 4. Plan version
         plan_data = payload.plan
+        # 卷结构与章节骨架一起进快照：它们是同一份「规划」的两个粒度，
+        # 分开存只会让「这本书打算怎么写」有两个真相源。
+        snapshot_data = dict(plan_data)
+        if getattr(payload, "volume_plan", None):
+            snapshot_data["volume_plan"] = payload.volume_plan
         plan_ver = await session.execute(
             text(
                 """
@@ -1703,7 +1800,7 @@ async def complete_onboarding(
                 RETURNING id
                 """
             ),
-            {"pid": project_id, "snapshot": json_dumps(plan_data)},
+            {"pid": project_id, "snapshot": json_dumps(snapshot_data)},
         )
         plan_ver_id = str(plan_ver.mappings().one()["id"])
 
@@ -1712,10 +1809,15 @@ async def complete_onboarding(
             {"pvid": plan_ver_id, "pid": project_id},
         )
 
-        # 5. Goals: book -> volume -> per-chapter.
+        # 5. Goals: book -> volume(s) -> per-chapter.
         # The demo fixture has all three levels; onboarding used to create only a
         # volume goal, which left `chapters.goal_id` NULL and made structural
         # completion (and therefore `goal_reached`) unreachable forever.
+        #
+        # 现在卷可能不止一卷：作者在规划阶段定过 `volume_plan` 就按它逐卷写，
+        # 没定过就退回「一卷 + plan.volume_goal」的老行为（旧草稿还能建书）。
+        # 章 goal 一律挂**第一卷**——前三章属于开篇卷，这是规划阶段的约定。
+        volume_rows = _volume_goal_rows(payload, plan_data)
         book_goal = await session.execute(
             text(
                 """
@@ -1732,34 +1834,42 @@ async def complete_onboarding(
             {
                 "pid": project_id,
                 "title": f"{payload.title}（全书）",
-                "description": plan_data.get("volume_goal", ""),
-                "payoff": plan_data.get("volume_goal", ""),
+                # 全书目标优先用「最后一卷收束后世界变成什么样」，那才是全书的终点。
+                "description": volume_rows[-1]["exit_state"] or plan_data.get("volume_goal", ""),
+                "payoff": volume_rows[-1]["exit_state"] or plan_data.get("volume_goal", ""),
                 "plan": plan_ver_id,
             },
         )
         book_goal_id = str(book_goal.mappings().one()["id"])
 
-        vol_goal = await session.execute(
-            text(
-                """
-                INSERT INTO goals
-                    (project_id, parent_id, level, ref_no, title, status, progress,
-                     structural_completion, promised_payoff, hook_type, plan_version_id)
-                VALUES
-                    (:pid, :parent, 'volume', 1, :title, 'active', 0.05, 0.05,
-                     :payoff, 'milestone', :plan)
-                RETURNING id
-                """
-            ),
-            {
-                "pid": project_id,
-                "parent": book_goal_id,
-                "title": plan_data.get("volume_title", "第一卷：起势"),
-                "payoff": plan_data.get("volume_goal", "击败前期阻碍，完成立足"),
-                "plan": plan_ver_id,
-            },
-        )
-        vol_goal_id = str(vol_goal.mappings().one()["id"])
+        vol_goal_id = ""
+        for row in volume_rows:
+            vol_goal = await session.execute(
+                text(
+                    """
+                    INSERT INTO goals
+                        (project_id, parent_id, level, ref_no, title, description,
+                         status, progress, structural_completion, promised_payoff,
+                         hook_type, plan_version_id)
+                    VALUES
+                        (:pid, :parent, 'volume', :ref, :title, :description, 'active',
+                         0.05, 0.05, :payoff, 'milestone', :plan)
+                    RETURNING id
+                    """
+                ),
+                {
+                    "pid": project_id,
+                    "parent": book_goal_id,
+                    "ref": row["volume_no"],
+                    "title": row["title"],
+                    "description": row["goal"],
+                    "payoff": row["exit_state"] or row["goal"],
+                    "plan": plan_ver_id,
+                },
+            )
+            new_id = str(vol_goal.mappings().one()["id"])
+            if not vol_goal_id:
+                vol_goal_id = new_id
 
         # 6. Plot thread & Foreshadow
         thread_res = await session.execute(

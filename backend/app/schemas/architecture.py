@@ -47,9 +47,13 @@ Architecture 是**设计**而不是**状态**：它不参与 `S_n = Genesis + Σ
 
 from __future__ import annotations
 
+import re
 from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field, model_validator
+
+#: 开篇单元目标里出现这些词、且没有提到机制，就判定为「只做铺垫」。
+_OPENING_BAN_WORDS = ("建立关系", "铺垫", "介绍世界观", "日常", "情谊建立")
 
 #: 单个设计项的可信度。`unknown` 是正经取值：允许「这一项还没定」。
 ArchitectureStatus = Literal["confirmed", "proposed", "unknown"]
@@ -412,6 +416,35 @@ class NarrativeArchitectureV2_1(BaseModel):
         for fb in self.mystery_and_foreshadow_blueprint.foreshadow_blueprints:
             if fb.target_plant_arc_id and all_arc_ids and fb.target_plant_arc_id not in all_arc_ids:
                 raise ValueError(f"Foreshadow {fb.foreshadow_id} 的 target_plant_arc_id 引用了不存在的 story_arc: {fb.target_plant_arc_id}")
+        return self
+
+    @model_validator(mode="after")
+    def validate_opening_arc(self):
+        """开篇单元硬约束（v4.0）。
+
+        日志证据：arc_01 曾被规划成 1-5 章「废墟同行·情谊建立」，于是全书唯一的卖点
+        （时间回溯）要等第 11 章才出现，黄金三章全是铺垫。这三条把开篇单元钉死。
+        """
+        if not self.story_arcs:
+            return self
+        first = self.story_arcs[0]
+        rng = (first.estimated_chapter_range or "").strip()
+        # 模型会写 "1-3"、"第1~3章"、"1—3"、"1 至 3 章"，统一取数字
+        nums = [int(n) for n in re.findall(r"\d+", rng)]
+        if len(nums) < 2:
+            raise ValueError(f"arc_01 的 estimated_chapter_range 需写成 \"1-3\" 这类区间，当前为 {rng!r}")
+        start, end = nums[0], nums[-1]
+        if start != 1:
+            raise ValueError(f"arc_01 必须从第 1 章起算，当前为 {rng!r}")
+        if end > 5:
+            raise ValueError(
+                f"arc_01 不得超过 5 章（当前 {rng}）：开篇单元过长会让核心机制延迟显形"
+            )
+        goal = first.arc_goal or ""
+        if any(w in goal for w in _OPENING_BAN_WORDS) and "机制" not in goal:
+            raise ValueError(f"arc_01 的目标不得只做铺垫：{goal!r}")
+        if len(self.story_arcs) > 12:
+            raise ValueError(f"arc 数 {len(self.story_arcs)} 超过上限 12（一卷不该有 10 个单元）")
         return self
 
 

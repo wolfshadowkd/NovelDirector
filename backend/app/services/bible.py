@@ -7,19 +7,22 @@ Bible 只负责保存跨剧情阶段保持稳定的世界背景、规则体系�
 1. 严格静动态分离：只记录稳定背景身份、性格底色、客观规则与物理属性，严禁将剧情当下状态写入。
 2. 纯值与按需填充：全量使用纯业务值，绝不输出 {value, status, source} 包装层。
 3. 具名化与主次分明：角色必须具名，杜绝千人一面，必须且仅有 1 名主角。
-4. 真相保护边界：未确认谜底 truth_summary 保持 null，严禁擅自填写真相。
+4. 真相必须存在，只是暂时不说：Bible 是作者的设定集，不是角色的认知表。核心谜题必须给出
+   truth_summary（真实答案），角色的无知由下游 secrecy_guards 保证，不靠"作者也不知道"来护悬念。
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import re
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import HardValidationFailed
 from app.schemas.contracts import (
+    PLACEHOLDER_STRINGS,
     BibleField,
     CharacterProfile,
     Faction,
@@ -35,9 +38,9 @@ from app.schemas.contracts import (
     UnresolvedItem,
     WorldRule,
     WorldSetting,
-    _clean_nullable_str,
 )
 from app.services.model_gateway import GatewayResponse, model_gateway
+from app.services.quality.bible_gate import check_bible
 
 logger = logging.getLogger("noveldirector.bible")
 
@@ -101,7 +104,7 @@ def blank_bible() -> OnboardingBibleResponse:
     """一份空 Bible v2.0：纯值结构，默认草稿。"""
     return NovelBibleV2(
         bible_version="2.0",
-        world=WorldSetting(setting="", macro_environment=""),
+        world=WorldSetting(setting="", background=""),
     )
 
 
@@ -141,6 +144,24 @@ def _extract_str(raw: Any) -> str:
         items = [_extract_str(x) for x in raw if _extract_str(x)]
         return "；".join(items)
     return _text(raw)
+
+
+def _extract_nullable_str(raw: Any) -> str | None:
+    """提取可空纯字符串，保留 None 语义。若为占位符或 None 则返回 None。若明确为空字符串则返回 ""。"""
+    if raw is None:
+        return None
+    if isinstance(raw, dict):
+        if "value" in raw:
+            return _extract_nullable_str(raw["value"])
+        val = _first_text_value(raw)
+        return _extract_nullable_str(val) if val is not None else None
+    if isinstance(raw, list):
+        items = [_extract_str(x) for x in raw if _extract_str(x)]
+        return "；".join(items) if items else None
+    s = str(raw).strip()
+    if s.lower() in PLACEHOLDER_STRINGS:
+        return None
+    return s
 
 
 def _field(raw: Any) -> BibleField:
@@ -186,6 +207,35 @@ def _items(value: Any) -> list[Any]:
     if isinstance(value, dict) and "value" in value:
         return value["value"] if isinstance(value["value"], list) else []
     return []
+
+
+def _str_list(value: Any) -> list[str]:
+    """列表字段（reveal_plan 之类）：接受 list、多行字符串与 {value:[...]} 包装。
+
+    模型偶尔把"三层揭示"写成一段「表象→机制→代价」。按行切开也比整段丢掉好——
+    丢掉之后闸门只会说"没写"，作者拿着已经写好的内容无从下手。
+    """
+    out: list[str] = []
+    for chunk in _items(value):
+        if isinstance(chunk, str):
+            parts = re.split(r"[\n；;]+", chunk)
+        else:
+            parts = [_extract_str(chunk)]
+        out.extend(p.strip() for p in parts if p and p.strip())
+    return out
+
+
+def _int_or_none(value: Any) -> int | None:
+    """章节号：模型常写"第 40 章"，直接塞 int 字段会整条 Bible 解析失败。"""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    digits = re.findall(r"\d+", str(value))
+    if not digits:
+        return None
+    number = int(digits[0])
+    return number if number > 0 else None
 
 
 def normalize_bible(raw: Any) -> OnboardingBibleResponse:
@@ -243,7 +293,7 @@ def normalize_bible(raw: Any) -> OnboardingBibleResponse:
             s_str = _extract_str(scope_raw) or "universal"
             r_scope = PureValueStr(s_str, status=scope_status, source=scope_source)
             r_id = _extract_str(item.get("rule_id")) or f"rule_world_{idx:02d}"
-            r_limits = _extract_str(item.get("absolute_limits")) or None
+            r_limits = _extract_nullable_str(item.get("absolute_limits"))
             world_rules.append(
                 WorldRule(
                     rule_id=r_id,
@@ -299,7 +349,7 @@ def normalize_bible(raw: Any) -> OnboardingBibleResponse:
                         tier_level=t.get("tier_level"),
                         tier_name=_extract_str(t.get("tier_name")),
                         description=_extract_str(t.get("description")),
-                        cost_or_limits=_extract_str(t.get("cost_or_limits")),
+                        cost_or_limits=_extract_nullable_str(t.get("cost_or_limits")),
                     )
                 )
             elif _text(t):
@@ -315,7 +365,7 @@ def normalize_bible(raw: Any) -> OnboardingBibleResponse:
             )
             if _extract_str(r)
         ]
-        activation = _extract_str(item.get("activation") or item.get("activation_and_rules")) or None
+        activation = _extract_nullable_str(item.get("activation") or item.get("activation_and_rules"))
 
         power_systems.append(
             PowerSystem(
@@ -344,7 +394,7 @@ def normalize_bible(raw: Any) -> OnboardingBibleResponse:
         f_nature = _extract_str(item.get("nature") or item.get("faction_type"))
         f_doc = _extract_str(item.get("doctrine") or item.get("stance_and_goal") or item.get("motto"))
         f_soc = _extract_str(item.get("social_status") or item.get("strength"))
-        f_inf = _extract_str(item.get("influence_scope")) or None
+        f_inf = _extract_nullable_str(item.get("influence_scope"))
         factions.append(
             Faction(
                 faction_id=f_id,
@@ -394,11 +444,11 @@ def normalize_bible(raw: Any) -> OnboardingBibleResponse:
             "goldfinger_carrier", "key_artifact", "clue_item", "resource", "other"
         ):
             i_type = "artifact"
-        i_app = _extract_str(item.get("physical_appearance"))
+        i_app = _extract_nullable_str(item.get("physical_appearance"))
         i_prop = _extract_str(item.get("inherent_properties"))
         i_desc = _extract_str(item.get("description"))
-        i_link = _extract_str(item.get("linked_system_id")) or None
-        i_lore = _extract_str(item.get("origin_lore")) or None
+        i_link = _extract_nullable_str(item.get("linked_system_id"))
+        i_lore = _extract_nullable_str(item.get("origin_lore"))
         key_items.append(
             KeyItem(
                 item_id=i_id,
@@ -421,13 +471,22 @@ def normalize_bible(raw: Any) -> OnboardingBibleResponse:
         c_name = _extract_str(item.get("name") or item.get("character_id"))
         if not c_name:
             continue
-        c_id = _extract_str(item.get("character_id")) or (f"char_protagonist" if idx == 1 else f"char_{idx:02d}")
+        c_id = _extract_str(item.get("character_id")) or ("char_protagonist" if idx == 1 else f"char_{idx:02d}")
         c_role = _extract_str(item.get("role_tier") or item.get("role")) or ("protagonist" if idx == 1 else "supporting")
         if c_role not in ("protagonist", "primary_support", "key_partner", "antagonist", "recurring_guest", "supporting"):
             c_role = "protagonist" if idx == 1 else "supporting"
         c_ident = _extract_str(item.get("public_identity") or item.get("identity"))
         c_pers = _extract_str(item.get("personality") or item.get("core_desire"))
         c_speech = _extract_str(item.get("speech_style"))
+        c_gender = _extract_str(item.get("gender") or item.get("sex"))
+        c_age = _extract_str(item.get("age"))
+        c_app = _extract_str(
+            item.get("appearance")
+            or item.get("physical_appearance")
+            or item.get("visual_appearance")
+            or item.get("visual_anchor")
+            or item.get("visual_features")
+        )
         c_traits = [
             _extract_str(t)
             for t in (_items(item.get("stable_traits")) or _items(item.get("traits")))
@@ -444,6 +503,9 @@ def normalize_bible(raw: Any) -> OnboardingBibleResponse:
                 character_id=c_id,
                 name=c_name,
                 role_tier=c_role,  # type: ignore[arg-type]
+                gender=c_gender,
+                age=c_age,
+                appearance=c_app,
                 public_identity=c_ident,
                 identity=c_ident,
                 personality=c_pers,
@@ -494,11 +556,16 @@ def normalize_bible(raw: Any) -> OnboardingBibleResponse:
         m_id = _extract_str(item.get("mystery_id")) or f"mys_{idx:02d}"
         m_q = _extract_str(item.get("question"))
         m_title = _extract_str(item.get("title")) or m_q[:30]
-        m_truth = _clean_nullable_str(_extract_str(item.get("truth_summary") or item.get("truth_status")))
+        m_truth = _extract_nullable_str(item.get("truth_summary") or item.get("truth_status"))
         m_stage = _extract_str(item.get("reveal_stage")) or "mid"
         if m_stage not in ("early", "mid", "late", "climax", "finale"):
             m_stage = "mid"
         m_hide = [_extract_str(h) for h in _items(item.get("must_hide_until_reveal")) if _extract_str(h)]
+        # v4.0 加的两个字段必须显式搬运：这里是逐字段手工映射，漏一个就等于
+        # 把模型写好的内容静默丢掉——2026-11-24 那次三题 reveal_plan 全空、
+        # Genesis 被自己的闸门挡住，就是漏了下面这两行（§18-B6 的复发）。
+        m_plan = _str_list(item.get("reveal_plan"))
+        m_deadline = _int_or_none(item.get("decision_deadline_chapter"))
         mysteries.append(
             MysteryEntry(
                 mystery_id=m_id,
@@ -507,6 +574,8 @@ def normalize_bible(raw: Any) -> OnboardingBibleResponse:
                 truth_summary=m_truth,
                 reveal_stage=m_stage,  # type: ignore[arg-type]
                 must_hide_until_reveal=m_hide,
+                decision_deadline_chapter=m_deadline,
+                reveal_plan=m_plan,
             )
         )
 
@@ -587,6 +656,43 @@ def normalize_bible(raw: Any) -> OnboardingBibleResponse:
     )
 
 
+def _clean_ghost_fields(data: dict[str, Any]) -> None:
+    """深度清洗 8 个历史幽灵字段及废弃结构，确保持久化与对外输出纯净无污染。"""
+    if not isinstance(data, dict):
+        return
+    data.pop("misplaced_abilities", None)
+    data.pop("unconfirmed_truths", None)
+    world = data.get("world")
+    if isinstance(world, dict):
+        world.pop("macro_environment", None)
+        world.pop("era_and_tech_level", None)
+        world.pop("apocalypse", None)
+        for r in world.get("world_rules") or []:
+            if isinstance(r, dict):
+                r.pop("rule_source", None)
+                r.pop("rule_status", None)
+    for it in data.get("key_items") or []:
+        if isinstance(it, dict):
+            it.pop("linked_system_id", None)
+            it.pop("origin_lore", None)
+
+
+def standardize_bible_document(document: dict[str, Any] | NovelBibleV2) -> dict[str, Any]:
+    """标准化 Bible 文档为纯正 Bible v2.0 结构并准备落库。
+    1. 确保消除 8 个幽灵字段 (macro_environment, era_and_tech_level, rule_source, rule_status, origin_lore, linked_system_id, unconfirmed_truths, misplaced_abilities)。
+    2. 保留 null 语义（如 key_items[].physical_appearance, absolute_limits, truth_summary 为 None 时序列化为 null，而非 ""）。
+    3. 结构符合 Bible v2.0 规范，执行 additionalProperties: false 的清洗与标准化。
+    """
+    if isinstance(document, NovelBibleV2):
+        bible = document
+    else:
+        bible = normalize_bible(document)
+
+    dumped = bible.model_dump(mode="json")
+    _clean_ghost_fields(dumped)
+    return dumped
+
+
 # ---------------------------------------------------------------------------
 # 提示词：Stage 3 / Novel Bible v2.0
 # ---------------------------------------------------------------------------
@@ -600,18 +706,27 @@ Bible 只负责保存“跨剧情阶段保持稳定”的世界背景、规则�
 1. 严格静动态分离（最核心）：
    - 只记录稳定的背景身份、性格底色、客观规则与物理属性；
    - 严禁将具体剧情中才会发生的状态或事件结果（如“已死亡/已牺牲/主角已获得某道具/主角已知晓某秘密”）写入人物身份、稳定特征或世界前提。
-2. 纯值与按需填充（严禁强行编造）：
-   - 全部使用纯业务值。尚未明确或当前不需要展开的规则、谜底、触发条件，值设为 null（数组留 []），并登记到 unresolved_items，禁止输出“未知/未定/待定”等占位字符串。
-   - 不追求一次性写满全书图鉴：Kernel 中明确存在的核心要素（如主角、核心关系人、关键道具、核心机制）必须建档；Kernel 未提及的势力（factions）或冗余地点（locations）保持 []，留待后续分卷扩写。
-   - 若某题材（如写实都市、纯爱日常）无超自然力量或修炼体系，power_systems 保持 []。
+2. 纯值与按需建满（严禁留空，严禁占位符）：
+   - 全部使用纯业务值。**但"留白"只允许出现在剧情层面的未知（角色不知道、读者还没看到），不允许出现在作者层面的空白**：谜底、规则、地点、势力、道具外观这些"作者必须知道"的字段，一律要写实；确实要留到后期定的，登记到 unresolved_items 并写明 importance。
+   - 禁止输出“未知/未定/待定/暂无”等占位字符串——占位符会让下游在正文里现编，这比写错更糟。
+   - 开篇 3 章涉及的地点必须建档，至少 3 个（起点 / 威胁来源 / 目标），每个必须写清 strategic_value（为什么必须去）与一个可复用的感官细节。
+   - 核心机制必须建 power_systems，且必须包含 limitations_and_costs（代价与边界，逐条写，不得为空）。例：时间回溯 → limitations_and_costs=["每次回溯失去一段具体记忆","回溯不能改变已发生的死亡方式"]。hard_rules 写能力绝对做不到的事。
+   - 核心道具的 physical_appearance 不得为 null，必须给出材质、磨损痕迹与一个异常细节。
+   - 开篇必须至少 1 个具名对手所属的 factions，不得为 []；但不要一次性写满全书图鉴，后续卷册可扩写。
+   - 若某题材（如写实都市、纯爱日常）确实无超自然力量或修炼体系，power_systems 可保持 []，但必须在 unresolved_items 中说明理由。
 3. 人物必须具名、分主次且具差异化指纹，并承接 Kernel 动机与代价：
    - 每个核心角色必须拥有真实、贴合题材的名字（name），严禁使用“主角/好友/C1”代替姓名；若上游未命名，请拟定一个自然贴合题材的中文姓名。
    - 必须明确 role_tier（主配层级），严格包含且仅包含 1 名主角（role_tier='protagonist'），严禁主次倒置。
    - 必须承接 Kernel 中的核心动机与重大代价（stakes）：主角与核心配角必须明确其初始核心目标（baseline_goal，承接拯救/生存动机，严禁留空）；主角的代价危机（如生命消耗、代价反噬）必须体现于初始能力限制或心理驱动中。
    - initial_abilities_or_skills 必须给出清晰准确的开局初始技能与专业特长（如“战术潜行”、“基础机械维修”等），严禁笔误或语病词汇。
-   - 必须承接 Kernel 中的 temperament 与 tone_execution，为不同角色设计具有明显区分度的 personality 与 speech_style（具体到口吻、用词习惯、幽默/互动特征），杜绝千人一面。
-4. 真相保护边界与未决项优先级：
-   - 谜题（mysteries）若在 Kernel 阶段未确定谜底，truth_summary 必须保持 null，严禁擅自编造悬疑答案；must_hide_until_reveal 必须列明揭示前必须隐瞒的关键线索或事实。
+   - 必须提供性别（gender）、年龄（age，字符串格式，记录准确年龄或大约年龄）以及常规外貌特征与视觉锚点（appearance，必须包含1~2个鲜明的视觉锚点，让读者一眼记住并区别于他人）。
+   - 必须承接 Kernel 中的叙事风格基调（story_identity.narrative_tone）与核心深层动机（protagonist_core.core_motivation/stakes），为不同角色设计具有明显区分度的 personality 与 speech_style（具体到口吻、用词习惯、幽默/互动特征），杜绝千人一面。
+4. 真相必须存在，只是暂时不说（Author Knows, Reader Doesn't）：
+   - Bible 是作者的设定集，不是角色的认知表。每一个谜题都必须给出 truth_summary（真实答案），否则下游无法埋设可回收的伏笔，伏笔会变成永远不兑现的空头支票。
+   - 若 Kernel 未给出答案，你必须推演一个自洽的答案写入 truth_summary，并给出 reveal_plan（三层揭示：表象 → 机制 → 代价）。
+   - 仅当谜题的 reveal_stage 为 late/climax/finale 时，允许 truth_summary 暂为 null，但必须填 decision_deadline_chapter（第几章前必须定稿，建议 ≤ 全书 70% 处）。
+   - 角色的无知由下游 secrecy_guards 保证（Narrator 层禁止写出），不需要靠"作者也不知道"来保护悬念。
+   - must_hide_until_reveal 必须列明揭示前必须隐瞒的关键线索或事实，且不得为空。
    - common_knowledge_baseline 只写故事开局前普通人或相关方理应知晓的常识，不得提前写入中后期才会发现的秘密或金手指机制。
    - unresolved_items 必须标明 importance（"high" | "medium" | "low"）。若涉及 Kernel 中出现的核心道具、关键超凡机制或核心人物未展开项，必须标为 "high"，保持与上游一致。
 5. 思考与推演收敛硬约束（Thinking Discipline）：
@@ -685,6 +800,9 @@ Bible 只负责保存“跨剧情阶段保持稳定”的世界背景、规则�
       "character_id": "char_protagonist",
       "name": "真实姓名（贴合题材，严禁叫'主角'）",
       "role_tier": "protagonist | primary_support | antagonist | recurring_guest",
+      "gender": "男 | 女 | 其他（贴合角色设定）",
+      "age": "年龄（字符串格式，可记录准确年龄或大约年龄，如：'24岁' / '30岁出头' / '约50岁'）",
+      "appearance": "主要常规外貌特征，必须包含1~2个独特的视觉锚点（如：右眼角有一道浅褐色细疤、常年穿洗得发白的深蓝夹克，让读者一眼记住区别于他人）",
       "public_identity": "故事开局时的社会公认身份与职业背景",
       "personality": "故事开局时的核心性格特质与内在心理驱动",
       "speech_style": "语言风格与口吻特征（具体到口头禅、句式习惯、语气特征）",
@@ -708,8 +826,14 @@ Bible 只负责保存“跨剧情阶段保持稳定”的世界背景、规则�
       "mystery_id": "mys_01",
       "title": "核心悬念/谜题简述（紧扣作品背景设定）",
       "question": "需要揭开的具体疑问",
-      "truth_summary": null,
+      "truth_summary": "真实答案（作者必须知道；仅 late/climax/finale 可暂为 null，但须填 decision_deadline_chapter）",
       "reveal_stage": "early | mid | late | climax",
+      "decision_deadline_chapter": 1,
+      "reveal_plan": [
+        "layer_01 表象：读者先看到的假象或局部真相",
+        "layer_02 机制：为什么是这样",
+        "layer_03 代价：知道之后要付出什么"
+      ],
       "must_hide_until_reveal": ["揭示前对主角或读者必须隐瞒的关键线索或真相"]
     }
   ],
@@ -743,21 +867,22 @@ BIBLE_USER_PROMPT = """根据以下资料生成 Novel Bible v2.0 (Core Bible)。
 1. 严格遵循纯值输出与按需填充原则：
    - 严禁输出 {{value, status, source}} 包装层！全部输出纯业务值。
    - Kernel 明确提到的要素必须建档（主角、关键配角、关键物品/机制等）。
-   - 当前故事阶段不需要的要素（如暂未出场的外部势力 factions、冗余地点 locations），保持空列表 []，并如实记入 unresolved_items。
-   - 非超凡/无修炼设定的题材，power_systems 保持 []。
+   - 开篇 3 章涉及的地点至少 3 个；核心机制必须有 power_systems 且含 limitations_and_costs（代价与边界）；
+     核心道具必须有 physical_appearance；开篇对手所属 factions 不得为空。
+   - 非超凡/无修炼设定的题材，power_systems 可保持 []，但须在 unresolved_items 说明。
 2. 严格静动态分离：
    - 只记录跨剧情阶段保持稳定的背景、外观、性格底色与客观规则。
    - 严禁写入剧情推演中的当下状态（如“此刻受伤”、“好友已牺牲”、“已获得某特定随身物品”）。
 3. 人物必须具名且具区分度与动机：
    - 角色必须有贴合题材的真实中文姓名，杜绝“主角”、“好友”代称。
    - 严格包含且仅包含 1 名主角（role_tier='protagonist'）。
+   - 提供明确的性别（gender）、年龄（age，字符串格式，如'24岁' / '30岁出头'）与外貌特征（appearance，包含1~2个独特的视觉锚点，让读者一眼记住区别于他人）。
    - 必须提供 baseline_goal（初始核心动机，承接Kernel目标与stakes代价）和准确具体的 initial_abilities_or_skills。
    - 细化 speech_style（对话口癖）与 interaction_chemistry（互动化学反应）。
 4. 悬念与未定项规范对齐：
-   - mystery_registry 中的 truth_summary 必须设为 null（除非用户已确认），并提供 must_hide_until_reveal。
+   - mystery_registry 中的 truth_summary 必须给出真实答案（作者先知道），并提供 reveal_plan 与
+     must_hide_until_reveal；仅 reveal_stage 为 late/climax/finale 时允许 null，但须填 decision_deadline_chapter。
    - unresolved_items 必须包含 importance，若涉及Kernel中关键机制/道具标为 "high"。
-5. 严格输出合法 JSON，无 Markdown 标记。
-   - mystery_registry 中的 truth_summary 必须设为 null（除非用户已确认）。
 5. 严格输出合法 JSON，无 Markdown 标记。
 """
 
@@ -868,6 +993,30 @@ def bible_problems(bible: OnboardingBibleResponse, genre_primary: str = "") -> l
     return problems
 
 
+def bible_gate_problems(
+    bible: OnboardingBibleResponse,
+    kernel: dict[str, Any] | None = None,
+    genre_primary: str = "",
+) -> list[str]:
+    """自检清单 + 完整性闸门（v4.0）。
+
+    两者分开是有意的：`bible_problems` 查"写得对不对"（模板回声、修仙词串味、
+    人物主次），`check_bible` 查"该有的有没有"（力量体系的代价、谜题的答案、
+    地点/势力/道具外观）。前者是局部瑕疵，后者会让下游只能现编——在末世里
+    凭空长出科幻设备就是这么来的。
+    """
+    problems = bible_problems(bible, genre_primary)
+    problems.extend(check_bible(bible, kernel))
+    # 去重保序：两个校验器可能对同一处各说一句
+    seen: set[str] = set()
+    unique: list[str] = []
+    for item in problems:
+        if item not in seen:
+            seen.add(item)
+            unique.append(item)
+    return unique
+
+
 # ---------------------------------------------------------------------------
 # 生成
 # ---------------------------------------------------------------------------
@@ -941,29 +1090,43 @@ async def proposal_from_kernel(
             logger.warning("bible: 模型调用失败或返回非 JSON：%s", exc)
             return None
 
-    attempts = (
-        "",
-        (
-            "\n\n【重试】只输出一个合法的 JSON 对象（首字符为 {，末字符为 }），"
-            "顶层必须包含 world, power_systems, factions, locations, key_items, characters, relationships, mystery_registry。"
-            "所有字段直接输出业务纯值，严禁输出 {value, status, source} 包装层。"
-        ),
+    generic_retry = (
+        "\n\n【重试】只输出一个合法的 JSON 对象（首字符为 {，末字符为 }），"
+        "顶层必须包含 world, power_systems, factions, locations, key_items, characters, relationships, mystery_registry。"
+        "所有字段直接输出业务纯值，严禁输出 {value, status, source} 包装层。"
     )
-    for index, extra in enumerate(attempts):
+    max_attempts = 2
+    extra = ""
+    for index in range(max_attempts):
         res = await _ask(extra)
         await _commit_usage(session)
         if res is None:
+            extra = generic_retry
             continue
         document = _coerce_bible_payload(res.parsed_json)
         if document is None:
             if res.provider == "fake":
                 return {"bible": blank_bible(), "lifecycle_status": "draft", "source": "fallback", "problems": []}
+            extra = generic_retry
             continue
         bible = normalize_bible(document)
-        problems = bible_problems(bible, genre_primary)
         if not (bible.world.setting or bible.world.background):
-            if index + 1 < len(attempts):
-                logger.info("bible: 第 %s 次缺世界背景设定，重试", index + 1)
+            logger.info("bible: 第 %s 次缺世界背景设定，重试", index + 1)
+            extra = generic_retry
+            continue
+        problems = bible_gate_problems(bible, kernel, genre_primary)
+        if not problems:
+            return {"bible": bible, "lifecycle_status": "draft", "source": "model", "problems": []}
+        # 定向重试：把命中的缺陷回灌，比整段重抽更可能改对（Bible 一次 16k token，重抽很贵）。
+        # 只补一次；仍不闭合就带着问题清单返回——作者看得见、改得动，
+        # 真正的拦截放在 Genesis 入口（见 routes_projects.generate_genesis_draft）。
+        if res.provider != "fake" and index + 1 < max_attempts:
+            extra = (
+                generic_retry
+                + "\n\n【重试】上一次输出有以下问题，请逐条修正后重新输出**完整** JSON：\n- "
+                + "\n- ".join(problems)
+            )
+            logger.info("bible: 第 %s 次输出有 %s 处缺陷，定向重试", index + 1, len(problems))
             continue
         return {"bible": bible, "lifecycle_status": "draft", "source": "model", "problems": problems}
 

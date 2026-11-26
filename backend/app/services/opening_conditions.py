@@ -12,14 +12,13 @@ from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.errors import HardValidationFailed, NotFound
+from app.core.errors import HardValidationFailed
 from app.db.session import fetch_one
 from app.schemas.opening_conditions import (
     AnchorOption,
     OpeningAnchorProposal,
     OpeningConditionsDocument,
     OpeningConditionsView,
-    OpeningValue,
     StoryMilestone,
 )
 from app.services.model_gateway import GatewayResponse, model_gateway
@@ -582,5 +581,3 @@ def confirm_anchor(document: Any, anchor_label: str) -> Any:
     return document
 
 
-def strip_self_locked_anchor(document: Any) -> tuple[Any, list[dict[str, str]]]:
-    return document, []

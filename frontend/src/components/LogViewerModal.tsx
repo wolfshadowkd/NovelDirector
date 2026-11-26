@@ -38,6 +38,47 @@ export function formatTaskName(entry: LLMLogEntry): string {
   return NODE_DEFAULT_TASK_NAMES[key] || entry.node.toUpperCase();
 }
 
+/**
+ * 状态的中文说法。
+ *
+ * 三个终态必须分开：作者点了终止、模型真的失败、后端重启导致没等到回应——
+ * 对作者意味着完全不同的下一步（重跑 / 排查 / 重跑但注意别撞上未完成的写入）。
+ * 合成一个「失败」等于把诊断信息丢掉。
+ */
+function statusLabel(status: LLMLogEntry["status"]): string {
+  switch (status) {
+    case "PENDING":
+      return "⏳ 进行中";
+    case "SUCCESS":
+      return "已完成";
+    case "FALLBACK":
+      return "降级返回";
+    case "TRUNCATED":
+      return "输出被截断";
+    case "TIMEOUT":
+      return "请求超时";
+    case "CANCELLED":
+      return "已终止";
+    case "ABANDONED":
+      return "连接中断";
+    case "EMPTY":
+      return "空输出";
+    default:
+      return "失败";
+  }
+}
+
+/**
+ * 状态色调。`已终止` 用中性灰而不是红：它是作者自己的选择，不是事故；
+ * 红色留给「模型/网络真的出错」。
+ */
+function statusTone(status: LLMLogEntry["status"]): "neutral" | "good" | "warn" | "bad" {
+  if (status === "SUCCESS") return "good";
+  if (status === "PENDING" || status === "FALLBACK" || status === "TRUNCATED") return "warn";
+  if (status === "CANCELLED" || status === "ABANDONED") return "neutral";
+  return "bad";
+}
+
 /** 释放了多少字节——用 1.2 MB 比 1258291 好读。 */
 function formatBytes(bytes: number): string {
   if (bytes <= 0) return "0 B";
@@ -88,7 +129,10 @@ function renderResponseFormat(rf: unknown): string {
   if (typeof rf === "object" && rf !== null) {
     const obj = rf as Record<string, unknown>;
     if (obj.type === "json_schema") {
-      const name = (obj.json_schema as { name?: string } | undefined)?.name;
+      // 新日志里 name 被提到顶层（schema 正文已摘要掉）；旧日志还在 json_schema 里。
+      const name =
+        (obj.name as string | undefined) ??
+        (obj.json_schema as { name?: string } | undefined)?.name;
       return name ? `json_schema (${name})` : "json_schema (严格结构化)";
     }
     if (obj.type === "json_object") return "json_object (JSON模式)";
@@ -97,8 +141,118 @@ function renderResponseFormat(rf: unknown): string {
   return String(rf);
 }
 
+/** 后端 `diagnostics.thinking_mode` 取值 → 徽章文案。 */
+const THINKING_MODE_LABEL: Record<string, string> = {
+  enabled_by_config: "配置强制开启",
+  enabled_whitelist: "模型名命中白名单",
+  enabled_local_default: "本地端点默认按思考模型处理",
+  disabled_by_config: "配置关闭",
+  disabled_via_no_think: "本节点要求关闭",
+};
+
+/** 这些键属于「网关诊断」，不是发给模型的参数，不该出现在请求参数面板里。 */
+const NON_REQUEST_KEYS = new Set([
+  "http_payload",
+  "diagnostics",
+  "is_reasoning_model",
+  "messages",
+]);
+
+/**
+ * 请求参数面板要显示的东西：模型、温度、max_tokens、stream、enable_thinking、
+ * response_format…… 也就是「这次请求到底带上了什么」。
+ *
+ * `response_format.json_schema.schema` 是整棵 Pydantic schema（真实样本 4833 字符），
+ * 摊开在面板里等于一屏乱码。新日志后端已经压成摘要；这里再兜一次是为了
+ * **旧日志**——它们已经带着全文落盘了，前端不兜就会一直难看。
+ */
+export function compactRequestParams(parameters?: Record<string, unknown>) {
+  const params = parameters ?? {};
+  const raw = (params.http_payload as Record<string, unknown>) ?? params;
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (NON_REQUEST_KEYS.has(key)) continue;
+    out[key] = key === "response_format" ? compactResponseFormat(value) : value;
+  }
+  return out;
+}
+
+function compactResponseFormat(value: unknown): unknown {
+  if (!value || typeof value !== "object") return value;
+  const rf = value as Record<string, any>;
+  if (rf.type !== "json_schema") return rf;
+  const js = rf.json_schema ?? {};
+  if (!js.schema) return rf; // 后端已摘要过
+  const props = js.schema?.properties;
+  return {
+    type: "json_schema",
+    name: js.name,
+    strict: js.strict,
+    fields: props && typeof props === "object" ? Object.keys(props).length : null,
+    schema_chars: JSON.stringify(js.schema).length,
+  };
+}
+
+/**
+ * 思考机制徽章。
+ *
+ * 只回答一个问题：这次调用**按没按思考模型处理**。三个状态，一个图标。
+ *
+ * 刻意不展示两样东西：
+ * - 「为什么」（`本地端点默认按思考模型处理` 之类）：它在 `title` 里，鼠标停上去
+ *   就能看到。常驻在页面上是纯噪音，而排查时才需要它。
+ * - 「实际思考 N tok」：面板顶部的 `🧠 思考: N / 📝 正文: M` 已经在说了，
+ *   同一个数字在一屏里出现两次，读者会以为它们指的是不同东西。
+ *
+ * 例外是「未注入收敛指令」那一格：那里必须让人知道「模型自己在想，但我们没管它」，
+ * 所以保留警示文案（token 数仍在顶部）。
+ */
 function renderThinkingBadge(entry: LLMLogEntry) {
   const p = entry.input.parameters || {};
+  const diagnostics = (p.diagnostics ?? {}) as {
+    thinking_mode?: unknown;
+    thinking_reason?: unknown;
+    is_reasoning_model?: unknown;
+  };
+  const mode = typeof diagnostics.thinking_mode === "string" ? diagnostics.thinking_mode : "";
+  const reason = typeof diagnostics.thinking_reason === "string" ? diagnostics.thinking_reason : "";
+  const reasoningTokens = Number(entry.metrics?.reasoning_tokens ?? 0);
+  // 悬浮提示：短标签 + 后端给的长理由。两者都在，可见文字才敢省。
+  const hint = [THINKING_MODE_LABEL[mode], reason].filter(Boolean).join("｜");
+
+  // 后端已经给出判定来源，直接读它——不再用正则猜模型名。
+  // 旧记录（本次改造之前落盘的）没有 diagnostics，才走下面的回退分支。
+  if (mode) {
+    if (mode === "disabled_by_config" || mode === "disabled_via_no_think") {
+      return (
+        <span style={{ color: "#f85149", fontWeight: 600 }} title={hint}>
+          ❌ 关闭
+        </span>
+      );
+    }
+    if (mode.startsWith("enabled")) {
+      return (
+        <span style={{ color: "#a371f7", fontWeight: 600 }} title={hint}>
+          🧠 开启
+        </span>
+      );
+    }
+    // not_applicable：网关没按思考模型处理。但模型可能自己就在思考——
+    // 这种「我们没管它、它却在想」的状态值得留一句，否则读者会以为没思考。
+    if (reasoningTokens > 0) {
+      return (
+        <span style={{ color: "#d29922", fontWeight: 600 }} title={hint}>
+          ⚠️ 未注入收敛指令
+        </span>
+      );
+    }
+    return (
+      <span style={{ color: "#8b949e" }} title={hint}>
+        — 未启用
+      </span>
+    );
+  }
+
   const isThinkingExplicitlyFalse =
     p.enable_thinking === false ||
     (p.chat_template_kwargs as { enable_thinking?: boolean } | undefined)?.enable_thinking === false;
@@ -108,12 +262,30 @@ function renderThinkingBadge(entry: LLMLogEntry) {
     /inkling|deepseek-r1|qwq|reasoner|o1|o3/i.test(entry.model);
 
   if (isThinkingExplicitlyFalse) {
-    return <span style={{ color: "#f85149", fontWeight: 600 }}>❌ 禁用 (no_think)</span>;
+    return (
+      <span style={{ color: "#f85149", fontWeight: 600 }} title="请求里带了 enable_thinking=false">
+        ❌ 关闭
+      </span>
+    );
   }
   if (isThinkingExplicitlyTrue || isReasoning) {
-    return <span style={{ color: "#a371f7", fontWeight: 600 }}>🧠 开启 (Thinking/深度思考)</span>;
+    return (
+      <span
+        style={{ color: "#a371f7", fontWeight: 600 }}
+        title={isReasoning ? "模型名命中思考模型特征" : "请求里带了 enable_thinking=true"}
+      >
+        🧠 开启
+      </span>
+    );
   }
-  return <span style={{ color: "#8b949e" }}>默认 / 未启用</span>;
+  if (reasoningTokens > 0) {
+    return (
+      <span style={{ color: "#d29922", fontWeight: 600 }} title="网关没标注为思考模型，但确实产生了思考 token">
+        ⚠️ 未标注为思考模型
+      </span>
+    );
+  }
+  return <span style={{ color: "#8b949e" }}>— 未启用</span>;
 }
 
 export function LogViewerModal({ open, onClose, projectId }: Props) {
@@ -138,6 +310,9 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
   const [onlyThisProject, setOnlyThisProject] = useState(false);
   const [systemLevel, setSystemLevel] = useState<string>("");
   const [systemSearch, setSystemSearch] = useState<string>("");
+  /** 正在终止的条目 id：防止连点，也让按钮立刻有反馈。 */
+  const [cancelling, setCancelling] = useState<Record<string, boolean>>({});
+  const [cancelNotice, setCancelNotice] = useState("");
 
   const fetchLogs = async ({ silent = false }: { silent?: boolean } = {}) => {
     // 轮询走 silent：只有作者真的点了「刷新」才显示 loading 与错误，否则每 2 秒
@@ -203,8 +378,38 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
     if (open) return;
     setConfirmClear(false);
     setClearNotice("");
+    setCancelNotice("");
     setError("");
   }, [open]);
+
+  /**
+   * 终止一次模型调用。
+   *
+   * 任务 id 就是日志条目 id（后端把两者合成同一个对象），所以这里直接拿
+   * `entry.id` 去调取消端点——不需要另建一张映射表。
+   *
+   * 不做二次确认：取消是可恢复的（重跑即可），确认框只会拖慢「赶紧停下」。
+   * 但要说清后果——终止的是一次动作里**当前这一拍**，同一请求里的后续调用
+   * 会一起停下（后端用请求级标记兜住），不会「停一拍、下一拍接着跑」。
+   */
+  async function handleCancel(entry: LLMLogEntry) {
+    setCancelling((prev) => ({ ...prev, [entry.id]: true }));
+    setCancelNotice("");
+    try {
+      await api.cancelTask(entry.id);
+      setCancelNotice("已终止。日志仍完整保留这次的输入与已收到的输出，可直接重新执行。");
+      // 立刻回读一次，别等 2 秒的轮询——作者点完就想看到状态变。
+      await fetchLogs({ silent: true });
+    } catch (err) {
+      setCancelNotice(`终止失败：${errorText(err)}`);
+    } finally {
+      setCancelling((prev) => {
+        const next = { ...prev };
+        delete next[entry.id];
+        return next;
+      });
+    }
+  }
 
   /**
    * 一键清理：内存缓冲 + 落盘日志 + 轮转备份。
@@ -283,7 +488,7 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
           }}
         >
           <div style={{ display: "flex", alignItems: "center", gap: 16 }}>
-            <h3 style={{ margin: 0, fontSize: 16, fontWeight: 600 }}>系统运行与大模型交互日志</h3>
+            <h3 style={{ margin: 0, fontSize: 16, fontWeight: 600 }}>任务日志</h3>
             <div style={{ display: "flex", gap: 6, backgroundColor: "#0d1117", padding: 3, borderRadius: 6 }}>
               <button
                 onClick={() => setActiveTab("llm")}
@@ -298,7 +503,7 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                   cursor: "pointer",
                 }}
               >
-                大模型输入输出日志 (LLM I/O)
+                大模型输入输出任务 (LLM I/O)
               </button>
               <button
                 onClick={() => setActiveTab("system")}
@@ -420,7 +625,10 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                 <option value="PENDING">进行中 (PENDING)</option>
                 <option value="SUCCESS">成功 (SUCCESS)</option>
                 <option value="FALLBACK">降级 (FALLBACK)</option>
+                <option value="CANCELLED">已终止 (CANCELLED)</option>
                 <option value="ERROR">错误 (ERROR)</option>
+                <option value="TRUNCATED">输出被截断 (TRUNCATED)</option>
+                <option value="TIMEOUT">请求超时 (TIMEOUT)</option>
                 <option value="EMPTY">空输出 (EMPTY)</option>
                 <option value="ABANDONED">未收到回应 (ABANDONED)</option>
               </select>
@@ -528,6 +736,20 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                   backgroundColor: "#0d1117",
                 }}
               >
+                {cancelNotice && (
+                  <div
+                    style={{
+                      padding: "8px 14px",
+                      fontSize: 12,
+                      lineHeight: 1.5,
+                      color: "#c9a96b",
+                      backgroundColor: "rgba(201,169,107,0.08)",
+                      borderBottom: "1px solid #30363d",
+                    }}
+                  >
+                    {cancelNotice}
+                  </div>
+                )}
                 {llmLogs.length === 0 ? (
                   <div style={{ padding: 20, textAlign: "center", color: "#8b949e" }}>
                     <div style={{ marginBottom: 6 }}>暂无大模型交互记录</div>
@@ -565,14 +787,6 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                       {group.entries.map((entry) => {
                         const isSelected = selectedLlmLog?.id === entry.id;
                         const isPending = entry.status === "PENDING";
-                        // 等待中是「还没结论」，不是失败：用 warn 而不是 bad，
-                        // 否则几十秒的正常等待看起来像一次事故。
-                        const tone: "good" | "warn" | "bad" =
-                          entry.status === "SUCCESS"
-                            ? "good"
-                            : entry.status === "PENDING" || entry.status === "FALLBACK"
-                            ? "warn"
-                            : "bad";
                         return (
                           <div
                             key={entry.id}
@@ -585,15 +799,84 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                               transition: "background-color 0.15s",
                             }}
                           >
-                            <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 4 }}>
-                              <span style={{ fontWeight: 600, fontSize: 13, color: "#e6edf3" }}>
-                                {formatTaskName(entry)}
+                            <div
+                              style={{
+                                display: "flex",
+                                justifyContent: "space-between",
+                                alignItems: "center",
+                                gap: 8,
+                                marginBottom: 4,
+                              }}
+                            >
+                              <span
+                                style={{
+                                  display: "flex",
+                                  alignItems: "center",
+                                  gap: 6,
+                                  minWidth: 0,
+                                }}
+                              >
+                                <span
+                                  style={{
+                                    fontWeight: 600,
+                                    fontSize: 13,
+                                    color: "#e6edf3",
+                                    overflow: "hidden",
+                                    textOverflow: "ellipsis",
+                                    whiteSpace: "nowrap",
+                                  }}
+                                >
+                                  {formatTaskName(entry)}
+                                </span>
+                                {typeof entry.attempt === "number" && entry.attempt > 1 && (
+                                  <span
+                                    title={`这条调用共尝试了 ${entry.attempts?.length ?? entry.attempt} 次`}
+                                    style={{
+                                      fontSize: 10,
+                                      padding: "1px 5px",
+                                      borderRadius: 3,
+                                      border: "1px solid #bb8009",
+                                      color: "#e3b341",
+                                      flexShrink: 0,
+                                    }}
+                                  >
+                                    第 {entry.attempt} 次
+                                  </span>
+                                )}
                               </span>
-                              <Badge tone={tone}>{isPending ? "⏳ 进行中" : entry.status}</Badge>
+                              <span
+                                style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}
+                              >
+                                <Badge tone={statusTone(entry.status)}>
+                                  {statusLabel(entry.status)}
+                                </Badge>
+                                {entry.cancellable && (
+                                  <button
+                                    type="button"
+                                    className="task-row-cancel"
+                                    disabled={cancelling[entry.id]}
+                                    title="终止这次调用。同一动作里后续的调用会一起停下；已写入的内容不会回滚。"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void handleCancel(entry);
+                                    }}
+                                  >
+                                    {cancelling[entry.id] ? "终止中…" : "终止"}
+                                  </button>
+                                )}
+                              </span>
                             </div>
                             <div style={{ fontSize: 11, color: "#8b949e", marginBottom: 4 }}>
                               [{entry.node}] {entry.timestamp} | {entry.model} ({entry.provider})
                             </div>
+                            {entry.previous_error && (
+                              <div
+                                style={{ fontSize: 11, color: "#d29922", marginBottom: 4 }}
+                                title="上一次尝试为什么失败"
+                              >
+                                上次失败：{entry.previous_error}
+                              </div>
+                            )}
                             <div style={{ display: "flex", gap: 10, fontSize: 11, color: "#7d8590", alignItems: "center" }}>
                               <span>
                                 {isPending ? "已等待" : "耗时"}:{" "}
@@ -657,6 +940,19 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                           <span style={{ fontSize: 12, fontWeight: 400, color: "#8b949e", marginLeft: 8 }}>
                             (node: {selectedLlmLog.node})
                           </span>
+                          {typeof selectedLlmLog.attempt === "number" &&
+                            selectedLlmLog.attempt > 1 && (
+                              <span
+                                style={{
+                                  fontSize: 12,
+                                  fontWeight: 400,
+                                  color: "#e3b341",
+                                  marginLeft: 8,
+                                }}
+                              >
+                                第 {selectedLlmLog.attempt} 次尝试
+                              </span>
+                            )}
                         </div>
                         <div style={{ fontSize: 11, color: "#8b949e", marginTop: 2 }}>
                           模型: {selectedLlmLog.model} | 提供商: {selectedLlmLog.provider} | 时间:{" "}
@@ -690,20 +986,20 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                               </span>
                             )}
                         </span>
-                        <Badge
-                          tone={
-                            selectedLlmLog.status === "SUCCESS"
-                              ? "good"
-                              : selectedLlmLog.status === "PENDING" ||
-                                selectedLlmLog.status === "FALLBACK"
-                              ? "warn"
-                              : "bad"
-                          }
-                        >
-                          {selectedLlmLog.status === "PENDING"
-                            ? "⏳ 进行中"
-                            : selectedLlmLog.status}
+                        <Badge tone={statusTone(selectedLlmLog.status)}>
+                          {statusLabel(selectedLlmLog.status)}
                         </Badge>
+                        {selectedLlmLog.cancellable && (
+                          <button
+                            type="button"
+                            className="task-row-cancel"
+                            disabled={cancelling[selectedLlmLog.id]}
+                            title="终止这次调用。同一动作里后续的调用会一起停下；已写入的内容不会回滚。"
+                            onClick={() => void handleCancel(selectedLlmLog)}
+                          >
+                            {cancelling[selectedLlmLog.id] ? "终止中…" : "终止"}
+                          </button>
+                        )}
                       </div>
                     </div>
 
@@ -718,11 +1014,86 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                           fontSize: 12,
                         }}
                       >
-                        <strong>请求已发出，正在等模型回应。</strong>
+                        <strong>
+                          {selectedLlmLog.previous_error
+                            ? `上一次尝试失败，正在第 ${selectedLlmLog.attempt ?? 2} 次重试。`
+                            : "请求已发出，正在等模型回应。"}
+                        </strong>
+                        {selectedLlmLog.previous_error && (
+                          <div style={{ marginTop: 2 }}>
+                            上次失败原因：{selectedLlmLog.previous_error}
+                          </div>
+                        )}
                         <div>
                           已经等了 {(selectedLlmLog.metrics.latency_ms / 1000).toFixed(1)} 秒。
                           上面的输入就是<strong>已经发出去</strong>的那一份，不是预览；面板每 2 秒
                           自动刷新，回应到达后这一条会原地变成结果，不会多出一条。
+                        </div>
+                      </div>
+                    )}
+
+                    {(selectedLlmLog.attempts?.length ?? 0) > 1 && (
+                      <div
+                        style={{
+                          padding: "10px 14px",
+                          backgroundColor: "#0d1117",
+                          borderRadius: 6,
+                          border: "1px solid #21262d",
+                        }}
+                      >
+                        <div
+                          style={{
+                            fontSize: 12,
+                            fontWeight: 600,
+                            color: "#c9a96b",
+                            marginBottom: 8,
+                          }}
+                        >
+                          尝试记录（{selectedLlmLog.attempts!.length} 次，每次都是独立的模型调用）
+                        </div>
+                        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                          {selectedLlmLog.attempts!.map((a) => (
+                            <div
+                              key={a.attempt}
+                              style={{
+                                display: "flex",
+                                gap: 10,
+                                alignItems: "center",
+                                fontSize: 11,
+                                color: "#8b949e",
+                                flexWrap: "wrap",
+                              }}
+                            >
+                              <span
+                                style={{ color: "#c9d1d9", fontWeight: 600, minWidth: 26 }}
+                              >
+                                #{a.attempt}
+                              </span>
+                              <Badge tone={statusTone(a.status)}>{statusLabel(a.status)}</Badge>
+                              <span>Out {a.output_tokens}</span>
+                              {typeof a.reasoning_tokens === "number" &&
+                                a.reasoning_tokens > 0 && (
+                                  <span style={{ color: "#a371f7" }}>
+                                    🧠 {a.reasoning_tokens}
+                                  </span>
+                                )}
+                              <span>{(a.latency_ms / 1000).toFixed(1)}s</span>
+                              {a.error && (
+                                <span
+                                  title={a.error}
+                                  style={{
+                                    color: "#d29922",
+                                    maxWidth: 320,
+                                    overflow: "hidden",
+                                    textOverflow: "ellipsis",
+                                    whiteSpace: "nowrap",
+                                  }}
+                                >
+                                  {a.error}
+                                </span>
+                              )}
+                            </div>
+                          ))}
                         </div>
                       </div>
                     )}
@@ -852,7 +1223,17 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                               gap: 4,
                             }}
                           >
-                            <span>🌐 真实下发的 HTTP Payload (POST Body)</span>
+                            <span>🌐 请求参数（不含 messages）</span>
+                            <span
+                              style={{
+                                fontWeight: 400,
+                                color: "#6e7681",
+                                fontSize: 10,
+                              }}
+                              title="messages 在下方「消息」区；response_format 只留 schema 摘要（字段数 / 字节数），正文由代码里的 Pydantic 模型决定"
+                            >
+                              · schema 已摘要
+                            </span>
                           </div>
                           <pre
                             style={{
@@ -869,19 +1250,7 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                             }}
                           >
                             {JSON.stringify(
-                              selectedLlmLog.input.parameters?.http_payload ||
-                                Object.fromEntries(
-                                  Object.entries(selectedLlmLog.input.parameters || {}).filter(
-                                    ([k]) =>
-                                      ![
-                                        "http_payload",
-                                        "diagnostics",
-                                        "is_reasoning_model",
-                                        "enable_thinking",
-                                        "messages",
-                                      ].includes(k)
-                                  )
-                                ),
+                              compactRequestParams(selectedLlmLog.input.parameters),
                               null,
                               2
                             )}
@@ -1010,25 +1379,40 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                         )}
                     </div>
 
-                    {/* INPUT Section */}
-                    <div>
-                      <div
+                    {/* INPUT Section：默认折叠。看日志时九成时间是来看输出的，
+                        21k 字符的 prompt 会把输出挤到屏幕外。 */}
+                    <details
+                      style={{
+                        backgroundColor: "#0d1117",
+                        border: "1px solid #21262d",
+                        borderRadius: 6,
+                        padding: "10px 12px",
+                      }}
+                    >
+                      <summary
                         style={{
+                          cursor: "pointer",
+                          userSelect: "none",
                           fontSize: 13,
                           fontWeight: 600,
                           color: "#58a6ff",
-                          marginBottom: 6,
-                          display: "flex",
-                          alignItems: "center",
-                          gap: 6,
                         }}
                       >
-                        <span>📥 完整输入 (Prompt / Messages)</span>
-                        <span style={{ fontSize: 11, color: "#8b949e" }}>
-                          ({selectedLlmLog.input.messages.length} 条消息)
+                        📥 完整输入 (Prompt / Messages)
+                        <span
+                          style={{ fontSize: 11, color: "#8b949e", fontWeight: 400, marginLeft: 6 }}
+                        >
+                          ({selectedLlmLog.input.messages.length} 条消息，点击展开/收起)
                         </span>
-                      </div>
-                      <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                      </summary>
+                      <div
+                        style={{
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 8,
+                          marginTop: 8,
+                        }}
+                      >
                         {selectedLlmLog.input.messages.length === 0 && (
                           <div style={{ fontSize: 12, color: "#8b949e" }}>
                             这条调用没有记录到消息（旧版本日志或调用方未传 messages）。
@@ -1071,7 +1455,7 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                           </div>
                         ))}
                       </div>
-                    </div>
+                    </details>
 
                     {/* OUTPUT Section */}
                     <div>
@@ -1115,6 +1499,10 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                               ? "模型还没有返回，所以这里暂时是空的。「输入」一栏已经是真实发出的请求。"
                               : selectedLlmLog.status === "ABANDONED"
                               ? "请求发出后没有等到回应（连接中断，或后端在等待期间重启），因此没有输出。"
+                              : selectedLlmLog.status === "TRUNCATED"
+                              ? "这次输出被 max_tokens 截断，正文不可用，所以只记了 token 数与失败原因，没有存内容。"
+                              : selectedLlmLog.status === "TIMEOUT"
+                              ? "请求超时，模型没有返回内容。"
                               : selectedLlmLog.status === "EMPTY"
                               ? "这条调用没有返回内容：fake provider 缺少 fallback_fn，或上游模型返回空。"
                               : "这条调用没有输出内容。旧版本把空输出记成 SUCCESS，修复后新记录会标为 EMPTY。"}

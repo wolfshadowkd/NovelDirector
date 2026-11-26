@@ -97,7 +97,21 @@ ARCHITECTURE_SYSTEM_PROMPT = """你是商业类型小说的宏观叙事架构设
 4. 外部引力时钟（World Escalation Clock）：
    - 设计独立于主角主观行动之外的外部危机或阻力升级节拍，确保无论后续互动推演如何分叉，外部环境压力都能持续牵引故事向主线收敛。
 5. 严守留白边界：若 Kernel.ending_direction 为 null，不得写死具体终局情节或人物最终生死；required_resolutions 只提出必须回应的戏剧问题。
-6. 思考与推演收敛硬约束（Thinking Directive）：
+6. 开篇单元（arc_01）专项约束（违反则整份架构作废）：
+   - arc_01 的 estimated_chapter_range 必须是 "1-3"，最多 "1-5"。
+   - arc_01 的 arc_goal 不得是"建立关系 / 铺垫日常 / 介绍世界观 / 情谊建立"。它必须同时包含：
+     (a) 一个已发生的坏结果，或一个正在倒计时的威胁；
+     (b) 核心机制的首次显形（或机制结果的预演）；
+     (c) 主角一次有代价的选择。
+   - 若核心机制在按里程碑顺序推进时会晚于第 3 章才出现，arc_01 必须把后续里程碑的"结果"前置，
+     把"原因"留给 arc_02 之后。事实不变，叙述顺序改变。
+7. 里程碑不得 1:1 映射为 arc：
+   - 一个 milestone 至少展开为 2 个 arc，或与相邻 milestone 合并为 1 个 arc。
+   - 严禁出现 "M1 → arc_01、M2 → arc_02" 这种逐条对号的分配（那会把提纲当章节用）。
+8. 规模上限：
+   - 第一卷 ≤30 章；单个 arc ≤8 章；全书 arc 数 ≤12。
+   - 若 Kernel 的里程碑数 × 3 > 30，说明你在把提纲当章节用，必须合并。
+9. 思考与推演收敛硬约束（Thinking Directive）：
    - 聚焦宏观骨架：思考过程紧扣因果脊柱（core_causal_chain）、主要人物心理蜕变弧光（character_arcs）与分卷外部引力时钟（world_escalation_clock），上限控制在 2000~3500 字以内，严禁大段复述输入的 Kernel/Bible 原文背景或设定细节。
    - 严禁提前起草完整 JSON：严禁在思考过程中提前编写完整 JSON 架构草稿或伪代码，严禁构思细碎的单章微观动作对话。
    - 高效收敛输出：推演完成宏观因果脉络后立即定案收敛并结束思考（输出 </think>），全力保障长 JSON 架构文档完整输出到底，绝不中途截断。
@@ -1147,17 +1161,6 @@ def strip_self_confirmed(document: dict[str, Any]) -> tuple[dict[str, Any], list
 # ---------------------------------------------------------------------------
 def _normalized(text: str) -> str:
     return re.sub(r"[\s，。、；：！？,.!?;:\"'（）()「」『』]", "", text or "")
-
-
-def _overlaps(left: str, right: str, *, min_len: int = 6) -> bool:
-    """两句话是否在说同一件事（归一化后互相包含）。
-
-    只用于**矛盾检查**：宁可漏报，也不要因为「措辞差一点」就指控作者自相矛盾。
-    """
-    one, two = _normalized(left), _normalized(right)
-    if len(one) < min_len or len(two) < min_len:
-        return False
-    return one in two or two in one
 
 
 def _similar(left: str, right: str, *, threshold: float = 0.2) -> bool:

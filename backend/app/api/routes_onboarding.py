@@ -15,11 +15,13 @@ from app.schemas.contracts import (
     OnboardingDraftRequest,
     OnboardingPlanGenerateRequest,
     OnboardingPlanResponse,
+    VolumePlanGenerateRequest,
 )
 from app.services import bible as bible_service
 from app.services import kernel as kernel_service
 from app.services import onboarding as onboarding_service
 from app.services import projects as project_service
+from app.services import volume_plan as volume_plan_service
 
 router = APIRouter(prefix="/api/onboarding", tags=["onboarding"])
 
@@ -99,6 +101,30 @@ async def generate_plan(
         architecture=payload.architecture,
         contract=payload.contract,
     )
+
+
+@router.post("/volume-plan")
+async def generate_volume_plan(
+    payload: VolumePlanGenerateRequest,
+    session: SessionDep,
+    user: UserDep,
+) -> dict[str, Any]:
+    """第 6 步之后：把「全书共几卷 / 每卷目标 / 第一卷剩余章节骨架」定下来。
+
+    这一步在架构确认之后、建书之前，因为：
+    - 卷划分只能基于已确认的弧（否则弧会跟着卷一起漂）；
+    - 建书时要把每一卷写成 `goals` 的 volume 行，`chapters.goal_id` 才有父可挂。
+    """
+    doc = await volume_plan_service.generate_volume_plan(
+        session,
+        architecture=payload.architecture,
+        planned_chapters=payload.planned_chapters,
+        story_scale=payload.story_scale,
+        word_count_target=payload.word_count_target,
+        chapter_word_target=payload.chapter_word_target,
+        user_id=user.get("id"),
+    )
+    return doc.model_dump(mode="json")
 
 
 @router.post("/drafts", status_code=201)

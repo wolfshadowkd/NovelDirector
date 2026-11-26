@@ -9,8 +9,8 @@
 
 from __future__ import annotations
 
-import json
 import logging
+import re
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -32,8 +32,10 @@ from app.schemas.execution_v3 import (
     ThreadProgressUpdateV3,
 )
 from app.schemas.runtime_state import RuntimeStateV2
+from app.schemas.pressure import ChapterPressure, PressureCanon
 from app.services.common import json_dumps
 from app.services.model_gateway import GatewayResponse, model_gateway
+from app.services.story_pressure import build_l2_block, validate_matrix
 
 logger = logging.getLogger("noveldirector.director_v3")
 
@@ -58,7 +60,13 @@ DIRECTOR_SYSTEM_PROMPT = """你是商业网文共创系统的场景导演节点�
    - 【并列可行】：严禁把 3 个选项拆解为时间上的串行步骤 1、步骤 2、步骤 3！它们是【并列的 3 条可行路径】，供作者挑选其一执行！
    - 除非是本章最终收束回合，否则 3 个方案都应当聚焦于实现【当前待达成的首个目标路标（current_target_waypoint）】，但提供 3 种截然不同的行动走位、戏剧策略与代价权衡（例如：方案A智取潜入、方案B正面威慑、方案C示弱反杀）。
 5. 实体引用精确：所有 character_id、thread_id、foreshadow_id、waypoint_id 必须严格取自【实体白名单】，严禁自造 ID。
-6. 思考与推演收敛硬约束（Thinking Discipline）：
+5.1 叙事引力（若提示词给了【叙事引力】段）：所有方案都必须服务于本单元的 arc_goal 与 central_tension。不得引入与核心张力无关的新主线、新势力或新谜题；不得在到达单元收束前提前兑现 exit_state_shift。局部的爽感优先让位于单元方向的一致性。
+6. 从矩阵取组合，而不是凭空构思（v4.0 硬约束）：
+   - 若提示词里给了【本回合的牌】，三个方案必须各自从 actor（谁在拦）/ method（怎么拦）/ cost（让主角付什么）三个维度各取一项。
+   - 三个方案在 actor / method / cost 上至少有两项不同。只换标题、只换形容词，判为同构选项，直接打回。
+   - 必须填 opposition / cost_paid / divergence 三个字段；divergence.three_turns_later 三案必须互不相同。
+   - 严禁使用【已打过的牌】里的组合。
+7. 思考与推演收敛硬约束（Thinking Discipline）：
    - 聚焦 3 个方案的策略差异：深度推演当前回合的核心戏剧冲突与 3 种差异化走位，严禁脑内复述全量上下文或上轮细纲。
    - 内部思考控制在 1000~2000 字以内：快速敲定 3 条方案的策略差异、代价权衡与因果逻辑即可。
    - 严禁在思考过程中提前起草完整 JSON 草稿或伪代码；想清方案架构后立刻结束思考，直接输出最终合法 JSON。
@@ -74,6 +82,22 @@ DIRECTOR_SYSTEM_PROMPT = """你是商业网文共创系统的场景导演节点�
       "scene_location": "string（本回合发生的具体场景名称）",
       "turn_beat_outline": ["string（3~4句按顺序展开的本回合场景动作/交锋简述，支撑600~1000字完整戏份）"],
       "risk_or_cost": "string（选择该方案将带来的代价、隐患或关系张力）",
+      "opposition": {
+        "actor": "string（谁在拦：对手名或环境压力源，取自【本回合的牌】）",
+        "method": "string（怎么拦：正面拦截/提前设伏/断退路/制造假象/延迟兑现/针对同伴）",
+        "target": "string（它这一拍要拿到什么）"
+      },
+      "cost_paid": {
+        "cost_id": "string（取自代价表；没有则留空）",
+        "cost": "string（让主角付出什么，具体到可以拍出来）",
+        "irreversible": "boolean"
+      },
+      "divergence": {
+        "fulfills": ["string（本方案达成的 waypoint_id，可以与其他方案不同）"],
+        "immediate_cost": "string（当场付出的代价）",
+        "new_pressure": "string（引入的新压力/新敌人）",
+        "three_turns_later": "string（选它，3 回合后世界有什么不同；三案必须互不相同）"
+      },
       "dramatic_intent": {
         "dramatic_goal": "string（本场核心戏剧冲突）",
         "emotional_shift": "string（情绪曲线，如：插科打诨->突生变故->惊险反转）",
@@ -135,6 +159,112 @@ DIRECTOR_SYSTEM_PROMPT = """你是商业网文共创系统的场景导演节点�
 }"""
 
 
+def _chapter_range_bounds(raw: str) -> tuple[int, int] | None:
+    """从 "1-3" / "第4~10章" / "1—3" 这类写法里取出章节区间。"""
+    nums = [int(n) for n in re.findall(r"\d+", raw or "")]
+    if len(nums) < 2:
+        return None
+    return nums[0], nums[-1]
+
+
+def resolve_active_arc(
+    architecture: dict[str, Any] | None,
+    chapter_no: int,
+    chapter_blueprint: ChapterBlueprint | dict[str, Any] | None = None,
+    target_arc_id: str | None = None,
+) -> dict[str, Any] | None:
+    """找出当前章节所属的 story_arc。
+
+    优先级：显式 target_arc_id → chapter_blueprint 里带的 target_arc_id →
+    章节号落在 estimated_chapter_range 内 → 全书只有一个 arc 时直接用它。
+
+    这个函数存在的理由：Director 之前只拿到 threads / foreshadows / clock，
+    拿不到「这一章在整条弧里要往哪走」，于是三案容易在局部很好看、整体漂移。
+    """
+    arcs = list((architecture or {}).get("story_arcs") or [])
+    if not arcs:
+        return None
+
+    def _as_dict(a: Any) -> dict[str, Any] | None:
+        if isinstance(a, dict):
+            return a
+        dump = getattr(a, "model_dump", None)
+        return dump() if callable(dump) else None
+
+    normalized = [d for d in (_as_dict(a) for a in arcs) if d]
+
+    wanted = target_arc_id
+    if not wanted and isinstance(chapter_blueprint, dict):
+        wanted = chapter_blueprint.get("target_arc_id")
+    if wanted:
+        for arc in normalized:
+            if arc.get("arc_id") == wanted:
+                return arc
+
+    for arc in normalized:
+        bounds = _chapter_range_bounds(str(arc.get("estimated_chapter_range") or ""))
+        if bounds and bounds[0] <= chapter_no <= bounds[1]:
+            return arc
+
+    if len(normalized) == 1:
+        return normalized[0]
+    return None
+
+
+def build_arc_gravity_block(
+    arc: dict[str, Any] | None,
+    *,
+    volume_arcs: list[dict[str, Any]] | None = None,
+) -> str:
+    """把单元级目标渲染成一段「叙事引力」。
+
+    刻意只给方向、不给情节：具体场景仍由导演台设计，这里只回答
+    「这一章为什么必须存在」「什么冲突在推着它走」「单元收束时世界必须变成什么样」。
+
+    `volume_arcs` 是同一卷内的全部单元（按章节区间排序）。给出来时多一句
+    「本卷第 K/M 个单元」——这句话让模型知道还有几个单元要走，不会把本卷的
+    收束戏提前演完（提前演完 = 后面几个单元无事可做）。
+    """
+    if not arc:
+        return ""
+    arc_id = arc.get("arc_id") or "?"
+    arc_name = arc.get("arc_name") or ""
+    rng = arc.get("estimated_chapter_range") or ""
+    volume_no = arc.get("volume_no") or 1
+    goal = (arc.get("arc_goal") or "").strip()
+    tension = (arc.get("central_tension") or "").strip()
+    exit_shift = (arc.get("exit_state_shift") or "").strip()
+    relief = (arc.get("tone_and_relief_beat") or "").strip()
+    if not (goal or tension or exit_shift):
+        return ""
+
+    position = ""
+    siblings = volume_arcs or []
+    if len(siblings) > 1:
+        ids = [s.get("arc_id") for s in siblings]
+        if arc_id in ids:
+            position = f"，本卷第 {ids.index(arc_id) + 1}/{len(ids)} 个单元"
+
+    lines = [
+        "## 叙事引力（本单元的方向，不是情节清单）",
+        f"- 所属单元：第 {volume_no} 卷 · {arc_id}「{arc_name}」（章节区间 {rng}{position}）",
+    ]
+    if goal:
+        lines.append(f"- 单元目标（arc_goal）：{goal}")
+    if tension:
+        lines.append(f"- 核心张力（central_tension）：{tension}")
+    if exit_shift:
+        lines.append(f"- 单元收束时应发生的变化（exit_state_shift）：{exit_shift}")
+    if relief:
+        lines.append(f"- 单元基调与调剂节拍：{relief}")
+    lines.append(
+        "- 使用约束：三个方案都必须让本章向「单元目标」实质推进一步；"
+        "不得另起与「核心张力」无关的新主线或新反派；"
+        "在到达单元收束之前，不得提前兑现「单元收束时应发生的变化」。"
+    )
+    return "\n".join(lines)
+
+
 def build_director_user_prompt(
     *,
     chapter_no: int,
@@ -148,6 +278,9 @@ def build_director_user_prompt(
     bible: dict[str, Any] | None = None,
     rejected_option_titles: list[str] | None = None,
     completed_waypoint_ids: list[str] | None = None,
+    pressure_block: str = "",
+    played_beats: str = "",
+    target_arc_id: str | None = None,
 ) -> str:
     """构建 Director v3.0 User Prompt"""
     is_final_turn = current_turn >= estimated_turns
@@ -299,7 +432,18 @@ def build_director_user_prompt(
     freedom_space = cb_dict.get("director_freedom_space", "允许自由设计破局手段与对峙走位")
     exit_hook = cb_dict.get("exit_hook", "章末留下强烈期待")
 
-    return f"""## 回合调度坐标
+    arc_block = ""
+    active_arc = resolve_active_arc(architecture, chapter_no, cb_dict, target_arc_id)
+    if active_arc:
+        same_volume = [
+            a
+            for a in (architecture or {}).get("story_arcs", [])
+            if isinstance(a, dict)
+            and (a.get("volume_no") or 1) == (active_arc.get("volume_no") or 1)
+        ]
+        arc_block = build_arc_gravity_block(active_arc, volume_arcs=same_volume)
+
+    return f"""{arc_block + chr(10) + chr(10) if arc_block else ""}## 回合调度坐标
 - 当前进度：第 {chapter_no} 章《{chapter_title}》 | Turn {current_turn} / {estimated_turns} (is_final_turn={str(is_final_turn).lower()})
 - 本章自由发挥空间：{freedom_space}
 - 本章预期钩子：{json_dumps(exit_hook)}
@@ -326,6 +470,8 @@ def build_director_user_prompt(
 ## 去重参考
 - 本章前几回合已提交事件：{json_dumps(committed_events)}
 - 上一批已否决选项标题：{json_dumps(rejected_option_titles or [])}
+{(chr(10) + "## 本章已经演过的拍（三个方案都不得重演其中任何一件）" + chr(10) + played_beats.strip()) if played_beats and played_beats.strip() else ""}
+{(chr(10) + pressure_block) if pressure_block else ""}
 
 请构思 3 个差异化场景回合方案 JSON。"""
 
@@ -340,17 +486,12 @@ def _fallback_director_options(
     **kwargs: Any,
 ) -> DirectorOptionsOutputV3:
     """确定性兜底生成 3 个符合 Schema 的场景选项"""
-    ch_no = 1
-    if isinstance(chapter_blueprint, int):
-        ch_no = chapter_blueprint
-    elif chapter_blueprint is not None:
+    if chapter_blueprint is not None and not isinstance(chapter_blueprint, int):
         if isinstance(chapter_blueprint, ChapterBlueprint):
-            ch_no = chapter_blueprint.chapter_no
             estimated_turns = chapter_blueprint.estimated_turns
             if pending_waypoints is None:
                 pending_waypoints = [w.model_dump() for w in chapter_blueprint.waypoints]
         elif isinstance(chapter_blueprint, dict):
-            ch_no = chapter_blueprint.get("chapter_no", 1)
             estimated_turns = chapter_blueprint.get("estimated_turns", estimated_turns)
             if pending_waypoints is None:
                 pending_waypoints = chapter_blueprint.get("waypoints", [])
@@ -388,7 +529,7 @@ def _fallback_director_options(
         scene_location=scene_location,
         turn_beat_outline=[
             f"{c1_name}与{c2_name}在{scene_location}碰头，压低声音确认异常参数与外部动态。",
-            f"两人借巡视掩护深入关键仪器节点，险些与突发警报迎面撞上。",
+            "两人借巡视掩护深入关键仪器节点，险些与突发警报迎面撞上。",
             f"{c1_name}临场冷静调换布线，暗中搜集到证明危机倒计时的直接物证。",
         ],
         risk_or_cost=f"行动痕迹引起监控轻微报警，{c2_name}精神高度紧绷。",
@@ -463,9 +604,9 @@ def _fallback_director_options(
         title="虚张声势绝处逢生",
         scene_location=scene_location,
         turn_beat_outline=[
-            f"两人误打误撞闯入废弃后勤库，误触广播系统发出古怪杂音。",
+            "两人误打误撞闯入废弃后勤库，误触广播系统发出古怪杂音。",
             f"{c1_name}顺水推舟伪装成高级巡查官，言语施压震慑门外巡哨。",
-            f"哨兵犹疑退缩的一瞬，两人闪电般抢下核心控制台权限。",
+            "哨兵犹疑退缩的一瞬，两人闪电般抢下核心控制台权限。",
         ],
         risk_or_cost="骗术随时可能被拆穿，只能维持极短时间。",
         dramatic_intent=DramaticIntentV3(
@@ -510,8 +651,19 @@ async def generate_director_options_v3(
     completed_waypoint_ids: list[str] | None = None,
     project_id: str | None = None,
     user_id: str | None = None,
+    chapter_pressure: ChapterPressure | None = None,
+    pressure_canon: PressureCanon | None = None,
+    played_beats: str = "",
+    target_arc_id: str | None = None,
 ) -> DirectorOptionsOutputV3:
-    """生成 Director v3.0 三大差异化推进方案"""
+    """生成 Director v3.0 三大差异化推进方案。
+
+    `chapter_pressure` 非空时，提示词里会多一段【本回合的牌】（L2），并且三案要过
+    `validate_matrix`：actor/method/cost 至少两项不同，`three_turns_later` 互不相同。
+    不合格就把违规原因回灌重试一次——这比"标题不能重复"强得多，因为它查的是
+    结构差异，而不是措辞差异。
+    """
+    pressure_block = build_l2_block(chapter_pressure, pressure_canon)
     user_prompt = build_director_user_prompt(
         chapter_no=chapter_no,
         chapter_title=chapter_title,
@@ -524,37 +676,72 @@ async def generate_director_options_v3(
         bible=bible,
         rejected_option_titles=rejected_option_titles,
         completed_waypoint_ids=completed_waypoint_ids,
+        pressure_block=pressure_block,
+        played_beats=played_beats,
+        target_arc_id=target_arc_id,
     )
 
-    try:
-        response: GatewayResponse | None = await model_gateway.chat_completion(
-            node="director",
-            task_name=f"构思剧情走向 (Director v3.0 Turn {current_turn}/{estimated_turns})",
-            messages=[
-                {"role": "system", "content": DIRECTOR_SYSTEM_PROMPT},
-                {"role": "user", "content": user_prompt},
-            ],
-            session=session,
-            user_id=user_id,
-            prompt_template="director_options_v3",
-            prompt_version="v3.0",
-            temperature=0.75,
-            max_tokens=16384,
-            response_format={"type": "json_object"},
-            schema_validator=DirectorOptionsOutputV3,
-        )
-        if response and response.parsed_json:
-            if isinstance(response.parsed_json, DirectorOptionsOutputV3):
-                return response.parsed_json
-            return DirectorOptionsOutputV3.model_validate(response.parsed_json)
-    except Exception as exc:
-        logger.warning("模型生成 Director v3 选项失败: %s", exc)
-        if not (response and response.provider == "fake"):
-            raise HardValidationFailed(f"场景导演台: 模型生成场景方案选项失败: {exc}，请重试")
+    # `response` 必须在 try 之外初始化：`chat_completion` 抛异常时它从未赋值，
+    # 而 except 分支要读 `response.provider`——那会变成 UnboundLocalError，
+    # 把一个本该是 422 的模型故障升级成 500（日志里 777 秒那次 autopilot 就是这么死的）。
+    response: GatewayResponse | None = None
+    extra = ""
+    matrix_errors: list[str] = []
+    for attempt in range(2):
+        try:
+            response = await model_gateway.chat_completion(
+                node="director",
+                task_name=f"构思剧情走向 (Director v3.0 Turn {current_turn}/{estimated_turns})",
+                messages=[
+                    {"role": "system", "content": DIRECTOR_SYSTEM_PROMPT},
+                    {"role": "user", "content": user_prompt + extra},
+                ],
+                session=session,
+                user_id=user_id,
+                prompt_template="director_options_v3",
+                prompt_version="v3.0",
+                temperature=0.75,
+                max_tokens=16384,
+                response_format={"type": "json_object"},
+                schema_validator=DirectorOptionsOutputV3,
+            )
+            if response and response.parsed_json:
+                output = (
+                    response.parsed_json
+                    if isinstance(response.parsed_json, DirectorOptionsOutputV3)
+                    else DirectorOptionsOutputV3.model_validate(response.parsed_json)
+                )
+                # L2 校验：三案是不是真的来自矩阵、是不是真的不一样
+                matrix_errors = (
+                    validate_matrix(list(output.options), chapter_pressure)
+                    if pressure_block
+                    else []
+                )
+                if not matrix_errors:
+                    return output
+                logger.info("director: 三案同构（%s 处），回灌重试", len(matrix_errors))
+                extra = (
+                    "\n\n【重试】上一次的三个方案有以下结构问题，请重新构思并输出完整 JSON：\n- "
+                    + "\n- ".join(matrix_errors)
+                )
+                continue
+        except Exception as exc:
+            logger.warning("模型生成 Director v3 选项失败: %s", exc)
+            if not (response and response.provider == "fake"):
+                raise HardValidationFailed(f"场景导演台: 模型生成场景方案选项失败: {exc}，请重试")
 
-    # 仅离线测试桩模式 (provider=fake) 允许兜底白名单解析
-    if not (response and response.provider == "fake"):
-        raise HardValidationFailed("场景导演台: 模型未返回有效场景方案选项，请重试")
+        # 没有 parsed_json：只有 fake 可以继续走兜底
+        if not (response and response.provider == "fake"):
+            raise HardValidationFailed("场景导演台: 模型未返回有效场景方案选项，请重试")
+        break
+
+    if matrix_errors:
+        # 两次都同构：这是"模型不会从矩阵选"的信号，不是偶发。宁可报错让作者
+        # 换一批，也不要给他三个看起来不同、其实一样的选项——那正是交互失效的根源。
+        raise HardValidationFailed(
+            "场景导演台: 三个方案在「谁在拦 / 怎么拦 / 付什么代价」上过于雷同，已连续两次打回。"
+            "请点击重试或换一批：\n- " + "\n- ".join(matrix_errors[:4])
+        )
     char_whitelist = {}
     if bible and bible.get("characters"):
         for c in bible["characters"]:
@@ -582,6 +769,7 @@ def apply_state_deltas_v3(
     deltas: StateDeltasV3,
     scene_location: str | None = None,
     bible: dict[str, Any] | None = None,
+    chapter_no: int = 1,
 ) -> RuntimeStateV2:
     """确定性执行 StateDelta v3.0 并更新 RuntimeState 快照与叙事追踪器"""
     ws = state.world_snapshot
@@ -731,7 +919,9 @@ def apply_state_deltas_v3(
         if isinstance(deltas.timeline_event_summary, str):
             nt.committed_events.append(TimelineEventRecord(
                 event_seq=len(nt.committed_events) + 1,
-                chapter_no=1,
+                # 曾经写死 1：第 2 章之后的事件全记在第 1 章名下，
+                # 章内去重与跨章回溯都跟着错。章号由调用方传入。
+                chapter_no=chapter_no,
                 beat_no=len(nt.committed_events) + 1,
                 story_time_label="即时",
                 location_name=ws.active_location_id or "场景内",

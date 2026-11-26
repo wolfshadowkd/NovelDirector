@@ -43,7 +43,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import HardValidationFailed, NotFound, VersionConflict
 from app.db.session import fetch_all, fetch_one
-from app.schemas.kernel import CorePayoff, OpenQuestion, StoryKernel, StoryKernelV1_0
+from app.schemas.kernel import StoryKernel, StoryKernelV1_0
 from app.services import contract as contract_service
 from app.services.common import json_dumps, transaction
 from app.services.model_gateway import GatewayResponse, model_gateway
@@ -605,9 +605,10 @@ KERNEL_SYSTEM_PROMPT = """你是专业的商业网文故事架构师，负责根
 Story Kernel 为后续世界设定、人物设计、叙事架构和正文创作提供源头依据。本阶段不生成市场分析、目标读者画像、详细世界观、完整人物档案、分章大纲或正文。
 
 ## 生成原则
-1. 绝对忠实原文事实与因果顺序：
-   - 严格保留原始创意中的人物关系、事件主体、动作指向与先后因果，不得擅自更改核心设定。
-   - 用户明确提供的核心事实、人物关系、道具获取或能力发现等关键过渡动作，以及明确指定的风格/创作要求，必须逐条拆分记录在 creative_boundaries.must_preserve 中，不得合并省略或弱化。
+1. 忠实内核，自由叙述（Kernel Fidelity, Narrative Freedom）：
+   - 【必须忠实的内核】人物关系与情感羁绊、核心机制的规则与代价、结局方向、作者明示的风格要求。这些是不可更改的事实，必须逐条拆分记录在 creative_boundaries.must_preserve 中，不得合并省略或弱化。
+   - 【允许并鼓励重构的部分】叙述顺序、场景选择、对手与组织的具体形态、地点与道具的细节、次要人物的增删。网文的第一原则是"先给结果，再给原因"：如果按原文顺序推进会让核心机制（金手指/回溯/系统/重生）拖到三章之后才首次显形，你就必须把该机制的结果前置到开篇，把"为什么"留给后续章节回答。事实不变，顺序改变。
+   - 【判据】若原文顺序会导致核心机制无法在前三章显形，请在 creative_boundaries.must_preserve 中显式登记"机制必须前置显形"这条作者意图，并把机制本身的规则与代价写进 narrative_engine。
 2. 全字段深度推演（无空值原则）：
    - 本阶段要求所有字段均有高质量内容，绝不输出 null、空字符串或空数组。充分发挥专业商业网文架构师的推演与架构能力，根据输入进行严密、自洽的补全推演。
    - 小说标题（story_identity.title）：若用户未在原始创意中指定书名，必须自动推演生成一个极具商业网文吸引力、契合题材亮点的书名。注意：书名中绝不要包含冒号（严禁使用诸如《末世：xxx》或《xxx：yyy》等带冒号的拼接命名，必须是自然流畅的现代商业网文书名，例如《我在末世拯救死党》、《末日时间回溯者》等）。若用户明确提供了书名，则忠实采用用户书名。
@@ -647,7 +648,7 @@ Story Kernel 为后续世界设定、人物设计、叙事架构和正文创作�
     "narrative_mechanisms": ["特殊叙事机制，如 时间回溯/因果律循环"],
     "narrative_tone": ["叙事基调与风格标签，如 幽默悬疑/黑色幽默"]
   },
-  "story_premise": "一句话核心前提（起因+核心机制+核心困局），绝对忠实原文事实",
+  "story_premise": "一句话核心前提（起因+核心机制+核心困局），忠实内核事实",
   "protagonist_core": {
     "role": "主角在故事起点的基本身份定位（开局定位，不写中后期成长身份）",
     "primary_goal": "主角贯穿全书主线的核心行动目标",
@@ -742,12 +743,6 @@ def _value(node: Any, *path: str) -> str:
     if isinstance(node, (str, int, float)):
         return str(node).strip()
     return ""
-
-
-def _joined(values: Any) -> str:
-    if not isinstance(values, list):
-        return ""
-    return "；".join(item for item in values if isinstance(item, str) and item.strip())
 
 
 def _soft_clause(clause_id: str, name: str, body: str) -> dict[str, Any]:

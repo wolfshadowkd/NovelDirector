@@ -219,6 +219,10 @@ async def test_gateway_shows_the_request_while_it_waits(isolated_llm_log: Path, 
             temperature=0.7,
             max_tokens=8192,
             fallback_to_fake=False,
+            # 本用例只关心「请求一发出日志里就有这条记录」。默认 auto 会把本地
+            # 端点的未知模型当思考模型，从而往 system 位置注入收敛指令，把
+            # messages[0] 换掉；关掉思考才能断言「原样记下调用方的 messages」。
+            thinking_mode="off",
         ),
     )
     monkeypatch.setattr(

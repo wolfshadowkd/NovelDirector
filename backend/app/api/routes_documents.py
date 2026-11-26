@@ -4,6 +4,7 @@ from typing import Any
 from fastapi import APIRouter, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.deps import UserDep
 from app.db.session import get_session
 from app.schemas.document_envelope import (
     AiReviseRequest,
@@ -13,13 +14,12 @@ from app.schemas.document_envelope import (
     DecisionProposeRequest,
     DecisionProposeResponse,
     DocType,
-    DocumentVersionEnvelope,
     FieldPatchRequest,
-    ProjectDocPointer,
     ResetDraftRequest,
     RevisionPreview,
 )
 from app.services import document_envelope as doc_service
+from app.services import projects as project_service
 
 router = APIRouter(prefix="/api/projects/{project_id}/docs", tags=["documents"])
 decision_router = APIRouter(prefix="/api/projects/{project_id}/decisions", tags=["decisions"])
@@ -29,8 +29,10 @@ decision_router = APIRouter(prefix="/api/projects/{project_id}/decisions", tags=
 async def get_document_envelope(
     project_id: str,
     doc_type: DocType,
+    user: UserDep,
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
+    await project_service.get_project(session, project_id, str(user["id"]))
     pointer = await doc_service.get_or_create_pointer(session, project_id, doc_type)
     envelope = await doc_service.get_envelope_version(
         session, project_id, doc_type, pointer.working_version
@@ -46,8 +48,10 @@ async def reset_working_draft_endpoint(
     project_id: str,
     doc_type: DocType,
     req: ResetDraftRequest,
+    user: UserDep,
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
+    await project_service.get_project(session, project_id, str(user["id"]))
     envelope = await doc_service.reset_working_draft(
         session, project_id, doc_type, req.data, req.user_supplements
     )
@@ -64,8 +68,10 @@ async def patch_document_field(
     project_id: str,
     doc_type: DocType,
     req: FieldPatchRequest,
+    user: UserDep,
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
+    await project_service.get_project(session, project_id, str(user["id"]))
     envelope, hints = await doc_service.patch_field(
         session, project_id, doc_type, req
     )
@@ -83,8 +89,10 @@ async def ai_revise_document_field(
     project_id: str,
     doc_type: DocType,
     req: AiReviseRequest,
+    user: UserDep,
     session: AsyncSession = Depends(get_session),
 ) -> RevisionPreview:
+    await project_service.get_project(session, project_id, str(user["id"]))
     preview = await doc_service.ai_revise_field(
         session, project_id, doc_type, req
     )
@@ -97,8 +105,10 @@ async def apply_document_revision(
     project_id: str,
     doc_type: DocType,
     req: ApplyRevisionRequest,
+    user: UserDep,
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
+    await project_service.get_project(session, project_id, str(user["id"]))
     envelope = await doc_service.apply_revision(
         session, project_id, doc_type, req
     )
@@ -114,8 +124,10 @@ async def apply_document_revision(
 async def audit_document_endpoint(
     project_id: str,
     doc_type: DocType,
+    user: UserDep,
     session: AsyncSession = Depends(get_session),
 ) -> AuditReport:
+    await project_service.get_project(session, project_id, str(user["id"]))
     report = await doc_service.audit_document(session, project_id, doc_type)
     await session.commit()
     return report
@@ -126,8 +138,10 @@ async def confirm_document_endpoint(
     project_id: str,
     doc_type: DocType,
     req: ConfirmDocRequest,
+    user: UserDep,
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
+    await project_service.get_project(session, project_id, str(user["id"]))
     envelope = await doc_service.confirm_document(
         session, project_id, doc_type, req
     )
@@ -143,8 +157,10 @@ async def confirm_document_endpoint(
 async def discard_document_draft_endpoint(
     project_id: str,
     doc_type: DocType,
+    user: UserDep,
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
+    await project_service.get_project(session, project_id, str(user["id"]))
     envelope = await doc_service.discard_draft(session, project_id, doc_type)
     await session.commit()
     pointer = await doc_service.get_or_create_pointer(session, project_id, doc_type)
@@ -155,11 +171,12 @@ async def discard_document_draft_endpoint(
 
 
 @decision_router.post("/propose", response_model=DecisionProposeResponse)
-@router.post("/decisions/propose", response_model=DecisionProposeResponse)
 async def propose_decision_endpoint(
     project_id: str,
     req: DecisionProposeRequest,
+    user: UserDep,
     session: AsyncSession = Depends(get_session),
 ) -> DecisionProposeResponse:
+    await project_service.get_project(session, project_id, str(user["id"]))
     res = await doc_service.propose_decisions(session, project_id, req)
     return res

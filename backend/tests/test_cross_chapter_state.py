@@ -1,0 +1,300 @@
+"""跨章状态继承 + 定稿状态入总账。
+
+## 这次为什么补这个测试
+
+两个问题叠在一起，症状是「每章都重新开始」：
+
+1. `_load_or_init_runtime_state` 无条件从 Genesis 初始化。第 1 章拿到的神器、
+   受的伤、得罪的人，第 2 章全部消失——作者看到的是一本每章重开的书。
+2. `reconcile_and_commit_chapter` 从不改 `chapters.status`。定稿这件事只活在
+   内存 ctx 里，一重启就没了；重新打开章节时判定「未定稿」，`current_turn`
+   回到 1、待办路标全部恢复。
+
+顺带修掉一个更隐蔽的问题：`state_snapshots` 唯一键含 `state_version`，而每章
+都从 0 起算 → 每章定稿快照的 state_version 都是 1 → 第 2 章的快照**覆盖**第 1 章。
+继承之后 state_version 跨章单调递增，撞车自然消失。
+"""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+import pytest
+
+from app.schemas.runtime_state import RuntimeStateV2
+from app.services import chapter_execution as ce
+
+
+def _minimal_state(chapter_no: int = 1, state_version: int = 0) -> RuntimeStateV2:
+    from app.schemas.runtime_state import (
+        CharacterKnowledgeState,
+        CharacterRuntimeState,
+        InventoryRuntimeItem,
+        KnowledgeFact,
+        NarrativeTracker,
+        RelationshipRuntimeState,
+        WorldSnapshotCore,
+    )
+
+    return RuntimeStateV2(
+        story_id="proj_x",
+        state_version=state_version,
+        chapter_no=chapter_no,
+        beat_no=2,
+        world_snapshot=WorldSnapshotCore(
+            active_location_id="loc_a",
+            active_location_env="废弃站台",
+            character_states={
+                "c1": CharacterRuntimeState(
+                    character_id="c1",
+                    name="林澈",
+                    role_tier="protagonist",
+                    emotional_state="警觉",
+                    physical_condition="左肩划伤",
+                )
+            },
+            relationship_states=[
+                RelationshipRuntimeState(
+                    character_ids=["c1", "c2"],
+                    relation_type="ally",
+                    affinity=70,
+                    trust=75,
+                    current_dynamic="临时同盟",
+                )
+            ],
+            inventory_states=[
+                InventoryRuntimeItem(
+                    owner_character_id="c1",
+                    item_id="item_watch",
+                    item_name="锚点手表",
+                    quantity_or_state="完好",
+                )
+            ],
+            knowledge_states={
+                "c1": CharacterKnowledgeState(
+                    character_id="c1",
+                    facts=[KnowledgeFact(fact_key="loop", fact="指针会倒转")],
+                )
+            },
+        ),
+        narrative_tracker=NarrativeTracker(),
+    )
+
+
+class TestRestorePreviousChapterState:
+    @pytest.mark.asyncio
+    async def test_chapter_one_starts_from_genesis_without_querying(self):
+        """第 1 章没有「上一章」，从 Genesis 起跑是正确行为，不该白查一次库。"""
+        with patch.object(ce, "fetch_one", AsyncMock()) as fetch:
+            assert await ce._restore_previous_chapter_state(None, "p", 1) is None
+        fetch.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_none_chapter_no_does_not_restore(self):
+        with patch.object(ce, "fetch_one", AsyncMock()) as fetch:
+            assert await ce._restore_previous_chapter_state(None, "p", None) is None
+        fetch.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_restores_snapshot_state_and_rebases_chapter_no(self):
+        state = _minimal_state(chapter_no=1, state_version=4)
+        row = {
+            "snapshot": {
+                "chapter_no": 1,
+                "state_version": 4,
+                "snapshot_state": state.model_dump(mode="json"),
+            },
+            "snap_chapter_no": 1,
+        }
+        with patch.object(ce, "fetch_one", AsyncMock(return_value=row)):
+            restored = await ce._restore_previous_chapter_state(None, "p", 2)
+
+        assert restored is not None
+        # 状态被继承下来了：神器还在、伤还在、state_version 接着往上走
+        assert restored.state_version == 4
+        assert "item_watch" in {i.item_id for i in restored.world_snapshot.inventory_states}
+        assert restored.world_snapshot.character_states["c1"].physical_condition == "左肩划伤"
+        assert restored.world_snapshot.knowledge_states["c1"].facts[0].fact_key == "loop"
+        # 章号改成本章、节拍归零
+        assert restored.chapter_no == 2
+        assert restored.beat_no == 0
+
+    @pytest.mark.asyncio
+    async def test_no_snapshot_falls_back_to_genesis(self):
+        with patch.object(ce, "fetch_one", AsyncMock(return_value=None)):
+            assert await ce._restore_previous_chapter_state(None, "p", 3) is None
+
+    @pytest.mark.asyncio
+    async def test_initial_snapshot_shape_falls_back(self):
+        """`kind='initial'` 的快照没有 snapshot_state，不能拿它起跑。"""
+        row = {"snapshot": {"world": {}, "state_version": 0}, "snap_chapter_no": 1}
+        with patch.object(ce, "fetch_one", AsyncMock(return_value=row)):
+            assert await ce._restore_previous_chapter_state(None, "p", 2) is None
+
+    @pytest.mark.asyncio
+    async def test_incompatible_snapshot_falls_back_instead_of_crashing(self):
+        """快照结构落后于 schema 时必须回退，绝不能因为旧数据打不开章节。"""
+        row = {
+            "snapshot": {"snapshot_state": {"story_id": "x", "unknown_field": 1}},
+            "snap_chapter_no": 1,
+        }
+        with patch.object(ce, "fetch_one", AsyncMock(return_value=row)):
+            assert await ce._restore_previous_chapter_state(None, "p", 2) is None
+
+    @pytest.mark.asyncio
+    async def test_inherited_chapter_waypoints_are_dropped(self):
+        """`current_chapter_waypoints` 是**本章**的必达清单，不能跟着状态继承。
+
+        真实库里第 1 章收尾快照里躺着 3 条 `fulfilled=False` 的 `ch1_wp_*`。
+        原样继承的话，第 2 章的 Director 会把「上一章该做的事」当成这一章的任务
+        再写一遍——比失忆更隐蔽，因为文本看上去是连贯的。
+        """
+        from app.schemas.runtime_state import MustHappenCheckItem
+
+        state = _minimal_state(chapter_no=1, state_version=4)
+        state.narrative_tracker.current_chapter_waypoints = [
+            MustHappenCheckItem(
+                requirement_id="ch1_wp_1", description="上一章的事", fulfilled=False
+            )
+        ]
+        row = {
+            "snapshot": {"snapshot_state": state.model_dump(mode="json")},
+            "snap_chapter_no": 1,
+        }
+        with patch.object(ce, "fetch_one", AsyncMock(return_value=row)):
+            restored = await ce._restore_previous_chapter_state(None, "p", 2)
+
+        assert restored is not None
+        assert restored.narrative_tracker.current_chapter_waypoints == []
+        # 其余跨章状态照常继承——只丢章节作用域的东西
+        assert "item_watch" in {i.item_id for i in restored.world_snapshot.inventory_states}
+        assert restored.world_snapshot.character_states["c1"].physical_condition == "左肩划伤"
+
+    @pytest.mark.asyncio
+    async def test_query_skips_snapshots_without_snapshot_state(self):
+        """旧定稿路径写的 `chapter_finalize` 快照没有 `snapshot_state`，且 created_at 更晚。
+
+        真实库里（「时间回溯，朋友先死」项目）第 1 章就有两条 `chapter_finalize`：
+        一条 V3 写的带 `snapshot_state`（state_version=4），一条 `render.py` 旧路径写的
+        working-state 转储（state_version=0），后者时间更晚。不在 SQL 里按载荷形状过滤，
+        `ORDER BY created_at DESC LIMIT 1` 就会稳定命中坏行，于是每章都退回 Genesis
+        —— 跨章继承等于没做。所以这个过滤条件本身要被锁住。
+        """
+        fetch = AsyncMock(return_value=None)
+        with patch.object(ce, "fetch_one", fetch):
+            await ce._restore_previous_chapter_state(None, "p", 2)
+
+        sql = fetch.await_args.args[1]
+        assert "? 'snapshot_state'" in sql
+        # 必须在 ORDER BY / LIMIT 之前生效，否则改不了「取哪一行」的结果
+        assert sql.index("snapshot_state") < sql.index("ORDER BY")
+
+    @pytest.mark.asyncio
+    async def test_query_error_falls_back_instead_of_crashing(self):
+        with patch.object(ce, "fetch_one", AsyncMock(side_effect=RuntimeError("db down"))):
+            assert await ce._restore_previous_chapter_state(None, "p", 2) is None
+
+
+class TestPreviousChapterTail:
+    @pytest.mark.asyncio
+    async def test_chapter_one_has_no_tail(self):
+        with patch.object(ce, "fetch_one", AsyncMock()) as fetch:
+            assert await ce._load_previous_chapter_tail(None, "p", 1) == ""
+        fetch.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_tail_keeps_the_ending(self):
+        content = "开头无关内容。" * 100 + "他终于把插销推了进去，灯灭了。"
+        with patch.object(ce, "fetch_one", AsyncMock(return_value={"content": content})):
+            tail = await ce._load_previous_chapter_tail(None, "p", 2)
+        assert tail.endswith("灯灭了。")
+        assert len(tail) <= 400
+
+    @pytest.mark.asyncio
+    async def test_missing_content_returns_empty(self):
+        with patch.object(ce, "fetch_one", AsyncMock(return_value={"content": None})):
+            assert await ce._load_previous_chapter_tail(None, "p", 2) == ""
+
+
+class TestFinalizeWritesChapterStatus:
+    """定稿必须真的写进 `chapters.status`，而不是只改内存。"""
+
+    @pytest.mark.asyncio
+    async def test_reconcile_marks_chapter_finalized(self):
+        from app.schemas.arc_blueprint import (
+            ChapterBlueprint,
+            ChapterWaypoint,
+            ExitHookSpec,
+            GravityPull,
+        )
+
+        blueprint = ChapterBlueprint(
+            chapter_no=1,
+            working_title="第一章",
+            chapter_goal="在站台里活下来并拿到怀表",
+            entry_premise="t=0 站台坍塌",
+            active_conflict_and_pressure="结构持续坍塌",
+            target_word_count=2500,
+            estimated_turns=2,
+            involved_character_ids=["c1"],
+            waypoints=[
+                ChapterWaypoint(waypoint_id="wp1", order=1, objective="避开落石冲进通道"),
+                ChapterWaypoint(waypoint_id="wp2", order=2, objective="用怀表换一次逃生窗口"),
+            ],
+            gravity_pull=GravityPull(advance_thread_ids=[]),
+            director_freedom_space="落石形态",
+            exit_hook=ExitHookSpec(hook_type="cliffhanger", hook_target="应急灯只剩 40 分钟"),
+        )
+
+        state = _minimal_state(chapter_no=1, state_version=3)
+        cache_key = "proj_x:chap_x"
+        ce._EXECUTION_STATE_CACHE[cache_key] = {
+            "project_id": "proj_x",
+            "chapter_id": "chap_x",
+            "chapter_no": 1,
+            "working_title": "第一章",
+            "blueprint": blueprint,
+            "runtime_state": state,
+            "full_prose": "林澈扑到闸门前，铁屑落进领口，他把手伸进缝隙去够插销。" * 10,
+            "turn_history": [],
+        }
+
+        reconcile = SimpleNamespace(
+            chapter_canon_summary="林澈撬开闸门，怀表指针开始倒转。",
+            emergent_knowledge_gains=[],
+            chapter_ending_physical_anchor="t+40min",
+        )
+        committed = state.model_copy(deep=True)
+        committed.state_version = 4
+        snapshot_record = {"chapter_no": 1, "snapshot_state": committed.model_dump(mode="json")}
+
+        session = AsyncMock()
+
+        with (
+            patch.object(ce, "run_chapter_state_committer", AsyncMock(return_value=reconcile)),
+            patch.object(ce, "_find_next_chapter_blueprint", AsyncMock(return_value=None)),
+            patch.object(
+                ce, "commit_chapter_and_rollover", return_value=(committed, snapshot_record)
+            ),
+            patch("app.services.arch_v2.canon.record_event", AsyncMock()),
+            patch.object(ce, "get_or_create_execution_context", AsyncMock(return_value="view")),
+        ):
+            await ce.reconcile_and_commit_chapter(session, "proj_x", "chap_x")
+
+        executed = [str(call.args[0]) for call in session.execute.call_args_list if call.args]
+        finalize_sql = [sql for sql in executed if "status = 'finalized'" in sql]
+        assert finalize_sql, f"必须写 chapters.status='finalized'，实际执行了：{executed}"
+
+        # 参数要带上对账后的 state_version 和真实字数
+        params = next(
+            call.args[1]
+            for call in session.execute.call_args_list
+            if call.args and "status = 'finalized'" in str(call.args[0])
+        )
+        assert params["ver"] == 4
+        assert params["cnt"] > 0
+        assert params["pid"] == "proj_x"
+        assert params["cid"] == "chap_x"
+
+        ce._EXECUTION_STATE_CACHE.pop(cache_key, None)

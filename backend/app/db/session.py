@@ -42,5 +42,3 @@ async def execute(session: AsyncSession, sql: str, **params: Any) -> None:
     await session.execute(text(sql), params)
 
 
-async def close_engine() -> None:
-    await engine.dispose()

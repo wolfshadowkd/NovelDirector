@@ -10,6 +10,13 @@ async def test_health_and_taxonomy(client):
     assert health.json()["database"] == "ok"
     assert health.json()["pgvector"]
 
+    models_res = await client.get("/v1/models")
+    assert models_res.status_code == 200
+    models_data = models_res.json()
+    assert models_data["object"] == "list"
+    assert isinstance(models_data["data"], list)
+    assert len(models_data["data"]) > 0
+
     genres = await client.get("/api/genres")
     assert genres.status_code == 200
     assert any(g["code"] == "suspense" for g in genres.json())
@@ -172,3 +179,26 @@ async def test_rollback_api(client, project):
         f"/api/projects/{pid}/rollback/preview", json={"target_version": 0}
     )
     assert invalid.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_finalize_atomic_handles_missing_or_empty_session_gracefully(client, project):
+    pid = project["project"]["id"]
+    cid = project["chapter_id"]
+
+    # 针对未开通 working_session 的普通章节调用定稿：应幂等放行返回 200，绝不报 404
+    res = await client.post(
+        f"/api/projects/{pid}/chapters/{cid}/finalize-atomic",
+        json={},
+    )
+    assert res.status_code == 200
+    assert res.json()["finalized"] is True
+    assert res.json()["committed_deltas"] == []
+
+    # 针对不存在的章节 ID 调用定稿：才正确返回 404
+    fake_cid = "00000000-0000-0000-0000-000000000000"
+    not_found_res = await client.post(
+        f"/api/projects/{pid}/chapters/{fake_cid}/finalize-atomic",
+        json={},
+    )
+    assert not_found_res.status_code == 404

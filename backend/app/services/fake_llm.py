@@ -4,10 +4,6 @@ import re
 from typing import Any
 
 
-def _char(name: str) -> str:
-    return name
-
-
 def _entity(state: dict[str, Any], entity_type: str, entity_id: str | None) -> dict[str, Any]:
     if entity_type == "character":
         rows = state.get("characters", [])

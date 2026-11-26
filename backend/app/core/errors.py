@@ -60,6 +60,54 @@ class HardValidationFailed(AppError):
     http_status = _HTTP_422
 
 
+class ConflictGateFailed(Conflict):
+    """质量闸门没过（v4.0 P0-4）。
+
+    409 而不是 422：请求本身没写错，是产物与质量契约冲突——前端该展示缺项清单
+    并给出「重出 / 人工放行」两条路，而不是让作者改输入重试。
+
+    `details` 必须带 `failed_checks` / `route` / `must_add` / `override_endpoint`：
+    没有放行入口，`needs_human` 就是死胡同。
+    """
+
+    code = "GATE_FAILED"
+
+
+class BeatRepeated(Conflict):
+    """本回合要演的这一拍，本章已经演过了（v4.0 P1-7）。
+
+    409 而不是直接重渲染：重渲染一次 600~1000 字比让作者换一个方案贵得多，
+    而且模型拿到同样的输入大概率再演一遍。`details` 带 `repeated_from_turn` /
+    `action` / `remaining_option_ids`，前端据此高亮"换一个"。
+    """
+
+    code = "BEAT_REPEATED"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        turn_no: int,
+        action: str,
+        repeated_from_turn: int | None = None,
+        remaining_option_ids: list[str] | None = None,
+    ) -> None:
+        super().__init__(
+            message,
+            details={
+                "turn_no": turn_no,
+                "action": action,
+                "repeated_from_turn": repeated_from_turn,
+                "remaining_option_ids": remaining_option_ids or [],
+                "retryable": True,
+                "hint": "换一个方案；或把这一拍改成上一拍之后的新动作再提交。",
+            },
+        )
+        self.turn_no = turn_no
+        self.action = action
+
+
+
 class RuleViolation(AppError):
     code = "RULE_VIOLATION"
     http_status = _HTTP_422
@@ -68,6 +116,33 @@ class RuleViolation(AppError):
 class StateDrift(AppError):
     code = "STATE_DRIFT"
     http_status = status.HTTP_500_INTERNAL_SERVER_ERROR
+
+
+class TaskCancelled(BaseException):
+    """作者主动终止了这次任务。
+
+    499（nginx 的 client-closed-request）而不是 500：这不是故障，是作者的选择，
+    前端要据此显示「已终止，可重新执行」，而不是弹一个红色报错。
+
+    ## 为什么继承 BaseException 而不是 AppError
+
+    继承 `Exception` 会被全项目 100 多处 `except Exception` 的兜底吞掉。
+    实测踩过：`volume_plan` 的 `except Exception: response = None` 把取消当成了
+    「模型调用失败」，于是走了确定性兜底，**返回 200 和一份编出来的卷结构**。
+    作者以为停了，其实拿到一份假数据——比不取消更糟。
+
+    让它继承 `BaseException`，所有 `except Exception` 自动放过它，取消能一路
+    传到 `TaskContextMiddleware`，由那里统一转成 499 响应。这是唯一不需要在
+    109 个兜底点逐个补 `except TaskCancelled: raise` 的做法，也不会漏掉以后新写的。
+    """
+
+    code = "TASK_CANCELLED"
+    http_status = 499
+
+    def __init__(self, message: str, *, details: Any = None) -> None:
+        super().__init__(message)
+        self.message = message
+        self.details = details
 
 
 def error_body(exc: AppError) -> dict[str, Any]:

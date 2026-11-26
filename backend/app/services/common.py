@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
@@ -22,10 +23,36 @@ def count_words(text_value: str | None) -> int:
     Every caller must use this: mixing `len(text)` with "strip whitespace then
     len" made the same chapter report two different word counts (and the length
     hard check in FR-ONB-08 reads this number).
+
+    注意这是**平台口径**（含标点）。读者感知的"多少字"是汉字数，见 `count_hanzi`。
     """
     if not text_value:
         return 0
     return len("".join(text_value.split()))
+
+
+_HANZI_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+def count_hanzi(text_value: str | None) -> int:
+    """汉字数——读者和作者说的"多少字"是这个数。
+
+    两个口径都要留着，但必须说清用的是哪把尺子：日志里 Reviewer 说"2193 字"、
+    作者看到 1791，两边都没错，只是没人交代过差异。面向用户的文案用汉字数，
+    平台合规/计费校验继续用 `count_words`。
+    """
+    if not text_value:
+        return 0
+    return len(_HANZI_RE.findall(text_value))
+
+
+def word_count_label(text_value: str | None) -> str:
+    """给人看的字数标签：`1791 字（平台计 2193，含标点）`。"""
+    hanzi = count_hanzi(text_value)
+    platform = count_words(text_value)
+    if platform == hanzi:
+        return f"{hanzi} 字"
+    return f"{hanzi} 字（平台计 {platform}，含标点）"
 
 
 def payload_hash(value: Any) -> str:

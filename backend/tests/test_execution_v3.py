@@ -23,12 +23,9 @@ from app.schemas.execution_v3 import (
     CharacterUpdateV3,
     DirectorOptionV3,
     DramaticIntentV3,
-    ForeshadowOpV3,
     InventoryOpV3,
     KnowledgeGainV3,
     RelationshipUpdateV3,
-    ReviewerScoresV2,
-    ChapterReviewOutputV2,
     StateDeltasV3,
     ThreadProgressUpdateV3,
 )
@@ -52,7 +49,6 @@ from app.services.director_v3 import (
 from app.services.narrator_v3 import _extract_recent_cliches, render_turn_scene_v3
 from app.services.reviewer_v2 import (
     finalize_chapter_with_gate,
-    run_chapter_editor,
     run_reviewer_v2,
 )
 
@@ -410,40 +406,44 @@ async def test_run_reviewer_v2_pass():
 
 @pytest.mark.asyncio
 async def test_finalize_chapter_with_gate_loop(sample_chapter_blueprint):
-    """测试当 Reviewer 首次未过时，触发 ChapterEditor 精修并二次通过"""
+    """文字级病灶 → 触发 ChapterEditor 先补后删 → 二次通过。
+
+    v4.0：闸门改成 9 条二值清单。这里刻意只让 C5/C6（文字级）失败，
+    因为只有这两类该交给 Editor；C3_event 之类的蓝图级病灶会被直接打回上游。
+    """
+    draft = "林澈摸黑走到冷柜前，又摸黑走到冷柜前，手电早就没电了。"
     review_fail = AsyncMock()
+    review_fail.provider = "omlx"
     review_fail.parsed_json = {
-        "overall_pass": False,
-        "scores": {
-            "hook_and_cliffhanger": 5,
-            "tone_and_emotion_fit": 8,
-            "pacing_and_anti_water": 6,
-            "payoff_and_tension": 7,
-            "character_voice_and_ooc": 8,
-            "pov_consistency": 8,
+        "checks": [
+            {"check_id": "C1_hook", "passed": True},
+            {"check_id": "C2_agency", "passed": True},
+            {"check_id": "C3_event", "passed": True},
+            {"check_id": "C4_mechanism", "passed": True},
+            {"check_id": "C5_voice", "passed": False, "evidence": "手电早就没电了", "fix": "改成具体动作"},
+            {"check_id": "C6_repeat", "passed": False, "evidence": "又摸黑走到冷柜前", "fix": "删掉重复桥段"},
+            {"check_id": "C7_prop", "passed": True},
+            {"check_id": "C8_pov", "passed": True},
+            {"check_id": "C9_leak", "passed": True},
+        ],
+        "rewrite_brief": {
+            "must_add": ["林澈必须当场失去一样东西"],
+            "must_cut": ["重复的摸黑走动"],
+            "must_change": [],
         },
-        "contract_violations": ["章末缺少悬念钩子"],
-        "repeated_cliches_detected": ["瞳孔骤缩x4"],
-        "actionable_fix_instructions": ["强化章末突发危机，删减复读描写"],
     }
 
     editor_mock = AsyncMock()
-    editor_mock.content = "精修后的正文，删去了复读，章末补上了逆转警报！"
+    editor_mock.content = "林澈摸到冷柜前，铁皮割开虎口，他把血抹在柜门上做了记号，转身撞见两个举着手电的人。"
 
     review_pass = AsyncMock()
+    review_pass.provider = "omlx"
     review_pass.parsed_json = {
-        "overall_pass": True,
-        "scores": {
-            "hook_and_cliffhanger": 8,
-            "tone_and_emotion_fit": 8,
-            "pacing_and_anti_water": 8,
-            "payoff_and_tension": 8,
-            "character_voice_and_ooc": 8,
-            "pov_consistency": 8,
-        },
-        "contract_violations": [],
-        "repeated_cliches_detected": [],
-        "actionable_fix_instructions": [],
+        "checks": [{"check_id": cid, "passed": True} for cid in (
+            "C1_hook", "C2_agency", "C3_event", "C4_mechanism",
+            "C5_voice", "C6_repeat", "C7_prop", "C8_pov", "C9_leak",
+        )],
+        "rewrite_brief": {"must_add": [], "must_cut": [], "must_change": []},
     }
 
     with patch(
@@ -452,14 +452,87 @@ async def test_finalize_chapter_with_gate_loop(sample_chapter_blueprint):
     ):
         final_text, final_review, editor_res = await finalize_chapter_with_gate(
             session=AsyncMock(),
-            chapter_text="初始有问题的正文...",
+            chapter_text=draft,
             blueprint=sample_chapter_blueprint,
             max_edits=1,
         )
 
-        assert final_review.overall_pass is True
-        assert editor_res is not None
-        assert "逆转警报" in final_text
+    assert final_review.verdict == "PASS"
+    assert editor_res is not None
+    assert "虎口" in final_text
+    # 补稿优先：must_add 必须进 Editor 的指令，而不是只让它在原文上删
+    assert editor_res.fixes_applied
+
+
+@pytest.mark.asyncio
+async def test_reviewer_fails_closed_when_model_returns_nothing(sample_chapter_blueprint):
+    """模型挂了绝不能判通过。
+
+    旧版 `_fallback_review()` 返回 `overall_pass=True` + 全 8 分，于是"LLM 挂了"
+    被静默变成"本章合格"——这正是日志里两轮 overall_pass=false 却照样定稿的同源问题。
+    """
+    empty = AsyncMock()
+    empty.provider = "omlx"
+    empty.parsed_json = None
+
+    with patch(
+        "app.services.model_gateway.model_gateway.chat_completion",
+        return_value=empty,
+    ):
+        _, review, _ = await finalize_chapter_with_gate(
+            session=AsyncMock(),
+            chapter_text="一段正文。",
+            blueprint=sample_chapter_blueprint,
+            max_edits=1,
+        )
+
+    assert review.verdict == "REJECT"
+    assert review.overall_pass is False
+    assert review.route == "blueprint"
+
+
+@pytest.mark.asyncio
+async def test_blueprint_level_failure_does_not_go_to_editor(sample_chapter_blueprint):
+    """C3_event 失败（事件为 0）必须打回蓝图层，不能交给 Editor 硬改。
+
+    日志里 Reviewer 说的是"事件为 0"，系统却让 Editor 去改，结果只能把废稿
+    改得更通顺——这是原方案最致命的一处错配。
+    """
+    draft = "林澈站在门口，看着外面。风很大，他觉得很冷。"
+    review_fail = AsyncMock()
+    review_fail.provider = "omlx"
+    review_fail.parsed_json = {
+        "checks": [
+            {"check_id": "C1_hook", "passed": False, "evidence": "他觉得很冷", "fix": "章末给威胁与剩余时间"},
+            {"check_id": "C2_agency", "passed": True},
+            {"check_id": "C3_event", "passed": False, "evidence": "风很大", "fix": "本章至少 3 个状态位移"},
+            {"check_id": "C4_mechanism", "passed": True},
+            {"check_id": "C5_voice", "passed": True},
+            {"check_id": "C6_repeat", "passed": True},
+            {"check_id": "C7_prop", "passed": True},
+            {"check_id": "C8_pov", "passed": True},
+            {"check_id": "C9_leak", "passed": True},
+        ],
+        "rewrite_brief": {"must_add": ["一个真正的事件"], "must_cut": [], "must_change": []},
+    }
+
+    with patch(
+        "app.services.model_gateway.model_gateway.chat_completion",
+        return_value=review_fail,
+    ) as mocked:
+        final_text, review, editor_res = await finalize_chapter_with_gate(
+            session=AsyncMock(),
+            chapter_text=draft,
+            blueprint=sample_chapter_blueprint,
+            max_edits=2,
+        )
+
+    assert review.verdict == "REJECT"
+    assert review.route == "blueprint"
+    assert editor_res is None, "蓝图级病灶不该触发 Editor"
+    assert final_text == draft
+    # 只调了一次 Reviewer，没有把预算浪费在改稿上
+    assert mocked.call_count == 1
 
 
 def test_apply_state_deltas_v3_location_and_revival(sample_runtime_state: RuntimeStateV2):
@@ -559,7 +632,7 @@ async def test_narrator_v3_protagonist_and_no_ghost_character(
 
 def test_director_options_output_rejects_duplicate_options():
     """测试 DirectorOptionsOutputV3 严禁标题或场景细纲雷同复制"""
-    from app.schemas.execution_v3 import DirectorOptionV3, DirectorOptionsOutputV3, DramaticIntentV3, StateDeltasV3
+    from app.schemas.execution_v3 import DirectorOptionsOutputV3, StateDeltasV3
     import pytest
     from pydantic import ValidationError
 

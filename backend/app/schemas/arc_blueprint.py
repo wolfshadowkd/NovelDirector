@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 from pydantic import BaseModel, Field, model_validator
 
 HookType = Literal[
@@ -40,6 +40,9 @@ class ChapterWaypoint(BaseModel):
     tone_checkpoint: Optional[str] = None
     unlocks_timeline_guard: Optional[str] = None
     foreshadow_op: Optional[ForeshadowOp] = None
+    #: 开篇三章契约槽位（v4.0）。W1 首屏威胁 / W2 机制显形 / W3 有代价的选择 / W4 带倒计时的钩子。
+    #: 一个路标可承载多个槽位——waypoints 上限是 4，四个槽位各占一个会让第 1 章没有余量。
+    contract_slots: list[Literal["W1", "W2", "W3", "W4"]] = Field(default_factory=list)
 
     @model_validator(mode="before")
     @classmethod
@@ -81,6 +84,10 @@ class ChapterBlueprint(BaseModel):
     gravity_pull: GravityPull
     director_freedom_space: str
     exit_hook: ExitHookSpec
+    #: 章型决定质量阈值：动作章不该被要求 35% 对白（v4.0）。
+    chapter_type: Literal["action", "dialogue", "mixed"] = "mixed"
+    #: L1 章级压力包（v4.0）。旧数据没有这个字段，允许为空。
+    pressure: Optional[dict[str, Any]] = None
 
     @model_validator(mode="before")
     @classmethod
@@ -135,3 +142,7 @@ class ArcBlueprintV3(BaseModel):
     arc_summary: str
     foreshadow_windows: list[ForeshadowWindowSpec] = Field(default_factory=list)
     chapters: list[ChapterBlueprint] = Field(min_length=1)
+    #: 降级交付说明。非空表示这份蓝图是「带着已知缺陷交出去的」——页面上必须显示。
+    #: 2026-11-25：压力包闸门原来直接 422，作者等 9 分钟拿到一句「请点击重新生成」，
+    #: 点一次错一次。改成降级交付后，这里就是那条必须让作者看见的话。
+    warnings: list[str] = Field(default_factory=list)

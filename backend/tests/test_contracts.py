@@ -50,9 +50,12 @@ def test_migration_head_and_table_count(engine):
         # 0031：项目级创作配置字段 (pov_mode, story_scale, chapter_word_target, opening_style)。
         # 0032：文档信封、双版本指针与AI修订预览表 (project_document_versions, project_doc_pointers, revision_previews)。
         # 0033：拓宽创作配置字段 (pov_mode, story_scale, opening_style) 以支持定稿版枚举。
+        # 0034：三层压力体系 L0 (projects.pressure_canon / pressure_canon_version)。
+        # 0035：质量闸门状态 (chapter_versions.gate_status / chapters.gate_detail)。
+        # 0036：回合级执行断点 (chapter_execution_checkpoints)。
         # 每次新增迁移都要改这里——它钉的是「库到底跑到了哪一版」，
         # 不改就会出现「代码以为有这一列、库其实没有」的静默 500。
-        assert version == "0033"
+        assert version == "0036"
         count = conn.execute(
             text("SELECT count(*) FROM pg_tables WHERE schemaname = 'public'")
         ).scalar_one()

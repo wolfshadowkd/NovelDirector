@@ -45,8 +45,14 @@ export const GenesisCard: React.FC<{
   characters?: CharacterRef[];
   onConfirm?: () => void;
   busy?: boolean;
-}> = ({ document, problems: _problems = [], characters = [], onConfirm, busy = false }) => {
+}> = ({ document, problems = [], characters = [], onConfirm, busy = false }) => {
   const isConfirmed = document.lifecycle_status === "confirmed";
+
+  // 上游 Bible 的提示项（如 reveal_plan 缺层）由后端以"（不影响本步）"前缀带回。
+  // 它们不是这步的失败原因，但也不能像以前那样把 problems 整个丢掉——
+  // 作者看到空白卡片，只会在别处瞎找。
+  const advisories = problems.filter((p) => p.issue?.startsWith("（不影响本步）"));
+  const blockers = problems.filter((p) => !p.issue?.startsWith("（不影响本步）"));
 
   // 判断是否为 v2 结构
   const isV2 = "state" in document && !!(document as GenesisV2).state;
@@ -116,6 +122,50 @@ export const GenesisCard: React.FC<{
           </button>
         )}
       </div>
+
+      {(blockers.length > 0 || advisories.length > 0) && (
+        <div style={{ display: "grid", gap: 8 }}>
+          {blockers.length > 0 && (
+            <div
+              style={{
+                ...SUB_CARD,
+                borderColor: "#f85149",
+                backgroundColor: "rgba(248, 81, 73, 0.08)",
+              }}
+            >
+              <div style={{ color: "#f85149", fontWeight: 600, marginBottom: 6 }}>
+                初始状态有 {blockers.length} 处需要处理
+              </div>
+              <ul style={{ margin: 0, paddingLeft: 20, ...BODY }}>
+                {blockers.map((p, i) => (
+                  <li key={i}>
+                    {p.field ? <b>{p.field}：</b> : null}
+                    {p.issue}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+          {advisories.length > 0 && (
+            <div
+              style={{
+                ...SUB_CARD,
+                borderColor: "#d29922",
+                backgroundColor: "rgba(210, 153, 34, 0.08)",
+              }}
+            >
+              <div style={{ color: "#d29922", fontWeight: 600, marginBottom: 6 }}>
+                来自 Novel Bible 的 {advisories.length} 条提示（不影响本步）
+              </div>
+              <ul style={{ margin: 0, paddingLeft: 20, ...MUTED }}>
+                {advisories.map((p, i) => (
+                  <li key={i}>{p.issue.replace("（不影响本步）", "")}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </div>
+      )}
 
       {isV2 && state ? (
         <>

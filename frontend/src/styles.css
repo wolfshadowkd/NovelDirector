@@ -3131,6 +3131,421 @@ tbody tr:last-child td {
      62ch 只相当于 31 个汉字，会在容器还很宽的时候就提前折行。 */
 }
 
+/* ── 阶段块：一步之内的折叠分区 ────────────────────────────────────────────
+   页面过长的根因不是内容多，而是「全都摊开」——架构卡、三章细纲、补丁卡、
+   就绪卡同时可见，作者找不到此刻该点哪个按钮。于是把一步切成阶段，
+   只有当前该动手的那个展开，已完成的收成一行摘要。 */
+
+.stage-nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 14px;
+  padding: 4px;
+  background: var(--bg-soft);
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius);
+}
+
+.stage-nav-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 12px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.stage-nav-item:hover:not(:disabled) {
+  color: var(--text);
+  background: var(--panel-2);
+}
+
+.stage-nav-item.is-current {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: rgba(201, 169, 107, 0.35);
+}
+
+.stage-nav-item.is-done .stage-nav-idx {
+  color: var(--good);
+}
+
+.stage-nav-item.is-locked {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.stage-nav-idx {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--panel-2);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.stage-block {
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius);
+  background: var(--panel);
+  margin-bottom: 12px;
+  overflow: hidden;
+}
+
+.stage-block.is-active {
+  border-color: rgba(201, 169, 107, 0.32);
+}
+
+.stage-block.is-locked {
+  opacity: 0.6;
+}
+
+.stage-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 12px 16px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.stage-head:hover {
+  background: var(--panel-2);
+}
+
+.stage-code {
+  flex: none;
+  margin-top: 1px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  background: var(--bg-soft);
+  border: 1px solid var(--line);
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 11px;
+  letter-spacing: 0.04em;
+}
+
+.stage-block.is-active .stage-code {
+  color: var(--accent);
+  border-color: rgba(201, 169, 107, 0.35);
+}
+
+.stage-title {
+  flex: 1;
+  min-width: 0;
+}
+
+.stage-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.stage-title-row b {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.stage-status {
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+.stage-status.is-good {
+  color: var(--good);
+  background: var(--good-soft);
+}
+
+.stage-status.is-accent {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.stage-status.is-neutral {
+  color: var(--muted);
+  background: var(--bg-soft);
+}
+
+.stage-summary {
+  margin-top: 4px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.stage-summary b {
+  color: var(--text);
+  font-weight: 500;
+}
+
+.stage-caret {
+  flex: none;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.8;
+}
+
+.stage-body {
+  padding: 4px 16px 16px 16px;
+  border-top: 1px solid var(--line-soft);
+}
+
+.stage-body > *:first-child {
+  margin-top: 14px;
+}
+
+/* 章卡：默认收成一行，避免三章同时摊开把页面拉到几屏长。 */
+.chapter-row {
+  border: 1px solid var(--line-soft);
+  border-radius: 8px;
+  background: var(--bg-soft);
+  margin-bottom: 8px;
+  overflow: hidden;
+}
+
+.chapter-row.is-open {
+  border-color: var(--line);
+}
+
+.chapter-row-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  cursor: pointer;
+  font-size: 13px;
+}
+
+.chapter-row-head:hover {
+  background: var(--panel-2);
+}
+
+.chapter-row-no {
+  flex: none;
+  color: var(--accent);
+  font-family: var(--mono);
+  font-size: 11px;
+}
+
+.chapter-row-title {
+  flex: 1;
+  min-width: 0;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chapter-row-meta {
+  flex: none;
+  display: flex;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.chapter-row-body {
+  padding: 4px 14px 14px 14px;
+  border-top: 1px solid var(--line-soft);
+  font-size: 12px;
+  line-height: 1.75;
+  color: var(--text);
+}
+
+.chapter-row-body h5 {
+  margin: 12px 0 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent);
+}
+
+/* 建书页内部的语义小件：替代大量内联样式 */
+.ob-field-label {
+  display: block;
+  margin-bottom: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text);
+}
+
+.ob-field-hint {
+  margin-top: 4px;
+  font-size: 11px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+
+.ob-input,
+.ob-select,
+.ob-textarea {
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg-soft);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.ob-textarea {
+  resize: vertical;
+}
+
+.ob-input:focus,
+.ob-select:focus,
+.ob-textarea:focus {
+  outline: none;
+  border-color: rgba(201, 169, 107, 0.5);
+}
+
+.ob-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 14px;
+}
+
+.ob-error {
+  margin-bottom: 14px;
+  padding: 10px 14px;
+  border: 1px solid var(--bad);
+  border-radius: 6px;
+  background: var(--bad-soft);
+  color: var(--bad);
+  font-size: 12px;
+  line-height: 1.7;
+  white-space: pre-wrap;
+}
+
+/* 降级交付提示条：内容能用，但有已知缺陷。刻意和 .ob-error 区分——
+   它不是失败，是「这份东西不完美，你自己看着办」。 */
+.ob-warn {
+  margin-bottom: 14px;
+  padding: 10px 14px;
+  border: 1px solid var(--warn);
+  border-radius: 6px;
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: 12px;
+  line-height: 1.7;
+}
+
+.ob-warn-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  font-weight: 600;
+  margin-bottom: 6px;
+}
+
+.ob-warn-list {
+  margin: 0;
+  padding-left: 18px;
+  white-space: pre-wrap;
+  color: var(--text);
+  opacity: 0.85;
+}
+
+.ob-warn-dismiss {
+  flex: none;
+  padding: 2px 10px;
+  font-size: 11px;
+}
+
+.ob-empty-hint {
+  padding: 18px 16px;
+  border: 1px dashed var(--line);
+  border-radius: 8px;
+  text-align: center;
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--muted);
+}
+
+.ob-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.ob-actions .ob-note {
+  font-size: 11px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+
+/* 架构卡内部的分节：默认收起，标题行始终可见。
+   十节全摊开是建书页最长的那一段，收起来之后一屏就能看完骨架。 */
+.arch-section {
+  margin-top: 10px;
+  border-top: 1px solid var(--line-soft);
+}
+
+.arch-section-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 2px;
+  border: none;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  color: var(--text);
+}
+
+.arch-section-head:hover .arch-section-title {
+  color: var(--accent);
+}
+
+.arch-section-caret {
+  flex: none;
+  width: 10px;
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.arch-section-title {
+  flex: none;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.arch-section-hint {
+  flex: 1;
+  min-width: 0;
+  font-size: 11px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.arch-section-body {
+  padding: 2px 2px 10px 20px;
+}
+
 /* ============================================================================
  * 导演台 Dai 风格流式时间线与回合卡片流 (Dai Narrative Timeline Stream)
  * ============================================================================ */
@@ -3848,4 +4263,162 @@ tbody tr:last-child td {
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+/* ---------------------------------------------------------------- 任务面板 */
+/* 右下角常驻的小窗：建书链路是同步请求，架构那种一次跑十几分钟，
+   以前只能干等。这里给出「在跑什么 / 跑了多久 / 停不停」。 */
+
+.task-panel {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  z-index: 60;
+  width: 340px;
+  max-width: calc(100vw - 40px);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  overflow: hidden;
+  font-size: 12.5px;
+}
+
+.task-panel-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 10px 12px;
+  background: var(--panel-2);
+  border: 0;
+  border-bottom: 1px solid var(--line-soft);
+  color: var(--text);
+  font: inherit;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.task-panel-head:hover {
+  background: #20252d;
+}
+
+.task-panel-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--muted);
+  flex: none;
+}
+
+.task-panel-dot[data-active="true"] {
+  background: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+  animation: task-pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes task-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+
+.task-panel-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task-panel-caret {
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.task-panel-body {
+  max-height: 260px;
+  overflow-y: auto;
+  padding: 6px 0;
+}
+
+.task-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.task-row:last-of-type {
+  border-bottom: 0;
+}
+
+.task-row-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.task-row-label {
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task-row-meta {
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 11.5px;
+}
+
+.task-row-status {
+  color: var(--accent);
+}
+
+.task-row[data-status="cancelled"] .task-row-status,
+.task-row[data-status="failed"] .task-row-status {
+  color: var(--bad);
+}
+
+.task-row[data-status="succeeded"] .task-row-status {
+  color: var(--good);
+}
+
+.task-row-cancel {
+  flex: none;
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--bad);
+  background: var(--bad-soft);
+  color: var(--bad);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.task-row-cancel:hover:not(:disabled) {
+  background: var(--bad);
+  color: #14161a;
+}
+
+.task-row-cancel:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.task-panel-notice {
+  margin: 6px 12px 2px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--good-soft);
+  color: var(--good);
+  line-height: 1.5;
+}
+
+.task-panel-hint {
+  margin: 4px 12px 8px;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.5;
 }

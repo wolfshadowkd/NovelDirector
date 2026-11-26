@@ -117,6 +117,11 @@ CREATE TABLE projects (
     story_scale             VARCHAR(50) NOT NULL DEFAULT 'long',
     chapter_word_target     INTEGER NOT NULL DEFAULT 2500,
     opening_style           VARCHAR(50) NOT NULL DEFAULT 'auto',
+    -- 三层压力体系的 L0「压力法则」（v4.0 P0-2）：全书一份，随卷扩写走版本号。
+    -- 只放杀伤规则 / 对手 / 倒计时池 / 代价表 / 地点引用 / 升级阶梯，不放任何具体情节。
+    -- L1 本章压力包不进新表，存在 plan_versions.plan_snapshot.chapters[].pressure 里。
+    pressure_canon          JSONB NOT NULL DEFAULT '{}'::jsonb,
+    pressure_canon_version  INTEGER NOT NULL DEFAULT 0,
     total_words             INTEGER NOT NULL DEFAULT 0,
     status                  project_status NOT NULL DEFAULT 'planning',
     state_version           BIGINT NOT NULL DEFAULT 0,      -- 全局状态版本：只增不减，回滚也不回退（见 rollback_records）
@@ -579,6 +584,9 @@ CREATE TABLE chapters (
     updated_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
     plan_version_id      UUID,
     goal_reached_at      TIMESTAMP WITH TIME ZONE,
+    -- 最近一次质量闸门结果（v4.0 P0-4）：
+    -- {verdict, route, failed_checks:[...], must_add:[...], override:{by,at,reason}}
+    gate_detail          JSONB,
     CONSTRAINT fk_chapter_plan FOREIGN KEY (project_id, plan_version_id) REFERENCES plan_versions(project_id, id) ON DELETE SET NULL (plan_version_id),
     UNIQUE (project_id, chapter_no),
     UNIQUE (project_id, id),
@@ -951,6 +959,9 @@ CREATE TABLE chapter_versions (
     beat_map         JSONB NOT NULL DEFAULT '{}'::jsonb,
     edit_kind        VARCHAR(20),                         -- render / manual_edit（直改通道 FR-REN-05）/ polish；空=未标注
     is_current       BOOLEAN NOT NULL DEFAULT TRUE,
+    -- 质量闸门（v4.0 P0-4）：NULL=历史/未过闸，passed / rejected / overridden。
+    -- needs_human 时写一行 is_current=false + 'rejected'，作者的工作不会被静默丢弃。
+    gate_status      VARCHAR(20),
     render_params    JSONB,
     created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
     plan_version_id  UUID REFERENCES plan_versions(id) ON DELETE SET NULL,
@@ -963,6 +974,21 @@ CREATE TABLE chapter_versions (
 CREATE INDEX idx_versions_chapter ON chapter_versions (chapter_id, is_current);
 -- 一章至多一个 current 正文版本（真库 T7 实证后补）
 CREATE UNIQUE INDEX uq_chapter_one_current ON chapter_versions (chapter_id) WHERE is_current;
+
+-- 回合级执行断点（v4.0 P2）：进程重启不再让整章从 Turn 1 重来。
+-- 内存里的 _EXECUTION_STATE_CACHE 只是 L1 缓存，DB 是 L2。
+CREATE TABLE chapter_execution_checkpoints (
+    project_id  UUID NOT NULL,
+    chapter_id  UUID NOT NULL,
+    turn_no     INTEGER NOT NULL,
+    state       JSONB NOT NULL,                            -- RuntimeState 快照 + 正文 + 回合史
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (chapter_id, turn_no),
+    CONSTRAINT fk_checkpoint_chapter FOREIGN KEY (project_id, chapter_id)
+        REFERENCES chapters (project_id, id) ON DELETE CASCADE
+);
+CREATE INDEX idx_execution_checkpoints_latest
+    ON chapter_execution_checkpoints (chapter_id, turn_no DESC);
 
 CREATE TABLE review_reports (
     id                 UUID PRIMARY KEY DEFAULT gen_random_uuid(),

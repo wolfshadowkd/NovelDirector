@@ -383,3 +383,99 @@ async def test_genesis_generate_and_confirm_lifecycle(client, project, session_f
     assert confirm_res.status_code == 200, confirm_res.text
     confirmed_data = confirm_res.json()
     assert confirmed_data["confirmed"] is True
+
+
+# ---------------------------------------------------------------------------
+# Bible 闸门分档：reveal_plan 不该拦住 Genesis（2026-11-24 故障）
+# ---------------------------------------------------------------------------
+_ANCHOR = {
+    "label": "避难所失守前夕",
+    "opening_scene_preview": "林澈在灯下修表",
+    "occurred_events": ["静默发生"],
+    "excluded_events": ["好友牺牲"],
+}
+
+#: 除 reveal_plan 外全部闭合的 Bible——正是作者那次"已完成"的状态
+_CLOSED_BIBLE_EXCEPT_REVEAL_PLAN = {
+    "bible_version": "2.0",
+    "world": {"background": "静默之后的末世，电网与通信全断。"},
+    "power_systems": [
+        {
+            "system_id": "sys_01",
+            "name": "时间锚定",
+            "category": "tech",
+            "core_mechanic": "把时间钉在某一刻，回溯只能重演不能改写。",
+            "limitations_and_costs": ["每次回溯失去一段具体记忆"],
+            "hard_rules": ["不能改变已发生的死亡方式"],
+        }
+    ],
+    "factions": [{"faction_id": "fac_01", "name": "锚点者"}],
+    "locations": [
+        {"location_id": "loc_01", "name": "灰港", "strategic_value": "唯一还有淡水的据点"},
+        {"location_id": "loc_02", "name": "北岸断桥", "strategic_value": "锚点者的出入通道"},
+        {"location_id": "loc_03", "name": "旧电站", "strategic_value": "整座城的供电命脉"},
+    ],
+    "key_items": [
+        {
+            "item_id": "item_watch",
+            "name": "旧手表",
+            "physical_appearance": "黄铜表壳，玻璃有一道斜裂，秒针停在四点十七分。",
+        }
+    ],
+    "characters": [
+        {
+            "character_id": "c_protagonist",
+            "name": "林澈",
+            "role_tier": "protagonist",
+            "gender": "男",
+            "age": "27岁",
+            "appearance": "瘦高，右眼角有一道浅褐色细疤。",
+        }
+    ],
+    "mystery_registry": [
+        {
+            "mystery_id": "mys_01",
+            "title": "末世真相",
+            "question": "静默是人为的吗？",
+            "truth_summary": "锚点者用时间锚定把时间钉住，代价是好友的死亡必须发生。",
+            "reveal_stage": "climax",
+            "decision_deadline_chapter": 40,
+            "reveal_plan": [],
+            "must_hide_until_reveal": ["锚点者的存在"],
+        }
+    ],
+}
+
+
+@pytest.mark.asyncio
+async def test_genesis_does_not_block_on_reveal_plan(client, project):
+    """只缺 reveal_plan 时放行，但必须把提示带回去。"""
+    project_id = project["project"]["id"]
+    res = await client.post(
+        f"/api/projects/{project_id}/genesis/generate",
+        json={"bible": _CLOSED_BIBLE_EXCEPT_REVEAL_PLAN, "selected_anchor": _ANCHOR},
+    )
+    assert res.status_code == 200, res.text
+    issues = "\n".join(p.get("issue", "") for p in res.json().get("problems", []))
+    assert "reveal_plan" in issues
+    assert "不影响本步" in issues
+
+
+@pytest.mark.asyncio
+async def test_genesis_still_blocks_on_world_defects(client, project):
+    """该拦的还得拦：地点写空才是"正文只能现编"的源头。"""
+    project_id = project["project"]["id"]
+    bible = {**_CLOSED_BIBLE_EXCEPT_REVEAL_PLAN, "locations": []}
+    res = await client.post(
+        f"/api/projects/{project_id}/genesis/generate",
+        json={"bible": bible, "selected_anchor": _ANCHOR},
+    )
+    assert res.status_code == 422, res.text
+    err = res.json()["error"]
+    assert err["code"] == "HARD_VALIDATION_FAILED"
+    blocking = err["details"]["problems"]
+    joined = "\n".join(blocking)
+    assert "地点" in joined
+    # reveal_plan 属于 advisory，可以出现在 details.advisory 里，但不能进拦截清单
+    assert "reveal_plan" not in joined
+    assert any("reveal_plan" in a for a in err["details"]["advisory"])

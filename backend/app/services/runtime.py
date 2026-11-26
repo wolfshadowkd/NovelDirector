@@ -598,47 +598,6 @@ async def get_runtime(
     }
 
 
-async def snapshot_runtime(session: AsyncSession, project_id: str) -> dict[str, Any] | None:
-    """把当前投影写进快照表做缓存。永不覆盖已有快照（快照是证据，不是状态）。
-
-    写进去的是**状态本体**（`load_state` 的结果），不是 `get_runtime` 的返回：
-    重放会拿快照当起点往下推 Delta，混进投影元信息会让 `StateView` 校验直接炸。
-    """
-    async with transaction(session):
-        state = await load_state(session, project_id)
-        project = await fetch_one(
-            session,
-            "SELECT state_version, current_branch, current_plan_version_id "
-            "FROM projects WHERE id = :pid",
-            pid=project_id,
-        )
-        if not project:
-            raise NotFound("project not found", details={"project_id": project_id})
-        row = await fetch_one(
-            session,
-            """
-            INSERT INTO state_snapshots
-                (project_id, chapter_id, state_version, branch_no,
-                 snapshot_schema_version, reducer_version, checksum, snapshot, kind,
-                 plan_version_id)
-            VALUES
-                (:pid, NULL, :version, :branch, :schema, :reducer, :checksum,
-                 CAST(:snapshot AS JSONB), 'manual', :plan)
-            ON CONFLICT (project_id, branch_no, state_version, kind) DO NOTHING
-            RETURNING id
-            """,
-            pid=project_id,
-            version=_as_int(project["state_version"]),
-            branch=_as_int(project["current_branch"], 1),
-            schema=SCHEMA_VERSION,
-            reducer=str(REDUCER_VERSION),
-            checksum=checksum(state),
-            snapshot=json_dumps(state),
-            plan=project.get("current_plan_version_id"),
-        )
-    return row
-
-
 # ---------------------------------------------------------------------------
 # 版本向量（乐观并发 + 定稿一致性）
 # ---------------------------------------------------------------------------

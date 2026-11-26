@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Query
 from pydantic import BaseModel
 
 from app.api.deps import UserDep
+from app.core import task_registry
 from app.core.errors import HardValidationFailed
 from app.core.logging import clear_all_logs, get_recent_llm_logs, get_recent_system_logs
 from app.core.model_config import (
@@ -38,6 +39,13 @@ class UpdateModelConfigRequest(BaseModel):
     timeout: float | None = None
     temperature: float | None = None
     max_tokens: int | None = None
+    #: 思考强度：auto（不下发，交给服务端默认）| high | medium | low | minimal。
+    #: 只在确认是思考模型时下发，见 `model_gateway.invoke()`。
+    reasoning_effort: (
+        Literal["auto", "high", "medium", "low", "minimal"] | None
+    ) = None
+    #: 思考链开关：auto（按名称白名单 + 端点位置推断）| on | off。
+    thinking_mode: Literal["auto", "on", "off"] | None = None
     #: 已从界面移除，保留字段只为兼容旧客户端与离线兜底。
     fallback_to_fake: bool | None = None
     #: 两个档位（local / openai_compatible）各自的连接参数，一次提交、一次保存。
@@ -75,8 +83,18 @@ async def list_llm_logs(
     project_id: str | None = Query(default=None),
     status: str | None = Query(default=None),
 ) -> list[dict[str, Any]]:
-    """Returns recent LLM interaction logs (including input prompts and model outputs)."""
-    return get_recent_llm_logs(limit=limit, node=node, project_id=project_id, status=status)
+    """Returns recent LLM interaction logs (including input prompts and model outputs).
+
+    任务行就是日志行：`id` 同时也是任务 id，前端据此直接调
+    `POST /api/tasks/{id}/cancel`。这里补一个 `cancellable`——只有服务端
+    此刻真的握着这次调用的句柄才为 true（后端重启后留下的 PENDING 行不可终止，
+    否则作者点下去只会拿到一个 404）。
+    """
+    rows = get_recent_llm_logs(limit=limit, node=node, project_id=project_id, status=status)
+    for row in rows:
+        entry = task_registry.get(str(row.get("id") or ""))
+        row["cancellable"] = bool(entry is not None and entry.status == "running")
+    return rows
 
 
 @router.get("/logs/system")

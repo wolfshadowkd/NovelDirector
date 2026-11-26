@@ -754,6 +754,18 @@ export interface ProviderProfile {
   timeout: number;
   temperature: number;
   max_tokens: number;
+  /**
+   * 思考强度（`reasoning_effort`），随档位保存。
+   *
+   * auto = 不下发这个字段，交给服务端默认（远程端点/非思考模型收到它可能 400）。
+   * 其余四档只在确认是思考模型时下发；它是**起点不是上限**，截断重试仍会往下挪。
+   */
+  reasoning_effort?: "auto" | "high" | "medium" | "low" | "minimal";
+  /**
+   * 思考链开关，随档位保存。
+   * auto = 名称白名单命中或本地端点按思考模型处理；on / off 强制。
+   */
+  thinking_mode?: "auto" | "on" | "off";
 }
 
 export interface ModelConfig extends ProviderProfile {
@@ -776,8 +788,35 @@ export interface TestConnectionResult {
   message: string;
 }
 
+/**
+ * 一次尝试的摘要（重试会产生多条）。
+ *
+ * 面板上一条日志 = 一次逻辑调用；重试的每次尝试折进 `attempts`，行主体是
+ * **最新那次**的输入输出与指标。
+ */
+export interface LLMAttempt {
+  attempt: number;
+  status: LLMLogEntry["status"];
+  timestamp?: string;
+  finish_reason?: string | null;
+  input_tokens: number;
+  output_tokens: number;
+  reasoning_tokens?: number;
+  content_tokens?: number;
+  latency_ms: number;
+  error?: string | null;
+}
+
 export interface LLMLogEntry {
   id: string;
+  /** 同一次逻辑调用的所有尝试共用它；行 id 就是它（= 任务 id）。 */
+  chain_id?: string;
+  /** 第几次尝试，1 起。 */
+  attempt?: number;
+  /** 每一次尝试的结果，按时间正序。 */
+  attempts?: LLMAttempt[];
+  /** 上一次尝试的失败原因（运行中时前端用它提示「正在第 N 次重试」）。 */
+  previous_error?: string | null;
   timestamp: string;
   node: string;
   task_name?: string;
@@ -806,11 +845,28 @@ export interface LLMLogEntry {
   };
   /**
    * PENDING：请求已发出、还在等模型回应（`latency_ms` 是已等待时长，随刷新增长）。
+   * CANCELLED：作者在列表里点了终止——调用被真的掐断，记录仍然完整。
    * ABANDONED：请求发出过，但后端重启或连接中断，永远等不到回应。
    * EMPTY：provider 返回了空内容（例如 fake provider 没有 fallback）。
+   * TRUNCATED：输出被 max_tokens 截断——记录里只有状态与原因，没有正文（截断的正文不可用）。
+   * TIMEOUT：请求超时（和一般错误分开：超时该重试或换端点，截断该降档）。
    */
-  status: "PENDING" | "SUCCESS" | "FALLBACK" | "ERROR" | "EMPTY" | "ABANDONED";
+  status:
+    | "PENDING"
+    | "SUCCESS"
+    | "FALLBACK"
+    | "ERROR"
+    | "EMPTY"
+    | "ABANDONED"
+    | "TRUNCATED"
+    | "TIMEOUT"
+    | "CANCELLED";
   error?: string;
+  /**
+   * 现在能不能终止。只有「还在等回应、且服务端确实握着这次调用的句柄」才为 true：
+   * 后端重启后留下的 PENDING 行不可终止（已经没人握着它了）。
+   */
+  cancellable?: boolean;
   /** 请求发出与收到回应的时间；PENDING/ABANDONED 记录没有 finished_at。 */
   started_at?: string;
   finished_at?: string;
@@ -918,7 +974,7 @@ export interface KeyItem {
   item_id: string;
   name: string;
   item_type?: string;
-  physical_appearance?: string;
+  physical_appearance?: string | null;
   inherent_properties?: string;
   description?: string;
   linked_system_id?: string | null;
@@ -930,6 +986,9 @@ export interface CharacterProfile {
   name: string;
   role_tier?: string;
   role?: any;
+  gender?: string;
+  age?: string;
+  appearance?: string;
   public_identity?: string;
   identity?: any;
   personality?: string;
@@ -1029,9 +1088,40 @@ export interface OnboardingBibleResult {
   world_rules: { rule_type: string; description: string }[];
 }
 
+/** 一卷。战略层，不含情节。 */
+export interface VolumePlanItem {
+  volume_no: number;
+  title: string;
+  goal: string;
+  central_conflict: string;
+  /** 本卷包含的单元剧情弧，引用 Architecture.story_arcs.arc_id。 */
+  arc_ids: string[];
+  chapter_range: string;
+  /** 本卷结束时世界/主角必须发生的变化，下一卷的起点。 */
+  exit_state: string;
+}
+
+/** 第一卷里「还没有细纲」的章节骨架：一句话目标 + 阻力。 */
+export interface ChapterStub {
+  chapter_no: number;
+  title: string;
+  goal: string;
+  conflict: string;
+  arc_id: string;
+}
+
+export interface VolumePlanDocument {
+  schema_version: string;
+  volumes: VolumePlanItem[];
+  volume_one_chapters: ChapterStub[];
+  notes: string;
+}
+
 export interface OnboardingPlanResult {
   volume_title: string;
   volume_goal: string;
+  /** 降级交付说明。非空 = 细纲能用但有已知缺陷（压力包/开篇契约），要显示成提示条。 */
+  warnings?: string[];
   chapters: {
     chapter_no: number;
     title: string;
@@ -2856,6 +2946,73 @@ export interface TurnExecutionRecord {
   timeline_summary: string;
 }
 
+/** Reviewer v3.0 的一条二值检查项。 */
+export interface CheckItem {
+  check_id: string;
+  question?: string;
+  passed: boolean;
+  evidence?: string;
+  fix?: string;
+}
+
+/** Reviewer v3.0 输出：二值清单 + 代码层路由。
+ *
+ * 为什么不看分数：日志里 Reviewer 给过 6→7 的"进步"，而正文一个字没变。
+ * `verdict` 由后端 `decide()` 判定，`scores` 只作趋势参考（可能为 null）。
+ */
+export interface ChapterReviewOutputV3 {
+  verdict: "PASS" | "REWRITE" | "REJECT";
+  checks: CheckItem[];
+  rewrite_brief?: {
+    must_add?: string[];
+    must_cut?: string[];
+    must_change?: string[];
+  };
+  scores?: ReviewerScoresV2 | null;
+  route?: string;
+  /** 只有 PASS 为 true。后端显式序列化，不要在前端拿 verdict 再推一遍。 */
+  overall_pass?: boolean;
+}
+
+/** 质量闸门快照（`chapters.gate_detail`）。 */
+/**
+ * 闸门缺项。
+ *
+ * 后端有**两种形状**同时在线，别假设只有一种：
+ * - `chapters.gate_detail`（视图里读到的）：`{check_id, evidence, fix}`
+ * - 409 `GATE_FAILED` 的 `details`：完整的 CheckItem，多一个 `question`/`passed`
+ *
+ * 更早的版本还直接给过裸字符串。渲染前必须归一化——直接把对象塞进 JSX 会抛
+ * "Objects are not valid as a React child"。
+ */
+export type GateFailedCheck =
+  | string
+  | {
+      check_id?: string;
+      question?: string;
+      passed?: boolean;
+      evidence?: string;
+      fix?: string;
+    };
+
+export interface ChapterGateDetail {
+  verdict?: string;
+  route?: "blueprint" | "director" | "editor" | string;
+  failed_checks?: GateFailedCheck[];
+  must_add?: (string | Record<string, unknown>)[];
+  override?: { by?: string; at?: string; reason?: string } | null;
+  [key: string]: unknown;
+}
+
+/** 本章节拍账本的一条：谁 / 做了什么 / 结果 / 代价。 */
+export interface ChapterBeat {
+  turn_no: number;
+  actor: string;
+  action: string;
+  result: string;
+  cost: string;
+}
+
 export interface ChapterExecutionContextView {
   project_id: string;
   chapter_id: string;
@@ -2864,7 +3021,10 @@ export interface ChapterExecutionContextView {
   current_turn: number;
   estimated_turns: number;
   target_word_count: number;
+  /** 平台口径（含标点、去空白），与 target_word_count 同一把尺子 */
   current_chars: number;
+  /** 读者口径（汉字数）。两个都返回，别拿一个数当另一个用。 */
+  current_hanzi?: number;
   turn_budget: number;
   pending_waypoints: ChapterWaypoint[];
   completed_waypoints: ChapterWaypoint[];
@@ -2872,9 +3032,16 @@ export interface ChapterExecutionContextView {
   exit_hook: ExitHookSpec;
   current_options: DirectorOptionV3[];
   turn_history: TurnExecutionRecord[];
+  /** 本章已演过的拍，用于「本章剧情线」与防复读提示 */
+  beats?: ChapterBeat[];
+  /** 本章执行上下文版本，提交时回传做乐观锁（防双击渲染两遍） */
+  state_version?: number;
   full_prose: string;
-  status: "in_progress" | "turns_completed" | "reviewed" | "finalized";
-  review_result?: ChapterReviewOutputV2 | null;
+  /** `needs_human`：闸门两轮不过，等作者重出或人工放行 */
+  status: "in_progress" | "turns_completed" | "reviewed" | "finalized" | "needs_human";
+  review_result?: ChapterReviewOutputV3 | null;
+  /** 闸门结果快照：verdict / route / failed_checks / must_add / override */
+  gate_detail?: ChapterGateDetail | null;
   editor_result?: ChapterEditorResult | null;
   reconciliation_result?: ChapterReconciliationOutput | null;
   chapter_snapshot?: Record<string, unknown> | null;
@@ -2924,9 +3091,13 @@ export interface AutopilotRunResponse {
   chapter_id: string;
   chapter_no: number;
   turns_executed: number;
+  /** 平台口径（含标点） */
   final_word_count: number;
+  /** 汉字数与可直接展示的标签：`1791 字（平台计 2193，含标点）` */
+  final_hanzi_count?: number;
+  final_word_count_label?: string;
   final_prose: string;
-  review_result: ChapterReviewOutputV2;
+  review_result: ChapterReviewOutputV3;
   editor_result?: ChapterEditorResult | null;
   turn_history: TurnExecutionRecord[];
   reconciliation_result?: ChapterReconciliationOutput | null;
@@ -3031,3 +3202,25 @@ export interface DecisionProposeResponse {
 
 
 
+
+/** 一个正在跑（或刚结束）的长任务。对应后端 app/core/task_registry.py。 */
+export interface TaskView {
+  task_id: string;
+  /** 给人看的任务名，由后端用网关的 task_name 填（例如「制定单元剧情弧与章节路标蓝图」）。 */
+  label: string;
+  method: string;
+  path: string;
+  status: "running" | "cancelling" | "cancelled" | "succeeded" | "failed";
+  elapsed_ms: number;
+  error: string | null;
+  cancellable: boolean;
+  /** 第几次尝试（1 起）。重试不新开任务，只把这一行标成「第 2 次」。 */
+  attempt?: number;
+  /** 上一次尝试的失败原因，用来拼「上次输出被截断，正在第 2 次重试」。 */
+  last_error?: string | null;
+}
+
+export interface TaskListResponse {
+  tasks: TaskView[];
+  running: number;
+}

@@ -14,6 +14,9 @@ class NewCharacterItem(BaseModel):
     character_id: str
     name: str
     role_tier: Literal["protagonist", "key_partner", "antagonist", "supporting"] = "supporting"
+    gender: Optional[str] = ""
+    age: Optional[str] = ""
+    appearance: Optional[str] = ""
     identity: str
     personality: str
     speech_style: str
@@ -70,6 +73,9 @@ class NewMysteryItem(BaseModel):
     truth_summary: Optional[str] = None
     reveal_stage: Literal["early", "mid", "late", "climax", "finale"] = "late"
     must_hide_until_reveal: list[str] = Field(default_factory=list)
+    #: 增量补丁也要带揭示节奏，否则同步进来的新谜题永远缺这一层。
+    decision_deadline_chapter: Optional[int] = None
+    reveal_plan: list[str] = Field(default_factory=list)
 
 
 class BibleDeltaPatch(BaseModel):

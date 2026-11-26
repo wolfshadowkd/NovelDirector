@@ -9,11 +9,10 @@
 
 import uuid
 import pytest
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.services import projects as project_service
 from app.services import kernel as kernel_service
-from app.services.opening_conditions import normalize_anchor_proposal, build_anchor_proposal_prompt
+from app.services.opening_conditions import normalize_anchor_proposal
 
 
 def test_platform_creation_defaults():

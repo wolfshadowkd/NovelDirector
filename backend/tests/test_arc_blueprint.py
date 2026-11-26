@@ -20,7 +20,7 @@ from app.schemas.architecture import (
     StoryArcBlueprint,
     WorldClockStep,
 )
-from app.services.arc_blueprint import _fallback_blueprint, generate_arc_blueprint_v3
+from app.services.arc_blueprint import generate_arc_blueprint_v3
 from app.services.architecture import normalize_architecture
 
 
@@ -321,3 +321,402 @@ def test_foreshadow_window_spec_alias_tolerance_and_blueprint_repair():
     assert repaired["foreshadow_windows"][0]["foreshadow_id"] == "f1"
     assert repaired["foreshadow_windows"][1]["foreshadow_id"] == "f2"
 
+
+
+# ---------------------------------------------------------------------------
+# 「只输出 1 章」回归：2026-11-24 22:51 实测，模型交了完整的一章就收尾，
+# 这里当场 422，页面提示「规划章数不足，请点击重新生成」，点一次错一次。
+# 根因是提示词自相矛盾：机制锁定提示把 W2 禁到了第 3 章，而原则 8 又要求
+# 第 2、3 章必须用机制。下面三条锁住修复。
+# ---------------------------------------------------------------------------
+
+
+def _locked_bible_and_contract():
+    bible = {
+        "key_items": [
+            {
+                "id": "item_watch",
+                "name": "锚点手表",
+                "item_type": "goldfinger_carrier",
+                "possession_rule": "主角随身",
+            }
+        ]
+    }
+    contract = {
+        "timeline_guards": [
+            {
+                "guard_id": "tg_3",
+                "event_description": "M3：林澈逃亡途中捡到锚点手表",
+                "unlocked": False,
+            }
+        ]
+    }
+    return bible, contract
+
+
+def test_lock_note_bans_w2_only_in_chapter_one():
+    """机制锁定只该管第 1 章：第 2、3 章按原则 8 本来就该用机制。"""
+    from app.services.arc_blueprint import build_arc_blueprint_prompt
+
+    bible, contract = _locked_bible_and_contract()
+    _system, user = build_arc_blueprint_prompt(
+        kernel={}, bible=bible, genesis={}, contract=contract, architecture={}
+    )
+
+    # 旧写法把禁令铺到第 3 章，直接和原则 8 打架
+    assert "第 1~3 章一律" not in user
+    assert "第 2、3 章必须写机制" in user
+    assert "第 1 章必须当场解锁" in user
+    # 解锁的 guard_id 要能落到提示词里，模型才知道标哪个
+    assert "tg_3" in user
+
+
+def test_schema_block_says_chapters_is_three_objects():
+    from app.services.arc_blueprint import build_arc_blueprint_prompt
+
+    bible, contract = _locked_bible_and_contract()
+    system, _user = build_arc_blueprint_prompt(
+        kernel={}, bible=bible, genesis={}, contract=contract, architecture={}
+    )
+    assert "chapters` 是**数组**" in system
+    assert "chapter_no 依次为 1、2、3" in system
+
+
+def _chapter_payload(no: int, *, chapter_one: bool) -> dict:
+    """一份能过开篇闸门的章节数据（闸门只逐条检查第 1 章）。"""
+    if chapter_one:
+        slots = ("W1", "W3", "W4")
+        hook = "应急灯只剩 40 分钟"
+        goal = "林澈在坍塌站台付出可见代价换取逃生窗口"
+    else:
+        slots = ("W1", "W3", "W4")
+        hook = f"第 {no} 章末的悬念收束"
+        goal = f"第 {no} 章把代价推高一层"
+
+    waypoints = [
+        {
+            "waypoint_id": f"wp_{no}_1",
+            "order": 1,
+            "objective": "站台顶棚砸落，林澈抓住护栏避开落石",
+            "contract_slots": [slots[0]],
+        },
+        {
+            "waypoint_id": f"wp_{no}_2",
+            "order": 2,
+            "objective": "林澈为救同伴丢下背包，肩头被钢筋划开",
+            "contract_slots": [slots[1]],
+        },
+        {
+            "waypoint_id": f"wp_{no}_3",
+            "order": 3,
+            "objective": "两人退到检修通道口，应急灯亮起并显示剩余时间",
+            "contract_slots": [slots[2]],
+        },
+    ]
+    return {
+        "chapter_no": no,
+        "working_title": f"第{no}章 静默站台",
+        "chapter_goal": goal,
+        "entry_premise": "t=0，静默已经发生，两人在废弃站台前行。",
+        "active_conflict_and_pressure": "站台结构持续坍塌，逃生窗口不断收窄。",
+        "target_word_count": 2500,
+        "estimated_turns": 3,
+        "involved_character_ids": ["char_mc"],
+        "waypoints": waypoints,
+        "gravity_pull": {"advance_thread_ids": ["thread_01"]},
+        "director_freedom_space": "落石的具体形态与逃生路线的选择",
+        "exit_hook": {"hook_type": "cliffhanger", "hook_target": hook},
+        "chapter_type": "action",
+    }
+
+
+def _blueprint_with(n_chapters: int) -> ArcBlueprintV3:
+    chapters = [
+        _chapter_payload(no, chapter_one=(no == 1)) for no in range(1, n_chapters + 1)
+    ]
+    return ArcBlueprintV3(
+        target_arc_id="arc_01",
+        arc_summary="静默后的中央车站，林澈在坍塌中失去同伴并捡到锚点手表。",
+        chapters=chapters,
+    )
+
+
+@pytest.mark.asyncio
+async def test_one_chapter_response_is_retried_not_rejected(monkeypatch):
+    """第 1 次只给 1 章 → 带着「补齐第 2、3 章」的指令重试，而不是直接 422。"""
+    from app.services import arc_blueprint as mod
+
+    bible, contract = _locked_bible_and_contract()
+    short = _blueprint_with(1)
+    full = _blueprint_with(3)
+
+    seen_prompts: list[str] = []
+
+    async def fake_chat_completion(**kwargs):
+        seen_prompts.append(kwargs["messages"][-1]["content"])
+        bp = short if len(seen_prompts) == 1 else full
+        return mod.GatewayResponse(
+            content="{}",
+            parsed_json=bp,
+            node="onboarding",
+            provider="local",
+            model="local-model",
+            latency_ms=10,
+        )
+
+    monkeypatch.setattr(mod.model_gateway, "chat_completion", fake_chat_completion)
+
+    result = await generate_arc_blueprint_v3(
+        session=AsyncMock(),
+        kernel={},
+        bible=bible,
+        genesis={},
+        contract=contract,
+        architecture={},
+        target_arc_id="arc_01",
+    )
+
+    assert len(result.chapters) == 3
+    assert len(seen_prompts) == 2
+    # 重试必须把「差几章、补哪几章」说清楚，否则模型重跑还是同一份输出
+    assert "只输出了 1 章" in seen_prompts[1]
+    assert "chapter_no = 1、2、3" in seen_prompts[1]
+
+
+@pytest.mark.asyncio
+async def test_one_chapter_on_every_attempt_still_fails_loudly(monkeypatch):
+    """三轮都是 1 章 → 仍然要报错，但报错前已经把三次机会用完了。"""
+    from app.services import arc_blueprint as mod
+    from app.services.arc_blueprint import HardValidationFailed
+
+    bible, contract = _locked_bible_and_contract()
+    short = _blueprint_with(1)
+    calls = 0
+
+    async def fake_chat_completion(**kwargs):
+        nonlocal calls
+        calls += 1
+        return mod.GatewayResponse(
+            content="{}",
+            parsed_json=short,
+            node="onboarding",
+            provider="local",
+            model="local-model",
+            latency_ms=10,
+        )
+
+    monkeypatch.setattr(mod.model_gateway, "chat_completion", fake_chat_completion)
+
+    with pytest.raises(HardValidationFailed) as excinfo:
+        await generate_arc_blueprint_v3(
+            session=AsyncMock(),
+            kernel={},
+            bible=bible,
+            genesis={},
+            contract=contract,
+            architecture={},
+            target_arc_id="arc_01",
+        )
+
+    assert "规划章数不足" in str(excinfo.value)
+    assert calls == 3
+
+
+# ---------------------------------------------------------------------------
+# 压力包闸门：降级交付，不再 422
+# ---------------------------------------------------------------------------
+
+
+def _pressure_canon():
+    from app.schemas.pressure import (
+        Antagonist,
+        Clock,
+        CostEntry,
+        EscalationStep,
+        KillRule,
+        PressureCanon,
+    )
+
+    return PressureCanon(
+        genre_kill_rules=[
+            KillRule(
+                rule_id="kr_01",
+                threat="落石",
+                how_it_kills="砸穿站台",
+                how_to_survive="贴墙快跑",
+                tell="顶棚开始落灰",
+            ),
+            KillRule(
+                rule_id="kr_02",
+                threat="断电",
+                how_it_kills="闸门锁死",
+                how_to_survive="手动插销",
+                tell="应急灯闪两下",
+            ),
+        ],
+        antagonists=[
+            Antagonist(
+                antagonist_id="ant_01",
+                name="守站人",
+                want="守住检修通道",
+                method_pool=["断退路", "放水"],
+                resource="熟悉地形",
+                weakness="腿脚不便",
+            ),
+            Antagonist(
+                antagonist_id="ant_02",
+                name="拾荒队",
+                want="抢走锚点手表",
+                method_pool=["设伏", "假意结盟"],
+                resource="人多",
+                weakness="内部不和",
+            ),
+        ],
+        clock_pool=[
+            Clock(
+                clock_id="clk_01",
+                name="应急灯倒计时",
+                total_hours=6,
+                visible_signal="应急灯每十分钟暗一格",
+                on_expire="通道彻底黑死",
+            ),
+            Clock(
+                clock_id="clk_02",
+                name="塌方倒计时",
+                total_hours=10,
+                visible_signal="顶棚落灰变密",
+                on_expire="站台塌陷",
+            ),
+        ],
+        active_clock_id="clk_01",
+        cost_table=[
+            CostEntry(cost_id="cost_01", action="使用机制", cost="忘记同伴的名字", irreversible=True),
+            CostEntry(cost_id="cost_02", action="救人", cost="丢下补给"),
+            CostEntry(cost_id="cost_03", action="撒谎", cost="失去信任"),
+        ],
+        location_refs=["loc_01", "loc_02", "loc_03"],
+        escalation_ladder=[
+            EscalationStep(level=1, trigger="代价耗尽", new_pressure="第二对手到场", new_cost="暴露藏身点"),
+            EscalationStep(level=2, trigger="未推进", new_pressure="塌方提前", new_cost="放弃物资"),
+        ],
+    )
+
+
+def _blueprint_with_alias_pressure() -> ArcBlueprintV3:
+    """模型真实的写法：代价给 id 数组、阶梯叫 escalation、倒计时是扁平小时数。
+
+    2026-11-25 线上原始输出就是这样，解析器只认 `available_costs`，于是
+    「可用代价 0 条」× 3 章 → 422。这份 fixture 就是那一次的复刻。
+    """
+    bp = _blueprint_with(3)
+    for idx, chapter in enumerate(bp.chapters, start=1):
+        chapter.pressure = {
+            "active_antagonist_id": f"ant_0{1 if idx == 3 else 2}_patch_logic",
+            "antagonist_intent": "把林缺逼回站台深处",
+            "clock_remaining_hours": 72 - idx * 4,
+            "available_cost_ids": [f"cost_0{idx}"],
+            "required_material": ["锚点手表", "应急灯", "检修梯"],
+            "escalation": [
+                {
+                    "level": 1,
+                    "trigger": "理智见底",
+                    "new_pressure": "守站人封死出口",
+                    "new_cost": "cost_03",
+                }
+            ],
+        }
+    return bp
+
+
+@pytest.mark.asyncio
+async def test_alias_pressure_block_is_parsed_and_passes(monkeypatch):
+    """换键名不算缺字段：`available_cost_ids` / `escalation` / `clock_remaining_hours` 都要认。"""
+    from app.services import arc_blueprint as mod
+
+    bible, contract = _locked_bible_and_contract()
+    bp = _blueprint_with_alias_pressure()
+    calls = 0
+
+    async def fake_chat_completion(**kwargs):
+        nonlocal calls
+        calls += 1
+        return mod.GatewayResponse(
+            content="{}",
+            parsed_json=bp,
+            node="onboarding",
+            provider="local",
+            model="local-model",
+            latency_ms=10,
+        )
+
+    monkeypatch.setattr(mod.model_gateway, "chat_completion", fake_chat_completion)
+
+    result = await generate_arc_blueprint_v3(
+        session=AsyncMock(),
+        kernel={},
+        bible=bible,
+        genesis={},
+        contract=contract,
+        architecture={},
+        target_arc_id="arc_01",
+        pressure_canon=_pressure_canon(),
+    )
+
+    # 一轮就过，不该重试——重试一次就是 20~90 秒
+    assert calls == 1
+    assert result.warnings == []
+    for chapter in result.chapters:
+        pressure = chapter.pressure
+        assert pressure is not None
+        # 模型给的 1 条代价要被 canon 补到 2 条
+        assert len(pressure["available_costs"]) >= 2
+        # `ant_02_patch_logic` 要收敛到名册里的 `ant_02`
+        assert pressure["active_antagonist_id"] in {"ant_01", "ant_02"}
+        assert pressure["active_antagonist_id"].count("_") == 1
+        # 扁平小时数要落到 clock_state 里
+        assert pressure["clock_state"]["remaining"] > 0
+        assert pressure["escalation_ladder"]
+
+
+@pytest.mark.asyncio
+async def test_unusable_pressure_degrades_with_warnings_instead_of_raising(monkeypatch):
+    """压力包彻底不可用 → 仍然交出蓝图，缺陷写进 warnings。
+
+    这是用户明确要求的那条：不能让「有了问题就阻塞、无法继续」。
+    """
+    from app.services import arc_blueprint as mod
+
+    bible, contract = _locked_bible_and_contract()
+    bp = _blueprint_with(3)
+    for chapter in bp.chapters:
+        # 既没有对手也没有代价——这一章真的没牌可打
+        chapter.pressure = {"antagonist_intent": "随便拦一下"}
+
+    async def fake_chat_completion(**kwargs):
+        return mod.GatewayResponse(
+            content="{}",
+            parsed_json=bp,
+            node="onboarding",
+            provider="local",
+            model="local-model",
+            latency_ms=10,
+        )
+
+    monkeypatch.setattr(mod.model_gateway, "chat_completion", fake_chat_completion)
+
+    result = await generate_arc_blueprint_v3(
+        session=AsyncMock(),
+        kernel={},
+        bible=bible,
+        genesis={},
+        contract=contract,
+        architecture={},
+        target_arc_id="arc_01",
+        pressure_canon=_pressure_canon(),
+    )
+
+    assert len(result.chapters) == 3
+    assert result.warnings, "降级必须留痕，不能静默"
+    assert any("压力包" in w for w in result.warnings)
+    # 拿不到对手就别硬塞一个查不到人的 id，交给 Director 自由发挥
+    assert all(ch.pressure is None for ch in result.chapters)

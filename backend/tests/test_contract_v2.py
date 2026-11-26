@@ -2,7 +2,6 @@ import pytest
 from app.schemas.contract_v2 import (
     CharacterVoiceGuard,
     SemanticGuardrailsLLMOutput,
-    StoryContractV2,
     StyleAndToneGuard,
 )
 from app.services.contract_v2 import (

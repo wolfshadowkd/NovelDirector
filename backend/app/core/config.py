@@ -20,6 +20,7 @@ class Settings(BaseSettings):
     app_name: str = "NovelDirector"
     app_env: str = "dev"
     auth_mode: str = "dev"  # dev | prod
+    jwt_secret: str = ""
     dev_user_id: str = "00000000-0000-0000-0000-000000000001"
     database_url: str = "postgresql+asyncpg://sean@127.0.0.1:5433/noveldirector"
     database_url_sync: str = "postgresql+psycopg2://sean@127.0.0.1:5433/noveldirector"
@@ -60,6 +61,13 @@ class Settings(BaseSettings):
     # drift_min_off_plan 条，避免「1 条真偏离 + 1 条其它」被判成「一半在规划外」。
     drift_min_items: int = 3
     drift_min_off_plan: int = 2
+
+    # --- v4.0 质量闸门开关（可回滚，见改造方案 §12 Sprint 1 回滚点） ---
+    # Bible 未闭合（缺力量体系代价/谜题答案/地点势力/道具外观）时，禁止生成 Genesis。
+    # 关掉即回到 v3.0 行为：Bible 有多少空白都放行，正文现编。
+    bible_gate_enforce: bool = True
+    # 开篇三章契约的结构校验（W1–W4 槽位）。关掉即回到"模型自述已达标"的旧行为。
+    opening_gate_enabled: bool = True
 
     # --- LLM / Model Gateway Configuration ---
     # Provider: "fake" | "local" | "openai_compatible"

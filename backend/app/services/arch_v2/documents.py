@@ -42,6 +42,10 @@ async def write_bible_document(
     if status not in {"draft", "confirmed"}:
         raise ValueError(f"非法的 Bible 状态：{status}")
 
+    if isinstance(document, dict) and document.get("bible_version") == "2.0":
+        from app.services.bible import standardize_bible_document
+        document = standardize_bible_document(document)
+
     async with transaction(session):
         version = int(
             (
@@ -231,28 +235,6 @@ def flatten_paths(document: Any, prefix: str = "") -> list[str]:
 
     walk(document, prefix or "bible")
     return sorted(set(paths))
-
-
-def value_at(document: Any, path: str) -> Any:
-    """按 `bible.xxx.yyy` 取值；数组段取第一条。取不到返回 None。"""
-    parts = [p for p in path.split(".") if p and p != "bible"]
-    node: Any = document
-    for part in parts:
-        if isinstance(node, dict):
-            node = node.get(part)
-        elif isinstance(node, list):
-            if not node:
-                return None
-            node = node[0]
-            if isinstance(node, dict):
-                node = node.get(part)
-            else:
-                return None
-        else:
-            return None
-        if node is None:
-            return None
-    return node
 
 
 def compact(document: Any, *, limit: int = 6000) -> Any:

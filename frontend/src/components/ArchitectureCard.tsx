@@ -89,17 +89,35 @@ const VERDICT_FIELD: Record<string, string> = {
   mystery_coherence: "谜题自洽",
 };
 
+/**
+ * 折叠状态的全局开关。`null` 表示「各节自己管自己」——作者点开哪节看哪节；
+ * 一旦按下「展开全部」，就由这个 context 强制打开所有节，省得点十下。
+ */
+const ArchSectionOpenCtx = React.createContext<boolean | null>(null);
+
 const Section: React.FC<{ title: string; hint?: string; children: React.ReactNode }> = ({
   title,
   hint,
   children,
-}) => (
-  <div style={{ marginTop: 12 }}>
-    <div style={{ ...MUTED, color: "#58a6ff", marginBottom: 2 }}>{title}</div>
-    {hint && <div style={{ ...MUTED, color: "#6e7681", marginBottom: 4 }}>{hint}</div>}
-    {children}
-  </div>
-);
+}) => {
+  const forced = React.useContext(ArchSectionOpenCtx);
+  const [localOpen, setLocalOpen] = React.useState(false);
+  const open = forced ?? localOpen;
+  return (
+    <div className="arch-section">
+      <button
+        type="button"
+        className={`arch-section-head${open ? " is-open" : ""}`}
+        onClick={() => setLocalOpen((v) => !v)}
+      >
+        <span className="arch-section-caret">{open ? "▾" : "▸"}</span>
+        <span className="arch-section-title">{title}</span>
+        {hint && <span className="arch-section-hint">{hint}</span>}
+      </button>
+      {open && <div className="arch-section-body">{children}</div>}
+    </div>
+  );
+};
 
 const Empty: React.FC<{ children: React.ReactNode }> = ({ children }) => (
   <div style={{ ...MUTED, color: "#6e7681", fontSize: 12 }}>{children}</div>
@@ -193,6 +211,8 @@ export const ArchitectureCard: React.FC<{
   busy?: boolean;
 }> = ({ document, problems = [], characters = [], onConfirm, busy = false }) => {
   const confirmed = document.design_status === "confirmed";
+  /** null = 各节自己管；true/false = 全部展开/全部收起。 */
+  const [expandAll, setExpandAll] = React.useState<boolean | null>(null);
   const threads = document.narrative_threads ?? [];
   const mainThreads = threads.filter((thread) => thread.thread_type === "main");
   const mysteries = document.mystery_architecture?.mysteries ?? [];
@@ -213,6 +233,7 @@ export const ArchitectureCard: React.FC<{
   const getCharName = (id: string) => charMap[id] || id;
 
   return (
+    <ArchSectionOpenCtx.Provider value={expandAll}>
     <div style={{ display: "grid", gap: 12 }}>
       {/* 头部 */}
       <div
@@ -233,6 +254,14 @@ export const ArchitectureCard: React.FC<{
             全书的叙事架构
           </span>
           <span style={{ flex: 1 }} />
+          <button
+            type="button"
+            className="ghost"
+            style={{ fontSize: 11, padding: "2px 10px" }}
+            onClick={() => setExpandAll((v) => (v === true ? false : true))}
+          >
+            {expandAll === true ? "全部收起" : "全部展开"}
+          </button>
           <Badge tone={confirmed ? "good" : "warn"}>
             {confirmed ? "架构已确认" : "架构草案"}
           </Badge>
@@ -826,6 +855,7 @@ export const ArchitectureCard: React.FC<{
         </div>
       )}
     </div>
+    </ArchSectionOpenCtx.Provider>
   );
 };
 

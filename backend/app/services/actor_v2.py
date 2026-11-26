@@ -15,7 +15,6 @@ from typing import Any
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.schemas.execution_v3 import ActorPreviewResponse, DirectorOptionV3
-from app.services.common import json_dumps
 from app.services.model_gateway import GatewayResponse, model_gateway
 
 logger = logging.getLogger("noveldirector.actor_v2")

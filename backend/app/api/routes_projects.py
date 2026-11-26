@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 logger = logging.getLogger(__name__)
 
 from app.api.deps import IdempotencyKeyDep, SessionDep, UserDep
+from app.core.config import settings
 from app.core.errors import HardValidationFailed
 from app.core.schema_repair import align_dict_to_schema
 from app.db.session import fetch_all, fetch_one
@@ -33,10 +34,8 @@ from app.schemas.contracts import (
     SetupProtagonistRequest,
     SetupStateUpdate,
 )
-from app.schemas.genesis import GenesisGenerateResponse, GenesisView
+from app.schemas.genesis import GenesisGenerateResponse, GenesisProblem, GenesisView
 from app.schemas.contract_v2 import CharacterVoiceGuard, StoryContractV2
-from app.schemas.bible_sync import BibleDeltaPatch
-from app.schemas.runtime_state import RuntimeStateV2
 from app.services import contract_v2 as contract_v2_service
 from app.services import bible_sync as bible_sync_service
 from app.services import runtime_state as runtime_state_service
@@ -45,7 +44,6 @@ from app.schemas.opening_conditions import (
     OpeningConditionsView,
 )
 from app.services import architecture as architecture_service
-from app.services import bible as bible_service
 from app.services import contract_constitution, craft
 from app.services import contract_document as contract_document_service
 from app.services import genesis as genesis_service
@@ -55,13 +53,25 @@ from app.services import opening_conditions as opening_service
 from app.services import planning as planning_service
 from app.services import projects as project_service
 from app.services import runtime as runtime_service
+from app.services.quality import GateReport, check_bible_report
 from app.services.state.service import commit_delta
 
 router = APIRouter(prefix="/api", tags=["projects"])
 
 
-class ProjectCreateBody(project_service.ProjectCreate):
-    pass
+def _looks_like_bible(value: Any) -> bool:
+    """判断拿到的到底是不是一份 Bible。
+
+    没有 Bible 时 Genesis 本来就只能凭空造初始状态（测试与"跳过设定"路径），
+    那不是闸门要管的事——闸门管的是"有 Bible 但它是空的"。
+    """
+    if not isinstance(value, dict) or not value:
+        return False
+    world = value.get("world") or {}
+    if isinstance(world, dict) and (world.get("background") or world.get("setting")):
+        return True
+    return any(value.get(k) for k in ("characters", "power_systems", "mystery_registry", "locations"))
+
 
 
 @router.get("/genres")
@@ -626,6 +636,34 @@ async def generate_genesis_draft(
         stored_bible = await project_service.get_bible(session, project_id)
         bible = (stored_bible or {}).get("confirmed") or (stored_bible or {}).get("bible") or stored_bible
 
+    # v4.0 fail-closed：Bible 没闭合就不许进 Genesis。
+    # Genesis 是 L0 基准，它按 Bible 的事实表推初始状态；Bible 里 location/faction/
+    # 道具外观是空的，Genesis 只能留空，正文再靠模型现编——日志里那只"末世里的
+    # 科幻应急灯"就是这么长出来的。缺陷必须拦在这里，不能让它渗到正典。
+    #
+    # v4.0.1：只有 blocking 才拦。reveal_plan / decision_deadline_chapter 这类
+    # "揭示节奏"字段 Genesis 不消费，用它们拦第 6 步等于让作者拿着已经写完的
+    # Bible 卡死在这里；改成 advisory，照常随结果返回。
+    bible_warnings: list[str] = []
+    if settings.bible_gate_enforce and not payload.force:
+        report = (
+            check_bible_report(bible, kernel)
+            if _looks_like_bible(bible)
+            else GateReport()
+        )
+        bible_warnings = report.advisory
+        if report.blocking:
+            raise HardValidationFailed(
+                "Bible 还没闭合，先补全设定再生成初始状态（以下字段为空，正文只能现编）：\n- "
+                + "\n- ".join(report.blocking[:10]),
+                details={
+                    "label": "Novel Bible",
+                    "gate": "bible_closure",
+                    "problems": report.blocking,
+                    "advisory": report.advisory,
+                },
+            )
+
     result = await genesis_service.compile_genesis(
         kernel=kernel,
         bible=bible,
@@ -636,6 +674,14 @@ async def generate_genesis_draft(
         session=session,
         user_id=str(user["id"]),
     )
+    if bible_warnings:
+        # 不拦，但必须让作者看见：这几条会在排布伏笔时变成麻烦。
+        merged = list(result.get("problems") or [])
+        merged.extend(
+            GenesisProblem(field="Novel Bible", issue=f"（不影响本步）{w}")
+            for w in bible_warnings
+        )
+        result = {**result, "problems": merged}
     return GenesisGenerateResponse.model_validate(result)
 
 

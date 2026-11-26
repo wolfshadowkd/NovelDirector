@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.schemas.contract_v2 import StoryContractV2
 from app.schemas.execution_v3 import DirectorOptionV3, TurnRenderResponse
 from app.schemas.runtime_state import RuntimeStateV2
-from app.services.common import count_words, json_dumps
+from app.services.common import count_words
 from app.services.model_gateway import GatewayResponse, model_gateway
 
 logger = logging.getLogger("noveldirector.narrator_v3")
@@ -30,31 +30,98 @@ NARRATOR_SYSTEM_PROMPT = """你是商业网文共创系统的核心执笔节点�
 2. 绝对禁止使用内部代号（如 C1、C2、char_xxx），必须使用人物真实姓名；严禁把【剧透保密区】里的内容提前写出。
 3. 严守人物语言指纹与文风护栏：
    - 不同角色说话节奏、用词癖好必须鲜明区分，严禁千人一面。
+   - **人物性别、年龄、外貌以【人物档案】括号内标注为准，全文不得改变**：男角色不得用"她"，女角色不得用"他"；档案没写性别时，用姓名与身份回避代词，不要靠猜。
    - 严格落实【文风规则】，坚决规避【禁用套话与高频词黑名单】，禁止使用空洞的抽象词（如禁止反复出现“冷硬如铁”“目光如刀”“死死压回眼底”）敷衍情绪描写。
 4. 视角与字数控制：
    - 严格锁定【主视角(POV)】人物感官与认知边界，严禁上帝视角跳切。
    - 本回合字数精准控制在 {{word_min}} ~ {{word_max}} 字之间。
-5. 流畅承接但严禁复读：若存在【上一回合末状态】，直接从下一秒的新动作或新反应起笔，严禁重复或改写上一回合末尾的台词与句子！
+5. 流畅承接但严禁复读：
+   - 若存在【上一回合末状态】，直接从下一秒的新动作或新反应起笔，严禁重复或改写上一回合末尾的台词与句子。
+   - 若存在【本章已经演过的内容】，其中每一件事都已经发生过了：**不许重演、不许换个说法重演、不许让角色"又"做一遍**。本回合必须推进到新的事上。
+   - 已经用过的比喻与动作细节不得再用（哪怕换了主语）。
 6. 思考与推演收敛硬约束（Thinking Directive）：
    - 聚焦镜头气口与对话潜台词：思考过程仅用于梳理本回合首尾动作衔接、人物潜台词与防 OOC 语气校准，严禁脑内大段复述大纲背景或上一回合正文。
    - 杜绝微观碎碎念纠结：镜头走向与情绪张力定案后立即落笔撰写，严禁反复犹豫推翻；思考过程保持短小精炼，快速收敛结束思考（输出 </think>）并直接全力输出纯小说正文。
 7. 只输出纯小说正文，禁止输出标题、章节号、小标题、字数统计或任何元评论。"""
 
 
+#: 停用词：这些片段出现两次也不构成"复读"，拉黑它们只会让提示词变噪音。
+_CLICHE_STOPWORDS = (
+    "的时候",
+    "了一下",
+    "自己的",
+    "什么的",
+    "他知道",
+    "她觉得",
+    "似乎是",
+    "仿佛有",
+    "忍不住",
+    "突然间",
+    "慢慢地",
+)
+
+#: 跨回合累计上限。只增不减的黑名单迟早把正常词汇也拉黑。
+_MAX_BANNED_CLICHES = 12
+
+
 def _extract_recent_cliches(text: str) -> list[str]:
-    """从刚刚生成的正文中提取高频词或短语，加入防复读名单"""
-    # 按标点与空格分词/分句
-    segments = re.split(r'[，。！？；、“”‘’\s\n]+', text)
-    counts: dict[str, int] = {}
+    """提取"真的重复了"的完整短语，用于下一回合的防复读。
+
+    旧实现用 4 字滑窗，任何 4-gram 出现 2 次就拉黑，产出全是"他听见自己"
+    "的时候""了一口气"这类碎片；而且 `set(... + new_cliches)` 只增不减，
+    跨章累积到最后，提示词里全是噪音。
+
+    修正：
+    1. **候选来自完整分句**（4~8 字），长句才退化为子串候选——不靠滑窗造词
+    2. 计数用**全文子串出现次数**，因为重复往往嵌在长句里（"眼神中瞳孔骤缩"）
+    3. 停用词过滤 + 去掉被更长候选包含的碎片 + 封顶 5 条
+    """
+    text = text or ""
+    segments = re.split(r"[，。！？；、“”‘’：\s\n]+", text)
+
+    candidates: set[str] = set()
     for seg in segments:
         seg = seg.strip()
-        if 4 <= len(seg) <= 6:
-            counts[seg] = counts.get(seg, 0) + 1
-        elif len(seg) > 6:
-            for i in range(len(seg) - 3):
-                p = seg[i : i + 4]
-                counts[p] = counts.get(p, 0) + 1
-    return [p for p, c in counts.items() if c >= 2][:5]
+        if not seg:
+            continue
+        # 整句含停用词就整句跳过：否则"他听见自己的心跳"被过滤后，
+        # 它的碎片"听见自己""己的心跳"会顶上来，噪音就是这么来的。
+        if any(word in seg for word in _CLICHE_STOPWORDS):
+            continue
+        if 4 <= len(seg) <= 8:
+            candidates.add(seg)
+        elif len(seg) > 8:
+            # 长分句里也可能藏着完整短语；只取 4~8 字子串作候选，
+            # 能不能留下由"全文出现 ≥2 次"决定。
+            for size in (8, 7, 6, 5, 4):
+                for i in range(0, len(seg) - size + 1):
+                    candidates.add(seg[i : i + size])
+
+    scored: list[tuple[str, int]] = []
+    for cand in candidates:
+        occurrences = text.count(cand)
+        if occurrences >= 2:
+            scored.append((cand, occurrences))
+
+    # 长的优先：如果 "眼神中瞳孔骤缩" 和 "瞳孔骤缩" 都重复了，只需要拉黑长的那个
+    scored.sort(key=lambda item: (len(item[0]), item[1]), reverse=True)
+    chosen: list[str] = []
+    for cand, _ in scored:
+        if any(cand in kept for kept in chosen):
+            continue
+        chosen.append(cand)
+        if len(chosen) >= 5:
+            break
+    return chosen
+
+
+def _merge_banned(existing: list[str], new_items: list[str]) -> list[str]:
+    """合并黑名单并封顶：先进先出，最多 `_MAX_BANNED_CLICHES` 条。"""
+    merged: list[str] = []
+    for item in list(existing) + list(new_items):
+        if item and item not in merged:
+            merged.append(item)
+    return merged[-_MAX_BANNED_CLICHES:]
 
 
 async def render_turn_scene_v3(
@@ -74,6 +141,8 @@ async def render_turn_scene_v3(
     pov_mode: str = "third_limited",
     previous_turn_tail: str | None = None,
     last_turn_ending_text: str | None = None,
+    beat_ledger_text: str = "",
+    required_new_events: list[str] | None = None,
     user_id: str | None = None,
 ) -> TurnRenderResponse:
     """渲染单个回合的完整场景（600~1000字）"""
@@ -121,23 +190,44 @@ async def render_turn_scene_v3(
         speech = c.get("speech_style", "")
         tags = c.get("stable_traits") or c.get("persona_tags") or c.get("traits") or []
         vg = voice_map.get(c_id, {})
-        must_not = vg.get("must_never_do_or_say", [])
-        speech_rule = vg.get("speech_style_rules", speech)
+        # 字段名以 schemas/contract_v2.CharacterVoiceGuard 为准：must_reflect /
+        # forbidden_ooc。旧代码读的是 must_never_do_or_say / speech_style_rules，
+        # 两个键在 schema 里都不存在——于是声音指纹一条都没进过提示词，
+        # 人物在正文里自然千人一面。旧键保留兼容，新键优先。
+        must_reflect = vg.get("must_reflect") or vg.get("must_never_do_or_say") or []
+        forbidden = vg.get("forbidden_ooc") or vg.get("must_never_do_or_say") or []
+        speech_rule = vg.get("speech_style_rules") or speech
 
-        profile = f"### 【{name}】\n- 说话特征与声线：{speech_rule}\n- 性格标签：{', '.join(tags)}"
-        if must_not:
-            profile += f"\n- ❌ 绝对禁止行为/台词：{'; '.join(must_not)}"
+        meta_info = []
+        if c.get("gender"):
+            meta_info.append(c["gender"])
+        if c.get("age"):
+            meta_info.append(c["age"])
+        meta_suffix = f"（{' / '.join(meta_info)}）" if meta_info else ""
+
+        profile = f"### 【{name}】{meta_suffix}"
+        if c.get("appearance"):
+            profile += f"\n- 外貌特征与视觉锚点：{c['appearance']}"
+        voice_line = speech_rule or "自然生动"
+        if must_reflect:
+            voice_line += f"；必须体现：{'；'.join(must_reflect)}"
+        profile += f"\n- 说话特征与声线：{voice_line}\n- 性格标签：{', '.join(tags)}"
+        if forbidden:
+            profile += f"\n- ❌ 绝对禁止 OOC 行为/台词：{'; '.join(forbidden)}"
         hydrated_profiles.append(profile)
 
     if not hydrated_profiles and isinstance(char_states, dict):
         for cid, cs in char_states.items():
             cname = getattr(cs, "name", None) or (cs.get("name") if isinstance(cs, dict) else cid)
             vg = voice_map.get(cid, {})
-            speech_rule = vg.get("speech_style_rules", "自然生动")
-            must_not = vg.get("must_never_do_or_say", [])
+            speech_rule = vg.get("speech_style_rules") or "自然生动"
+            must_reflect = vg.get("must_reflect") or []
+            forbidden = vg.get("forbidden_ooc") or vg.get("must_never_do_or_say") or []
+            if must_reflect:
+                speech_rule += f"；必须体现：{'；'.join(must_reflect)}"
             profile = f"### 【{cname}】\n- 说话特征与声线：{speech_rule}"
-            if must_not:
-                profile += f"\n- ❌ 绝对禁止行为/台词：{'; '.join(must_not)}"
+            if forbidden:
+                profile += f"\n- ❌ 绝对禁止 OOC 行为/台词：{'; '.join(forbidden)}"
             hydrated_profiles.append(profile)
 
     # 3. 场景信息
@@ -172,6 +262,22 @@ async def render_turn_scene_v3(
         if ending_tail
         else "【本章开门第一场】：直接从开局时刻的动作与感官展开起笔。"
     )
+
+    # 节拍账本：只给末尾 120 字说明不了"这一章已经演过什么"。
+    # 模型于是重复倒数第二句——日志里「空罐」演了两次、成稿里出现 8 次。
+    ledger_block = ""
+    if beat_ledger_text and beat_ledger_text.strip():
+        ledger_block = (
+            "\n## 本章已经演过的内容（严禁重演其中任何一件事）\n"
+            f"{beat_ledger_text.strip()}\n"
+        )
+    required_new_block = ""
+    if required_new_events:
+        items = "\n".join(f"- {e}" for e in required_new_events if str(e).strip())
+        if items:
+            required_new_block = (
+                "\n## 本回合必须新发生的事（至少 1 件，不得与上面重复）\n" + items + "\n"
+            )
 
     sys_prompt = (
         NARRATOR_SYSTEM_PROMPT
@@ -213,7 +319,7 @@ async def render_turn_scene_v3(
 
 ## 上一回合结束瞬间（从下一秒直接继续，禁止复述原句）
 {last_ending}
-
+{ledger_block}{required_new_block}
 请写出本回合正文："""
 
     prose = ""
@@ -253,11 +359,11 @@ async def render_turn_scene_v3(
             f"{summary}"
         )
 
-    # 提取本段正文中的高频词，并入防复读黑名单
+    # 提取本段正文中的高频短语，并入防复读黑名单（先进先出、封顶 12 条）
     new_cliches = _extract_recent_cliches(prose)
     if isinstance(runtime_state, RuntimeStateV2):
-        runtime_state.editorial_context.banned_repetitions_next_beat = list(
-            set(runtime_state.editorial_context.banned_repetitions_next_beat + new_cliches)
+        runtime_state.editorial_context.banned_repetitions_next_beat = _merge_banned(
+            list(runtime_state.editorial_context.banned_repetitions_next_beat), new_cliches
         )
         runtime_state.editorial_context.last_beat_ending_state = prose[-150:]
 

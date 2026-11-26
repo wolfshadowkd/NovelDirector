@@ -26,6 +26,7 @@ from app.services import kernel as kernel_service
 from app.services import onboarding as legacy_onboarding
 from app.services import opening_conditions as opening_service
 from app.services.arch_v2 import contract_constitution, documents, provenance, unknown
+from app.services.character_roles import normalize_character_role
 from app.services.common import transaction
 
 STEPS = ("kernel", "bible", "genesis", "contract", "planning")
@@ -183,10 +184,12 @@ async def confirm_bible(
     if not isinstance(document, dict) or not document:
         raise Conflict("Bible 文档为空，不能确认", details={"project_id": project_id})
 
+    from app.services import bible as bible_service
+    clean_document = bible_service.standardize_bible_document(document)
     version_row = await documents.write_bible_document(
         session,
         project_id,
-        document,
+        clean_document,
         status="draft",
         source="author_confirmed",
         change_reason=change_reason or "开书第二步确认",
@@ -563,12 +566,7 @@ async def contract_preview(
 
 
 def _characters_from_bible(document: dict[str, Any]) -> list[dict[str, Any]]:
-    """把 Bible 文档里的人物收成 `complete_onboarding` 认的形状。
-
-    Bible 的人物是 `{identity: {value}, role: {value}, core_desire: ...}`（带
-    来源与确认状态的字段包装），建书却要 `{name, role}` 的扁平对象。直接透传
-    会让每个角色都落成「未命名」——名字读的是顶层 `name`，包装层里没有。
-    """
+    """把 Bible 文档（兼容 v1 包装层与 NovelBibleV2 扁平层）的人物收成 `complete_onboarding` 认的形状。"""
     out: list[dict[str, Any]] = []
     seen: set[str] = set()
     for raw in document.get("characters") or []:
@@ -584,10 +582,36 @@ def _characters_from_bible(document: dict[str, Any]) -> list[dict[str, Any]]:
         if not name or name in seen:
             continue
         seen.add(name)
-        role = raw.get("role")
-        role_value = role.get("value") if isinstance(role, dict) else role
-        role_text = str(role_value or "supporting").strip()
-        if role_text not in ("protagonist", "antagonist", "supporting", "mentor", "foil"):
-            role_text = "supporting"
-        out.append({"name": name, "role": role_text})
+
+        # NovelBibleV2 使用 role_tier；旧结构使用 role / role.value。
+        # 统一交给 normalize_character_role：它保证输出一定是 `character_role`
+        # 枚举里的值——`mentor`/`foil`/`primary_support` 这些上游词汇直接写库会
+        # 撞枚举，整次建书 500（详见 character_roles 模块的说明）。
+        cid = str(raw.get("character_id") or raw.get("id") or "").strip()
+        role_text = normalize_character_role(
+            raw.get("role_tier") or raw.get("role"), character_id=cid
+        )
+
+        traits = (
+            raw.get("stable_traits")
+            or raw.get("persona_tags")
+            or raw.get("traits")
+            or []
+        )
+        if not isinstance(traits, list):
+            traits = [str(traits)] if traits else []
+
+        out.append(
+            {
+                "character_id": cid,
+                "name": name,
+                "role": role_text,
+                "role_tier": str(raw.get("role_tier") or role_text),
+                "core_desire": str(raw.get("baseline_goal") or raw.get("core_desire") or ""),
+                "core_fear": str(raw.get("core_fear") or ""),
+                "flaw": str(raw.get("flaw") or raw.get("personality") or ""),
+                "traits": [str(t) for t in traits if str(t).strip()],
+                "speech_style": str(raw.get("speech_style") or ""),
+            }
+        )
     return out

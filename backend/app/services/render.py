@@ -71,6 +71,63 @@ class ReviewScores(BaseModel):
     text_checks: dict[str, Any] = {}
 
 
+def _review_scores_from_cache(cached: Any) -> ReviewScores | None:
+    """把执行缓存里的审稿结果转成 `ReviewScores`；不是 V2 形态就返回 None。
+
+    ## 为什么需要这道转换
+
+    `_EXECUTION_STATE_CACHE` 是**跨引擎共享**的。V3 回合引擎放进去的是
+    `ChapterReviewOutputV3`：它的 `scores` 可以为 `None`，而且压根没有
+    `contract_violations` / `actionable_fix_instructions` 这两个字段。
+
+    这里原来按 V2 结构硬读：
+
+        dims = rev_v2.scores.model_dump()          # scores 为 None → AttributeError
+        len(rev_v2.contract_violations) == 0       # 字段不存在 → AttributeError
+
+    这个函数在渲染链路里，一崩就是整章渲染 500，而错误信息里只有
+    「'NoneType' object has no attribute 'model_dump'」，根本看不出是引擎串味。
+
+    ## 为什么不给 V3 编一个分数
+
+    返回 None 时调用方会照常跑一次审稿模型，多花一次调用。这是刻意的：
+    `total_score` 直接决定这一章能不能过闸（`passed = hard_passed and
+    total_score >= review_pass_score`，默认 70）。编一个分数等于伪造放行或
+    拦截的依据——宁可多花一次调用，也不让一个假数字决定正文能不能发。
+    """
+    if cached is None:
+        return None
+
+    scores = getattr(cached, "scores", None)
+    violations = getattr(cached, "contract_violations", None)
+    fixes = getattr(cached, "actionable_fix_instructions", None)
+    if scores is None or violations is None or fixes is None:
+        return None
+
+    dims = scores.model_dump()
+    # 将 v2 的 10 分制标准统一换算成百分制
+    converted_dims = {
+        "hook": float(dims.get("hook_and_cliffhanger", 8) * 10),
+        "emotion_fit": float(dims.get("tone_and_emotion_fit", 8) * 10),
+        "pacing": float(dims.get("pacing_and_anti_water", 8) * 10),
+        "payoff_density": float(dims.get("payoff_and_tension", 8) * 10),
+        "ooc": float(dims.get("character_voice_and_ooc", 8) * 10),
+        "water": float(dims.get("pacing_and_anti_water", 8) * 10),
+        "pov": float(dims.get("pov_consistency", 8) * 10),
+    }
+    total = sum(converted_dims.values()) / len(converted_dims)
+    return ReviewScores(
+        dimensions=converted_dims,
+        total_score=round(total, 1),
+        hard_checks={"no_contract_violations": len(violations) == 0},
+        text_checks={
+            "actionable_fix_instructions": fixes,
+            "contract_violations": violations,
+        },
+    )
+
+
+
 def _key(prefix: str, value: str | None, *, fallback: str | None = None) -> str:
     """Build an idempotency key.
 
@@ -1523,32 +1580,10 @@ async def review_chapter(
     rev_v2 = cache_ctx.get("review_result") if cache_ctx else None
 
     degraded_review = False
-    if rev_v2:
-        dims = rev_v2.scores.model_dump()
-        # 将 v2 的 10 分制标准统一换算成百分制
-        converted_dims = {
-            "hook": float(dims.get("hook_and_cliffhanger", 8) * 10),
-            "emotion_fit": float(dims.get("tone_and_emotion_fit", 8) * 10),
-            "pacing": float(dims.get("pacing_and_anti_water", 8) * 10),
-            "payoff_density": float(dims.get("payoff_and_tension", 8) * 10),
-            "ooc": float(dims.get("character_voice_and_ooc", 8) * 10),
-            "water": float(dims.get("pacing_and_anti_water", 8) * 10),
-            "pov": float(dims.get("pov_consistency", 8) * 10),
-        }
-        total = sum(converted_dims.values()) / len(converted_dims)
-        hard_checks_dict = {
-            "no_contract_violations": len(rev_v2.contract_violations) == 0,
-        }
-        validated = ReviewScores(
-            dimensions=converted_dims,
-            total_score=round(total, 1),
-            hard_checks=hard_checks_dict,
-            text_checks={
-                "actionable_fix_instructions": rev_v2.actionable_fix_instructions,
-                "contract_violations": rev_v2.contract_violations,
-            },
-        )
-    else:
+    # 只有「确实是 V2 审稿结果」才走缓存捷径；V3 的结果会返回 None，
+    # 落到下面照常跑审稿模型（详见 `_review_scores_from_cache` 的说明）。
+    validated = _review_scores_from_cache(rev_v2)
+    if validated is None:
         res = await model_gateway.invoke(
             node="reviewer",
             messages=messages,
@@ -2069,6 +2104,31 @@ async def finalize_chapter(
                 "word_count": int(chapter.get("word_count") or 0),
             },
         )
+
+        # 同步写入 canon_events，让正典与依赖看板即时可见定稿里程碑事件
+        try:
+            from app.services.arch_v2 import canon as canon_v2
+
+            existing_canon = await fetch_one(
+                session,
+                "SELECT id FROM canon_events WHERE project_id = :pid AND chapter_id = :cid AND status = 'committed' LIMIT 1",
+                pid=project_id,
+                cid=chapter_id,
+            )
+            if not existing_canon:
+                chap_no = int(vector.get("chapter_no") or chapter.get("chapter_no") or 0)
+                recap_text = (version.get("content") or "").strip()[:150]
+                await canon_v2.record_event(
+                    session,
+                    project_id,
+                    chapter_no=chap_no,
+                    chapter_id=chapter_id,
+                    event_type="chapter_finalize",
+                    description=f"第{chap_no}章正式定稿入库：{recap_text}...",
+                    status="committed",
+                )
+        except Exception as exc:
+            logger.warning("定稿写入 canon_events 异常: %s", exc)
 
     return {
         "chapter_id": chapter_id,

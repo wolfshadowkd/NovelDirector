@@ -1,15 +1,93 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import { api } from "../api";
+import { ApiError, api } from "../api";
 import type {
   Chapter,
   ChapterExecutionContextView,
+  ChapterGateDetail,
   ForeshadowState,
   NarrativeArc,
   StateView,
   WorkingStateResponse,
 } from "../types";
 import { Badge, Card, Empty, errorText, Spinner } from "./ui";
+
+/** 闸门失败时 `details.failed_checks` 里的人话标签。 */
+const CHECK_LABEL: Record<string, string> = {
+  C1_hook: "开篇 300 字内必须有钩子",
+  C2_waypoints: "必达路标必须全部兑现",
+  C3_exit_hook: "章末钩子必须落地",
+  C4_mechanism: "金手指机制必须可视化",
+  C5_voice: "人物声音与性别指代一致",
+  C6_no_repeat: "不得重演已演过的拍",
+  C7_metrics: "字数与事件密度达标",
+  C8_contract: "契约红线不得违背",
+  C9_leak: "不得泄露未到期的真相",
+};
+
+const ROUTE_LABEL: Record<string, string> = {
+  blueprint: "结构层（章节蓝图）",
+  director: "导演层（回合方案）",
+  editor: "编辑层（定向精修）",
+};
+
+/** 闸门路由 → 作者该按哪个按钮。最上游的层先修，否则下游改了也白改。 */
+const ROUTE_HINT: Record<string, string> = {
+  blueprint: "问题在结构层：路标或钩子本身没设计好，重出章节蓝图后再推演。",
+  director: "问题在导演层：这几拍的方案就不对，回到推演台换方案重演。",
+  editor: "问题在文字层：结构与情节没问题，让编辑定向精修即可。",
+};
+
+/** 归一化之后的缺项：一律有 `check_id`，其余可选。 */
+type FailedCheck = {
+  check_id: string;
+  question?: string;
+  evidence?: string;
+  fix?: string;
+};
+
+/**
+ * 把 `failed_checks` 归一化成对象数组。
+ *
+ * 后端有**两种形状同时在线**，而且都不算错：
+ * - `chapters.gate_detail`（视图里读到的）：`{check_id, evidence, fix}`
+ * - 409 `GATE_FAILED` 的 `details`：完整的 CheckItem，多 `question` / `passed`
+ *
+ * 早期版本还直接给过裸字符串。渲染前不归一化就会抛
+ * `Objects are not valid as a React child (found: object with keys
+ * {check_id, question, passed, evidence, fix})` —— 整页白屏。
+ */
+function normalizeFailedChecks(raw: unknown): FailedCheck[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.map((item, idx) => {
+    if (typeof item === "string") return { check_id: item };
+    if (item && typeof item === "object") {
+      const obj = item as Record<string, unknown>;
+      const id = obj.check_id ?? obj.id;
+      return {
+        check_id: typeof id === "string" && id ? id : `#${idx + 1}`,
+        question: typeof obj.question === "string" ? obj.question : undefined,
+        evidence: typeof obj.evidence === "string" ? obj.evidence : undefined,
+        fix: typeof obj.fix === "string" ? obj.fix : undefined,
+      };
+    }
+    return { check_id: String(item) };
+  });
+}
+
+/** 清单条目可能是字符串，也可能是对象——一律转成能渲染的文本，绝不塞对象进 JSX。 */
+function textOf(item: unknown): string {
+  if (typeof item === "string") return item;
+  if (item === null || item === undefined) return "";
+  if (typeof item === "number" || typeof item === "boolean") return String(item);
+  if (typeof item === "object") {
+    const obj = item as Record<string, unknown>;
+    const label = obj.text ?? obj.content ?? obj.description ?? obj.item ?? obj.check_id;
+    if (typeof label === "string") return label;
+    return JSON.stringify(item);
+  }
+  return String(item);
+}
 
 const TYPE_LABEL: Record<string, string> = {
   advance_main: "推进主线",
@@ -95,7 +173,18 @@ export function DirectorDesk({
   const [execBusy, setExecBusy] = useState<string | null>(null);
   const [actorPreviews, setActorPreviews] = useState<Record<string, string>>({});
   const [actorBusy, setActorBusy] = useState<Record<string, boolean>>({});
+  /** 闸门没过时的缺项清单（来自 409 GATE_FAILED 的 details，或视图里的 gate_detail） */
+  const [gateDetail, setGateDetail] = useState<ChapterGateDetail | null>(null);
+  /** 最近一次 409 的针对性提示，比笼统的 errorText 更有用 */
+  const [execHint, setExecHint] = useState<string | null>(null);
   const inFlightRef = useRef(false);
+
+  // 缺项清单可能来自视图（gate_detail）或 409 的 details，形状不同；统一在这里
+  // 归一化，渲染处只管画。见 `normalizeFailedChecks`。
+  const failedChecks = useMemo(
+    () => normalizeFailedChecks(gateDetail?.failed_checks),
+    [gateDetail]
+  );
 
   const loadExecutionContext = useCallback(async () => {
     if (inFlightRef.current) return;
@@ -145,12 +234,34 @@ export function DirectorDesk({
 
   async function handleSelectAndRender(optionId: string) {
     setExecBusy(`render-${optionId}`);
+    setExecHint(null);
     try {
-      const nextCtx = await api.selectAndRenderTurn(projectId, chapter.id, { option_id: optionId });
+      const nextCtx = await api.selectAndRenderTurn(projectId, chapter.id, {
+        option_id: optionId,
+        // 乐观锁：双击「选定并渲染」时第二次会被 409 挡住，不会渲染两遍同一拍
+        expected_state_version: execCtx?.state_version,
+      });
       setExecCtx(nextCtx);
       onChanged();
     } catch (err) {
-      setLocalNotice(errorText(err));
+      if (err instanceof ApiError && err.code === "BEAT_REPEATED") {
+        // 这一拍本章已经演过：不重渲染，换一个方案
+        const details = (err.details ?? {}) as {
+          repeated_from_turn?: number;
+          action?: string;
+        };
+        setExecHint(
+          `⚠️「${details.action ?? "这一拍"}」在第 ${details.repeated_from_turn ?? "?"} 回合已经演过了。` +
+            `换一个方案——同一件事再演一遍，读者会当场出戏。`
+        );
+      } else if (err instanceof ApiError && err.code === "IDEMPOTENCY_MISMATCH") {
+        // 版本过期（多为双击或另一标签页已提交）：直接刷新，不再烧一次渲染
+        setExecHint("这一回合已被处理过（可能是重复点击）。已刷新到最新进度，请确认后继续。");
+        await loadExecutionContext();
+        return;
+      } else {
+        setLocalNotice(errorText(err));
+      }
     } finally {
       setExecBusy(null);
     }
@@ -174,10 +285,74 @@ export function DirectorDesk({
 
   async function handleFinalizeGate() {
     setExecBusy("gate");
+    setExecHint(null);
     try {
       const finalCtx = await api.finalizeChapterGate(projectId, chapter.id, 1);
       setExecCtx(finalCtx);
+      setGateDetail(finalCtx.gate_detail ?? null);
       onChanged();
+    } catch (err) {
+      if (err instanceof ApiError && err.code === "GATE_FAILED") {
+        // 409：产物与质量契约冲突。展示缺项清单 + 「重出该层 / 人工放行」两条路，
+        // 而不是让作者对着一个红色 toast 猜哪里不对。
+        const details = (err.details ?? {}) as ChapterGateDetail;
+        setGateDetail(details);
+        setExecHint(
+          `🚧 质量闸门未通过（${ROUTE_LABEL[String(details.route ?? "")] ?? "未知层"}）。` +
+            (ROUTE_HINT[String(details.route ?? "")] ?? "")
+        );
+        // 视图里的 status 已变成 needs_human，重新拉一次让界面同步
+        await loadExecutionContext();
+      } else {
+        setLocalNotice(errorText(err));
+      }
+    } finally {
+      setExecBusy(null);
+    }
+  }
+
+  async function handleOverrideGate() {
+    const reason = window.prompt(
+      "人工放行需要留下理由（会写进 chapters.gate_detail.override，可追溯）：\n" +
+        "例如「开篇留白是刻意的，第 2 章回收」"
+    );
+    if (!reason || reason.trim().length < 2) return;
+    setExecBusy("override");
+    try {
+      await api.overrideChapterGate(projectId, chapter.id, reason.trim());
+      setGateDetail((prev) => ({
+        ...(prev ?? {}),
+        override: { reason: reason.trim(), at: new Date().toISOString() },
+      }));
+      setLocalNotice("✅ 已人工放行本章，放行理由已记录。");
+      await loadExecutionContext();
+      onChanged();
+    } catch (err) {
+      setLocalNotice(errorText(err));
+    } finally {
+      setExecBusy(null);
+    }
+  }
+
+  async function handleRegeneratePressure() {
+    const reason = window.prompt(
+      "重出本章压力包会换掉对抗者/手段/代价/倒计时，已生成的回合方案作废。\n" +
+        "想强调什么？（可留空，例如「换一个更硬的对手」）",
+      ""
+    );
+    if (reason === null) return;
+    setExecBusy("pressure");
+    try {
+      const res = await api.regenerateChapterPressure(projectId, chapter.id, {
+        reason,
+        keep_spent: true,
+      });
+      setLocalNotice(
+        res.persisted
+          ? "🔄 本章压力包已重出并写回蓝图。"
+          : "🔄 压力包已重出（仅本次会话生效，写回蓝图失败，已记录日志）。"
+      );
+      await loadExecutionContext();
     } catch (err) {
       setLocalNotice(errorText(err));
     } finally {
@@ -200,6 +375,14 @@ export function DirectorDesk({
   }
 
   async function handleFinalize() {
+    if (!workingState?.session) {
+      if (execCtx && !execCtx.is_committed) {
+        await handleCommitRollover();
+        return;
+      }
+      setLocalNotice("当前章节已接入 Director v3.0 推演；如需终稿入库发布，请前往正文与校审台点击「🏆 定稿并入库」。");
+      return;
+    }
     if (
       !window.confirm(
         "确认定稿本章？本章所有沙盒暂存状态将原子合并提交入正典 (Canon State)，不可回滚。"
@@ -403,29 +586,52 @@ export function DirectorDesk({
           subtitle="推进过程以对话时间线呈现，汇聚回合试演、Delta 状态事实与选择留痕。"
           actions={
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              {workingState?.session && workingState.session.status === "in_progress" && (
-                <span title="当前章节处于草稿沙盒中，生成的状态仅对本章工作区可见">
-                  <Badge tone="warn">
-                    沙盒草稿 ({workingState.deltas_count} 条变更)
-                  </Badge>
-                </span>
-              )}
-              {workingState?.session?.status === "finalized" ? (
+              {chapter.status === "finalized" || execCtx?.status === "finalized" || workingState?.session?.status === "finalized" ? (
                 <Badge tone="good">正典已定稿</Badge>
               ) : (
-                <button
-                  className="primary small"
-                  disabled={busy || finalizing}
-                  onClick={handleFinalize}
-                  title="将本章草稿沙盒内的全部工作状态原子合并提交为不可逆的故事正典"
-                >
-                  {finalizing ? <Spinner /> : "定稿并提交正典"}
-                </button>
+                <>
+                  {workingState?.session && workingState.session.status === "in_progress" && (
+                    <>
+                      <span title="当前章节处于草稿沙盒中，生成的状态仅对本章工作区可见">
+                        <Badge tone="warn">
+                          沙盒草稿 ({workingState.deltas_count} 条变更)
+                        </Badge>
+                      </span>
+                      <button
+                        className="primary small"
+                        disabled={busy || finalizing}
+                        onClick={handleFinalize}
+                        title="将本章草稿沙盒内的全部工作状态原子合并提交为不可逆的故事正典"
+                      >
+                        {finalizing ? <Spinner /> : "定稿并提交正典"}
+                      </button>
+                    </>
+                  )}
+                  {execCtx && execCtx.status === "turns_completed" && !execCtx.is_committed && (
+                    <button
+                      className="primary small"
+                      disabled={!!execBusy}
+                      onClick={handleCommitRollover}
+                      title="对账本章状态并提交 Canon 快照，推进跨章结算"
+                    >
+                      {execBusy === "commit" ? <Spinner /> : "跨章对账结算"}
+                    </button>
+                  )}
+                  {chapter.status !== "finalized" && onOpenManuscript && (
+                    <button
+                      className="ghost small"
+                      onClick={onOpenManuscript}
+                      title="前往正文与校审台进行深度润色与入库定稿"
+                    >
+                      校审台定稿 →
+                    </button>
+                  )}
+                </>
               )}
               {execCtx ? (
                 <Badge tone={execCtx.status === "finalized" ? "good" : "accent"}>
                   {execCtx.status === "finalized"
-                    ? "正典已定稿"
+                    ? "推演已封印"
                     : `第 ${execCtx.current_turn} / ${execCtx.estimated_turns} 回合`}
                 </Badge>
               ) : (
@@ -451,10 +657,24 @@ export function DirectorDesk({
                 type="button"
                 className="primary"
                 onClick={handleRunAutopilot}
-                disabled={!!execBusy || execCtx.status === "finalized"}
-                style={{ background: "linear-gradient(135deg, #d4af37, #aa8010)", border: "none", color: "#111", fontWeight: 700 }}
+                disabled={!!execBusy || execCtx.status === "finalized" || chapter.status === "finalized"}
+                style={{
+                  background:
+                    execCtx.status === "finalized" || chapter.status === "finalized"
+                      ? "#21262d"
+                      : "linear-gradient(135deg, #d4af37, #aa8010)",
+                  border: "none",
+                  color: execCtx.status === "finalized" || chapter.status === "finalized" ? "#8b949e" : "#111",
+                  fontWeight: 700,
+                }}
               >
-                {execBusy === "autopilot" ? <Spinner label="巡航跑完全章中…" /> : "🚀 自动巡航跑完全章 (Autopilot)"}
+                {execBusy === "autopilot" ? (
+                  <Spinner label="巡航跑完全章中…" />
+                ) : execCtx.status === "finalized" || chapter.status === "finalized" ? (
+                  "🔒 本章已定稿入库"
+                ) : (
+                  "🚀 自动巡航跑完全章 (Autopilot)"
+                )}
               </button>
             )}
           </div>
@@ -462,9 +682,17 @@ export function DirectorDesk({
           <div className="v3-execution-container">
               {execLoading && !execCtx && (
                 <div style={{ textAlign: "center", padding: "40px 20px", background: "#161920", borderRadius: "8px", border: "1px dashed #c9a96b", marginBottom: "16px" }}>
-                  <Spinner label="正在初始化动态场景回合推演台（构思第 1 回合场景推进方案中）…" />
+                  <Spinner
+                    label={
+                      chapter.status === "finalized"
+                        ? "正在加载本章定稿执行视界…"
+                        : "正在初始化动态场景回合推演台（构思第 1 回合场景推进方案中）…"
+                    }
+                  />
                   <p className="muted small" style={{ marginTop: "12px" }}>
-                    正在结合章节蓝图路标、世界快照与契约护栏，由 Director v3.0 实时生成 3 组差异化推进方案，请稍候…
+                    {chapter.status === "finalized"
+                      ? "本章已完成定稿入库，正在载入正典状态快照与完整终稿正文…"
+                      : "正在结合章节蓝图路标、世界快照与契约护栏，由 Director v3.0 实时生成 3 组差异化推进方案，请稍候…"}
                   </p>
                 </div>
               )}
@@ -492,7 +720,14 @@ export function DirectorDesk({
                     </div>
                     <div style={{ display: "flex", gap: "12px", fontSize: "13px" }}>
                       <span className="muted">本回合预算: <b>~{execCtx.turn_budget} 字</b></span>
-                      <span className="muted">已生成: <b>{execCtx.current_chars} / {execCtx.target_word_count} 字</b></span>
+                      {/* 双口径：target_word_count 是平台口径（含标点），所以进度按平台口径算；
+                          读者感知的汉字数单独标出，免得作者按汉字数算进度永远"差一截"。 */}
+                      <span className="muted">
+                        已生成: <b>{execCtx.current_chars} / {execCtx.target_word_count} 字</b>
+                        {typeof execCtx.current_hanzi === "number" && execCtx.current_hanzi > 0 && (
+                          <span style={{ color: "#7d8590" }}>（读者口径 {execCtx.current_hanzi} 汉字）</span>
+                        )}
+                      </span>
                     </div>
                   </div>
 
@@ -526,7 +761,146 @@ export function DirectorDesk({
                 </div>
               )}
 
-              {/* 已渲染场景留痕流 (Rendered Scene Turns Stream) */}
+              {/* 针对性提示：409 的具体原因（哪一拍重复了 / 版本已过期） */}
+              {execHint && (
+                <div style={{ background: "#241d10", border: "1px solid #d29922", borderRadius: "8px", padding: "12px 16px", marginBottom: "16px", display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: "12px" }}>
+                  <div style={{ fontSize: "13px", color: "#f0d5a3", lineHeight: 1.7 }}>{execHint}</div>
+                  <button type="button" className="ghost small" onClick={() => setExecHint(null)}>
+                    知道了
+                  </button>
+                </div>
+              )}
+
+              {/* 压力包（L1）：本章的对抗者 / 手段 / 代价 / 倒计时 */}
+              {execCtx && (
+                <div style={{ background: "#161a22", border: "1px solid #2d3340", borderRadius: "8px", padding: "14px 16px", marginBottom: "16px" }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "8px" }}>
+                    <span style={{ fontSize: "14px", fontWeight: 600, color: "#e6c387" }}>
+                      🗡️ 本章压力包（L1 对抗结构）
+                    </span>
+                    <button
+                      type="button"
+                      className="ghost small"
+                      onClick={handleRegeneratePressure}
+                      disabled={!!execBusy}
+                      title="牌打完了（PressureExhausted）或对手不够硬时，只重出这一章，不动同 arc 的其他章"
+                    >
+                      {execBusy === "pressure" ? <Spinner label="重出中…" /> : "🔄 重出本章压力包"}
+                    </button>
+                  </div>
+                  {execCtx.gate_detail?.pressure_exhausted ? (
+                    <div style={{ fontSize: "12px", color: "#e74c3c" }}>
+                      ⚠️ 本章的牌已打完、升级阶梯也用完了。这不是模型故障——点上面按钮换一批牌。
+                    </div>
+                  ) : (
+                    <div className="muted small" style={{ lineHeight: 1.7 }}>
+                      对手、手段、代价与倒计时由 L0 压力法则派生，Director 每回合从中选一张未打过的牌。
+                      牌打完时会明确报「压力耗尽」，而不是让模型硬编或重复上一张。
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* 本章节拍账本：让作者一眼看到"已经演过什么"，也是判重的依据 */}
+              {execCtx && execCtx.beats && execCtx.beats.length > 0 && (
+                <div style={{ background: "#141820", border: "1px solid #2b313d", borderRadius: "8px", padding: "14px 16px", marginBottom: "16px" }}>
+                  <div style={{ fontSize: "14px", fontWeight: 600, color: "#e6c387", marginBottom: "8px" }}>
+                    🧭 本章已演过的拍（{execCtx.beats.length}）
+                  </div>
+                  <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
+                    {execCtx.beats.map((b) => (
+                      <div key={`beat-${b.turn_no}`} style={{ display: "flex", gap: "10px", fontSize: "12px", color: "#c9d1d9", lineHeight: 1.6 }}>
+                        <span style={{ color: "#7d8590", minWidth: "34px" }}>T{b.turn_no}</span>
+                        <span style={{ color: "#e6c387", minWidth: "60px" }}>{b.actor || "—"}</span>
+                        <span style={{ flex: 1 }}>{b.action || "（未标注）"}</span>
+                        <span style={{ color: "#8b949e", flex: 1 }}>结果：{b.result || "（未记录）"}</span>
+                        <span style={{ color: "#e67e22" }}>代价：{b.cost || "无"}</span>
+                      </div>
+                    ))}
+                  </div>
+                  <div className="muted small" style={{ marginTop: "8px" }}>
+                    这些拍已经发生过了，后续回合不得重演——重复的拍会在渲染前被拦下。
+                  </div>
+                </div>
+              )}
+
+              {/* needs_human：闸门两轮不过，停在这里等作者决策 */}
+              {execCtx && execCtx.status === "needs_human" && (
+                <div style={{ background: "#241416", border: "1px solid #e74c3c", borderRadius: "8px", padding: "16px", marginBottom: "16px" }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "10px" }}>
+                    <div>
+                      <h3 style={{ margin: 0, color: "#ff7b72", fontSize: "15px" }}>
+                        🛑 本章质量闸门未通过，需要你来定夺
+                      </h3>
+                      <p className="muted small" style={{ margin: "4px 0 0" }}>
+                        自动重试已到上限。要么按下面的缺项重出该层，要么留下理由人工放行。
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      className="ghost"
+                      onClick={handleOverrideGate}
+                      disabled={!!execBusy}
+                      style={{ borderColor: "#e74c3c", color: "#ff7b72" }}
+                    >
+                      {execBusy === "override" ? <Spinner label="放行中…" /> : "🔓 人工放行（需填理由）"}
+                    </button>
+                  </div>
+                  {execCtx.gate_detail?.override && (
+                    <div className="muted small" style={{ color: "#2ecc71" }}>
+                      ✅ 已人工放行：{String(execCtx.gate_detail.override.reason ?? "")}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* 闸门缺项清单：来自 409 details 或视图 gate_detail */}
+              {failedChecks.length > 0 && (
+                <div style={{ background: "#1c1414", border: "1px solid #e74c3c", borderRadius: "8px", padding: "16px", marginBottom: "16px" }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "10px" }}>
+                    <h3 style={{ margin: 0, color: "#ff7b72", fontSize: "15px" }}>
+                      🚧 未通过的检查项（{failedChecks.length}）
+                    </h3>
+                    {gateDetail?.route && (
+                      <Badge tone="warn">该重出：{ROUTE_LABEL[gateDetail.route] ?? gateDetail.route}</Badge>
+                    )}
+                  </div>
+                  <ul style={{ margin: 0, paddingLeft: "20px", lineHeight: 1.9, fontSize: "13px" }}>
+                    {failedChecks.map((check, idx) => (
+                      <li key={`${check.check_id}-${idx}`} style={{ color: "#ffb3ad" }}>
+                        <b>{check.check_id}</b> —{" "}
+                        {CHECK_LABEL[check.check_id] ?? check.question ?? "见审查报告"}
+                        {check.evidence && (
+                          <div style={{ color: "#ffb3ad", opacity: 0.85, fontSize: "12px", marginTop: 2 }}>
+                            证据：{check.evidence}
+                          </div>
+                        )}
+                        {check.fix && (
+                          <div style={{ color: "#f0d5a3", fontSize: "12px", marginTop: 2 }}>
+                            怎么改：{check.fix}
+                          </div>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                  {(gateDetail?.must_add?.length ?? 0) > 0 && (
+                    <div style={{ marginTop: "10px", fontSize: "13px", color: "#f0d5a3" }}>
+                      <b>必须补上的内容：</b>
+                      <ul style={{ margin: "4px 0 0", paddingLeft: "20px", lineHeight: 1.8 }}>
+                        {gateDetail!.must_add!.map((m, i) => (
+                          <li key={i}>{textOf(m)}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                  {gateDetail?.route && ROUTE_HINT[gateDetail.route] && (
+                    <div className="muted small" style={{ marginTop: "10px" }}>
+                      {ROUTE_HINT[gateDetail.route]}
+                    </div>
+                  )}
+                </div>
+              )}
+
               {execCtx && execCtx.turn_history && execCtx.turn_history.length > 0 && (
                 <div style={{ display: "flex", flexDirection: "column", gap: "16px", marginBottom: "20px" }}>
                   <div style={{ fontSize: "14px", fontWeight: 600, color: "#e6c387" }}>
@@ -555,17 +929,21 @@ export function DirectorDesk({
                 </div>
               )}
 
-              {/* 质量闸门报告与终审区 (Quality Gate & Reviewer v2.0) */}
-              {execCtx && (execCtx.status === "turns_completed" || execCtx.status === "finalized" || execCtx.review_result) && (
+              {/* 质量闸门报告与终审区 (Quality Gate & Reviewer v3.0) */}
+              {execCtx && (execCtx.status === "turns_completed" || execCtx.status === "finalized" || execCtx.status === "needs_human" || execCtx.review_result) && (
                 <div style={{ background: "#161920", border: "1px solid #d4af37", borderRadius: "8px", padding: "18px", marginBottom: "20px" }}>
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "14px" }}>
                     <div>
-                      <h3 style={{ margin: 0, color: "#d4af37" }}>🏆 全章质量闸门报告 (Reviewer v2.0 & ChapterEditor)</h3>
-                      <p className="muted small" style={{ margin: "4px 0 0" }}>无截断全章商业诊断（0~10分，7分为及格线）与契约红线闭环</p>
+                      <h3 style={{ margin: 0, color: "#d4af37" }}>🏆 全章质量闸门报告 (Reviewer v3.0 & ChapterEditor)</h3>
+                      <p className="muted small" style={{ margin: "4px 0 0" }}>
+                        9 项「是 / 否」二值清单 + 可验证原文证据。不看 0~10 分——分数会漂，证据不会。
+                      </p>
                     </div>
                     {execCtx.review_result ? (
                       <Badge tone={execCtx.review_result.overall_pass ? "good" : "bad"}>
-                        {execCtx.review_result.overall_pass ? "✅ 终审合格通过" : "⚠️ 存在待修病灶"}
+                        {execCtx.review_result.overall_pass
+                          ? "✅ 终审合格通过"
+                          : `⚠️ ${execCtx.review_result.verdict}（${execCtx.review_result.checks?.filter((c) => !c.passed).length ?? 0} 项未过）`}
                       </Badge>
                     ) : (
                       <button className="primary" onClick={handleFinalizeGate} disabled={!!execBusy}>
@@ -576,53 +954,86 @@ export function DirectorDesk({
 
                   {execCtx.review_result && (
                     <>
-                      <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: "10px", marginBottom: "14px" }}>
-                        <div style={{ background: "#1c202a", padding: "10px", borderRadius: "6px" }}>
-                          <div className="muted small">钩子与悬念</div>
-                          <b style={{ fontSize: "18px", color: execCtx.review_result.scores.hook_and_cliffhanger >= 7 ? "#2ecc71" : "#e74c3c" }}>
-                            {execCtx.review_result.scores.hook_and_cliffhanger} <span style={{ fontSize: "12px", color: "#888" }}>/ 10</span>
-                          </b>
+                      {/* 9 项二值清单：未过的项必须带证据与修改指令 */}
+                      {execCtx.review_result.checks?.length > 0 && (
+                        <div style={{ display: "flex", flexDirection: "column", gap: "6px", marginBottom: "14px" }}>
+                          {execCtx.review_result.checks.map((c) => (
+                            <div
+                              key={c.check_id}
+                              style={{
+                                background: c.passed ? "#14211a" : "#241416",
+                                border: `1px solid ${c.passed ? "#2ecc71" : "#e74c3c"}`,
+                                borderRadius: "6px",
+                                padding: "8px 12px",
+                                fontSize: "13px",
+                              }}
+                            >
+                              <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                                <span style={{ color: c.passed ? "#2ecc71" : "#e74c3c", fontWeight: 700 }}>
+                                  {c.passed ? "✓" : "✗"}
+                                </span>
+                                <b style={{ color: "#e6edf3" }}>{c.check_id}</b>
+                                <span className="muted small">
+                                  {CHECK_LABEL[c.check_id] ?? c.question ?? ""}
+                                </span>
+                              </div>
+                              {!c.passed && c.evidence && (
+                                <div style={{ marginTop: "4px", fontSize: "12px", color: "#ffb3ad" }}>
+                                  证据：{c.evidence}
+                                </div>
+                              )}
+                              {!c.passed && c.fix && (
+                                <div style={{ marginTop: "2px", fontSize: "12px", color: "#f0d5a3" }}>
+                                  怎么改：{c.fix}
+                                </div>
+                              )}
+                            </div>
+                          ))}
                         </div>
-                        <div style={{ background: "#1c202a", padding: "10px", borderRadius: "6px" }}>
-                          <div className="muted small">基调与情绪</div>
-                          <b style={{ fontSize: "18px", color: execCtx.review_result.scores.tone_and_emotion_fit >= 7 ? "#2ecc71" : "#e74c3c" }}>
-                            {execCtx.review_result.scores.tone_and_emotion_fit} <span style={{ fontSize: "12px", color: "#888" }}>/ 10</span>
-                          </b>
-                        </div>
-                        <div style={{ background: "#1c202a", padding: "10px", borderRadius: "6px" }}>
-                          <div className="muted small">节奏与去水</div>
-                          <b style={{ fontSize: "18px", color: execCtx.review_result.scores.pacing_and_anti_water >= 7 ? "#2ecc71" : "#e74c3c" }}>
-                            {execCtx.review_result.scores.pacing_and_anti_water} <span style={{ fontSize: "12px", color: "#888" }}>/ 10</span>
-                          </b>
-                        </div>
-                        <div style={{ background: "#1c202a", padding: "10px", borderRadius: "6px" }}>
-                          <div className="muted small">爽点与张力</div>
-                          <b style={{ fontSize: "18px", color: execCtx.review_result.scores.payoff_and_tension >= 7 ? "#2ecc71" : "#e74c3c" }}>
-                            {execCtx.review_result.scores.payoff_and_tension} <span style={{ fontSize: "12px", color: "#888" }}>/ 10</span>
-                          </b>
-                        </div>
-                        <div style={{ background: "#1c202a", padding: "10px", borderRadius: "6px" }}>
-                          <div className="muted small">人物语言与防OOC</div>
-                          <b style={{ fontSize: "18px", color: execCtx.review_result.scores.character_voice_and_ooc >= 7 ? "#2ecc71" : "#e74c3c" }}>
-                            {execCtx.review_result.scores.character_voice_and_ooc} <span style={{ fontSize: "12px", color: "#888" }}>/ 10</span>
-                          </b>
-                        </div>
-                        <div style={{ background: "#1c202a", padding: "10px", borderRadius: "6px" }}>
-                          <div className="muted small">POV视角一致性</div>
-                          <b style={{ fontSize: "18px", color: execCtx.review_result.scores.pov_consistency >= 7 ? "#2ecc71" : "#e74c3c" }}>
-                            {execCtx.review_result.scores.pov_consistency} <span style={{ fontSize: "12px", color: "#888" }}>/ 10</span>
-                          </b>
-                        </div>
-                      </div>
+                      )}
 
-                      {execCtx.review_result.contract_violations && execCtx.review_result.contract_violations.length > 0 && (
-                        <div style={{ background: "rgba(231, 76, 60, 0.1)", border: "1px solid #e74c3c", padding: "8px 12px", borderRadius: "6px", marginBottom: "10px" }}>
-                          <b style={{ color: "#e74c3c" }}>⚠️ 契约违背项：</b>
-                          <ul style={{ margin: "4px 0 0", paddingLeft: "20px" }}>
-                            {execCtx.review_result.contract_violations.map((v, i) => (
-                              <li key={i} style={{ color: "#ff8b80" }}>{v}</li>
-                            ))}
-                          </ul>
+                      {/* 分数只作趋势参考，可能为 null */}
+                      {execCtx.review_result.scores && (
+                        <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: "10px", marginBottom: "14px" }}>
+                          {([
+                            ["钩子与悬念", execCtx.review_result.scores.hook_and_cliffhanger],
+                            ["基调与情绪", execCtx.review_result.scores.tone_and_emotion_fit],
+                            ["节奏与去水", execCtx.review_result.scores.pacing_and_anti_water],
+                            ["爽点与张力", execCtx.review_result.scores.payoff_and_tension],
+                            ["人物语言与防OOC", execCtx.review_result.scores.character_voice_and_ooc],
+                            ["POV视角一致性", execCtx.review_result.scores.pov_consistency],
+                          ] as [string, number][]).map(([label, value]) => (
+                            <div key={label} style={{ background: "#1c202a", padding: "10px", borderRadius: "6px" }}>
+                              <div className="muted small">{label}（仅参考）</div>
+                              <b style={{ fontSize: "18px", color: value >= 7 ? "#2ecc71" : "#e74c3c" }}>
+                                {value} <span style={{ fontSize: "12px", color: "#888" }}>/ 10</span>
+                              </b>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      {/* 定向精修的必补 / 必改 / 必删清单 */}
+                      {execCtx.review_result.rewrite_brief && (
+                        <div style={{ display: "grid", gap: "8px", marginBottom: "10px" }}>
+                          {([
+                            ["must_add", "必须补上", "#2ecc71"],
+                            ["must_change", "必须改写", "#d29922"],
+                            ["must_cut", "必须删掉", "#e74c3c"],
+                          ] as [string, string, string][]).map(([key, label, color]) => {
+                            const items = (execCtx.review_result?.rewrite_brief as Record<string, string[] | undefined>)?.[key];
+                            if (!items || items.length === 0) return null;
+                            return (
+                              <div key={key} style={{ background: "#1a1e27", borderLeft: `3px solid ${color}`, padding: "8px 12px", borderRadius: "4px", fontSize: "12px" }}>
+                                <b style={{ color }}>{label}：</b>
+                                <ul style={{ margin: "4px 0 0", paddingLeft: "18px", color: "#c9d1d9", lineHeight: 1.7 }}>
+                                  {items.map((item, i) => (
+                                    <li key={i}>{textOf(item)}</li>
+                                  ))}
+                                </ul>
+                              </div>
+                            );
+                          })}
                         </div>
                       )}
 

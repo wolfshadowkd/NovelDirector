@@ -31,7 +31,7 @@ def clean_endpoint_cache():
     gw._JSON_MODE_REJECTED.clear()
 
 
-def _install(monkeypatch, client_cls) -> None:
+def _install(monkeypatch, client_cls, *, thinking_mode: str = "off") -> None:
     monkeypatch.setattr(gw.httpx, "AsyncClient", client_cls)
     monkeypatch.setattr(
         gw.model_config_manager,
@@ -44,6 +44,11 @@ def _install(monkeypatch, client_cls) -> None:
             temperature=0.7,
             max_tokens=8192,
             fallback_to_fake=False,
+            # 默认 thinking_mode="off"：本文件测的是 response_format 的往返与重试。
+            # `auto` 下本地端点的未知模型会跳过语法遮罩（因为 response_format 会掐掉
+            # 思考，见 model_gateway.resolve_thinking 的实测记录），那样就测不到了。
+            # 思考相关的断言集中在 test_thinking_mode.py。
+            thinking_mode=thinking_mode,
         ),
     )
     monkeypatch.setattr(
@@ -399,7 +404,7 @@ async def test_plain_text_truncated_retries(monkeypatch):
 async def test_reasoning_models_skip_response_format_to_preserve_thinking(monkeypatch):
     """思考推理模型（如 Inkling, DeepSeek-R1 等）不应注入硬语法 response_format，避免压制思考链。"""
     client = _RecordingClient(reject_times=0)
-    _install(monkeypatch, client)
+    _install(monkeypatch, client, thinking_mode="auto")
     monkeypatch.setattr(
         gw.model_config_manager, "get_model_for_node", lambda node: "Inkling-2-Mini-oQ4e-mtp"
     )
@@ -419,7 +424,7 @@ async def test_reasoning_models_skip_response_format_to_preserve_thinking(monkey
 async def test_reasoning_models_inject_thinking_convergence_directive(monkeypatch):
     """思考推理模型在无约束提示词时，全局自动在 system 提示词中注入思考收敛硬约束。"""
     client = _RecordingClient(reject_times=0)
-    _install(monkeypatch, client)
+    _install(monkeypatch, client, thinking_mode="auto")
     monkeypatch.setattr(
         gw.model_config_manager, "get_model_for_node", lambda node: "Inkling-2-Mini-oQ4e-mtp"
     )

@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import tempfile
 from pathlib import Path
 
 from app.core.config import REPO_ROOT, Settings
@@ -20,6 +21,8 @@ def test_bare_relative_log_dir_is_anchored_to_repo_root() -> None:
     assert Path(Settings(log_dir="logs").log_dir) == REPO_ROOT / "logs"
 
 
-def test_absolute_log_dir_is_left_alone(tmp_path: Path) -> None:
-    target = tmp_path / "somewhere"
-    assert Path(Settings(log_dir=str(target)).log_dir) == target
+def test_absolute_log_dir_is_left_alone() -> None:
+    # 不用 pytest 的 tmp_path：它建 `pytest-of-<user>` 时会被沙箱拦成 EEXIST。
+    with tempfile.TemporaryDirectory() as tmp:
+        target = Path(tmp) / "somewhere"
+        assert Path(Settings(log_dir=str(target)).log_dir) == target
