@@ -98,7 +98,7 @@ class ClockState(BaseModel):
 
 
 class CostEntry(BaseModel):
-    """代价。不可逆才有重量——「失去记忆」不够，「忘记顾言的名字」才够。"""
+    """代价。不可逆才有重量——「失去记忆」不够，「忘记最重要那个人的名字」才够。"""
 
     model_config = ConfigDict(extra="ignore")
 
@@ -162,6 +162,10 @@ class SpentMaterial(BaseModel):
     actor: str
     method: str
     cost: str
+    #: 代价表里的 id。模型写进 `cost_paid.cost` 的是它自己那句话，和代价表文案
+    #: 永远不是同一个字符串——只按文本判重，同一张牌每回合都能再打一遍。
+    #: 旧数据没有这个字段，按文本比即可。
+    cost_id: str = ""
     escalated: bool = False
 
 
@@ -183,10 +187,25 @@ class ChapterPressure(BaseModel):
         description="已到期的钟。ChapterStateCommitter 据此确认「倒计时确实兑现了」，而不是悄悄续期",
     )
 
-    def is_spent(self, actor: str, method: str, cost: str) -> bool:
-        return any(
-            s.actor == actor and s.method == method and s.cost == cost for s in self.spent
-        )
+    def is_spent(self, actor: str, method: str, cost: str, cost_id: str = "") -> bool:
+        """这张牌是不是已经打过。
+
+        优先按 `cost_id` 比，文本只作兜底（旧账本没有 id）。只比文本是不够的：
+        Director 写进 `cost_paid.cost` 的是它自己那句话，而代价表里存的是另一句
+        话，两边永远对不上——于是同一张牌可以每回合重复打，"不许重复"形同虚设。
+
+        `actor` / `method` 传 `"*"` 表示该维不限制（"谁打的都算打过这张代价"）。
+        """
+        for s in self.spent:
+            if actor and actor != "*" and s.actor != actor:
+                continue
+            if method and method != "*" and s.method != method:
+                continue
+            if cost_id and s.cost_id and s.cost_id == cost_id:
+                return True
+            if cost and s.cost == cost:
+                return True
+        return False
 
 
 class PressureExhausted(RuntimeError):

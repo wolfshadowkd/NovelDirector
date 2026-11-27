@@ -274,6 +274,8 @@ class TestFinalizeWritesChapterStatus:
         with (
             patch.object(ce, "run_chapter_state_committer", AsyncMock(return_value=reconcile)),
             patch.object(ce, "_find_next_chapter_blueprint", AsyncMock(return_value=None)),
+            # 结算的前置条件：正文已经入库（否则 409，见 test_commit_refuses_without_prose）。
+            patch.object(ce, "fetch_one", AsyncMock(return_value={"id": "ver_1"})),
             patch.object(
                 ce, "commit_chapter_and_rollover", return_value=(committed, snapshot_record)
             ),
@@ -298,3 +300,42 @@ class TestFinalizeWritesChapterStatus:
         assert params["cid"] == "chap_x"
 
         ce._EXECUTION_STATE_CACHE.pop(cache_key, None)
+
+
+@pytest.mark.asyncio
+async def test_commit_refuses_when_chapter_has_no_prose_version():
+    """没有正文版本就不能结算：否则 chapters.status 变成 finalized 而正文为空。
+
+    2026-11-26 的真实事故：导演台推演完直接点「定稿」→ `commit-rollover`
+    → status=finalized，chapter_versions 零条，正文与校审台显示「还没有正文」，
+    渲染按钮又因为 finalized 被判 immutable 而全灰。
+    """
+    from app.core.errors import Conflict
+
+    cache_key = "proj_y:chap_y"
+    ce._EXECUTION_STATE_CACHE[cache_key] = {
+        "project_id": "proj_y",
+        "chapter_id": "chap_y",
+        "chapter_no": 1,
+        "blueprint": None,
+        "runtime_state": None,
+        "full_prose": "正文只活在内存里。",
+        "turn_history": [],
+    }
+
+    session = AsyncMock()
+    with (
+        patch.object(ce, "fetch_one", AsyncMock(return_value=None)),
+        patch.object(ce, "run_chapter_state_committer", AsyncMock()) as committer,
+    ):
+        with pytest.raises(Conflict) as exc:
+            await ce.reconcile_and_commit_chapter(session, "proj_y", "chap_y")
+
+    assert "正文还没入库" in str(exc.value)
+    committer.assert_not_awaited(), "拦在花 LLM 对账之前，别先烧一次模型调用"
+    executed = [str(c.args[0]) for c in session.execute.call_args_list if c.args]
+    assert not [sql for sql in executed if "status = 'finalized'" in sql], (
+        "没有正文时绝不能把章节标成 finalized"
+    )
+
+    ce._EXECUTION_STATE_CACHE.pop(cache_key, None)

@@ -30,12 +30,29 @@ def normalize_preset(preset: str | None) -> str:
     return preset if preset in _FACTOR else DEFAULT_PRESET
 
 
-def resolve_target(profile_min: int | None, profile_max: int | None, preset: str | None) -> int:
+def resolve_target(
+    profile_min: int | None,
+    profile_max: int | None,
+    preset: str | None,
+    preferred: int | None = None,
+) -> int:
+    """Resolve the per-chapter target.
+
+    `preferred` 是作者建书时填的「单章字数」（`projects.chapter_word_target`）。
+
+    它只在**标准档**生效。compact / rich 是作者在导演台显式点的，代表"这一章我
+    要短/要长"，必须压过建书时的全局值；而标准档是默认值，分不清"从没动过"和
+    "点回标准"，所以按建书时的值算——否则作者填的 2800 会被静默改成平台中点
+    2500，而他永远不会知道是哪里改的。
+    """
     low = int(profile_min or 2000)
     high = int(profile_max or 2500)
     if high < low:
         low, high = high, low
-    factor = _FACTOR[normalize_preset(preset)]
+    chosen = normalize_preset(preset)
+    if preferred and chosen == DEFAULT_PRESET:
+        return max(low, min(high, int(preferred)))
+    factor = _FACTOR[chosen]
     return round(low + (high - low) * factor)
 
 
@@ -43,6 +60,7 @@ def beat_plan(
     profile_min: int | None,
     profile_max: int | None,
     preset: str | None,
+    preferred_target: int | None = None,
 ) -> dict[str, Any]:
     """Target words + derived Beat count for one chapter."""
     low = int(profile_min or 2000)
@@ -50,7 +68,7 @@ def beat_plan(
     if high < low:
         low, high = high, low
     chosen = normalize_preset(preset)
-    target = resolve_target(low, high, chosen)
+    target = resolve_target(low, high, chosen, preferred_target)
     beat_count = max(MIN_BEATS, min(MAX_BEATS, round(target / BEAT_NOMINAL_WORDS)))
     beat_words = max(BEAT_MIN_WORDS, min(BEAT_MAX_WORDS, round(target / beat_count)))
     return {

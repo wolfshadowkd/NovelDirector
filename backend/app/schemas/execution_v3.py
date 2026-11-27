@@ -118,7 +118,7 @@ class CostPaidV3(BaseModel):
     """本方案让主角付出的代价。必须具体到可拍。"""
 
     cost_id: str = ""
-    cost: str = Field(default="", description="付出什么：忘记顾言的名字，而不是「消耗生命力」")
+    cost: str = Field(default="", description="付出什么：忘记某个具体的人的名字，而不是「消耗生命力」")
     irreversible: bool = False
 
 
@@ -217,6 +217,35 @@ class TurnRenderResponse(BaseModel):
     banned_repetitions_added: list[str] = Field(default_factory=list)
 
 
+class SceneBeat(BaseModel):
+    """一个 beat = 一次读者能看见的状态位移。
+
+    摘要先行之后，正文只在整章末尾渲染一次，所以 beat 必须带够**具体信息**
+    （动作 / 台词钩子 / 道具）。只有摘要没有 beat，渲染就会退化成"把梗概
+    扩写成散文"——比逐回合渲染更差。
+    """
+
+    beat_no: int = 0
+    action: str = Field(default="", description="谁做了什么、付出或得到了什么")
+    dialogue: str = Field(default="", description="关键台词或潜台词，没有就留空")
+    prop: str = Field(default="", description="本 beat 涉及的道具/线索，用于跨 beat 连续性校验")
+    #: 叙事重要性 1~3，决定整章渲染时这个 beat 分到多少字。
+    weight: int = Field(default=1, ge=1, le=3)
+
+
+class TurnSceneSummary(BaseModel):
+    """一回合的场景摘要，取代过去"每回合渲染 600~1000 字正文"。
+
+    为什么是摘要：逐回合渲染时，一次 500 秒的渲染跑完才发现闸门不过，整章重来；
+    而摘要 30 秒、改一个场景的成本是改一段正文的十分之一。正文留到最后一次成稿。
+    """
+
+    turn_no: int
+    summary: str = Field(default="", description="300~500 字，只写发生了什么，不写怎么写的")
+    beats: list[SceneBeat] = Field(default_factory=list)
+    end_state: str = Field(default="", description="本回合结束时的处境：谁在哪、还剩什么、剩多久")
+
+
 # ===========================================================================
 # 4. Reviewer v2.0 & ChapterEditor: 全章质检与定向精修
 # ===========================================================================
@@ -303,6 +332,45 @@ class ChapterEditorResult(BaseModel):
     attempt: int = 1
 
 
+class ChapterRefineResult(BaseModel):
+    """作者手动点「AI 一键精修」的一次结果。
+
+    与 `ChapterEditorResult` 的区别：那个是**闸门自动闭环**里的中间产物
+    （只对 editor 级病灶生效，且不保证复检过）；这个是作者显式发起的一次
+    全文精修 + 复检，必须如实报告"改没改、过没过、还差哪几条"。
+
+    精修后的正文本身不在这里重复存一份——它就在 `full_prose` 里。同一段
+    3000 字正文在响应里出现两次，只会让前端拿到两个可能不一致的副本。
+    """
+
+    #: 模型是否真的产出了不同文本。False 时不要在前端把 `full_prose` 标成"精修后"。
+    changed: bool = False
+    #: 第几轮手动精修（从 1 开始）。
+    round: int = 1
+    before_words: int = 0
+    after_words: int = 0
+    #: 这一轮被要求修的检查项（精修前未过的那些）。
+    targeted_checks: list[str] = Field(default_factory=list)
+    #: 复检后仍未过的检查项。
+    remaining_checks: list[str] = Field(default_factory=list)
+    verdict_before: str = ""
+    verdict_after: str = ""
+    #: 复检通过时才会跑冷读者；没跑就是空串。
+    cold_verdict: str = ""
+    #: 这一轮走的是哪条路：`edits`（定点改写，病灶外零改动）/ `whole_text`（兜底全文重写）。
+    mode: str = ""
+    #: 定点编辑的审计记录（check_id / op / anchor 摘要）。前端据此显示"改了哪几处"。
+    edits_applied: list[dict] = Field(default_factory=list)
+    #: 被丢弃的编辑（锚点在正文里找不到、或与另一处编辑重叠）。
+    edits_skipped: list[dict] = Field(default_factory=list)
+    #: 全文重写兜底时，落在病灶之外的改动（按句）。定点模式恒为空。
+    off_target: list[str] = Field(default_factory=list)
+    #: 护栏拦下的原因。非空表示这一稿被拒绝、原稿已保留（`changed` 必为 False）。
+    guard: str = ""
+    #: 给作者看的一句话结论。
+    note: str = ""
+
+
 # ===========================================================================
 # 5. Chapter Execution & Autopilot 交互契约
 # ===========================================================================
@@ -318,6 +386,77 @@ class TurnExecutionRecord(BaseModel):
     word_count: int
     state_deltas: StateDeltasV3
     timeline_summary: str = ""
+    #: 节拍账本里的"结果"（短，≤120 字）。摘要先行模式下 `timeline_summary` 是整段
+    #: 场景摘要（300+ 字），直接当"结果"会把账本撑成正文，所以单独存一份短的。
+    #: 断点恢复时优先读它，老记录没有这个字段就退回截断的 `timeline_summary`。
+    beat_result: str = ""
+
+
+class PressureCostView(BaseModel):
+    """本章可用代价的一张牌。"""
+
+    cost_id: str = ""
+    action: str = ""
+    cost: str = ""
+    irreversible: bool = False
+    #: 这一章里已经打过（同一章内不重复用同一张牌）
+    spent: bool = False
+
+
+class PressureClockView(BaseModel):
+    """本章的倒计时。剩余为 0 表示已到期。"""
+
+    clock_id: str = ""
+    name: str = ""
+    remaining: float = 0.0
+    total_hours: float = 0.0
+    visible_signal: str = ""
+    on_expire: str = ""
+
+
+class PressureSpentView(BaseModel):
+    """已经打过的牌（三元组）。"""
+
+    turn_no: int = 0
+    actor: str = ""
+    method: str = ""
+    cost: str = ""
+
+
+class PressureEscalationView(BaseModel):
+    """压力不足时按序启用的升级步骤。"""
+
+    level: int = 1
+    trigger: str = ""
+    new_pressure: str = ""
+    new_cost: str = ""
+
+
+class PressurePackView(BaseModel):
+    """L1 章级压力包：这一章"谁在拦 / 怎么拦 / 让主角付什么 / 还剩多久"。
+
+    以前只存在于 `plan_snapshot` 里，界面上是一段静态说明文字——作者看不到
+    自己这本书到底有哪些对手、哪些代价、倒计时还剩多少，也就无从判断
+    Director 是不是在拿同一张牌反复打。
+    """
+
+    chapter_no: int = 0
+    antagonist_id: str = ""
+    #: 对手名。取自 L0 canon；认不出 id 时退回 id 本身，不猜。
+    antagonist_name: str = ""
+    antagonist_want: str = ""
+    antagonist_intent: str = ""
+    #: 环境压力（"这本书里什么会要人命"），来自 L0 的 genre_kill_rules
+    kill_rules: list[str] = Field(default_factory=list)
+    clock: Optional[PressureClockView] = None
+    costs: list[PressureCostView] = Field(default_factory=list)
+    spent: list[PressureSpentView] = Field(default_factory=list)
+    escalation_ladder: list[PressureEscalationView] = Field(default_factory=list)
+    #: 下一级升级（本章常规代价用完后必须升级到这一档）
+    next_escalation: Optional[PressureEscalationView] = None
+    required_material: list[str] = Field(default_factory=list)
+    #: 牌打完、阶梯也用完。此时 Director 无法再从矩阵取组合。
+    exhausted: bool = False
 
 
 class ChapterExecutionContextView(BaseModel):
@@ -346,6 +485,38 @@ class ChapterExecutionContextView(BaseModel):
     #: 本章执行上下文版本：每完成一回合 +1。提交时回传做乐观锁，防双击渲染两遍。
     state_version: int = 0
     full_prose: str = ""
+    #: 摘要先行模式：逐回合只产出场景摘要，正文在整章末尾一次渲染。
+    #: `prose_rendered=False` 表示 `full_prose` 里现在装的是**摘要**，不是正文。
+    scene_summaries: list[dict[str, Any]] = Field(default_factory=list)
+    prose_rendered: bool = True
+    #: P2：本章策略（目标 / 冲突 / 锚点 / 场景功能位 / 钩子指向）。
+    #: 没有策略时后端会确定性地派生一份，所以前端不必处理 None。
+    chapter_strategy: Optional[dict[str, Any]] = None
+    #: 作者待选的三组策略。`strategy_pending_selection=True` 时前端应先展示选择器，
+    #: 此时 `current_options` 必然为空（场景要等策略定了才有意义）。
+    strategy_options: list[dict[str, Any]] = Field(default_factory=list)
+    strategy_source: Literal["derived", "llm", "user"] = "derived"
+    strategy_pending_selection: bool = False
+    #: 策略已定、但首批场景方案没生成出来时的一句话原因。
+    #:
+    #: 以前这种情况整个请求返回 422，前端把响应丢掉，页面还停在"选策略"那一屏——
+    #: 作者看到的就是"点了没反应"，而服务端的策略其实已经存下来了（刷新才看得出）。
+    #: 现在把"策略选好了"和"场景方案没生成"分开报告：前者成功，后者带原因返回，
+    #: 前端就地显示并提供重试。
+    option_generation_error: str = ""
+    #: L1 章级压力包（对抗者 / 手段 / 代价 / 倒计时 / 已打过的牌）。
+    #: None = 这本书没有 L0 压力法则，或本章压力包不可玩——此时 Director 退回
+    #: v3.0 行为（不从矩阵取组合）。界面据此隐藏压力卡片，而不是显示一张空壳。
+    pressure: Optional[PressurePackView] = None
+    #: P3：锚点池与它们的实时状态（窗口 / 是否已落地 / 窗口是否已过）。
+    anchor_pool: list[dict[str, Any]] = Field(default_factory=list)
+    anchor_states: list[dict[str, Any]] = Field(default_factory=list)
+    #: 章末结算：哪些锚点没落地、哪些被替代项顶上了、哪些转成了章末压力。
+    #: 只在章节收尾后才有值——中途结算没有意义（窗口还没走完）。
+    anchor_closure: Optional[dict[str, Any]] = None
+    #: P3：收敛状态。`slack` 是"当前这场之后还剩几场"，`mode` 决定三个选项
+    #: 必须满足什么（free / advance / converge）。
+    convergence: Optional[dict[str, Any]] = None
     #: `needs_human` 是 v4.0 新增：闸门两轮不过时停在这里，等作者重出或人工放行。
     #: 不扩这个 Literal，赋值当场就是 ValidationError（§18-B4）。
     status: Literal[
@@ -355,6 +526,8 @@ class ChapterExecutionContextView(BaseModel):
     #: 闸门结果快照：{verdict, route, failed_checks, must_add, override}
     gate_detail: Optional[dict[str, Any]] = None
     editor_result: Optional[ChapterEditorResult] = None
+    #: 作者手动「AI 一键精修」的结果。只有点过按钮才有值，闸门自动闭环不会写它。
+    refine_result: Optional[ChapterRefineResult] = None
     reconciliation_result: Optional[ChapterReconciliationOutput] = None
     chapter_snapshot: Optional[dict[str, Any]] = None
     is_committed: bool = False

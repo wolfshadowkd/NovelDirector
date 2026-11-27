@@ -55,6 +55,12 @@ class OverrideGateBody(BaseModel):
     reason: str = Field(min_length=2, max_length=500)
 
 
+class SelectStrategyBody(BaseModel):
+    """选定一组章节策略。`strategy_id` 取自 `strategy_options`。"""
+
+    strategy_id: str = Field(min_length=1, max_length=40)
+
+
 @router.post("/chapters/{chapter_id}/sessions", status_code=201)
 async def create_session(
     project_id: str, chapter_id: str, session: SessionDep, user: UserDep
@@ -279,6 +285,44 @@ async def finalize_chapter_atomic(
 # ===========================================================================
 
 
+@router.post("/chapters/{chapter_id}/execution/strategy/options")
+async def generate_strategy_options(
+    project_id: str,
+    chapter_id: str,
+    session: SessionDep,
+    user: UserDep,
+    force: bool = False,
+) -> list[dict]:
+    """生成 3 组章节策略（本章目标 / 核心冲突 / 锚点 / 场景功能位 / 钩子指向）。
+
+    这是**策略层**，不含任何情节。作者选定一组之后，场景选项才会生成——
+    否则三个方案会先于"这一章要论证什么"出现，只能靠局部爽感取胜。
+    """
+    await project_service.get_project(session, project_id, str(user["id"]))
+    return await chapter_execution_service.generate_chapter_strategy_options(
+        session, project_id, chapter_id, user_id=str(user["id"]), force=force
+    )
+
+
+@router.post("/chapters/{chapter_id}/execution/strategy/select")
+async def select_strategy(
+    project_id: str,
+    chapter_id: str,
+    payload: SelectStrategyBody,
+    session: SessionDep,
+    user: UserDep,
+) -> ChapterExecutionContextView:
+    """选定策略：重建锚点窗口、按策略预算重排场景，并生成第一批场景选项。"""
+    await project_service.get_project(session, project_id, str(user["id"]))
+    return await chapter_execution_service.select_chapter_strategy(
+        session,
+        project_id,
+        chapter_id,
+        payload.strategy_id,
+        user_id=str(user["id"]),
+    )
+
+
 @router.get("/chapters/{chapter_id}/execution/context")
 async def get_execution_context(
     project_id: str,
@@ -381,6 +425,25 @@ async def finalize_chapter_gate(
     await project_service.get_project(session, project_id, str(user["id"]))
     return await chapter_execution_service.finalize_chapter_quality_gate(
         session, project_id, chapter_id, user_id=str(user["id"]), max_edits=max_edits
+    )
+
+
+@router.post("/chapters/{chapter_id}/execution/refine")
+async def refine_chapter_with_ai(
+    project_id: str,
+    chapter_id: str,
+    session: SessionDep,
+    user: UserDep,
+) -> ChapterExecutionContextView:
+    """AI 一键精修：对当前**所有**未过项做一次全文精修，然后自动复检。
+
+    与 `finalize-gate` 的区别：不看 route。作者点这个按钮的语义是"先让 AI 把
+    问题都在正文里补掉"，结构层的缺口也尝试补写，补不出来再回上游。
+    返回精修后的完整上下文（`full_prose` 即精修全文，`refine_result` 是本轮报告）。
+    """
+    await project_service.get_project(session, project_id, str(user["id"]))
+    return await chapter_execution_service.refine_chapter_with_ai(
+        session, project_id, chapter_id, user_id=str(user["id"])
     )
 
 

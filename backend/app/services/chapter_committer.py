@@ -127,6 +127,87 @@ def _parse_committer_json(raw_text: str) -> dict[str, Any] | None:
         return None
 
 
+#: 模型把 JSON Schema 模板里的占位符原样抄回来的产物。
+_PLACEHOLDER_VALUES = {"string", "str", "string|null", "null", "none", "n/a", "unknown", "未知"}
+
+
+def _is_placeholder(value: Any) -> bool:
+    """判断一个字段是不是"模板占位符"而不是真实内容。
+
+    日志证据（7aaf7703）：`confirmed_final_location_name` 写的是 `"string"`，
+    `character_id` 也写 `"string"`——因为 committer 的提示词里 JSON 模板就是
+    `"character_id": "string"`，模型照抄。这类脏数据不会报错，只会让下一章
+    按名字找地点、按 id 找角色时全部落空。
+    """
+    text = str(value or "").strip()
+    if not text:
+        return True
+    lowered = text.lower()
+    if lowered in _PLACEHOLDER_VALUES:
+        return True
+    # `string（本章结尾所有主要在场人物所处的最终场景名称）` 会被整段抄回来
+    return lowered.startswith("string") and len(lowered) <= 80
+
+
+def _sanitize_reconciliation(
+    recon: ChapterReconciliationOutput,
+    *,
+    char_id_to_name_map: dict[str, str],
+    working_state: RuntimeStateV2,
+) -> tuple[ChapterReconciliationOutput, list[str]]:
+    """把占位符与不存在的实体清出去，返回 (清洗后结果, 问题清单)。
+
+    宁可丢一条对账明细，也不让 `"string"` 变成正典事实——后者会在下一章
+    静默失效，前者至少留在日志里。
+    """
+    problems: list[str] = []
+    known_ids = set(char_id_to_name_map.keys())
+    known_names = set(char_id_to_name_map.values())
+
+    if _is_placeholder(recon.confirmed_final_location_name):
+        fallback_loc = working_state.world_snapshot.active_location_env or "当前场景"
+        problems.append(
+            f"confirmed_final_location_name 是占位符 {recon.confirmed_final_location_name!r}，"
+            f"改用运行时地点 {fallback_loc!r}"
+        )
+        recon.confirmed_final_location_name = fallback_loc
+
+    def _unknown(cid: str) -> bool:
+        return bool(known_ids) and cid not in known_ids and cid not in known_names
+
+    kept = []
+    for item in recon.character_reconciliations:
+        cid = str(item.character_id or "").strip()
+        if _is_placeholder(cid) or _unknown(cid):
+            problems.append(f"character_reconciliations 丢弃未知/占位角色 {cid!r}")
+            continue
+        kept.append(item)
+    recon.character_reconciliations = kept
+
+    inventory = []
+    for item in recon.emergent_inventory_changes:
+        owner = str(item.owner_character_id or "").strip()
+        if _is_placeholder(owner) or _unknown(owner) or _is_placeholder(item.item_name):
+            problems.append(f"emergent_inventory_changes 丢弃 {owner!r}/{item.item_name!r}")
+            continue
+        inventory.append(item)
+    recon.emergent_inventory_changes = inventory
+
+    gains = []
+    for item in recon.emergent_knowledge_gains:
+        cid = str(item.character_id or "").strip()
+        if _is_placeholder(cid) or _is_placeholder(item.fact):
+            problems.append(f"emergent_knowledge_gains 丢弃占位条目 {cid!r}")
+            continue
+        gains.append(item)
+    recon.emergent_knowledge_gains = gains
+
+    recon.emergent_named_entities = [
+        entity for entity in recon.emergent_named_entities if not _is_placeholder(entity.name)
+    ]
+    return recon, problems
+
+
 def _fallback_reconciliation(
     chapter_no: int,
     chapter_blueprint: ChapterBlueprint,
@@ -201,8 +282,17 @@ async def run_chapter_state_committer(
         )
         if response and response.parsed_json:
             if isinstance(response.parsed_json, ChapterReconciliationOutput):
-                return response.parsed_json
-            return ChapterReconciliationOutput.model_validate(response.parsed_json)
+                recon_out = response.parsed_json
+            else:
+                recon_out = ChapterReconciliationOutput.model_validate(response.parsed_json)
+            return _finish_reconciliation(
+                recon_out,
+                char_id_to_name_map=char_id_to_name_map,
+                working_state=working_state,
+                chapter_no=chapter_no,
+                chapter_blueprint=chapter_blueprint,
+                final_chapter_text=final_chapter_text,
+            )
 
         content = response.content if response else None
         if not content:
@@ -213,13 +303,20 @@ async def run_chapter_state_committer(
             raise ValueError("无法解析对账 JSON")
 
         recon_out = ChapterReconciliationOutput.model_validate(parsed)
-        # 过滤已在白名单/已知人物中的实体，防止老角色（如陈默）被误判为新角色
+        # 过滤已在白名单/已知人物中的实体，防止老角色被误判为新角色
         known_names = set(char_id_to_name_map.values()) | set(char_id_to_name_map.keys())
         recon_out.emergent_named_entities = [
             e for e in recon_out.emergent_named_entities
             if e.name.strip() not in known_names and not any(k in e.name for k in char_id_to_name_map.values() if len(k) >= 2)
         ]
-        return recon_out
+        return _finish_reconciliation(
+            recon_out,
+            char_id_to_name_map=char_id_to_name_map,
+            working_state=working_state,
+            chapter_no=chapter_no,
+            chapter_blueprint=chapter_blueprint,
+            final_chapter_text=final_chapter_text,
+        )
     except Exception as exc:
         logger.warning("ChapterStateCommitter 对账模型调用异常: %s，使用确定性兜底", exc)
         return _fallback_reconciliation(
@@ -340,3 +437,32 @@ def commit_chapter_and_rollover(
         committed.editorial_context.banned_repetitions_next_beat = []
 
     return committed, chapter_snapshot_record
+
+
+def _finish_reconciliation(
+    recon: ChapterReconciliationOutput,
+    *,
+    char_id_to_name_map: dict[str, str],
+    working_state: RuntimeStateV2,
+    chapter_no: int,
+    chapter_blueprint: ChapterBlueprint,
+    final_chapter_text: str,
+) -> ChapterReconciliationOutput:
+    """清洗占位符；如果角色对账被清空，说明这份结果不可用，退回确定性兜底。"""
+    original_char_count = len(recon.character_reconciliations)
+    recon, problems = _sanitize_reconciliation(
+        recon,
+        char_id_to_name_map=char_id_to_name_map,
+        working_state=working_state,
+    )
+    if problems:
+        logger.warning("ChapterStateCommitter 结果含占位/未知实体，已清洗：%s", "；".join(problems[:5]))
+    if original_char_count and not recon.character_reconciliations:
+        logger.warning("ChapterStateCommitter 的角色对账全被清洗，退回确定性兜底")
+        return _fallback_reconciliation(
+            chapter_no=chapter_no,
+            chapter_blueprint=chapter_blueprint,
+            working_state=working_state,
+            final_chapter_text=final_chapter_text,
+        )
+    return recon

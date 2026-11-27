@@ -34,7 +34,8 @@ from app.schemas.runtime_state import (
     RuntimeStateV2,
     WorldSnapshotCore,
 )
-from app.services.beat_ledger import Beat, BeatLedger, jaccard
+from app.services import chapter_execution as ce
+from app.services.beat_ledger import Beat, BeatLedger, clip_result, jaccard
 
 # ---------------------------------------------------------------------------
 # 1. 纯函数层
@@ -137,6 +138,78 @@ def test_from_turn_history_rebuilds_ledger():
     # turn_history 没有 state_deltas 时退回 timeline_summary
     assert ledger.beats[1].result == "罐子里全是虫蛀的米"
     assert ledger.as_action_list() == ["翻找冷柜", "砸开空罐"]
+
+
+def test_clip_result_keeps_result_to_one_sentence():
+    """账本的"结果"必须是短句：它同时进提示词和界面。
+
+    摘要先行模式下 `timeline_summary` 是 300+ 字的整段摘要，直接当"结果"
+    会让界面一条拍占掉五行、Narrator 每回合多读 300 字。
+    """
+    long = "沈一舟贴紧墙根，耳朵贴近潮湿混凝土，辨认出远处的滴水与金属回响。" * 4
+    clipped = clip_result(long)
+    assert len(clipped) <= 140
+    # 在句号处收，不从半句中间砍
+    assert clipped.endswith("。")
+    assert clip_result("只找到空罐") == "只找到空罐"
+    assert clip_result("") == ""
+
+
+def test_ledger_shows_names_and_end_state_instead_of_raw_ids():
+    """界面上的账本必须是「沈一舟 / 结果：他贴在墙根」，
+    而不是「char_protagonist / 结果：<300 字整段摘要>」。"""
+    long_summary = "断电走廊里只剩冷光格栅的微弱光。" * 20
+    ctx = {
+        "bible": {"characters": [{"character_id": "char_protagonist", "name": "沈一舟"}]},
+        "turn_history": [
+            {
+                "turn_no": 1,
+                "selected_option": {"option_id": "A", "turn_beat_outline": ["贴墙听辨"]},
+                "state_deltas": {
+                    "timeline_event_summary": long_summary,
+                    "character_updates": [{"character_id": "char_protagonist"}],
+                },
+                "timeline_summary": long_summary,
+            }
+        ],
+        "scene_summaries": [
+            {
+                "turn_no": 1,
+                "summary": long_summary,
+                "beats": [],
+                "end_state": "他贴在墙根，手里握着表壳；苏晚脚踝肿胀。",
+            }
+        ],
+    }
+
+    ledger = ce._beat_ledger_for(ctx)
+    beat = ledger.beats[0]
+
+    # 角色 ID 换成名字：ID 进提示词会被模型当人名抄进正文
+    assert beat.actor == "沈一舟"
+    # 结果用 end_state（这一场落到哪），不是截断的摘要开头
+    assert beat.result == "他贴在墙根，手里握着表壳；苏晚脚踝肿胀。"
+    assert "沈一舟｜贴墙听辨｜结果：他贴在墙根" in ledger.as_prompt()
+
+
+def test_ledger_falls_back_to_clipped_summary_when_end_state_missing():
+    """老回合没有 scene_summaries（或没有 end_state）时，截断也不能是整段。"""
+    long_summary = "断电走廊里只剩冷光格栅的微弱光。" * 20
+    ctx = {
+        "bible": {},
+        "turn_history": [
+            {
+                "turn_no": 1,
+                "selected_option": {"option_id": "A", "turn_beat_outline": ["贴墙听辨"]},
+                "timeline_summary": long_summary,
+            }
+        ],
+        "scene_summaries": [],
+    }
+
+    beat = ce._beat_ledger_for(ctx).beats[0]
+    assert len(beat.result) <= 140
+    assert beat.actor == ""  # 认不出就不猜，界面显示「—」
 
 
 # ---------------------------------------------------------------------------
@@ -307,6 +380,7 @@ async def test_execute_turn_passes_ledger_and_records_new_beat(
          patch.object(ce, "_chapter_pressure_for", new=AsyncMock(return_value=None)), \
          patch.object(ce, "generate_director_turn_options", new=AsyncMock(return_value=[])), \
          patch.object(ce, "_persist_checkpoint", new=AsyncMock()), \
+         patch.object(ce.settings, "chapter_summary_first", False), \
          patch.object(ce, "get_or_create_execution_context", new=AsyncMock(return_value=view)):
         await ce.execute_turn_select_and_render(
             session=None,
@@ -325,6 +399,56 @@ async def test_execute_turn_passes_ledger_and_records_new_beat(
     assert len(ledger.beats) == 2
     assert ledger.beats[-1].action == "撬开地板"
     assert ledger.beats[-1].result == "地板下露出一格干燥的米"
+
+
+@pytest.mark.asyncio
+async def test_summary_mode_beat_result_is_end_state_not_whole_summary(
+    sample_blueprint, sample_runtime_state
+):
+    """摘要先行模式：账本的"结果"取 `end_state`，不是 300 字的整段摘要。
+
+    整段摘要要留在 `turn_history.timeline_summary`（Canon 事实记录），
+    但账本会被塞进提示词、也会画在导演台上——那里只能是短句。
+    """
+    from app.schemas.execution_v3 import SceneBeat, TurnSceneSummary
+    from app.services import chapter_execution as ce
+
+    long_summary = "断电走廊里只剩冷光格栅的微弱光，沈一舟贴着墙根低位。" * 12
+    end_state = "他贴在墙根，手里握着表壳；苏晚脚踝肿胀。"
+
+    cache_key = "p_beat:c_beat_summary"
+    ce._EXECUTION_STATE_CACHE[cache_key] = _ctx(
+        sample_blueprint, sample_runtime_state, [_history_item(1, "翻找冷柜")]
+    )
+    ce._EXECUTION_STATE_CACHE[cache_key]["current_options"] = [
+        _option("B", "撬开地板").model_dump(mode="json")
+    ]
+
+    summary = TurnSceneSummary(
+        turn_no=2,
+        summary=long_summary,
+        beats=[SceneBeat(beat_no=1, action="他蹲下去撬地板", weight=2)],
+        end_state=end_state,
+    )
+    view = AsyncMock()
+    with patch.object(
+        ce, "summarize_turn_scene_v3", new=AsyncMock(return_value=summary)
+    ), patch.object(ce, "_chapter_pressure_for", new=AsyncMock(return_value=None)), \
+         patch.object(ce, "generate_director_turn_options", new=AsyncMock(return_value=[])), \
+         patch.object(ce, "_persist_checkpoint", new=AsyncMock()), \
+         patch.object(ce.settings, "chapter_summary_first", True), \
+         patch.object(ce, "get_or_create_execution_context", new=AsyncMock(return_value=view)):
+        await ce.execute_turn_select_and_render(
+            session=None, project_id="p_beat", chapter_id="c_beat_summary", option_id="B"
+        )
+
+    ctx = ce._EXECUTION_STATE_CACHE[cache_key]
+    record = ctx["turn_history"][-1]
+    # Canon 事实记录保留整段
+    assert record["timeline_summary"] == long_summary
+    # 账本用的是短结果
+    assert record["beat_result"] == end_state
+    assert ctx["_beat_ledger"].beats[-1].result == end_state
 
 
 @pytest.mark.asyncio

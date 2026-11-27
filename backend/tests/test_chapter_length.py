@@ -6,6 +6,7 @@
 
 import pytest
 from sqlalchemy import text
+from unittest.mock import AsyncMock
 
 from app.services import fake_llm, length, onboarding
 from app.services.common import count_words
@@ -106,3 +107,77 @@ async def test_chapter_length_preset_can_change_until_finalized(
         f"/api/projects/{pid}/chapters/{cid}", json={"length_preset": "compact"}
     )
     assert blocked.status_code == 409
+
+
+# ---------------------------------------------------------------------------
+# 蓝图生成时的单章字数：必须和作者建书时填的一致
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_blueprint_target_follows_the_author_chapter_word_target(monkeypatch):
+    """作者填 2800，平台区间 2000-3000 → 蓝图就按 2800 生成。
+
+    以前这里根本不传这个数，`generate_arc_blueprint_v3` 用默认值 2500，于是
+    plan_snapshot 里三章全写 2500，渲染提示词和字数硬校验跟着一起错。
+    """
+    from app.services import onboarding as ob
+
+    async def fake_fetch_one(session, sql, **params):
+        if "FROM projects" in sql:
+            return {"chapter_word_target": 2800}
+        return {"chapter_word_min": 2000, "chapter_word_max": 3000}
+
+    monkeypatch.setattr(ob, "fetch_one", fake_fetch_one)
+
+    target = await ob._resolve_chapter_word_target(
+        AsyncMock(), "p1", "qidian", "standard"
+    )
+
+    assert target == 2800
+
+
+@pytest.mark.asyncio
+async def test_blueprint_target_is_clamped_into_the_platform_range(monkeypatch):
+    """作者填的数字越出平台区间时，按区间夹住——超纲的字数验收标准无法执行。"""
+    from app.services import onboarding as ob
+
+    async def fake_fetch_one(session, sql, **params):
+        if "FROM projects" in sql:
+            return {"chapter_word_target": 5000}
+        return {"chapter_word_min": 2000, "chapter_word_max": 3000}
+
+    monkeypatch.setattr(ob, "fetch_one", fake_fetch_one)
+
+    assert await ob._resolve_chapter_word_target(AsyncMock(), "p1", "qidian", "standard") == 3000
+
+
+@pytest.mark.asyncio
+async def test_blueprint_target_falls_back_to_platform_midpoint(monkeypatch):
+    """没填过（老项目）→ 走平台区间 + 档位，而不是硬编码 2500。"""
+    from app.services import onboarding as ob
+
+    async def fake_fetch_one(session, sql, **params):
+        if "FROM projects" in sql:
+            return {"chapter_word_target": None}
+        return {"chapter_word_min": 2000, "chapter_word_max": 3000}
+
+    monkeypatch.setattr(ob, "fetch_one", fake_fetch_one)
+
+    assert await ob._resolve_chapter_word_target(AsyncMock(), "p1", "qidian", "standard") == 2500
+    assert await ob._resolve_chapter_word_target(AsyncMock(), "p1", "qidian", "compact") == 2000
+
+
+@pytest.mark.asyncio
+async def test_blueprint_target_survives_a_missing_platform_profile(monkeypatch):
+    """平台档案缺失时退回作者填的数，不能因此把目标清零。"""
+    from app.services import onboarding as ob
+
+    async def fake_fetch_one(session, sql, **params):
+        if "FROM projects" in sql:
+            return {"chapter_word_target": 2800}
+        return None
+
+    monkeypatch.setattr(ob, "fetch_one", fake_fetch_one)
+
+    assert await ob._resolve_chapter_word_target(AsyncMock(), "p1", "ghost", "standard") == 2800

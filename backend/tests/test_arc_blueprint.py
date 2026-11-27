@@ -720,3 +720,95 @@ async def test_unusable_pressure_degrades_with_warnings_instead_of_raising(monke
     assert any("压力包" in w for w in result.warnings)
     # 拿不到对手就别硬塞一个查不到人的 id，交给 Director 自由发挥
     assert all(ch.pressure is None for ch in result.chapters)
+
+
+def test_schema_example_carries_the_author_chapter_word_target():
+    """JSON 样例里的 2500 是模型最爱照抄的地方，必须跟着作者设定的字数走。"""
+    from app.services.arc_blueprint import build_arc_blueprint_prompt
+
+    bible, contract = _locked_bible_and_contract()
+    system, user = build_arc_blueprint_prompt(
+        kernel={},
+        bible=bible,
+        genesis={},
+        contract=contract,
+        architecture={},
+        chapter_word_target=2800,
+    )
+
+    assert '"target_word_count": 2800' in system
+    assert '"target_word_count": 2500' not in system
+    assert "单章目标字数：约 2800 字" in user
+
+
+def test_align_chapter_targets_pins_what_the_model_copied_back():
+    """模型把样例里的 2500 抄回来时，必须就地改成作者设定的值。"""
+    from app.services.arc_blueprint import _align_chapter_targets
+
+    bp = ArcBlueprintV3(
+        arc_summary="开篇三章",
+        chapters=[
+            ChapterBlueprint(
+                chapter_no=no,
+                working_title=f"第{no}章",
+                chapter_goal="把代价推高一层",
+                entry_premise="站台坍塌",
+                active_conflict_and_pressure="逃生窗口收窄",
+                target_word_count=2500,
+                estimated_turns=3,
+                involved_character_ids=["c1"],
+                waypoints=[
+                    ChapterWaypoint(waypoint_id=f"wp_{no}_1", order=1, objective="顶棚砸落"),
+                    ChapterWaypoint(waypoint_id=f"wp_{no}_2", order=2, objective="丢下背包"),
+                ],
+                gravity_pull=GravityPull(advance_thread_ids=["t1"]),
+                director_freedom_space="怎么走",
+                exit_hook=ExitHookSpec(hook_type="cliffhanger", hook_target="闸门下沉"),
+            )
+            for no in (1, 2, 3)
+        ],
+    )
+
+    aligned = _align_chapter_targets(bp, 2800)
+
+    assert [c.target_word_count for c in aligned.chapters] == [2800, 2800, 2800]
+    # 回合数由情节密度决定，不跟着字数改
+    assert [c.estimated_turns for c in aligned.chapters] == [3, 3, 3]
+
+
+def test_align_chapter_targets_leaves_blueprint_alone_when_it_already_matches():
+    from app.services.arc_blueprint import _align_chapter_targets
+
+    bp = ArcBlueprintV3(
+        arc_summary="开篇三章",
+        chapters=[
+            ChapterBlueprint(
+                chapter_no=1,
+                working_title="第1章",
+                chapter_goal="把代价推高一层",
+                entry_premise="站台坍塌",
+                active_conflict_and_pressure="逃生窗口收窄",
+                target_word_count=2800,
+                estimated_turns=3,
+                involved_character_ids=["c1"],
+                waypoints=[
+                    ChapterWaypoint(waypoint_id="wp_1_1", order=1, objective="顶棚砸落"),
+                    ChapterWaypoint(waypoint_id="wp_1_2", order=2, objective="丢下背包"),
+                ],
+                gravity_pull=GravityPull(advance_thread_ids=["t1"]),
+                director_freedom_space="怎么走",
+                exit_hook=ExitHookSpec(hook_type="cliffhanger", hook_target="闸门下沉"),
+            )
+        ],
+    )
+
+    assert _align_chapter_targets(bp, 2800) is bp
+    assert _align_chapter_targets(bp, 0) is bp, "拿不到目标时不许把字数清零"
+
+
+def test_fallback_blueprint_uses_the_requested_target():
+    from app.services.arc_blueprint import _fallback_blueprint
+
+    bp = _fallback_blueprint("arc_01", {}, chapter_word_target=3200)
+
+    assert [c.target_word_count for c in bp.chapters] == [3200, 3200, 3200]

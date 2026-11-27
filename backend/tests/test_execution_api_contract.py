@@ -40,6 +40,8 @@ def _paths() -> dict[str, set[str]]:
         ("post", "/api/projects/{project_id}/chapters/{chapter_id}/execution/override-gate"),
         ("post", "/api/projects/{project_id}/chapters/{chapter_id}/pressure/regenerate"),
         ("post", "/api/projects/{project_id}/chapters/{chapter_id}/execution/finalize-gate"),
+        # AI 一键精修：作者手动触发，不看 route
+        ("post", "/api/projects/{project_id}/chapters/{chapter_id}/execution/refine"),
         ("post", "/api/projects/{project_id}/chapters/{chapter_id}/execution/select-and-render"),
     ],
 )
@@ -104,5 +106,7 @@ def test_review_overall_pass_is_serialized():
 def test_execution_view_exposes_beats_and_state_version():
     fields = set(ChapterExecutionContextView.model_fields)
     assert {"beats", "state_version", "gate_detail", "current_hanzi"} <= fields
+    # 「AI 一键精修」的结果必须能从视图读到，否则前端只能靠 toast 猜结果
+    assert "refine_result" in fields
     statuses = ChapterExecutionContextView.model_fields["status"].annotation
     assert "needs_human" in str(statuses)

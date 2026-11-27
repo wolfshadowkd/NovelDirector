@@ -22,6 +22,7 @@ from app.schemas.opening_conditions import (
     StoryMilestone,
 )
 from app.services.model_gateway import GatewayResponse, model_gateway
+from app.services.prompt_format import prune_bible_for_prompt, render_block
 
 logger = logging.getLogger("noveldirector.opening_conditions")
 
@@ -95,24 +96,9 @@ OPENING_ANCHOR_USER_PROMPT = """\
 """
 
 
-def _json_block(value: Any) -> str:
-    if value is None:
-        return "{}"
-    if isinstance(value, str):
-        value = value.strip()
-        if not value:
-            return "{}"
-        try:
-            parsed = json.loads(value)
-            return json.dumps(parsed, ensure_ascii=False, indent=2)
-        except Exception:
-            return value
-    if hasattr(value, "model_dump"):
-        return json.dumps(value.model_dump(mode="json"), ensure_ascii=False, indent=2)
-    try:
-        return json.dumps(value, ensure_ascii=False, indent=2)
-    except Exception:
-        return str(value)
+def _ctx_block(value: Any) -> str:
+    """紧凑 DSL（不再是缩进 JSON）。见 `services/prompt_format.py`。"""
+    return render_block(value)
 
 
 OPENING_STYLE_LABELS: dict[str, str] = {
@@ -144,8 +130,8 @@ def build_anchor_proposal_prompt(
     pref_str = "\n".join(pref_parts).strip()
 
     user_text = (
-        OPENING_ANCHOR_USER_PROMPT.replace("{{story_kernel_json}}", _json_block(kernel))
-        .replace("{{bible_json}}", _json_block(bible))
+        OPENING_ANCHOR_USER_PROMPT.replace("{{story_kernel_json}}", _ctx_block(kernel))
+        .replace("{{bible_json}}", _ctx_block(prune_bible_for_prompt(bible)))
         .replace("{{user_opening_preference_or_none}}", pref_str or "无特定偏好，按商业网文黄金三章节奏推荐最佳切入点。")
     )
     return OPENING_ANCHOR_SYSTEM_PROMPT, user_text

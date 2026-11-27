@@ -47,6 +47,7 @@ from app.schemas.kernel import StoryKernel, StoryKernelV1_0
 from app.services import contract as contract_service
 from app.services.common import json_dumps, transaction
 from app.services.model_gateway import GatewayResponse, model_gateway
+from app.services.prompt_format import render_block
 
 logger = logging.getLogger("noveldirector.kernel")
 
@@ -1006,16 +1007,13 @@ def is_filled(kernel: dict[str, Any]) -> bool:
 # ---------------------------------------------------------------------------
 # 生成：按方案调模型（不写库）
 # ---------------------------------------------------------------------------
-def _json_block(value: Any) -> str:
-    """把 dict/list 渲染成缩进 JSON；空值给「未提供」。"""
+def _ctx_block(value: Any) -> str:
+    """紧凑 DSL（不再是缩进 JSON）；空值给「未提供」。"""
     if not value:
         return "（未提供）"
     if isinstance(value, str):
         return value.strip() or "（未提供）"
-    try:
-        return json.dumps(value, ensure_ascii=False, indent=2)
-    except (TypeError, ValueError):
-        return str(value)
+    return render_block(value)
 
 
 def _looks_like_kernel(item: Any) -> bool:
@@ -1077,8 +1075,8 @@ async def propose_kernel(
     """
     prompt = build_user_prompt(
         original_idea=original_idea,
-        user_preferences=_json_block(user_preferences),
-        user_constraints=_json_block(user_constraints),
+        user_preferences=_ctx_block(user_preferences),
+        user_constraints=_ctx_block(user_constraints),
     )
     system_message = {"role": "system", "content": KERNEL_SYSTEM_PROMPT}
 

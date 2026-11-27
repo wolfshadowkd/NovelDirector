@@ -1617,6 +1617,29 @@ export const api = {
       { method: "POST" },
     ),
 
+  /** 生成本章 3 组章节策略（目标 / 冲突 / 锚点 / 场景功能位 / 钩子指向）。
+   * 策略层不含任何情节——场景要等策略定了才有意义。
+   */
+  generateChapterStrategies: (
+    projectId: string,
+    chapterId: string,
+    force: boolean = false,
+  ) =>
+    request<import("./types").ChapterStrategy[]>(
+      `/api/projects/${projectId}/chapters/${chapterId}/execution/strategy/options?force=${force}`,
+      { method: "POST" },
+    ),
+
+  /** 选定一组策略：后端据此重建锚点窗口、按策略预算重排场景并生成第一批选项。 */
+  selectChapterStrategy: (projectId: string, chapterId: string, strategyId: string) =>
+    request<import("./types").ChapterExecutionContextView>(
+      `/api/projects/${projectId}/chapters/${chapterId}/execution/strategy/select`,
+      {
+        method: "POST",
+        body: JSON.stringify({ strategy_id: strategyId }),
+      },
+    ),
+
   actorPreviewTurn: (projectId: string, chapterId: string, optionId: string) =>
     request<import("./types").ActorPreviewResponse>(
       `/api/projects/${projectId}/chapters/${chapterId}/execution/actor-preview`,
@@ -1647,6 +1670,18 @@ export const api = {
   finalizeChapterGate: (projectId: string, chapterId: string, maxEdits: number = 1) =>
     request<import("./types").ChapterExecutionContextView>(
       `/api/projects/${projectId}/chapters/${chapterId}/execution/finalize-gate?max_edits=${maxEdits}`,
+      { method: "POST" },
+    ),
+
+  /**
+   * AI 一键精修：把当前所有未过项交给 ChapterEditor 做一次全文精修，然后自动复检。
+   *
+   * 与 `finalizeChapterGate` 的区别：不看 route。结构层的缺口也会尝试在正文里补写。
+   * 返回的 `full_prose` 就是精修全文，`refine_result` 是本轮报告。
+   */
+  refineChapterWithAI: (projectId: string, chapterId: string) =>
+    request<import("./types").ChapterExecutionContextView>(
+      `/api/projects/${projectId}/chapters/${chapterId}/execution/refine`,
       { method: "POST" },
     ),
 

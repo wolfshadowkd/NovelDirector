@@ -53,7 +53,7 @@ PRESSURE_CANON_SYSTEM_PROMPT = """你是类型小说的「压力法则设计师�
    每个威胁必须写清：怎么杀人、怎么活下来、提前多久能看出来。
 2. 对手必须具名、有欲望、有手段池、有弱点。它和主角抢同一个东西。
 3. 倒计时必须有可见的显示方式（灯变色 / 水位 / 伤口发黑），到期必须是坏结果。
-4. 代价必须不可逆。写「失去记忆」不够，要写「忘记顾言的名字」。
+4. 代价必须不可逆。写「失去记忆」不够，要写「忘记<角色>的名字」——用本书 Bible 里的真实人物名，禁止照抄本条示例。
 5. 地点必须是「必须去」的地方（有资源 / 有出口 / 有人），不是背景板。
 6. 你不写「第几章发生什么」。那是别人的工作。
 
@@ -559,21 +559,37 @@ def parse_chapter_pressure(
 def next_available(
     cp: ChapterPressure,
 ) -> tuple[list[CostEntry], EscalationStep | None]:
-    """这一回合还能打哪些牌；牌打完了就返回升级步骤。
+    """这一回合还能打哪些牌；常规牌不够两张时，追加一张升级牌。
 
     这是"螺旋 vs 循环"的分水岭：没有这张账，Director 只能重播。
+
+    升级是**追加**，不是替换。以前只剩一张常规牌时直接返回 `[esc_1]`——牌池
+    从 1 张变成 1 张，Director 三个方案只能全填 `esc_1`，而"三案各用不同代价"
+    在只有一张牌时根本无法满足，于是每回合都判同构、回灌、再同构，作者拿到
+    422。追加之后至少有两张牌，第三个方案才有一个能靠锚点/状态增量区分。
     """
-    free = [c for c in cp.available_costs if not cp.is_spent(cp.active_antagonist_id, "*", c.cost)]
-    # 更严格的一层：任意 actor/method 组合下已经用过的 cost 也算用过
+    free = [c for c in cp.available_costs if not cp.is_spent(cp.active_antagonist_id, "*", c.cost, c.cost_id)]
+    # 更严格的一层：任意 actor/method 组合下已经用过的 cost 也算用过。
+    # id 与文本都要收：模型给的 `cost_paid.cost` 是它自己那句话，只有 id 能对上账。
     used_costs = {s.cost for s in cp.spent}
-    free = [c for c in free if c.cost not in used_costs]
+    used_ids = {s.cost_id for s in cp.spent if s.cost_id}
+    free = [
+        c
+        for c in free
+        if c.cost not in used_costs and not (c.cost_id and c.cost_id in used_ids)
+    ]
     if len(free) >= 2:
         return free, None
 
     used_levels = len([s for s in cp.spent if s.escalated])
     if used_levels < len(cp.escalation_ladder):
         step = cp.escalation_ladder[used_levels]
-        return [CostEntry(cost_id=f"esc_{step.level}", action=step.new_pressure, cost=step.new_cost)], step
+        esc = CostEntry(cost_id=f"esc_{step.level}", action=step.new_pressure, cost=step.new_cost)
+        return [*free, esc], step
+    if free:
+        # 阶梯用完了但还剩一张常规牌：能打，只是没得挑。硬报"耗尽"会让作者
+        # 以为这一章写不下去了。
+        return free, None
     raise PressureExhausted(
         f"第 {cp.chapter_no} 章的可用代价与升级阶梯都已用完，需要重出本章压力包",
         chapter_no=cp.chapter_no,
@@ -587,15 +603,23 @@ def record(
     actor: str,
     method: str,
     cost: str,
+    cost_id: str = "",
     escalated: bool = False,
 ) -> None:
     """回写消耗账。重复三元组会被忽略——同一张牌打两次不算两次消耗。"""
-    if cp.is_spent(actor, method, cost):
+    if cp.is_spent(actor, method, cost, cost_id):
         return
     from app.schemas.pressure import SpentMaterial
 
     cp.spent.append(
-        SpentMaterial(turn_no=turn_no, actor=actor, method=method, cost=cost, escalated=escalated)
+        SpentMaterial(
+            turn_no=turn_no,
+            actor=actor,
+            method=method,
+            cost=cost,
+            cost_id=cost_id,
+            escalated=escalated,
+        )
     )
 
 
@@ -848,7 +872,7 @@ def build_l1_instruction(canon: PressureCanon) -> str:
 {{"chapter_no": 1, "active_antagonist_id": "ant_01", "antagonist_intent": "本章它要达成什么",
   "clock_state": {{"clock_id": "clk_01", "name": "断电倒计时", "remaining": 5.5,
                   "visible_signal": "走廊灯每十分钟暗一格", "on_expire": "备用电源烧毁"}},
-  "available_costs": [{{"cost_id": "cost_01", "action": "使用机制", "cost": "忘记顾言的名字", "irreversible": true}},
+  "available_costs": [{{"cost_id": "cost_01", "action": "使用机制", "cost": "忘记<本作角色名>的名字", "irreversible": true}},
                       {{"cost_id": "cost_02", "action": "救人", "cost": "被规则标记", "irreversible": false}}],
   "required_material": ["具体物 1", "具体物 2", "具体物 3"],
   "escalation_ladder": [{{"level": 1, "trigger": "代价耗尽", "new_pressure": "…", "new_cost": "…"}}]}}"""
@@ -864,6 +888,10 @@ def build_l2_block(cp: ChapterPressure | None, canon: PressureCanon | None) -> s
     except PressureExhausted as exc:
         logger.warning("pressure: %s", exc)
         free = []
+    # `free` 里可能含追加进来的升级牌（`esc_N`）。"常规代价还剩几张"要单独数，
+    # 否则会把升级牌算成常规牌，提示词里就会说"还剩 2 张"其实只有 1 张。
+    esc_id = f"esc_{step.level}" if step is not None else ""
+    regular = [c for c in free if not (esc_id and c.cost_id == esc_id)]
 
     actors = []
     if canon:
@@ -887,8 +915,28 @@ def build_l2_block(cp: ChapterPressure | None, canon: PressureCanon | None) -> s
         f"- 谁在拦（actor）：{('；'.join(actors)) or '（未提供）'}",
         f"- 用什么方式（method）：{('、'.join(methods)) or '正面拦截、提前设伏、断退路、制造假象、延迟兑现、针对同伴'}",
         f"- 让主角付什么（cost）：\n{costs}",
-        f"- 已打过的牌（严禁重复）：{spent}",
     ]
+    if free:
+        # 只列「- cost_01：忘记名字」时，模型会把描述抄进 cost 字段、cost_id 留空，
+        # 于是三案的"代价类型"在引擎里全是 reversible，判同构、回灌、再同构——
+        # 2026-11-26 的两次打回都是这么来的。这里把 id 的用法说到没有解释空间。
+        note = (
+            "  ↑ 冒号前就是代价 id：`cost_paid.cost_id` 必须原样填这个 id（如 `cost_01`）；"
+            "把描述抄进 `cost` 而把 `cost_id` 留空，判为同构"
+        )
+        if len(free) < 3:
+            # 牌不够三个方案各用一张时，逼它"各填不同的 id"是死路：它只会反复改、
+            # 反复撞，最后 422。这里直接告诉它剩下的路怎么走。
+            note += (
+                f"。本回合只有 {len(free)} 张牌，**不要试图让三案各用一个不同的 id**；"
+                "用同一张牌的两个方案，必须让「推进的锚点」或「状态增量」不同"
+            )
+        else:
+            note += "。三个方案各填一个不同的 id"
+        lines.append(note)
+    lines.extend([
+        f"- 已打过的牌（严禁重复）：{spent}",
+    ])
     if cp.clock_state.name:
         lines.append(
             f"- 倒计时：{cp.clock_state.snapshot()}，本回合必须推进并写出可见信号"
@@ -900,9 +948,16 @@ def build_l2_block(cp: ChapterPressure | None, canon: PressureCanon | None) -> s
     if cp.antagonist_intent:
         lines.append(f"- 本章对手意图：{cp.antagonist_intent}")
     if step is not None:
-        lines.append(
-            f"- ⚠ 本章常规代价已用完，本回合必须升级：{step.new_pressure}（同时新增代价：{step.new_cost}）"
-        )
+        if regular:
+            lines.append(
+                f"- ⚠ 常规代价只剩 {len(regular)} 张，本回合起**追加**升级牌：{step.new_pressure}"
+                f"（新增代价：{step.new_cost}）。牌数不够三个方案各用一张，"
+                "用同一张牌的两个方案必须在锚点或状态增量上不同"
+            )
+        else:
+            lines.append(
+                f"- ⚠ 本章常规代价已用完，本回合必须升级：{step.new_pressure}（同时新增代价：{step.new_cost}）"
+            )
     lines.append(
         "三个方案必须在 actor / method / cost 三个维度上至少两项不同，"
         "且必须说明「选它，3 回合后世界会有什么不同」。"
@@ -914,7 +969,7 @@ def validate_matrix(options: list[Any], cp: ChapterPressure | None = None) -> li
     """L2 校验：三案必须来自矩阵，且结构上真的不同。
 
     为什么不能只查"标题不重复"：让模型"构思 3 个不同方案"，它做的是同义改写——
-    日志里三案 strategy_type 不同，骨架完全一样（摸索→发现东西→自嘲→顾言没接话）。
+    日志里三案 strategy_type 不同，骨架完全一样（摸索→发现东西→自嘲→同伴没接话）。
     这是任务性质决定的，不是模型不听话。所以查 actor/method/cost 的结构差异。
     """
     errs: list[str] = []

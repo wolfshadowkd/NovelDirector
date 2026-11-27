@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 from typing import Any
 
@@ -27,6 +26,7 @@ from app.services.story_pressure import (
     parse_chapter_pressure,
     validate_chapter_pressure,
 )
+from app.services.prompt_format import render_block, render_inline
 
 logger = logging.getLogger("noveldirector.arc_blueprint")
 
@@ -135,24 +135,24 @@ ARC_PLANNER_SYSTEM_PROMPT = """你是商业网络小说系统的单元剧情弧�
 """
 
 
-def _json_block(value: Any) -> str:
-    if value is None:
-        return "{}"
-    if isinstance(value, str):
-        value = value.strip()
-        if not value:
-            return "{}"
-        try:
-            parsed = json.loads(value)
-            return json.dumps(parsed, ensure_ascii=False, indent=2)
-        except Exception:
-            return value
-    if hasattr(value, "model_dump"):
-        return json.dumps(value.model_dump(mode="json"), ensure_ascii=False, indent=2)
-    try:
-        return json.dumps(value, ensure_ascii=False, indent=2)
-    except Exception:
-        return str(value)
+def _ctx_block(value: Any, *, drop_fields: tuple[str, ...] = ()) -> str:
+    """独占一行的紧凑块（不再是缩进 JSON）。
+
+    `drop_fields` 用来剔除**由小节标题已经说过一遍**的字段。例如时间线禁区
+    的 `blocking_rule` 每条都写「未解锁前严禁写入状态或正文」，而小节标题
+    「时间线禁区（未解锁前严禁使用其结果）」已经说了同一句话——逐条复制一遍
+    只会让模型以为每条规则还不一样。
+    """
+    return render_block(value, drop_fields=drop_fields)
+
+
+def _ctx_line(value: Any) -> str:
+    """行内位置用的一行紧凑表示。
+
+    「- 机制与道具：<A> | <B>」这类位置如果塞多行块，会把一条要点拆成十几行，
+    反而更难读，也更费 token。
+    """
+    return render_inline(value)
 
 
 def build_arc_blueprint_prompt(
@@ -257,37 +257,80 @@ def build_arc_blueprint_prompt(
         "- 第 1 章 chapter_goal 不得写成「铺垫 / 介绍 / 建立关系 / 日常」这类开场。"
     )
 
+    # 系统提示词里的 JSON 样例写死过 "target_word_count": 2500。样例是模型最容易
+    # 照抄的地方——作者填 2800，user 段也写了「单章目标字数：约 2800 字」，模型
+    # 仍然把样例里的 2500 抄回来。所以样例本身必须跟着作者的数字走。
+    system_prompt = ARC_PLANNER_SYSTEM_PROMPT
+    if chapter_word_target != 2500:
+        system_prompt = system_prompt.replace(
+            '"target_word_count": 2500',
+            f'"target_word_count": {chapter_word_target}',
+        )
+
     user_text = f"""## 本次规划目标单元
 <target_arc>
-{_json_block(target_arc)}
+{_ctx_block(target_arc)}
 </target_arc>
 
 ## 上游核心依据
 - 单章目标字数：约 {chapter_word_target} 字（单章 estimated_turns 建议规划为 {suggested_turns} 回合）
 - 平台与基调：{p_fit} | {n_tone}
 - 基调落地要求：{t_exec}
-- 机制与道具：{_json_block(power_sys)} | {_json_block(key_items)}
-- 人物与弧光基准：{_json_block(chars)} | {_json_block(char_arcs)}
-- 叙事线与伏笔蓝图：{_json_block(threads)} | {_json_block(mf_blueprint)}
-- 外部压力时钟：{_json_block(world_clock)}
+- 机制与道具：{_ctx_line(power_sys)} | {_ctx_line(key_items)}
+- 人物与弧光基准：{_ctx_line(chars)} | {_ctx_line(char_arcs)}
+- 叙事线与伏笔蓝图：{_ctx_line(threads)} | {_ctx_line(mf_blueprint)}
+- 外部压力时钟：{_ctx_line(world_clock)}
 
 ## 当前世界初始/前置状态
 <starting_state>
-{_json_block(state_payload)}
+{_ctx_block(state_payload)}
 </starting_state>
 
 ## 基线契约红线（必须严格遵守）
-- 时间线禁区（未解锁前严禁使用其结果）：{_json_block(timeline_guards)}
-- 谜题保密区：{_json_block(secrecy_guards)}
-- 禁止事项与文风护栏：{_json_block(must_avoid)} | {_json_block(style_guard)}{lock_note}{gate_checklist}
+- 时间线禁区（未解锁前严禁使用其结果）：{_ctx_block(timeline_guards, drop_fields=("blocking_rule",))}
+- 谜题保密区：{_ctx_line(secrecy_guards)}
+- 禁止事项与文风护栏：{_ctx_line(must_avoid)} | {_ctx_line(style_guard)}{lock_note}{gate_checklist}
 
 请生成该 Story Arc 的章节路标蓝图 JSON。"""
 
-    return ARC_PLANNER_SYSTEM_PROMPT, user_text
+    return system_prompt, user_text
 
 
-def _fallback_blueprint(target_arc_id: str, bible: Any) -> ArcBlueprintV3:
-    """确定性兜底生成 3 章路标蓝图。"""
+def _align_chapter_targets(
+    bp: ArcBlueprintV3, chapter_word_target: int
+) -> ArcBlueprintV3:
+    """把每章 `target_word_count` 钉到作者设定的单章字数。
+
+    不做这件事的后果是链式的：蓝图落库 → `chapters.target_word_count` 变成默认值
+    2500 → 渲染提示词、每回合预算、进度条、字数硬校验全都按 2500 走，作者填的
+    2800 只剩下一个没人读的 `projects.chapter_word_target`。
+
+    `estimated_turns` 不跟着改：那是模型按情节密度给的回合数，和目标字数无关。
+    """
+    if chapter_word_target <= 0:
+        return bp
+    changed = [c.chapter_no for c in bp.chapters if c.target_word_count != chapter_word_target]
+    if not changed:
+        return bp
+    logger.info(
+        "arc_blueprint: 第 %s 章的 target_word_count 被模型写成 %s，已统一为作者设定的 %s",
+        changed,
+        sorted({c.target_word_count for c in bp.chapters}),
+        chapter_word_target,
+    )
+    for chapter in bp.chapters:
+        chapter.target_word_count = chapter_word_target
+    return bp
+
+
+def _fallback_blueprint(
+    target_arc_id: str, bible: Any, chapter_word_target: int = 2500
+) -> ArcBlueprintV3:
+    """确定性兜底生成 3 章路标蓝图。
+
+    `chapter_word_target` 必须由调用方传进来：兜底蓝图以前写死 2500，作者填 2800
+    也照样落库，渲染提示词就按 2500 写，字数硬校验也按 2500 判。
+    """
     chars = (bible or {}).get("characters", []) or []
     c1 = chars[0].get("character_id", "c_protagonist") if chars else "c_protagonist"
     c2 = chars[1].get("character_id", "c_partner") if len(chars) > 1 else c1
@@ -314,7 +357,7 @@ def _fallback_blueprint(target_arc_id: str, bible: Any) -> ArcBlueprintV3:
                 chapter_goal="确立生存倒计时危机，初次遭遇外在威胁。",
                 entry_premise="主角身处据点，警报拉响，异象初显。",
                 active_conflict_and_pressure="外部异种或危机逼近，避难所防御告急。",
-                target_word_count=2500,
+                target_word_count=chapter_word_target,
                 estimated_turns=3,
                 involved_character_ids=[c1, c2],
                 waypoints=[
@@ -355,7 +398,7 @@ def _fallback_blueprint(target_arc_id: str, bible: Any) -> ArcBlueprintV3:
                 chapter_goal="验证机制运作规则与初次循环代价。",
                 entry_premise="从上一刻的惊险节点回溯归来，冷汗未干。",
                 active_conflict_and_pressure="信息已知但时间有限，必须在相同危机降临前逆转走势。",
-                target_word_count=2500,
+                target_word_count=chapter_word_target,
                 estimated_turns=3,
                 involved_character_ids=[c1, c2],
                 waypoints=[
@@ -391,7 +434,7 @@ def _fallback_blueprint(target_arc_id: str, bible: Any) -> ArcBlueprintV3:
                 chapter_goal="合力突破眼前第一死局，留下更深的势力谜题。",
                 entry_premise="带领小队向安全区突围的关键决断时刻。",
                 active_conflict_and_pressure="变异源头阻断生路，后方防线彻底崩塌。",
-                target_word_count=2500,
+                target_word_count=chapter_word_target,
                 estimated_turns=3,
                 involved_character_ids=[c1, c2],
                 waypoints=[
@@ -563,6 +606,11 @@ async def generate_arc_blueprint_v3(
             extra = "\n\n【重试】上一次输出不是合法的蓝图 JSON，请重新输出完整 JSON。"
             continue
 
+        # 模型仍可能把样例/习惯值抄回来（实测：作者填 2800，三章全写 2500）。
+        # 蓝图里的这个数字会被写进 `chapters.target_word_count`，也是渲染提示词、
+        # 每回合预算、字数硬校验的唯一来源——钉到作者设定的值，不留第二真相源。
+        bp_obj = _align_chapter_targets(bp_obj, chapter_word_target)
+
         if target_arc_id == "arc_01" and len(bp_obj.chapters) < 3 and response is not None and response.provider != "fake":
             # 2026-11-24 22:51 真实故障：模型交了一章完整路标（3 个 waypoint + 章末钩子）
             # 就干净收尾，这里当场 422。页面只显示「规划章数不足，请点击重新生成」，
@@ -618,7 +666,9 @@ async def generate_arc_blueprint_v3(
             continue
 
     if response is not None and response.provider == "fake":
-        return _fallback_blueprint(target_arc_id, bible)
+        return _fallback_blueprint(
+            target_arc_id, bible, chapter_word_target=chapter_word_target
+        )
 
     if last_blueprint is not None:
         # 走到这里说明：蓝图结构完整、章数够，只是压力包/开篇契约有瑕疵。

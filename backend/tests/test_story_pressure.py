@@ -148,11 +148,13 @@ def test_spent_is_deduped_and_forces_escalation():
     record(cp, turn_no=1, actor="刀疤", method="正面拦截", cost="忘记顾言的名字")
     assert len(cp.spent) == 1, "同一张牌打两次不算两次消耗"
 
-    # 只剩 1 条可用代价 → 必须升级，而不是重复
+    # 只剩 1 条可用代价 → 追加一张升级牌，而不是把它换掉。
+    # 换掉的后果是牌池从 1 张变 1 张：三个方案只能全填同一个 id，必然判同构。
     free, step = next_available(cp)
     assert step is not None
     assert step.level == 1
-    assert [c.cost for c in free] == ["放弃物资"]
+    assert [c.cost for c in free] == ["暴露藏身点", "放弃物资"]
+    assert free[-1].cost_id == "esc_1"
 
     record(cp, turn_no=2, actor="刀疤", method="断退路", cost="放弃物资", escalated=True)
     free, step = next_available(cp)
@@ -301,3 +303,116 @@ def test_l2_block_carries_cards_and_spent():
 
 def test_l2_block_is_empty_without_pressure():
     assert build_l2_block(None, None) == ""
+
+
+def test_l2_block_tells_the_model_where_the_cost_id_goes():
+    """只列「- cost_01：忘记顾言的名字」时，模型会把描述抄进 cost、把 cost_id 留空。
+
+    引擎按 id 判"是不是付了不同的代价"，于是三案在它眼里都是 reversible，判同构、
+    回灌、再同构——2026-11-26 的两次打回就是这么来的。牌面必须把 id 的用法说到
+    没有解释空间。
+    """
+    block = build_l2_block(_chapter(), _canon())
+    assert "cost_paid.cost_id" in block
+    assert "cost_01" in block
+    assert "不同的 id" in block
+
+
+def test_l2_block_skips_the_cost_id_note_when_no_card_is_left():
+    """牌打完了就不该再叮嘱填 id——那时提示词里根本没有 id 可填。"""
+    from app.schemas.pressure import SpentMaterial
+
+    cp = _chapter(costs=["cost_01", "cost_02"])
+    cp.escalation_ladder = []
+    cp.spent = [
+        SpentMaterial(turn_no=1, actor="刀疤", method="正面拦截", cost=c.cost)
+        for c in cp.available_costs
+    ]
+
+    block = build_l2_block(cp, _canon())
+    assert "本回合无剩余代价" in block
+    assert "cost_paid.cost_id" not in block
+
+
+# ---------------------------------------------------------------------------
+# 消耗账必须能按 id 对上：只比文本等于没判重
+# ---------------------------------------------------------------------------
+
+
+def test_is_spent_matches_by_cost_id_even_when_the_text_differs():
+    """Director 写进 `cost_paid.cost` 的是它自己那句话，和代价表文案对不上。
+
+    2026-11-26 的线上账本：`spent` 记了一笔「选择越具体收走的记忆越少」，
+    代价表里存的是「选择越具体，收走的记忆越少」——只比文本，两个字符串
+    永远不相等，于是同一张牌每回合都能再打一遍，"不许重复"形同虚设。
+    """
+    from app.schemas.pressure import SpentMaterial
+
+    cp = _chapter(costs=["cost_01", "cost_02"])
+    cp.spent = [
+        SpentMaterial(
+            turn_no=1,
+            actor="刀疤",
+            method="正面拦截",
+            cost="选择越具体收走的记忆越少（模型自己写的措辞）",
+            cost_id="cost_01",
+        )
+    ]
+    card = cp.available_costs[0]
+    assert card.cost != cp.spent[0].cost, "文本本来就不该相等"
+    assert cp.is_spent("刀疤", "正面拦截", card.cost, card.cost_id) is True
+
+
+def test_is_spent_treats_star_as_a_wildcard():
+    """`is_spent(actor, "*", cost)` 的本意是"谁打的都算"。
+
+    旧实现拿 `"*"` 当字面量比，`s.method == "*"` 恒为假——这一层过滤从来没
+    生效过，全靠后面按 cost 文本兜住。
+    """
+    from app.schemas.pressure import SpentMaterial
+
+    cp = _chapter(costs=["cost_01", "cost_02"])
+    cp.spent = [
+        SpentMaterial(turn_no=1, actor="刀疤", method="断退路", cost="忘记顾言的名字", cost_id="cost_01")
+    ]
+    assert cp.is_spent("刀疤", "*", "忘记顾言的名字", "cost_01") is True
+    assert cp.is_spent("刀疤", "正面拦截", "忘记顾言的名字", "cost_01") is False
+
+
+def test_next_available_drops_a_card_spent_by_id():
+    """打过的牌必须从"还能打"里消失，否则矩阵会一直给同一张。"""
+    from app.services.story_pressure import next_available, record
+
+    # 三张牌：打掉一张还剩两张，才够组成矩阵（不足两张会走升级阶梯）
+    cp = _chapter(costs=["cost_01", "cost_02", "cost_03"])
+    first = cp.available_costs[0]
+    record(cp, turn_no=1, actor="刀疤", method="正面拦截", cost="模型自己写的措辞", cost_id=first.cost_id)
+
+    free, _step = next_available(cp)
+    assert all(c.cost_id != first.cost_id for c in free), "打过的牌还在池子里"
+    assert [c.cost_id for c in free] == ["cost_02", "cost_03"]
+
+
+def test_record_does_not_double_count_the_same_card():
+    from app.services.story_pressure import record
+
+    cp = _chapter(costs=["cost_01", "cost_02"])
+    record(cp, turn_no=1, actor="刀疤", method="正面拦截", cost="A", cost_id="cost_01")
+    # 同一个 (actor, method) 下同一张牌再打一次，不算两次消耗
+    record(cp, turn_no=2, actor="刀疤", method="正面拦截", cost="B", cost_id="cost_01")
+    assert len(cp.spent) == 1
+
+
+def test_l2_block_says_the_deck_is_short_instead_of_demanding_three_ids():
+    """只剩一张常规牌 + 一张升级牌时，牌面不能要求"三案各用一个不同 id"。"""
+    from app.schemas.pressure import SpentMaterial
+    from app.services.story_pressure import record as record_spent
+
+    cp = _chapter(costs=["cost_01", "cost_02"])
+    record_spent(cp, turn_no=1, actor="刀疤", method="正面拦截", cost="X", cost_id="cost_02")
+
+    block = build_l2_block(cp, _canon())
+    assert "esc_1" in block, "升级牌必须出现在牌面上，否则模型只能用剩下那一张"
+    assert "只有 2 张牌" in block
+    assert "不要试图让三案各用一个不同的 id" in block
+    assert "追加" in block

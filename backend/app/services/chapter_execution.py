@@ -15,7 +15,8 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.errors import BeatRepeated, ConflictGateFailed, IdempotencyMismatch, NotFound
+from app.core.config import settings
+from app.core.errors import BeatRepeated, Conflict, ConflictGateFailed, IdempotencyMismatch, NotFound
 from app.db.session import fetch_one
 from app.schemas.arc_blueprint import (
     ChapterBlueprint,
@@ -23,29 +24,64 @@ from app.schemas.arc_blueprint import (
     ExitHookSpec,
     GravityPull,
 )
+from app.schemas.chapter_strategy import (
+    ChapterAnchor,
+    ChapterStrategy,
+    ConvergenceState,
+)
 from app.schemas.execution_v3 import (
     ActorPreviewResponse,
     AutopilotRunResponse,
     ChapterExecutionContextView,
+    ChapterRefineResult,
+    ChapterReviewOutputV3,
+    CheckItem,
     DirectorOptionV3,
+    PressureClockView,
+    PressureCostView,
+    PressureEscalationView,
+    PressurePackView,
+    PressureSpentView,
     TurnExecutionRecord,
 )
 from app.schemas.runtime_state import RuntimeStateV2
 from app.schemas.pressure import ChapterPressure, PressureCanon, PressureExhausted
 from app.services.actor_v2 import run_actor_preview_v2
-from app.services.beat_ledger import Beat, BeatLedger
+from app.services.beat_ledger import Beat, BeatLedger, clip_result
+from app.services.chapter_strategy import (
+    build_strategy_block,
+    clamp_scene_budget,
+    convergence_for,
+    derive_anchor_pool,
+    derive_default_strategy,
+    generate_chapter_strategies,
+    settle_anchors,
+    summarize_strategy,
+)
 from app.services.cold_reader import run_cold_reader
 from app.services.chapter_committer import (
     commit_chapter_and_rollover,
     run_chapter_state_committer,
 )
 from app.services.common import count_hanzi, count_words, word_count_label
+from app.services.length import beat_plan
 from app.services.director_v3 import (
     apply_state_deltas_v3,
     generate_director_options_v3,
 )
-from app.services.narrator_v3 import render_turn_scene_v3
-from app.services.reviewer_v2 import finalize_chapter_with_gate, run_reviewer_v3
+from app.services.narrator_v3 import (
+    render_chapter_from_scenes,
+    render_turn_scene_v3,
+    summarize_turn_scene_v3,
+)
+from app.services.quality.edits import off_target_changes
+from app.services.reviewer_v2 import (
+    build_editor_context_summary,
+    finalize_chapter_with_gate,
+    run_chapter_editor,
+    run_chapter_editor_edits,
+    run_reviewer_v3,
+)
 from app.services.runtime_state import init_runtime_state_v2
 from app.services.story_pressure import (
     advance_clock,
@@ -59,6 +95,10 @@ logger = logging.getLogger("noveldirector.chapter_execution")
 
 # 内存执行上下文缓存：chapter_id -> dict
 _EXECUTION_STATE_CACHE: dict[str, dict[str, Any]] = {}
+
+#: 「AI 一键精修」的在途标记。一次精修 = 编辑 + 复检两次模型调用（数分钟），
+#: 双击或两个标签页同时点会同时改同一份正文，最后写回的那次覆盖前一次的复检结果。
+_IN_FLIGHT_REFINES: set[str] = set()
 
 # 并发任务互斥锁与结果复用缓存：cache_key -> Future
 _IN_FLIGHT_OPTION_GENERATIONS: dict[str, asyncio.Future] = {}
@@ -161,6 +201,13 @@ async def _load_chapter_and_blueprint(
                         director_freedom_space=ch.get("director_freedom_space")
                         or "主角应对的具体走位与临场策略抉择",
                         exit_hook=ExitHookSpec(**hook_data),
+                        # L1 压力包必须原样带回来。生成蓝图时它是逐章产出的
+                        # （`_attach_chapter_pressure` 写进 `chapter.pressure`），
+                        # 这里漏传的后果不是"少显示一块"——`_chapter_pressure_for`
+                        # 直接返回 None，于是 `build_l2_block` 空转、Director 拿不到
+                        # 【本回合的牌】、`validate_matrix` 不跑、`record_pressure`
+                        # 不记账：整套 L1 对抗层静默失效，而 plan_snapshot 里数据好好的。
+                        pressure=ch.get("pressure"),
                     )
                 except Exception as exc:
                     logger.warning("解析计划中的 ChapterBlueprint 失败: %s，使用标准蓝图", exc)
@@ -408,13 +455,50 @@ async def _load_or_init_runtime_state(
     return rs, bible_doc, contract_doc, arch_doc
 
 
+def _dedupe_waypoints(ctx: dict[str, Any]) -> None:
+    """同一个路标不能既是"已达成"又是"推进中"。
+
+    旧断点里两份清单会同时是全量（`_restore_checkpoint` 曾用真值判断跳过空列表，
+    于是"全部达成"的章节恢复出 completed=全量 + pending=全量），界面就把 4 个
+    路标画两遍。修显示治不了根：跨章结算和 `_required_new_events` 读的也是这两份
+    清单，重复项会让"这一章还差什么"永远算不对。
+
+    以 completed 为准剔除 pending 的重复项——"已经达成的"是事实，"还差什么"可以
+    重算。没有 id 的路标退到 objective 比对；两者都为空的不动（不猜）。
+    """
+    completed = ctx.get("completed_waypoints") or []
+    pending = ctx.get("pending_waypoints") or []
+    if not completed or not pending:
+        return
+    done_ids = {str(w["waypoint_id"]) for w in completed if w.get("waypoint_id")}
+    done_objs = {str(w["objective"]) for w in completed if w.get("objective")}
+
+    def _is_done(w: dict[str, Any]) -> bool:
+        wid = w.get("waypoint_id")
+        obj = w.get("objective")
+        return bool(wid and str(wid) in done_ids) or bool(obj and str(obj) in done_objs)
+
+    kept = [w for w in pending if not _is_done(w)]
+    if len(kept) != len(pending):
+        logger.warning(
+            "waypoints: pending 里有 %d 个路标已经达成，已剔除（避免同一路标显示两遍）",
+            len(pending) - len(kept),
+        )
+        ctx["pending_waypoints"] = kept
+
+
 async def get_or_create_execution_context(
     session: AsyncSession,
     project_id: str,
     chapter_id: str,
     user_id: str | None = None,
 ) -> ChapterExecutionContextView:
-    """获取或初始化章节推演上下文视界。"""
+    """获取或初始化章节推演上下文视界。
+
+    **纯读，不产生任何模型调用。** 打开导演台、切 tab 回来、刷新页面都走这里，
+    所以它必须是毫秒级的：策略与场景一律由作者点按钮触发生成
+    （`POST .../strategy/options`、`.../strategy/select`、`.../options`）。
+    """
     cache_key = f"{project_id}:{chapter_id}"
     ctx = _EXECUTION_STATE_CACHE.get(cache_key)
 
@@ -494,6 +578,7 @@ async def get_or_create_execution_context(
             "review_result": None,
             "gate_detail": None,
             "editor_result": None,
+            "refine_result": None,
             "reconciliation_result": None,
             "chapter_snapshot": None,
             "is_committed": is_chapter_finalized,
@@ -504,9 +589,56 @@ async def get_or_create_execution_context(
 
     # 节拍账本：从 turn_history 派生，不单独持久化——两处存必然漂移。
     # 断点恢复后 turn_history 已回填，这里重建出的账本与断点前一致。
-    if "_beat_ledger" not in ctx:
-        ctx["_beat_ledger"] = BeatLedger.from_turn_history(ctx.get("turn_history") or [])
+    # 必须走 `_beat_ledger_for()` 而不是直接 `from_turn_history()`：前者还会把
+    # 角色 ID 换成名字、用 `end_state` 修正"结果"，直接构造会绕过这两步，
+    # 界面就会显示 `char_protagonist` 和 300 字的整段摘要。
+    _beat_ledger_for(ctx)
     ctx.setdefault("state_version", 0)
+    # 策略与锚点池是上下文的不变量：任何入口打开章节都先保证它们存在。
+    ensure_chapter_strategy(ctx)
+
+    # 字数目标：蓝图里的 `target_word_count` 是**规划时**写死的——旧版生成蓝图时
+    # 根本没把作者填的字数传进去，于是它恒为默认值 2500。而渲染提示词、每回合预算、
+    # 进度条读的都是这一个数。所以这里按「平台区间 + 本章档位 + 建书时填的字数」
+    # 重新解析并覆盖，否则作者填 2800，正文仍按 2500 渲染，字数检查也按 2500 判。
+    length_plan = await _length_plan_for(
+        session,
+        project_id,
+        chapter_id,
+        {"target_word_count": getattr(ctx.get("blueprint"), "target_word_count", 0)},
+    )
+    if length_plan:
+        ctx["length_plan"] = length_plan
+        target_words = int(length_plan["target_words"])
+        current_bp = ctx.get("blueprint")
+        if current_bp is not None and int(
+            getattr(current_bp, "target_word_count", 0)
+        ) != target_words:
+            ctx["blueprint"] = current_bp.model_copy(
+                update={"target_word_count": target_words}
+            )
+        ctx["target_word_count"] = target_words
+
+    # 路标清单去重：老断点可能让同一路标同时出现在 completed 和 pending 里，
+    # 界面就把它画两遍。每次打开都跑一遍（幂等、纯内存），既修显示也修
+    # 「这一章还差什么」的计算。
+    _dedupe_waypoints(ctx)
+
+    # 闸门报告的可恢复性：`review_result` 只活在内存里，进程重启就没了；但
+    # `chapters.gate_detail` 是落库的。没有这一步，重启后再打开本章，报告区会
+    # 退化成「立即触发终审质检」，连「一键精修」的入口都消失。
+    #
+    # 已定稿的章节不还原：它的 gate_detail 可能是"定稿前最后一次失败"的历史快照，
+    # 还原出来会让界面在一本已封印的章节上显示「N 项未过」。
+    if (
+        ctx.get("review_result") is None
+        and chapter_dict.get("status") not in ("finalized", "published")
+    ):
+        restored_review = _review_from_gate_detail(chapter_dict.get("gate_detail"))
+        if restored_review is not None:
+            ctx["review_result"] = restored_review
+            if not ctx.get("gate_detail"):
+                ctx["gate_detail"] = chapter_dict.get("gate_detail")
 
     # 外部同步检查：如果数据库中章节状态已被更新为定稿，强制对齐上下文状态
     if chapter_dict.get("status") in ("finalized", "published"):
@@ -523,20 +655,29 @@ async def get_or_create_execution_context(
                 ctx["full_prose"] = existing_ver["content"]
                 ctx["current_chars"] = len(ctx["full_prose"])
 
-    # 若当前轮次尚未生成选项且处于进行中状态，自动生成 Director v3 选项
-    if ctx["status"] == "in_progress" and not ctx["current_options"]:
-        options = await generate_director_turn_options(
-            session=session,
-            project_id=project_id,
-            chapter_id=chapter_id,
-            user_id=user_id,
-        )
-        ctx["current_options"] = [opt.model_dump(mode="json") for opt in options]
+    # 打开章节（含切 tab 回来）**只读不生成**。
+    #
+    # 这里以前会自动打两次模型：先出 3 组章节策略，再出 3 个场景方案。后果是
+    # 每次点进导演台、每次切走再切回来都触发一次 3~5 分钟的推演——作者只是想
+    # "看一眼上一场写了什么"也要排队等一次整章构思，而且会和真正在跑的生成
+    # 抢同一个缓存键，把在途任务挤掉。
+    #
+    # 现在这里只算"还差什么"（纯计算，零模型调用），生成一律由作者点按钮触发：
+    # `POST .../strategy/options` 出策略，`POST .../strategy/select` 定策略后出
+    # 第一批场景，`POST .../options` 刷新场景方案。
 
     # 计算动态 turn_budget
     remaining_turns = max(1, ctx["estimated_turns"] - ctx["current_turn"] + 1)
     turn_budget = max(
         500, (ctx["target_word_count"] - ctx["current_chars"]) // remaining_turns
+    )
+
+    # L1 压力包：作者要能看见这一章有哪些牌、打了几张、还剩多久。
+    # 只在蓝图真的带 pressure 时才会走到 canon 读取；没压力包的项目连
+    # `load_or_create_canon` 都不会碰，所以这里仍然是纯读路径。
+    pressure_view = _pressure_pack_view(
+        await _chapter_pressure_for(ctx, session, project_id, user_id),
+        await _pressure_canon_for(ctx, session, project_id, user_id),
     )
 
     return ChapterExecutionContextView(
@@ -565,15 +706,88 @@ async def get_or_create_execution_context(
         ],
         state_version=int(ctx.get("state_version", 0)),
         full_prose=ctx["full_prose"],
+        # 摘要先行：`prose_rendered=False` 表示 `full_prose` 里现在装的是摘要，
+        # 正文要等整章成稿。前端据此显示「N 个场景已规划，正文待渲染」。
+        scene_summaries=ctx.get("scene_summaries") or [],
+        prose_rendered=bool(ctx.get("prose_rendered", True)),
+        # P2/P3：本章策略、锚点池与收敛状态。
+        # `convergence` 是前端显示"还剩几场 / 这一场必须做什么"的唯一依据，
+        # 也是后端判定三个选项合不合格的依据——两边同一份计算，不会各说各话。
+        chapter_strategy=ctx.get("chapter_strategy"),
+        strategy_options=ctx.get("strategy_options") or [],
+        strategy_source=str(ctx.get("strategy_source") or "derived"),
+        strategy_pending_selection=_strategy_pending(ctx),
+        option_generation_error=str(ctx.get("option_generation_error") or ""),
+        pressure=pressure_view,
+        anchor_pool=ctx.get("anchor_pool") or [],
+        anchor_states=_anchor_states_for_ctx(ctx),
+        anchor_closure=(ctx.get("anchor_settlement") or {}).get("closure"),
+        convergence=_convergence_view(ctx),
         status=ctx["status"],
         review_result=ctx["review_result"],
         # 闸门快照：前端靠它展示缺项清单与「人工放行」入口
         gate_detail=ctx.get("gate_detail"),
         editor_result=ctx["editor_result"],
+        # 作者手动「一键精修」的结果；闸门自动闭环不写它，所以用 .get 兼容旧 ctx。
+        refine_result=ctx.get("refine_result"),
         reconciliation_result=ctx.get("reconciliation_result"),
         chapter_snapshot=ctx.get("chapter_snapshot"),
         is_committed=ctx.get("is_committed", False),
     )
+
+
+def _character_names(ctx: dict[str, Any]) -> dict[str, str]:
+    """角色 ID → 名字。账本与界面都显示名字。
+
+    `char_protagonist` 对作者没有意义，对模型更糟：它会把 ID 当成专有名词抄进
+    正文。Bible 里本来就有名字，没理由让界面显示内部主键。
+    """
+    bible = ctx.get("bible")
+    chars = getattr(bible, "characters", None)
+    if chars is None and isinstance(bible, dict):
+        chars = bible.get("characters") or []
+    names: dict[str, str] = {}
+    for item in chars or []:
+        if isinstance(item, dict):
+            cid, name = item.get("character_id"), item.get("name")
+        else:
+            cid, name = getattr(item, "character_id", None), getattr(item, "name", None)
+        if cid and name:
+            names[str(cid)] = str(name)
+    return names
+
+
+def _resolve_beat_actors(ctx: dict[str, Any], beats: list[Beat]) -> None:
+    """就地把 `actor` 从角色 ID 换成名字（认不出的保持原样，不猜）。"""
+    names = _character_names(ctx)
+    if not names:
+        return
+    for beat in beats:
+        beat.actor = names.get(beat.actor, beat.actor)
+
+
+def _apply_scene_end_states(ctx: dict[str, Any], beats: list[Beat]) -> None:
+    """用 `scene_summaries[].end_state` 修正账本的"结果"。
+
+    老回合的 `turn_history` 里没有 `beat_result`，只能拿整段场景摘要去截，
+    截出来的是"开头 120 字"而不是"结果"。摘要先行模式下同一回合的
+    `scene_summaries` 里有 `end_state`（这一场结束时人和物停在哪），
+    它才是结果——有就用它，不必回填历史数据。
+    """
+    ends: dict[int, str] = {}
+    for item in ctx.get("scene_summaries") or []:
+        if not isinstance(item, dict):
+            continue
+        turn = int(item.get("turn_no") or 0)
+        end = str(item.get("end_state") or "").strip()
+        if turn and end:
+            ends[turn] = end
+    if not ends:
+        return
+    for beat in beats:
+        end = ends.get(beat.turn_no)
+        if end:
+            beat.result = clip_result(end)
 
 
 def _beat_ledger_for(ctx: dict[str, Any]) -> BeatLedger:
@@ -582,6 +796,9 @@ def _beat_ledger_for(ctx: dict[str, Any]) -> BeatLedger:
     if isinstance(ledger, BeatLedger):
         return ledger
     ledger = BeatLedger.from_turn_history(ctx.get("turn_history") or [])
+    # 账本同时喂提示词和界面：ID 在两边都是噪音
+    _resolve_beat_actors(ctx, ledger.beats)
+    _apply_scene_end_states(ctx, ledger.beats)
     ctx["_beat_ledger"] = ledger
     return ledger
 
@@ -603,6 +820,292 @@ def _required_new_events(ctx: dict[str, Any], ledger: BeatLedger, *, limit: int 
         if len(out) >= limit:
             break
     return out
+
+
+# ---------------------------------------------------------------------------
+# P2 / P3: 章节策略、锚点池与收敛判定
+# ---------------------------------------------------------------------------
+
+
+def _fulfilled_anchor_ids(ctx: dict[str, Any]) -> set[str]:
+    """本章已经落地的锚点 id。
+
+    只认 `state_deltas.fulfills_waypoint_ids` 与已完成路标——不认"正文里提到了"
+    这种模糊信号。锚点是否落地是一个状态问题，不是文本相似度问题。
+    """
+    ids: set[str] = set()
+    for record in ctx.get("turn_history") or []:
+        deltas = record.get("state_deltas") or {}
+        for wid in deltas.get("fulfills_waypoint_ids") or []:
+            ids.add(str(wid))
+    for wp in ctx.get("completed_waypoints") or []:
+        if isinstance(wp, dict) and wp.get("waypoint_id"):
+            ids.add(str(wp["waypoint_id"]))
+    return ids
+
+
+def _anchors_of(ctx: dict[str, Any]) -> list[ChapterAnchor]:
+    raw = ctx.get("anchor_pool") or []
+    out: list[ChapterAnchor] = []
+    for item in raw:
+        try:
+            out.append(item if isinstance(item, ChapterAnchor) else ChapterAnchor.model_validate(item))
+        except Exception:  # noqa: BLE001
+            continue
+    return out
+
+
+def _strategy_of(ctx: dict[str, Any]) -> ChapterStrategy | None:
+    raw = ctx.get("chapter_strategy")
+    if not raw:
+        return None
+    if isinstance(raw, ChapterStrategy):
+        return raw
+    try:
+        return ChapterStrategy.model_validate(raw)
+    except Exception:  # noqa: BLE001
+        logger.warning("chapter_strategy: 上下文里的策略无法解析，退回默认策略")
+        return None
+
+
+def _used_scenes(ctx: dict[str, Any]) -> int:
+    """已经演完的场景数。
+
+    摘要先行模式下等于 `len(scene_summaries)`；逐回合渲染模式下等于
+    `len(turn_history)`。两者取大值，避免恢复中间态时少算一场。
+    """
+    return max(len(ctx.get("scene_summaries") or []), len(ctx.get("turn_history") or []))
+
+
+def ensure_chapter_strategy(ctx: dict[str, Any]) -> ChapterStrategy:
+    """保证上下文里一定有策略与锚点池（确定性，不花模型调用）。
+
+    为什么默认策略不能依赖模型：章节上下文在任何入口都可能被打开（刷新、
+    断点恢复、老数据）。如果"打开一个旧章节"必须先跑一次策略生成，
+    那么一次模型抖动就会让作者打不开自己写完一半的章节。
+    """
+    strategy = _strategy_of(ctx)
+    blueprint = ctx["blueprint"]
+
+    if strategy is None:
+        budget = clamp_scene_budget(blueprint, ctx.get("estimated_turns") or 3)
+        anchors = derive_anchor_pool(blueprint, scene_budget=budget)
+        strategy = derive_default_strategy(blueprint, scene_budget=budget, anchors=anchors)
+        ctx["chapter_strategy"] = summarize_strategy(strategy)
+        ctx["anchor_pool"] = [a.model_dump(mode="json") for a in anchors]
+        ctx.setdefault("strategy_source", "derived")
+        return strategy
+
+    if not ctx.get("anchor_pool"):
+        anchors = derive_anchor_pool(blueprint, scene_budget=strategy.scene_budget)
+        ctx["anchor_pool"] = [a.model_dump(mode="json") for a in anchors]
+    return strategy
+
+
+def _convergence_for_ctx(ctx: dict[str, Any]) -> ConvergenceState:
+    strategy = ensure_chapter_strategy(ctx)
+    return convergence_for(
+        strategy,
+        _anchors_of(ctx),
+        used_scenes=_used_scenes(ctx),
+        fulfilled_ids=_fulfilled_anchor_ids(ctx),
+    )
+
+
+def _anchor_states_for_ctx(ctx: dict[str, Any]) -> list[dict[str, Any]]:
+    from app.schemas.chapter_strategy import anchor_states
+
+    return [
+        s.model_dump(mode="json")
+        for s in anchor_states(
+            _anchors_of(ctx),
+            used_scenes=_used_scenes(ctx),
+            fulfilled_ids=_fulfilled_anchor_ids(ctx),
+        )
+    ]
+
+
+def _convergence_view(ctx: dict[str, Any]) -> dict[str, Any] | None:
+    try:
+        return _convergence_for_ctx(ctx).model_dump(mode="json")
+    except Exception:  # noqa: BLE001
+        logger.warning("convergence: 计算失败，本次不展示收敛状态", exc_info=True)
+        return None
+
+
+async def generate_chapter_strategy_options(
+    session: AsyncSession,
+    project_id: str,
+    chapter_id: str,
+    user_id: str | None = None,
+    force: bool = False,
+) -> list[dict[str, Any]]:
+    """生成 3 组章节策略供作者选定。
+
+    失败不致命：拿不到模型结果就退回默认策略，并把 `strategy_error` 写进上下文。
+    作者点「生成策略」是为了**更好**，不是为了**才能开始写**。
+    """
+    cache_key = f"{project_id}:{chapter_id}"
+    ctx = _EXECUTION_STATE_CACHE.get(cache_key)
+    if not ctx:
+        await get_or_create_execution_context(session, project_id, chapter_id, user_id=user_id)
+        ctx = _EXECUTION_STATE_CACHE[cache_key]
+
+    if ctx.get("strategy_options") and not force:
+        return list(ctx["strategy_options"])
+
+    ensure_chapter_strategy(ctx)
+    blueprint = ctx["blueprint"]
+    anchors = _anchors_of(ctx)
+    if not anchors:
+        anchors = derive_anchor_pool(blueprint, scene_budget=int(ctx.get("estimated_turns") or 3))
+        ctx["anchor_pool"] = [a.model_dump(mode="json") for a in anchors]
+
+    try:
+        strategies = await generate_chapter_strategies(
+            session,
+            chapter_no=int(ctx["chapter_no"]),
+            blueprint=blueprint,
+            anchors=anchors,
+            arc_block=ctx.get("_arc_block") or "",
+            pressure_block=await _strategy_pressure_block(ctx, session, project_id, user_id),
+            previous_chapter_tail=ctx.get("previous_chapter_tail") or "",
+            previous_summaries=[
+                s.get("summary") or ""
+                for s in (ctx.get("scene_summaries") or [])
+                if isinstance(s, dict)
+            ],
+            user_id=user_id,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("章节策略: 生成失败，保留当前策略：%s", exc)
+        ctx["strategy_error"] = str(exc)
+        return [summarize_strategy(ensure_chapter_strategy(ctx))]
+
+    ctx["strategy_options"] = [summarize_strategy(s) for s in strategies]
+    ctx.pop("strategy_error", None)
+    return list(ctx["strategy_options"])
+
+
+async def _strategy_pressure_block(
+    ctx: dict[str, Any],
+    session: AsyncSession,
+    project_id: str,
+    user_id: str | None,
+) -> str:
+    """策略层只需要「这一章有什么牌」，不需要整段 L2 提示词。"""
+    pressure = await _chapter_pressure_for(ctx, session, project_id, user_id)
+    if pressure is None:
+        return ""
+    try:
+        from app.services.story_pressure import build_l2_block
+
+        return build_l2_block(pressure, await _pressure_canon_for(ctx, session, project_id, user_id))
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+async def select_chapter_strategy(
+    session: AsyncSession,
+    project_id: str,
+    chapter_id: str,
+    strategy_id: str,
+    user_id: str | None = None,
+) -> ChapterExecutionContextView:
+    """作者选定一组策略：落地它，重建锚点窗口，并按新预算重排场景。
+
+    预算变化会改 `estimated_turns`——那是本章"还有几场"的唯一来源。改它之前
+    必须保证不小于已经演完的场景数，否则会把已经写好的场次挤出本章。
+    """
+    cache_key = f"{project_id}:{chapter_id}"
+    ctx = _EXECUTION_STATE_CACHE.get(cache_key)
+    if not ctx:
+        await get_or_create_execution_context(session, project_id, chapter_id, user_id=user_id)
+        ctx = _EXECUTION_STATE_CACHE[cache_key]
+
+    options = list(ctx.get("strategy_options") or [])
+    chosen: ChapterStrategy | None = None
+    for item in options:
+        if str(item.get("strategy_id")) == str(strategy_id):
+            chosen = ChapterStrategy.model_validate(item)
+            break
+    if chosen is None:
+        # 允许直接选当前（默认）策略，避免前端因为策略列表被刷新而选不了。
+        current = _strategy_of(ctx)
+        if current is not None and str(current.strategy_id) == str(strategy_id):
+            chosen = current
+    if chosen is None:
+        raise NotFound("chapter strategy not found", details={"strategy_id": strategy_id})
+
+    used = _used_scenes(ctx)
+    budget = max(clamp_scene_budget(ctx["blueprint"], chosen.scene_budget), used, 2)
+    if budget != chosen.scene_budget:
+        # 预算被夹回来了：场景功能位必须跟着重排，否则最后一场不是 converge。
+        from app.schemas.chapter_strategy import default_slot_plan
+
+        object.__setattr__(chosen, "scene_budget", budget)
+        object.__setattr__(chosen, "scene_slots", default_slot_plan(budget))
+
+    pool = derive_anchor_pool(ctx["blueprint"], scene_budget=budget)
+    # 策略没点名的锚点不再是"必须落地"——否则它会一直被算进收敛要求里，
+    # 而作者的策略里根本没有它的位置。
+    wanted = set(chosen.anchor_ids) or {a.anchor_id for a in pool}
+    for anchor in pool:
+        if anchor.anchor_id not in wanted:
+            object.__setattr__(anchor, "must_hit", False)
+
+    object.__setattr__(chosen, "source", "user")
+    ctx["chapter_strategy"] = summarize_strategy(chosen)
+    ctx["anchor_pool"] = [a.model_dump(mode="json") for a in pool]
+    # `strategy_source="user"` 就是"策略已定"的唯一开关，不再另存一个 bool——
+    # 两个字段表达同一件事，迟早会一个真一个假。
+    ctx["strategy_source"] = "user"
+    ctx["estimated_turns"] = budget
+    ctx["current_options"] = []
+    ctx["state_version"] = int(ctx.get("state_version", 0)) + 1
+
+    await _persist_checkpoint(session, project_id, chapter_id, ctx)
+
+    if ctx.get("status") == "in_progress":
+        # 场景方案是策略的**副作用**，不是策略本身。它生成失败（三案同构、模型超时）
+        # 时策略已经存好了，把整个请求判成 422 会让前端丢掉一份成功的状态变更——
+        # 页面停在"选策略"那一屏，作者以为点了没反应，其实服务端已经变了。
+        # 所以这里分开报告：策略成功，方案失败带上原因，前端就地显示并给重试入口。
+        try:
+            options_out = await generate_director_turn_options(
+                session=session,
+                project_id=project_id,
+                chapter_id=chapter_id,
+                user_id=user_id,
+            )
+            ctx["current_options"] = [o.model_dump(mode="json") for o in options_out]
+            ctx["option_generation_error"] = ""
+            await _persist_checkpoint(session, project_id, chapter_id, ctx)
+        except Exception as exc:  # noqa: BLE001
+            message = str(getattr(exc, "message", "") or exc).strip()
+            logger.warning("策略已定，但首批场景方案没生成出来：%s", message)
+            ctx["option_generation_error"] = message or "场景方案生成失败，请重试"
+
+    return await get_or_create_execution_context(session, project_id, chapter_id, user_id=user_id)
+
+
+def _strategy_pending(ctx: dict[str, Any]) -> bool:
+    """本章是否还卡在「等作者定策略」这一步。纯计算，**不调模型**。
+
+    判据只有一条：策略层开着、一场都没演、作者还没亲手选过。这时场景选项
+    不该出——先定"这一章要论证什么"，再谈"这一场演什么"，否则三个方案只能
+    靠局部爽感取胜，整章方向没人负责。
+
+    `strategy_options` 是否已生成不参与判定：没生成时前端给"生成策略"按钮，
+    已生成时给三张可选卡，两者都算"还没定"，都拦着场景选项。
+    """
+    if not settings.chapter_strategy_enabled:
+        return False
+    if ctx.get("strategy_source") == "user":
+        return False
+    if _used_scenes(ctx) > 0 or ctx.get("full_prose"):
+        return False
+    return True
 
 
 async def _pressure_canon_for(
@@ -669,6 +1172,89 @@ async def _chapter_pressure_for(
     return cp
 
 
+def _pressure_pack_view(
+    cp: ChapterPressure | None, canon: PressureCanon | None
+) -> PressurePackView | None:
+    """把 L1 压力包摊成界面能直接渲染的形状。
+
+    作者要看的不是 JSON，而是四个问题的答案：谁在拦、怎么拦、要我付什么、
+    还剩多久。所以这里把 id 换成名字、把"已打过"标到牌上、把下一级升级
+    单独拎出来——这些判断在界面里做会各写一份，迟早和后端算法对不上。
+    """
+    if cp is None:
+        return None
+
+    antagonist = canon.antagonist(cp.active_antagonist_id) if canon else None
+
+    clock: PressureClockView | None = None
+    if cp.clock_state.name or cp.clock_state.clock_id:
+        full = canon.clock(cp.clock_state.clock_id) if canon else None
+        clock = PressureClockView(
+            clock_id=cp.clock_state.clock_id,
+            name=cp.clock_state.name,
+            remaining=cp.clock_state.remaining,
+            total_hours=float(getattr(full, "total_hours", 0.0) or 0.0),
+            visible_signal=cp.clock_state.visible_signal,
+            on_expire=cp.clock_state.on_expire,
+        )
+
+    used_costs = {s.cost for s in cp.spent}
+    used_ids = {s.cost_id for s in cp.spent if s.cost_id}
+    costs = [
+        PressureCostView(
+            cost_id=c.cost_id,
+            action=c.action,
+            cost=c.cost,
+            irreversible=c.irreversible,
+            # 与 `next_available` 同一把尺子：id 或文本任一命中就算打过。
+            # 只比文本会让"已打过的牌"和"牌面"对不上——界面上明明记了一笔，
+            # 牌却还亮着，作者会以为记账坏了。
+            spent=(c.cost in used_costs)
+            or bool(c.cost_id and c.cost_id in used_ids)
+            or cp.is_spent(cp.active_antagonist_id, "*", c.cost, c.cost_id),
+        )
+        for c in cp.available_costs
+    ]
+
+    spent = [
+        PressureSpentView(turn_no=s.turn_no, actor=s.actor, method=s.method, cost=s.cost)
+        for s in cp.spent
+    ]
+    ladder = [
+        PressureEscalationView(
+            level=step.level,
+            trigger=step.trigger,
+            new_pressure=step.new_pressure,
+            new_cost=step.new_cost,
+        )
+        for step in cp.escalation_ladder
+    ]
+
+    # 下一级升级 = 按已升级次数取的那一档；与 `next_available` 的算法一致。
+    used_levels = len([s for s in cp.spent if s.escalated])
+    next_step = ladder[used_levels] if used_levels < len(ladder) else None
+    exhausted = not any(not c.spent for c in costs) and next_step is None
+
+    return PressurePackView(
+        chapter_no=cp.chapter_no,
+        antagonist_id=cp.active_antagonist_id,
+        antagonist_name=(getattr(antagonist, "name", "") or cp.active_antagonist_id),
+        antagonist_want=getattr(antagonist, "want", "") or "",
+        antagonist_intent=cp.antagonist_intent,
+        kill_rules=[
+            f"{r.threat}：{r.how_it_kills}"
+            for r in (getattr(canon, "genre_kill_rules", None) or [])
+        ],
+        clock=clock,
+        costs=costs,
+        spent=spent,
+        escalation_ladder=ladder,
+        next_escalation=next_step,
+        required_material=list(cp.required_material),
+        exhausted=exhausted,
+    )
+
+
 async def generate_director_turn_options(
     session: AsyncSession,
     project_id: str,
@@ -678,6 +1264,15 @@ async def generate_director_turn_options(
 ) -> list[DirectorOptionV3]:
     """为当前回合调用 Director v3.0 生成 3 个差异化推进方案。"""
     cache_key = f"{project_id}:{chapter_id}"
+
+    # 策略没定就生成场景，等于让三个方案先于「这一章要论证什么」出现。
+    # 这条要放在在途任务复用之前：复用的也是"没有策略时生成的选项"。
+    pending_ctx = _EXECUTION_STATE_CACHE.get(cache_key)
+    if pending_ctx is not None and _strategy_pending(pending_ctx):
+        raise Conflict(
+            "本章还没选定章节策略：请先选定一组策略，再构思场景推进方案。",
+            details={"strategy_options": pending_ctx.get("strategy_options") or []},
+        )
 
     # 若已有正在执行的生成任务，直接复用等待，严禁并发打两次 LLM
     if not force_regenerate and cache_key in _IN_FLIGHT_OPTION_GENERATIONS:
@@ -693,6 +1288,15 @@ async def generate_director_turn_options(
     if not ctx:
         await get_or_create_execution_context(session, project_id, chapter_id, user_id=user_id)
         ctx = _EXECUTION_STATE_CACHE[cache_key]
+
+    # 上面那次 `get_or_create` 可能刚把本章置为「待定策略」（它现在只读，
+    # 但缓存里可能还留着上一轮的策略状态）。这里必须再查一次：否则
+    # "先选策略再出场景"的约束会被这条嵌套路径绕过去。
+    if _strategy_pending(ctx):
+        raise Conflict(
+            "本章还没选定章节策略：请先选定一组策略，再构思场景推进方案。",
+            details={"strategy_options": ctx.get("strategy_options") or []},
+        )
 
     if ctx["current_options"] and not force_regenerate:
         return [DirectorOptionV3.model_validate(o) for o in ctx["current_options"]]
@@ -711,6 +1315,18 @@ async def generate_director_turn_options(
             for w in ctx.get("completed_waypoints", [])
             if isinstance(w, dict) and w.get("waypoint_id")
         ]
+
+        # P2/P3：策略段 + 收敛状态一起喂给导演台。
+        # 提示词管"应该往哪走"，收敛判定管"还收不收得住"——两者必须来自同一份
+        # 计算，否则前端显示余量 1 场、后端按余量 3 场放行，作者会被自己的界面骗。
+        strategy = ensure_chapter_strategy(ctx)
+        convergence = _convergence_for_ctx(ctx)
+        strategy_block = build_strategy_block(
+            strategy,
+            convergence,
+            _anchors_of(ctx),
+            fulfilled_ids=_fulfilled_anchor_ids(ctx),
+        )
 
         options_out = await generate_director_options_v3(
             session=session,
@@ -732,10 +1348,14 @@ async def generate_director_turn_options(
             # 把已演过的拍也喂给 Director：让它一开始就别提重复方案，
             # 而不是等作者选完、Narrator 渲染前才 409 拦下。
             played_beats=_beat_ledger_for(ctx).as_prompt() if _beat_ledger_for(ctx).beats else "",
+            strategy_block=strategy_block,
+            convergence=convergence,
         )
 
         options = options_out.options
         ctx["current_options"] = [opt.model_dump(mode="json") for opt in options]
+        # 这一批成功了，上一次失败的提示必须清掉，否则界面会一直挂着旧错误。
+        ctx["option_generation_error"] = ""
         if not fut.done():
             fut.set_result(True)
         return options
@@ -846,6 +1466,8 @@ async def execute_turn_select_and_render(
     draft_beat = Beat.from_option(
         turn_no=current_turn, option=selected_opt, deltas=selected_opt.state_deltas
     )
+    # 账本显示名字而不是 `char_protagonist`——它要进提示词，模型会把 ID 当人名抄
+    _resolve_beat_actors(ctx, [draft_beat])
     repeated = ledger.find_repeat(draft_beat.action, exact_only=True) if draft_beat.action else None
     if repeated is not None:
         remaining_ids = [
@@ -876,6 +1498,9 @@ async def execute_turn_select_and_render(
                 actor=opp.actor or chapter_pressure.active_antagonist_id,
                 method=opp.method,
                 cost=paid.cost,
+                # 记 id：模型那句 `cost` 是自己写的，和代价表文案对不上，
+                # 只按文本判重等于没判重——同一张牌会被反复打出来。
+                cost_id=paid.cost_id,
             )
         canon = await _pressure_canon_for(ctx, session, project_id, user_id)
         if canon is not None and chapter_pressure.clock_state.remaining > 0:
@@ -920,25 +1545,59 @@ async def execute_turn_select_and_render(
         if ctx["full_prose"]
         else (ctx.get("previous_chapter_tail") or "")[-120:]
     )
-    render_res = await render_turn_scene_v3(
-        session=session,
-        chapter_no=ctx["chapter_no"],
-        chapter_title=ctx.get("working_title") or "",
-        contract=ctx.get("contract"),
-        bible=ctx.get("bible"),
-        current_turn=current_turn,
-        estimated_turns=estimated_turns,
-        selected_option=selected_opt,
-        runtime_state=updated_state,
-        turn_budget=turn_budget,
-        last_turn_ending_text=prev_tail,
-        beat_ledger_text=ledger.as_prompt() if ledger.beats else "",
-        required_new_events=_required_new_events(ctx, ledger),
-        user_id=user_id,
-    )
+
+    # 摘要先行：逐回合只产出结构（摘要 + beats），正文留到整章末尾一次渲染。
+    #
+    # 逐回合渲染的问题是"写完才知道不行"——一次 500 秒跑完，闸门不过就整章重来；
+    # 而且正文太长，每次调用只看得到部分上文，于是"Turn2 捡了表、Turn3 又捡一次"。
+    # 摘要 300~500 字，短到可以全量喂给下一回合，改一个场景的成本只有几十秒。
+    if settings.chapter_summary_first:
+        scene_summary = await summarize_turn_scene_v3(
+            session=session,
+            chapter_no=ctx["chapter_no"],
+            chapter_title=ctx.get("working_title") or "",
+            bible=ctx.get("bible"),
+            current_turn=current_turn,
+            estimated_turns=estimated_turns,
+            selected_option=selected_opt,
+            runtime_state=updated_state,
+            previous_scenes=ctx.get("scene_summaries") or [],
+            beat_ledger_text=ledger.as_prompt() if ledger.beats else "",
+            required_new_events=_required_new_events(ctx, ledger),
+            user_id=user_id,
+        )
+        prose_piece = scene_summary.summary.strip()
+        ctx.setdefault("scene_summaries", []).append(scene_summary.model_dump(mode="json"))
+        ctx["prose_rendered"] = False
+        timeline_summary = scene_summary.summary
+        # 账本要的是"结果"，不是整段摘要：`summary` 300+ 字，塞进账本会把判重行
+        # 和 Narrator 的提示词一起撑爆。摘要里有 `end_state`（这一场结束时人和物
+        # 停在哪），它才是"结果"；没有就退到最后一拍的动作。
+        beat_result = (scene_summary.end_state or "").strip() or (
+            scene_summary.beats[-1].action if scene_summary.beats else ""
+        )
+    else:
+        render_res = await render_turn_scene_v3(
+            session=session,
+            chapter_no=ctx["chapter_no"],
+            chapter_title=ctx.get("working_title") or "",
+            contract=ctx.get("contract"),
+            bible=ctx.get("bible"),
+            current_turn=current_turn,
+            estimated_turns=estimated_turns,
+            selected_option=selected_opt,
+            runtime_state=updated_state,
+            turn_budget=turn_budget,
+            last_turn_ending_text=prev_tail,
+            beat_ledger_text=ledger.as_prompt() if ledger.beats else "",
+            required_new_events=_required_new_events(ctx, ledger),
+            user_id=user_id,
+        )
+        prose_piece = render_res.prose.strip()
+        timeline_summary = render_res.timeline_event_summary
+        beat_result = render_res.timeline_event_summary
 
     # 3. 记录正文与留痕
-    prose_piece = render_res.prose.strip()
     if ctx["full_prose"]:
         ctx["full_prose"] += "\n\n" + prose_piece
     else:
@@ -956,32 +1615,45 @@ async def execute_turn_select_and_render(
         turn_no=current_turn,
         selected_option=selected_opt,
         scene_text=prose_piece,
-        word_count=render_res.word_count,
+        word_count=count_words(prose_piece),
         state_deltas=selected_opt.state_deltas,
-        timeline_summary=render_res.timeline_event_summary
-        or selected_opt.state_deltas.timeline_event_summary,
+        timeline_summary=timeline_summary or selected_opt.state_deltas.timeline_event_summary,
+        beat_result=clip_result(beat_result),
     )
     ctx["turn_history"].append(record.model_dump(mode="json"))
 
     # 3'. 把这一拍记进账本：下一回合的 Narrator 靠它避免重演。
-    #     result 用渲染后确认的 timeline_summary（渲染可能补全了压力事件）。
-    draft_beat.result = record.timeline_summary or draft_beat.result
+    #     result 用**短**结果（`beat_result`），不用整段 timeline_summary——
+    #     那是"Canon 事实记录"，账本只需要"这一拍落到了哪"。
+    draft_beat.result = record.beat_result or draft_beat.result
     ledger.add(draft_beat)
 
     # 4. 更新已完成与待完成路标
+    #
+    # 旧实现在最后一回合把**所有**剩余路标无条件塞进 `completed_waypoints`，
+    # 于是"没发生的事"被记成了"已经发生"。那不只是显示问题：跨章结算会读这份
+    # 清单，下一章的模型会以为这一章已经拿到过某样东西，然后它再也不会去拿。
+    # 现在只记真正被 `fulfills_waypoint_ids` 认领的路标；剩下的留在 pending，
+    # 由 `settle_anchors` 转成章末压力（"没拿到"是钩子，不是谎言）。
     fulfilled_ids = set(selected_opt.state_deltas.fulfills_waypoint_ids)
     remaining_wps = []
     for w in ctx["pending_waypoints"]:
         wid = w.get("waypoint_id")
         wobj = w.get("objective")
-        if (wid and wid in fulfilled_ids) or (wobj and wobj in fulfilled_ids) or (
-            current_turn >= estimated_turns
-            and w not in ctx["completed_waypoints"]
-        ):
+        if (wid and wid in fulfilled_ids) or (wobj and wobj in fulfilled_ids):
             ctx["completed_waypoints"].append(w)
         else:
             remaining_wps.append(w)
     ctx["pending_waypoints"] = remaining_wps
+
+    # 4'. P3 锚点结算：这一场打完之后，哪些锚点落地了、哪些窗口已经过了。
+    #     这份结算有两个读者：下一次收敛判定（决定下一场三个选项的硬要求），
+    #     以及整章渲染（把没落地的锚点写成章末压力）。
+    ctx["anchor_settlement"] = settle_anchors(
+        _anchors_of(ctx),
+        used_scenes=_used_scenes(ctx),
+        fulfilled_ids=_fulfilled_anchor_ids(ctx),
+    )
 
     # 5. 清空当前选项，推进轮次
     ctx["current_options"] = []
@@ -1022,6 +1694,223 @@ async def execute_turn_select_and_render(
     return await get_or_create_execution_context(session, project_id, chapter_id, user_id=user_id)
 
 
+def _closing_pressure_text(ctx: dict[str, Any]) -> str:
+    """把没落地的锚点写成章末压力清单。
+
+    只列 `carried_to_hook`：有替代锚点顶上的（`substituted`）功能已经满足，
+    再写一遍等于凭空多挖一个坑。
+    """
+    settlement = ctx.get("anchor_settlement") or {}
+    closure = settlement.get("closure") or {}
+    carried = closure.get("carried_to_hook") or []
+    if not carried:
+        return ""
+    strategy = _strategy_of(ctx)
+    lines = []
+    if strategy is not None and strategy.hook_target:
+        lines.append(f"- 本章钩子指向：{strategy.hook_target}")
+    for item in carried:
+        label = str(item.get("label") or item.get("anchor_id") or "").strip()
+        if label:
+            lines.append(f"- 没拿到：{label}")
+    return "\n".join(lines)
+
+
+async def _render_chapter_prose(
+    session: AsyncSession,
+    ctx: dict[str, Any],
+    *,
+    user_id: str | None = None,
+) -> str:
+    """把 `scene_summaries` **一次**渲染成整章正文，写回 `ctx["full_prose"]`。
+
+    失败的语义是 fail-closed：没有正文就没有可交付的东西，宁可停在 needs_human，
+    也不许把摘要当成正文入库（那会让章节"看起来定稿了，其实只有梗概"）。
+    """
+    blueprint = ctx.get("blueprint")
+    if not ctx.get("anchor_settlement"):
+        # 逐回合渲染的老链路不会在回合末结算，这里补一次——否则章末压力永远为空。
+        ctx["anchor_settlement"] = settle_anchors(
+            _anchors_of(ctx),
+            used_scenes=_used_scenes(ctx),
+            fulfilled_ids=_fulfilled_anchor_ids(ctx),
+        )
+    if isinstance(blueprint, ChapterBlueprint):
+        chapter_goal = blueprint.chapter_goal
+    elif isinstance(blueprint, dict):
+        chapter_goal = str(blueprint.get("chapter_goal") or "")
+    else:
+        chapter_goal = ""
+
+    prose, plan = await render_chapter_from_scenes(
+        session=session,
+        chapter_no=int(ctx.get("chapter_no") or 1),
+        chapter_title=ctx.get("working_title") or "",
+        chapter_goal=chapter_goal,
+        scenes=ctx.get("scene_summaries") or [],
+        target_word_count=int(ctx.get("target_word_count") or 2500),
+        pov_mode=str(ctx.get("pov_mode") or "third_limited"),
+        bible=ctx.get("bible"),
+        contract=ctx.get("contract"),
+        previous_chapter_tail=ctx.get("previous_chapter_tail"),
+        closing_pressure=_closing_pressure_text(ctx),
+        user_id=user_id,
+    )
+    if not prose.strip():
+        raise Conflict(
+            "整章渲染没有产出正文（模型不可用或输出为空），本章无法继续质检与定稿。"
+        )
+
+    ctx["full_prose"] = prose.strip()
+    ctx["current_chars"] = count_words(ctx["full_prose"])
+    ctx["current_hanzi"] = count_hanzi(ctx["full_prose"])
+    ctx["prose_rendered"] = True
+    ctx["beat_plan"] = [
+        {
+            "beat_no": row["beat_no"],
+            "budget": row["budget"],
+            "min": row["min"],
+            "max": row["max"],
+        }
+        for row in plan
+    ]
+    logger.info("整章成稿渲染完成：%s 字 / %s 拍", ctx["current_chars"], len(plan))
+    return ctx["full_prose"]
+
+
+async def _write_current_version(
+    session: AsyncSession,
+    project_id: str,
+    chapter_id: str,
+    text: str,
+    *,
+    gate_status: str = "passed",
+    chapter_status: str = "ready_to_render",
+) -> bool:
+    """把正文写成唯一的 `is_current=TRUE` 版本。
+
+    抽出来是因为「闸门通过后交付」与「一键精修复检通过」必须是同一段写库逻辑：
+    两个入口各写一份，迟早漂移成"一个写 gate_status、一个不写"。返回是否写成功；
+    失败只告警不抛出——写库失败不该把一次已经通过的评审变成异常。
+    """
+    try:
+        ver_row = await fetch_one(
+            session,
+            """
+            SELECT COALESCE(MAX(version), 0) + 1 AS next_ver
+            FROM chapter_versions
+            WHERE chapter_id = :cid
+            """,
+            cid=chapter_id,
+        )
+        next_ver = int(ver_row["next_ver"]) if ver_row else 1
+
+        proj_row = await fetch_one(
+            session,
+            "SELECT state_version FROM projects WHERE id = :pid",
+            pid=project_id,
+        )
+        current_state_ver = (
+            int(proj_row["state_version"])
+            if proj_row and proj_row.get("state_version") is not None
+            else 0
+        )
+
+        await session.execute(
+            text(
+                """
+                UPDATE chapter_versions SET is_current = FALSE
+                WHERE chapter_id = :cid
+                """
+            ),
+            {"cid": chapter_id},
+        )
+
+        await session.execute(
+            text(
+                """
+                INSERT INTO chapter_versions
+                    (chapter_id, project_id, version, content, word_count, state_version,
+                     is_current, gate_status)
+                VALUES
+                    (:cid, :pid, :ver, :content, :cnt, :sv, TRUE, :gate_status)
+                """
+            ),
+            {
+                "cid": chapter_id,
+                "pid": project_id,
+                "ver": next_ver,
+                "content": text,
+                "cnt": count_words(text),
+                "sv": current_state_ver,
+                "gate_status": gate_status,
+            },
+        )
+
+        await session.execute(
+            text(
+                """
+                UPDATE chapters
+                SET status = :status, word_count = :cnt, updated_at = now()
+                WHERE id = :cid
+                """
+            ),
+            {"cid": chapter_id, "cnt": count_words(text), "status": chapter_status},
+        )
+        await session.commit()
+        return True
+    except Exception as exc:  # noqa: BLE001
+        await session.rollback()
+        logger.warning("落库 chapter_versions 异常: %s", exc)
+        return False
+
+
+async def _length_plan_for(
+    session: AsyncSession,
+    project_id: str,
+    chapter_id: str,
+    ctx: dict[str, Any],
+) -> dict[str, Any] | None:
+    """本章的字数区间：平台档位优先，缺平台档案时退回蓝图目标 ±15%。
+
+    必须和 `render.review_chapter` 里那条 hard check 用同一个 `length.beat_plan()`：
+    两个地方各算一套区间，就会出现"校审说超了、闸门说没超"。
+
+    为什么要在这里读库而不是直接用 `ctx["target_word_count"]`：蓝图目标是规划时
+    的产物，平台区间是结算标准。作者改过篇幅档位后，两者会不一致，而"字数不达标"
+    说的是后者。
+    """
+    row = await fetch_one(
+        session,
+        """
+        SELECT c.length_preset, p.chapter_word_target,
+               pp.chapter_word_min, pp.chapter_word_max
+        FROM chapters c
+        JOIN projects p ON p.id = c.project_id
+        LEFT JOIN platform_profiles pp ON pp.id = p.platform_id
+        WHERE c.project_id = :pid AND c.id = :cid
+        """,
+        pid=project_id,
+        cid=chapter_id,
+    )
+    if row and row.get("chapter_word_min") is not None:
+        return beat_plan(
+            row["chapter_word_min"],
+            row["chapter_word_max"],
+            row.get("length_preset"),
+            preferred_target=row.get("chapter_word_target"),
+        )
+    target = int(ctx.get("target_word_count") or 0)
+    if target <= 0:
+        return None
+    return {
+        "preset": "derived",
+        "target_words": target,
+        "range_min": int(target * 0.85),
+        "range_max": int(target * 1.15),
+    }
+
+
 async def finalize_chapter_quality_gate(
     session: AsyncSession,
     project_id: str,
@@ -1036,8 +1925,19 @@ async def finalize_chapter_quality_gate(
         await get_or_create_execution_context(session, project_id, chapter_id, user_id=user_id)
         ctx = _EXECUTION_STATE_CACHE[cache_key]
 
+    # 摘要先行：整章正文在这里**一次**渲染，之后的闸门/冷读者/入库全都拿到真正文。
+    #
+    # 为什么不逐回合渲染：逐回合是"边写边想"，第 2 次调用看不到第 1 次到底写了什么
+    # 细节，于是"Turn2 捡到手表、Turn3 又捡一次"（2026-11-25 的成稿）。一次渲染时
+    # 全部 beat 同时在上下文里，道具与动作的连续性由模型自己盯住。
+    if ctx.get("scene_summaries") and not ctx.get("prose_rendered"):
+        await _render_chapter_prose(session, ctx, user_id=user_id)
+
     full_text = ctx["full_prose"]
     blueprint: ChapterBlueprint = ctx["blueprint"]
+    # 字数区间：Reviewer 用它补一条 C10_length，Editor 用它决定"还要写多少字"。
+    # 以前只把字数当"客观指标"提示，谁都不判、也不改——短章节照样过闸。
+    length_plan = await _length_plan_for(session, project_id, chapter_id, ctx)
 
     # 执行闭环质检与定向精修
     final_text, review_output, editor_result = await finalize_chapter_with_gate(
@@ -1050,6 +1950,7 @@ async def finalize_chapter_quality_gate(
         user_id=user_id,
         max_edits=max_edits,
         pressure=blueprint.pressure,
+        length_plan=length_plan,
     )
 
     ctx["full_prose"] = final_text
@@ -1090,74 +1991,13 @@ async def finalize_chapter_quality_gate(
 
     ctx["status"] = "finalized"
     ctx["gate_detail"] = _gate_detail(review_output, cold)
+    # 通过的快照也要落库，否则重启后从 gate_detail 还原出来的是上一份失败报告。
+    await _persist_gate_detail(session, chapter_id, review_output, cold)
 
     # 落库到 chapter_versions 与 chapters
-    try:
-        ver_row = await fetch_one(
-            session,
-            """
-            SELECT COALESCE(MAX(version), 0) + 1 AS next_ver
-            FROM chapter_versions
-            WHERE chapter_id = :cid
-            """,
-            cid=chapter_id,
-        )
-        next_ver = int(ver_row["next_ver"]) if ver_row else 1
-
-        proj_row = await fetch_one(
-            session,
-            "SELECT state_version FROM projects WHERE id = :pid",
-            pid=project_id,
-        )
-        current_state_ver = (
-            int(proj_row["state_version"])
-            if proj_row and proj_row.get("state_version") is not None
-            else 0
-        )
-
-        await session.execute(
-            text(
-                """
-                UPDATE chapter_versions SET is_current = FALSE
-                WHERE chapter_id = :cid
-                """
-            ),
-            {"cid": chapter_id},
-        )
-
-        await session.execute(
-            text(
-                """
-                INSERT INTO chapter_versions
-                    (chapter_id, project_id, version, content, word_count, state_version, is_current)
-                VALUES
-                    (:cid, :pid, :ver, :content, :cnt, :sv, TRUE)
-                """
-            ),
-            {
-                "cid": chapter_id,
-                "pid": project_id,
-                "ver": next_ver,
-                "content": final_text,
-                "cnt": len(final_text),
-                "sv": current_state_ver,
-            },
-        )
-
-        await session.execute(
-            text(
-                """
-                UPDATE chapters
-                SET status = 'ready_to_render', word_count = :cnt, updated_at = now()
-                WHERE id = :cid
-                """
-            ),
-            {"cid": chapter_id, "cnt": len(final_text)},
-        )
-        await session.commit()
-    except Exception as exc:
-        await session.rollback()
-        logger.warning("落库 chapter_versions 异常: %s", exc)
+    await _write_current_version(
+        session, project_id, chapter_id, final_text, gate_status="passed"
+    )
 
     # 自动执行终稿状态对账与跨章结算 (ChapterStateCommitter)
     try:
@@ -1167,6 +2007,305 @@ async def finalize_chapter_quality_gate(
         logger.warning("finalize 自动触发对账结算异常: %s", exc)
 
     return await get_or_create_execution_context(session, project_id, chapter_id, user_id=user_id)
+
+
+async def refine_chapter_with_ai(
+    session: AsyncSession,
+    project_id: str,
+    chapter_id: str,
+    user_id: str | None = None,
+) -> ChapterExecutionContextView:
+    """AI 一键精修：全文精修一次，然后**立刻复检**。
+
+    与 `finalize_chapter_quality_gate` 的区别只有一处：**不看 route**。
+
+    自动闭环在 `route=blueprint` 时会把稿子直接退回上游，因为 Editor 拿着正文
+    补不出一场不存在的戏——这个判断对"无人值守"是对的。但作者点下「一键精修」
+    的语义是"先让 AI 在现有正文里把问题都补掉，补不掉再说"，代价只是一次编辑
+    调用。所以这里显式走 `full_repair=True`，让结构层的缺口也尝试补写。
+
+    返回视图而不是抛 409：精修后的报告本身就是结果，前端要拿它刷新整块面板。
+    只有"没有正文 / 没有待修问题"才抛 Conflict。
+    """
+    cache_key = f"{project_id}:{chapter_id}"
+    # 一次精修要跑两次模型（编辑 + 复检），双击会让两次调用同时改同一份正文，
+    # 后写的那次覆盖前一次的复检结果——最后留在界面上的可能是"改过但没复检"的稿子。
+    if cache_key in _IN_FLIGHT_REFINES:
+        raise Conflict("本章正在进行 AI 精修，请等这一轮跑完再点。")
+    _IN_FLIGHT_REFINES.add(cache_key)
+    try:
+        return await _refine_chapter_impl(
+            session, project_id, chapter_id, user_id=user_id
+        )
+    finally:
+        _IN_FLIGHT_REFINES.discard(cache_key)
+
+
+def _refine_guard(
+    before_words: int, after_words: int, length_plan: dict[str, Any] | None
+) -> str:
+    """精修不许把稿子改得**更**不达标。返回拒绝原因，空串表示放行。
+
+    这是从日志里长出来的一条：三轮精修两次把字数压到平台下限以下
+    （2033→1781、2042→1920），而这一章本来就离目标差 750 字。全文重写没有
+    "只改病灶"的约束，缩水几乎是必然——所以护栏必须放在代码里，而不是提示词里。
+    """
+    if not length_plan:
+        return ""
+    low = int(length_plan.get("range_min") or 0)
+    high = int(length_plan.get("range_max") or 0)
+    if low <= 0:
+        return ""
+    if after_words < before_words and before_words < low:
+        return (
+            f"这一稿在需要扩写时反而短了（{before_words} → {after_words} 字，"
+            f"下限 {low}）"
+        )
+    if before_words >= low and after_words < low:
+        return (
+            f"这一稿跌破了平台下限（{before_words} → {after_words} 字，下限 {low}）"
+        )
+    if high > 0 and before_words > high and after_words > before_words:
+        return (
+            f"这一稿在需要压缩时反而更长了（{before_words} → {after_words} 字，"
+            f"上限 {high}）"
+        )
+    return ""
+
+
+async def _refine_chapter_impl(
+    session: AsyncSession,
+    project_id: str,
+    chapter_id: str,
+    user_id: str | None = None,
+) -> ChapterExecutionContextView:
+    """`refine_chapter_with_ai` 的实现体（在途标记由外层负责）。"""
+    cache_key = f"{project_id}:{chapter_id}"
+    ctx = _EXECUTION_STATE_CACHE.get(cache_key)
+    if not ctx:
+        await get_or_create_execution_context(
+            session, project_id, chapter_id, user_id=user_id
+        )
+        ctx = _EXECUTION_STATE_CACHE[cache_key]
+
+    if not str(ctx.get("full_prose") or "").strip():
+        raise Conflict("本章还没有正文，无法精修：请先点「终审交付」渲染整章正文。")
+    if not ctx.get("prose_rendered", True):
+        raise Conflict("本章当前只有场景摘要，正文还没渲染：请先点「终审交付」。")
+
+    review = _review_for_refine(ctx)
+    failed = [c for c in (review.checks if review else []) if not c.passed]
+    if review is None or not failed:
+        raise Conflict(
+            "当前没有待精修的问题：请先点「立即触发终审质检」拿到未过项。"
+        )
+
+    before_text = str(ctx["full_prose"])
+    before_words = count_words(before_text)
+    targeted = [c.check_id for c in failed]
+    round_no = int(ctx.get("refine_round") or 0) + 1
+
+    blueprint: ChapterBlueprint = ctx["blueprint"]
+    length_plan = await _length_plan_for(session, project_id, chapter_id, ctx)
+    context_summary = build_editor_context_summary(blueprint, ctx.get("bible"))
+
+    def _result(**kwargs: Any) -> ChapterRefineResult:
+        """把这一轮的公共字段（轮次 / 字数 / 病灶 / 走哪条路）一次填齐。"""
+        base: dict[str, Any] = {
+            "round": round_no,
+            "before_words": before_words,
+            "targeted_checks": targeted,
+            "verdict_before": review.verdict,
+            "mode": mode,
+            "edits_applied": list(report.get("edits") or []),
+            "edits_skipped": list(report.get("skipped") or []),
+            "off_target": list(report.get("off_target") or []),
+        }
+        base.update(kwargs)
+        return ChapterRefineResult(**base)
+
+    # 1) 先走定点改写：模型只提交编辑清单，锚点之外的文字由 `apply_edits()` 逐字节保留。
+    edited, report = await run_chapter_editor_edits(
+        session,
+        draft_text=before_text,
+        review=review,
+        context_summary=context_summary,
+        length_plan=length_plan,
+        user_id=user_id,
+    )
+    mode = "edits"
+
+    # 2) 兜底：模型没给出可定位的编辑（弱模型常把 JSON 写成正文）。退回全文重写，
+    #    但把"病灶外改动"算出来一并交给作者——那是全文重写的固有代价，不该隐藏。
+    if not report.get("edits"):
+        logger.info("一键精修：定点模式没有产出可用编辑，退回全文重写")
+        mode = "whole_text"
+        edited = await run_chapter_editor(
+            session,
+            draft_text=before_text,
+            review=review,
+            context_summary=context_summary,
+            full_repair=True,
+            length_plan=length_plan,
+            user_id=user_id,
+        )
+        report = {
+            "mode": mode,
+            "edits": [],
+            "skipped": list(report.get("skipped") or []),
+            "off_target": off_target_changes(
+                before_text, edited or "", [c.evidence for c in failed]
+            ),
+        }
+
+    edited = (edited or "").strip()
+
+    # 3) 护栏：精修不许把稿子改得**更**不达标。
+    #    日志实证：三轮精修里两次把 2033→1781、2042→1920，跌破了平台下限 2000，
+    #    而这一章本来就离目标差 750 字。全文重写没有"只改病灶"的约束，缩水是常态。
+    guard = _refine_guard(before_words, count_words(edited), length_plan)
+    if guard:
+        logger.warning("一键精修被护栏拦下：%s（保留原稿）", guard)
+        ctx["refine_round"] = round_no
+        ctx["refine_result"] = _result(
+            changed=False,
+            after_words=before_words,
+            remaining_checks=targeted,
+            verdict_after=review.verdict,
+            guard=guard,
+            note=(
+                f"这一稿被护栏拦下：{guard}。原稿已保留，没有写回。"
+                "可以再点一次；连续两轮被拦，说明病灶需要回上游重出，而不是继续改字。"
+            ),
+        )
+        return await get_or_create_execution_context(
+            session, project_id, chapter_id, user_id=user_id
+        )
+
+    if not edited or edited == before_text.strip():
+        # 模型没产出改动：不许把原稿标成"已精修"，也不值得再花一次审查。
+        ctx["refine_round"] = round_no
+        ctx["refine_result"] = _result(
+            changed=False,
+            after_words=before_words,
+            remaining_checks=targeted,
+            verdict_after=review.verdict,
+            note=(
+                "精修没有产出改动（模型返回空、与原文相同，或锚点全部对不上），"
+                "原稿已保留。可以再点一次；若仍无改动，说明病灶不在文字层，"
+                "应按路由回上游重出。"
+            ),
+        )
+        return await get_or_create_execution_context(
+            session, project_id, chapter_id, user_id=user_id
+        )
+
+    ctx["full_prose"] = edited
+    ctx["current_chars"] = count_words(edited)
+    ctx["current_hanzi"] = count_hanzi(edited)
+
+    # 再次校审：同一份蓝图、同一份契约，只换正文。
+    new_review = await run_reviewer_v3(
+        session,
+        chapter_text=edited,
+        blueprint=blueprint,
+        contract=ctx.get("contract"),
+        pressure=getattr(blueprint, "pressure", None),
+        length_plan=length_plan,
+        user_id=user_id,
+    )
+
+    # 复检本身没跑成（模型不可用）时，绝不能把 fail-closed 的 9 条"未过"写进报告：
+    # 那会让作者以为精修把稿子改坏了，还会覆盖掉上一份真正有用的 gate_detail。
+    review_failed = bool(new_review.checks) and all(
+        str(c.evidence).startswith("（审查未完成") for c in new_review.checks
+    )
+    if review_failed:
+        ctx["status"] = "needs_human"
+        ctx["review_result"] = review  # 保留上一份有效报告
+        ctx["refine_round"] = round_no
+        ctx["refine_result"] = _result(
+            changed=True,
+            after_words=count_words(edited),
+            remaining_checks=targeted,
+            verdict_after="REVIEW_FAILED",
+            note=(
+                "精修改动已生成并写回正文，但复检没有跑成（模型不可用）。"
+                "这不是稿子的问题：可以稍后再点一次精修触发复检，或先看下面的精修全文。"
+            ),
+        )
+        return await get_or_create_execution_context(
+            session, project_id, chapter_id, user_id=user_id
+        )
+
+    ctx["review_result"] = new_review
+
+    cold = None
+    if new_review.verdict == "PASS":
+        # 冷读者是闸门的另一半：只让 Reviewer 过就交付，等于把"读者想不想看"
+        # 这一票悄悄作废。只在复检通过时才跑，失败路径不浪费这次调用。
+        cold = await run_cold_reader(
+            session,
+            chapter_text=edited,
+            previous_tail=_previous_chapter_tail(ctx),
+            user_id=user_id,
+        )
+        ctx["cold_reader"] = cold
+
+    passed = new_review.verdict == "PASS" and (cold is None or cold.verdict == "PASS")
+    remaining = [c.check_id for c in new_review.checks if not c.passed]
+
+    if passed:
+        # 复检通过 → 写成唯一的 current 版本，作者点「确认定稿」时 commit-rollover
+        # 才找得到正文。**不自动对账**：精修是交付前的一步，入库该由作者确认。
+        await _write_current_version(
+            session,
+            project_id,
+            chapter_id,
+            edited,
+            gate_status="passed",
+            chapter_status="reviewing",
+        )
+        ctx["status"] = "reviewed"
+        note = "精修后复检全部通过（Reviewer + 冷读者），可以确认定稿。"
+        # 通过的快照落库：重启后报告区不能还原成精修前那份失败清单。
+        await _persist_gate_detail(session, chapter_id, new_review, cold)
+    else:
+        ctx["status"] = "needs_human"
+        await _save_rejected_draft(
+            session,
+            project_id,
+            chapter_id,
+            edited,
+            new_review,
+            ctx,
+            gate_status="refined",
+            cold=cold,
+        )
+        if new_review.verdict == "PASS":
+            note = (
+                f"Reviewer 已全过，但冷读者判 {cold.verdict if cold else 'REJECT'}："
+                "读者仍然不想点下一章。可以再精修一次，或按病灶回上游重出。"
+            )
+        else:
+            note = (
+                f"复检仍有 {len(remaining)} 项未过：{'、'.join(remaining)}。"
+                "可以再点一次精修；连续两轮无改善时，说明病灶不在文字层。"
+            )
+
+    ctx["gate_detail"] = _gate_detail(new_review, cold)
+    ctx["refine_round"] = round_no
+    ctx["refine_result"] = _result(
+        changed=True,
+        after_words=count_words(edited),
+        remaining_checks=remaining,
+        verdict_after=new_review.verdict,
+        cold_verdict=(cold.verdict if cold is not None else ""),
+        note=note,
+    )
+    return await get_or_create_execution_context(
+        session, project_id, chapter_id, user_id=user_id
+    )
 
 
 async def _persist_checkpoint(
@@ -1193,9 +2332,24 @@ async def _persist_checkpoint(
             ),
             "state_version": int(ctx.get("state_version", 0)),
             "full_prose": ctx.get("full_prose") or "",
+            # 摘要先行：正文还没渲染时，断点里存的是摘要。不存这两项，
+            # 重启后会把摘要当成正文直接送进闸门。
+            "scene_summaries": ctx.get("scene_summaries") or [],
+            "prose_rendered": bool(ctx.get("prose_rendered", True)),
             "turn_history": ctx.get("turn_history") or [],
             "current_options": ctx.get("current_options") or [],
+            # P2/P3：策略与锚点必须一起存。只存策略不存锚点，恢复后锚点窗口会
+            # 按 `estimated_turns` 重算一遍，作者看到的余量会莫名其妙变一次。
+            "chapter_strategy": ctx.get("chapter_strategy"),
+            "anchor_pool": ctx.get("anchor_pool") or [],
+            "strategy_options": ctx.get("strategy_options") or [],
+            "strategy_source": ctx.get("strategy_source") or "derived",
+            # 「待定策略」不再单独存：它是 (开关, strategy_source, 已演场数) 的
+            # 纯函数，存一份只会和这三个来源漂移。旧断点里残留的键恢复时忽略。
             "status": ctx.get("status") or "in_progress",
+            # 手动精修的轮次：重启后不该从"第 1 轮"重新数，否则作者会看到
+            # 一个已经修过三轮的章节显示「第 1 轮」。
+            "refine_round": int(ctx.get("refine_round") or 0),
             "completed_waypoints": ctx.get("completed_waypoints") or [],
             "pending_waypoints": ctx.get("pending_waypoints") or [],
             "chapter_pressure": (
@@ -1269,16 +2423,34 @@ async def _restore_checkpoint(session: AsyncSession, ctx: dict[str, Any]) -> boo
         ctx["full_prose"] = state["full_prose"]
         ctx["current_chars"] = count_words(ctx["full_prose"])
         ctx["current_hanzi"] = count_hanzi(ctx["full_prose"])
+    if state.get("scene_summaries"):
+        ctx["scene_summaries"] = state["scene_summaries"]
+        ctx["prose_rendered"] = bool(state.get("prose_rendered", False))
     if state.get("turn_history"):
         ctx["turn_history"] = state["turn_history"]
     if state.get("current_options"):
         ctx["current_options"] = state["current_options"]
-    if state.get("completed_waypoints"):
+    # 空列表是合法状态，不能用真值判断："全部路标已达成"时 pending 就是 []，
+    # 真值判断会跳过恢复，于是初始化时播下的全量 pending 留在原地——界面上
+    # 4 个路标同时出现在"已达成"和"推进中"两栏（第 3/3 回合时必现）。
+    if isinstance(state.get("completed_waypoints"), list):
         ctx["completed_waypoints"] = state["completed_waypoints"]
-    if state.get("pending_waypoints"):
+    if isinstance(state.get("pending_waypoints"), list):
         ctx["pending_waypoints"] = state["pending_waypoints"]
+    if state.get("chapter_strategy"):
+        ctx["chapter_strategy"] = state["chapter_strategy"]
+    if state.get("anchor_pool"):
+        ctx["anchor_pool"] = state["anchor_pool"]
+    if state.get("strategy_options"):
+        ctx["strategy_options"] = state["strategy_options"]
+    if state.get("strategy_source"):
+        ctx["strategy_source"] = state["strategy_source"]
+    # 旧断点里的 `strategy_pending_selection` 故意不恢复：它是派生值，恢复一份
+    # 过期快照会让「已演过 2 场」的章节又被判成"待定策略"。
     if state.get("status"):
         ctx["status"] = state["status"]
+    if state.get("refine_round"):
+        ctx["refine_round"] = int(state["refine_round"])
     if state.get("state_version") is not None:
         ctx["state_version"] = int(state["state_version"])
     # 回合号取断点 +1：断点存的是"这一回合已完成"，下一步是下一回合。
@@ -1316,6 +2488,34 @@ async def _restore_checkpoint(session: AsyncSession, ctx: dict[str, Any]) -> boo
     return True
 
 
+async def _persist_gate_detail(
+    session: AsyncSession,
+    chapter_id: str,
+    review: Any,
+    cold: Any = None,
+) -> None:
+    """把闸门快照写回 `chapters.gate_detail`。
+
+    **通过也要写**。只写失败的话，重启后从 `gate_detail` 还原出来的永远是那份
+    失败快照，界面会对一个已经通过的章节显示「N 项未过」——而 `review_result`
+    只活在内存里，作者重启前根本看不出这个矛盾。
+    """
+    try:
+        await session.execute(
+            text(
+                "UPDATE chapters SET gate_detail = CAST(:detail AS jsonb), updated_at = now() WHERE id = :cid"
+            ),
+            {
+                "cid": chapter_id,
+                "detail": json.dumps(_gate_detail(review, cold), ensure_ascii=False),
+            },
+        )
+        await session.commit()
+    except Exception as exc:  # noqa: BLE001
+        await session.rollback()
+        logger.warning("gate: 写 gate_detail 失败：%s", exc)
+
+
 async def _save_rejected_draft(
     session: AsyncSession,
     project_id: str,
@@ -1323,11 +2523,17 @@ async def _save_rejected_draft(
     text: str,
     review: Any,
     ctx: dict[str, Any],
+    *,
+    gate_status: str = "rejected",
+    cold: Any = None,
 ) -> None:
-    """未过闸的草稿落库：`is_current=false` + `gate_status='rejected'`。
+    """未过闸的草稿落库：`is_current=false` + `gate_status`。
 
     为什么必须存：作者刚点了三四个回合，正文明明存在内存里，重开会话就没了——
     这比不过审更糟。`is_current=false` 保证它不会被当成定稿读出去。
+
+    `gate_status` 默认 `rejected`（闸门自动闭环）；作者手动「一键精修」产生的稿子
+    传 `refined`，版本历史里就能分清"机器判死的"和"作者让 AI 改过一轮的"。
     """
     try:
         ver_row = await fetch_one(
@@ -1346,7 +2552,7 @@ async def _save_rejected_draft(
                 INSERT INTO chapter_versions
                     (chapter_id, project_id, version, content, word_count, state_version,
                      is_current, gate_status)
-                VALUES (:cid, :pid, :ver, :content, :cnt, :sv, FALSE, 'rejected')
+                VALUES (:cid, :pid, :ver, :content, :cnt, :sv, FALSE, :gate_status)
                 """
             ),
             {
@@ -1356,6 +2562,7 @@ async def _save_rejected_draft(
                 "content": text,
                 "cnt": count_words(text),
                 "sv": state_ver,
+                "gate_status": gate_status,
             },
         )
         await session.execute(
@@ -1364,7 +2571,7 @@ async def _save_rejected_draft(
             ),
             {
                 "cid": chapter_id,
-                "detail": json.dumps(_gate_detail(review), ensure_ascii=False),
+                "detail": json.dumps(_gate_detail(review, cold), ensure_ascii=False),
             },
         )
         await session.commit()
@@ -1381,6 +2588,7 @@ def _gate_detail(review: Any, cold: Any = None) -> dict[str, Any]:
     异常里读到另一套，前端只能二选一地渲染，选错就是
     「Objects are not valid as a React child」整页白屏。
     """
+    brief = getattr(review, "rewrite_brief", {}) or {}
     detail = {
         "verdict": getattr(review, "verdict", ""),
         "route": getattr(review, "route", ""),
@@ -1395,7 +2603,11 @@ def _gate_detail(review: Any, cold: Any = None) -> dict[str, Any]:
             for c in getattr(review, "checks", [])
             if not getattr(c, "passed", True)
         ],
-        "must_add": (getattr(review, "rewrite_brief", {}) or {}).get("must_add", []),
+        "must_add": brief.get("must_add", []),
+        # 三个清单都存：`gate_detail` 是重启后唯一能还原"该怎么改"的地方，
+        # 只存 must_add 会让「一键精修」在重启后退化成只会补事件。
+        "must_change": brief.get("must_change", []),
+        "must_cut": brief.get("must_cut", []),
     }
     if cold is not None:
         detail["cold_reader"] = {
@@ -1405,6 +2617,70 @@ def _gate_detail(review: Any, cold: Any = None) -> dict[str, Any]:
             "why": getattr(cold, "why", ""),
         }
     return detail
+
+
+def _review_from_gate_detail(detail: Any) -> ChapterReviewOutputV3 | None:
+    """把落库的 `chapters.gate_detail` 还原成一份「只含未过项」的 review。
+
+    只能还原未过的项——`gate_detail` 不存 passed=true 的条目。这不影响用途：
+    「一键精修」只需要知道"哪里不对、怎么改"，通过与否看 `verdict`。
+
+    存在的理由：`review_result` 只活在内存 ctx 里，进程一重启就没了，而
+    `gate_detail` 是落库的。没有这条还原，作者重启后再打开本章，报告区会退化成
+    「立即触发终审质检」，连精修入口都没有。
+    """
+    if not isinstance(detail, dict):
+        return None
+    checks: list[CheckItem] = []
+    for item in detail.get("failed_checks") or []:
+        if isinstance(item, str):
+            checks.append(CheckItem(check_id=item, passed=False))
+            continue
+        if not isinstance(item, dict):
+            continue
+        check_id = str(item.get("check_id") or "").strip()
+        if not check_id:
+            continue
+        checks.append(
+            CheckItem(
+                check_id=check_id,
+                question=str(item.get("question") or ""),
+                passed=False,
+                evidence=str(item.get("evidence") or ""),
+                fix=str(item.get("fix") or ""),
+            )
+        )
+    if not checks:
+        return None
+    verdict = str(detail.get("verdict") or "REWRITE")
+    if verdict not in {"PASS", "REWRITE", "REJECT"}:
+        verdict = "REWRITE"
+    if verdict == "PASS":
+        # 有未过项就不可能是 PASS。落库值与条目自相矛盾时，以条目为准。
+        verdict = "REWRITE"
+    return ChapterReviewOutputV3(
+        verdict=verdict,
+        checks=checks,
+        rewrite_brief={
+            "must_add": [str(x) for x in (detail.get("must_add") or [])],
+            "must_change": [str(x) for x in (detail.get("must_change") or [])],
+            "must_cut": [str(x) for x in (detail.get("must_cut") or [])],
+        },
+        route=str(detail.get("route") or ""),
+    )
+
+
+def _review_for_refine(ctx: dict[str, Any]) -> ChapterReviewOutputV3 | None:
+    """取当前可用于精修的 review：内存优先，其次从 `gate_detail` 还原。"""
+    review = ctx.get("review_result")
+    if isinstance(review, ChapterReviewOutputV3):
+        return review
+    if isinstance(review, dict):
+        try:
+            return ChapterReviewOutputV3.model_validate(review)
+        except Exception:  # noqa: BLE001
+            pass
+    return _review_from_gate_detail(ctx.get("gate_detail"))
 
 
 def _previous_chapter_tail(ctx: dict[str, Any]) -> str:
@@ -1663,6 +2939,26 @@ async def reconcile_and_commit_chapter(
         await get_or_create_execution_context(session, project_id, chapter_id, user_id=user_id)
         ctx = _EXECUTION_STATE_CACHE[cache_key]
 
+    # 0. 没有正文版本，就没有可结算的终稿。
+    #
+    # 这个入口同时被「跨章结算」和导演台的「定稿」按钮调用，但它从不写
+    # chapter_versions——正文只活在内存 ctx 与断点里。于是「推演完直接点定稿」
+    # 会把 chapters.status 改成 finalized，而正文与校审台一条正文都读不到，
+    # 又因为 finalized 被判 immutable、渲染/校审按钮全灰（2026-11-26 第 1 章）。
+    #
+    # 结算的语义是「给已经定稿的正文对账」，不是「把没有正文的章节标成定稿」。
+    # 所以在花一次 LLM 对账之前先确认正文在库里。
+    current_version = await fetch_one(
+        session,
+        "SELECT id FROM chapter_versions WHERE chapter_id = :cid AND is_current LIMIT 1",
+        cid=chapter_id,
+    )
+    if not current_version:
+        raise Conflict(
+            "本章正文还没入库，无法结算定稿：请先在「正文与校审」完成渲染与校审，"
+            "或在导演台点「终审交付」。"
+        )
+
     blueprint: ChapterBlueprint = ctx["blueprint"]
     working_state: RuntimeStateV2 = ctx["runtime_state"]
     final_prose: str = ctx["full_prose"]
@@ -1742,7 +3038,13 @@ async def reconcile_and_commit_chapter(
                 {
                     "character_id": k.character_id,
                     "change_type": "gain",
-                    "content_ref": k.knowledge_item,
+                    # `EmergentKnowledgeGain` 的字段是 `fact_key` / `fact`，不是
+                    # `knowledge_item`。旧代码在这里 AttributeError，被下面的
+                    # `except Exception` 吞成一句 WARNING + rollback——于是
+                    # canon_events 一条都没写，「正典与依赖」看板永远是空的，
+                    # 而 chapters.status 照样被改成 finalized（2026-11-26）。
+                    "content_ref": k.fact,
+                    "fact_key": k.fact_key,
                     "certainty": "confirmed",
                 }
                 for k in (reconciliation.emergent_knowledge_gains or [])

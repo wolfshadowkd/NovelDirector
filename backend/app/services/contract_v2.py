@@ -23,6 +23,7 @@ from app.schemas.contract_v2 import (
     TimelineGuard,
 )
 from app.services.model_gateway import model_gateway
+from app.services.prompt_format import render_block
 
 logger = logging.getLogger("noveldirector.contract_v2")
 
@@ -117,11 +118,9 @@ def build_guardrails_prompt(
         characters = [c.model_dump(mode="json") if hasattr(c, "model_dump") else c for c in characters]
     if hasattr(relationships, "model_dump"):
         relationships = [r.model_dump(mode="json") if hasattr(r, "model_dump") else r for r in relationships]
-    char_rel_json = json.dumps(
-        {"characters": characters, "relationships": relationships},
-        ensure_ascii=False,
-        indent=2,
-    )
+    # 紧凑 DSL：人物档案在 indent=2 下每条占 8~12 行，压成一行记录后
+    # 信息量不变，token 掉一半以上。
+    char_rel_json = render_block({"characters": characters, "relationships": relationships})
 
     # 提取 Genesis 边界
     anchor_label = _dict_get(genesis, "opening_anchor_label", "")

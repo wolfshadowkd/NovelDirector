@@ -103,11 +103,16 @@ def seeded_context(blueprint):
 
 
 def _patched_engine(render_prose: str):
-    """把渲染和状态引擎都换成桩，只留存盘时序这条真实路径。"""
+    """把渲染和状态引擎都换成桩，只留存盘时序这条真实路径。
+
+    强制关掉摘要先行：这些用例锁的是「正文写完先落断点」的时序，
+    走旧的逐回合渲染路径。摘要先行由 tests/test_scene_summary_first.py 覆盖。
+    """
     render_res = SimpleNamespace(
         prose=render_prose, word_count=len(render_prose), timeline_event_summary=""
     )
     return (
+        patch("app.services.chapter_execution.settings.chapter_summary_first", False),
         patch(
             "app.services.chapter_execution.render_turn_scene_v3",
             AsyncMock(return_value=render_res),
@@ -138,11 +143,12 @@ async def test_turn_is_persisted_before_next_options_are_generated(seeded_contex
     async def boom(*args, **kwargs):
         raise RuntimeError("下一轮选项生成失败：模型超时")
 
-    render_patch, pressure_patch, deltas_patch = _patched_engine(
+    mode_patch, render_patch, pressure_patch, deltas_patch = _patched_engine(
         "林澈扑到闸门前，铁屑落进领口，他把手伸进缝隙去够插销。"
     )
 
     with (
+        mode_patch,
         render_patch,
         pressure_patch,
         deltas_patch,
@@ -181,11 +187,12 @@ async def test_options_are_persisted_after_they_are_generated(seeded_context, bl
     async def stop_after_persist(*args, **kwargs):
         raise RuntimeError("stop-after-persist")
 
-    render_patch, pressure_patch, deltas_patch = _patched_engine(
+    mode_patch, render_patch, pressure_patch, deltas_patch = _patched_engine(
         "林澈扑到闸门前，铁屑落进领口。"
     )
 
     with (
+        mode_patch,
         render_patch,
         pressure_patch,
         deltas_patch,

@@ -1,0 +1,175 @@
+"""字数检查：代码数出来的第 10 条硬项（`C10_length`）。
+
+事故：一份 1200 字的章节被 Reviewer 判了 PASS。9 条清单里没有一条在数数，
+`check_metrics_into_items()` 只把「全章 1200 汉字」当客观指标提示给模型参考，
+而模型很容易把它读成"节奏紧凑、信息密度高"。平台按字数结算，这种假通过比写崩
+更常见——写崩了作者看得见，字数不够却顶着"✅ 终审合格"。
+
+锁四件事：
+
+1. `length_check()` 三态（区间内 / 不足 / 超出），证据里带实际值与区间。
+2. `run_reviewer_v3(length_plan=...)` 在模型答完**之后**补这一条，且它不参与
+   证据校验——"实际 1200 字"这句话不在正文里，进了校验就会被判成编造。
+3. C10 是硬项：只有它失败也判 REWRITE，并路由到 editor（补戏，不是重排蓝图）。
+4. Editor 的提示词必须写清"当前 N 字 / 目标 M 字 / 至少还要写 X 字"，否则
+   "补完戏还是 1200 字"。
+"""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+import pytest
+
+from app.services.quality.gate import decide, length_check, route
+from app.services.reviewer_v2 import run_chapter_editor, run_reviewer_v3
+
+ALL_CHECKS = (
+    "C1_hook",
+    "C2_agency",
+    "C3_event",
+    "C4_mechanism",
+    "C5_voice",
+    "C6_repeat",
+    "C7_prop",
+    "C8_pov",
+    "C9_leak",
+)
+
+SHORT_CHAPTER = "他推开门，冷柜空着。" * 20  # ~200 字
+LONG_CHAPTER = "他推开门，冷柜空着，脚步声从走廊尽头压过来。" * 95  # ~2090 字
+
+PLAN = {"preset": "standard", "target_words": 2250, "range_min": 2000, "range_max": 2500}
+
+
+def _all_passed() -> dict:
+    return {"checks": [{"check_id": cid, "passed": True, "evidence": ""} for cid in ALL_CHECKS]}
+
+
+def _resp(payload: dict):
+    return SimpleNamespace(parsed_json=payload, provider="omlx")
+
+
+# ---------------------------------------------------------------------------
+# 纯函数
+# ---------------------------------------------------------------------------
+
+
+def test_length_check_passes_inside_range():
+    item = length_check(2200, target_words=2250, range_min=2000, range_max=2500)
+    assert item["check_id"] == "C10_length"
+    assert item["passed"] is True
+    assert item["evidence"] == ""
+
+
+def test_length_check_reports_the_gap_when_short():
+    item = length_check(1200, target_words=2250, range_min=2000, range_max=2500)
+    assert item["passed"] is False
+    assert "实际 1200 字" in item["evidence"]
+    assert "2000–2500" in item["evidence"]
+    # 修改指令必须给到"还差多少"，否则 Editor 不知道该写多长
+    assert "还差约 1050 字" in item["fix"]
+    assert "不许用环境描写" in item["fix"]
+
+
+def test_length_check_tells_editor_to_cut_when_too_long():
+    item = length_check(3200, target_words=2250, range_min=2000, range_max=2500)
+    assert item["passed"] is False
+    assert "超出上限 700 字" in item["fix"]
+    assert "不要删事件" in item["fix"]
+
+
+def test_length_failure_alone_is_a_rewrite_routed_to_editor():
+    assert decide({"C10_length"}) == "REWRITE"
+    assert route({"C10_length"}) == "editor"
+
+
+# ---------------------------------------------------------------------------
+# Reviewer：模型答完之后由代码补一条
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_short_chapter_cannot_pass_even_if_model_says_all_yes():
+    gateway = AsyncMock(return_value=_resp(_all_passed()))
+    with patch("app.services.reviewer_v2.model_gateway.chat_completion", gateway):
+        out = await run_reviewer_v3(
+            session=AsyncMock(), chapter_text=SHORT_CHAPTER, length_plan=PLAN
+        )
+
+    assert gateway.await_count == 1, "字数不是证据，不该触发证据补问"
+    assert out.verdict == "REWRITE"
+    c10 = {c.check_id: c for c in out.checks}["C10_length"]
+    assert c10.passed is False
+    assert "实际" in c10.evidence
+    assert out.route == "editor"
+
+
+@pytest.mark.asyncio
+async def test_long_enough_chapter_passes_the_length_check():
+    gateway = AsyncMock(return_value=_resp(_all_passed()))
+    with patch("app.services.reviewer_v2.model_gateway.chat_completion", gateway):
+        out = await run_reviewer_v3(
+            session=AsyncMock(), chapter_text=LONG_CHAPTER, length_plan=PLAN
+        )
+
+    assert out.verdict == "PASS"
+    assert {c.check_id: c.passed for c in out.checks}["C10_length"] is True
+
+
+@pytest.mark.asyncio
+async def test_without_a_length_plan_no_length_check_is_added():
+    gateway = AsyncMock(return_value=_resp(_all_passed()))
+    with patch("app.services.reviewer_v2.model_gateway.chat_completion", gateway):
+        out = await run_reviewer_v3(session=AsyncMock(), chapter_text=SHORT_CHAPTER)
+
+    assert "C10_length" not in {c.check_id for c in out.checks}
+
+
+# ---------------------------------------------------------------------------
+# Editor：必须知道"还要写多少字"
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_editor_prompt_carries_the_word_gap():
+    long_text = SHORT_CHAPTER + "他折回去，重新翻了一遍冷柜。" * 60
+    gateway = AsyncMock(return_value=SimpleNamespace(content=long_text))
+    with patch("app.services.reviewer_v2.model_gateway.chat_completion", gateway):
+        await run_chapter_editor(
+            session=AsyncMock(),
+            draft_text=SHORT_CHAPTER,
+            review=SimpleNamespace(rewrite_brief={}, checks=[]),
+            full_repair=True,
+            length_plan=PLAN,
+        )
+
+    prompt = gateway.await_args.kwargs["messages"][1]["content"]
+    assert "字数硬要求" in prompt
+    assert "当前" in prompt and "字" in prompt
+    assert "至少还要写约" in prompt
+    assert "不许用环境描写" in prompt
+
+
+@pytest.mark.asyncio
+async def test_editor_retries_once_when_full_repair_changes_nothing():
+    """模型原样返回 = 作者点"一键精修"没反应。全量精修必须再试一次。"""
+    gateway = AsyncMock(
+        side_effect=[
+            SimpleNamespace(content=SHORT_CHAPTER),
+            SimpleNamespace(content=SHORT_CHAPTER + "门外传来脚步，他退了半步。" * 40),
+        ]
+    )
+    with patch("app.services.reviewer_v2.model_gateway.chat_completion", gateway):
+        out = await run_chapter_editor(
+            session=AsyncMock(),
+            draft_text=SHORT_CHAPTER,
+            review=SimpleNamespace(rewrite_brief={}, checks=[]),
+            full_repair=True,
+        )
+
+    assert gateway.await_count == 2
+    second_prompt = gateway.await_args_list[1].kwargs["messages"][1]["content"]
+    assert "上一版把原文原样返回" in second_prompt
+    assert out != SHORT_CHAPTER

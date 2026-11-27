@@ -1,0 +1,74 @@
+{
+  "bible": {
+    "system_chars": 6017,
+    "user_chars": 610,
+    "system_tokens": 2536,
+    "user_tokens": 280,
+    "total_tokens": 2816,
+    "user_head": "根据以下资料生成 Novel Bible v2.0 (Core Bible)。 ⏎  ⏎ ## Story Kernel ⏎ - core_payoffs: 第一次回溯成功 / 发现自己遗忘的是苏晚 ⏎ - creative_boundaries: ⏎   -"
+  },
+  "opening": {
+    "system_chars": 1625,
+    "user_chars": 1616,
+    "system_tokens": 751,
+    "user_tokens": 593,
+    "total_tokens": 1344,
+    "user_head": "## Story Kernel ⏎ <story_kernel> ⏎ - core_payoffs: 第一次回溯成功 / 发现自己遗忘的是苏晚 ⏎ - creative_boundaries: ⏎   - must_avoid: 超能力大战 / 无代价的胜"
+  },
+  "genesis": {
+    "system_chars": 2881,
+    "user_chars": 1705,
+    "system_tokens": 1130,
+    "user_tokens": 641,
+    "total_tokens": 1771,
+    "user_head": "## Story Kernel ⏎ <story_kernel> ⏎ - core_payoffs: 第一次回溯成功 / 发现自己遗忘的是苏晚 ⏎ - creative_boundaries: ⏎   - must_avoid: 超能力大战 / 无代价的胜"
+  },
+  "architecture": {
+    "system_chars": 6665,
+    "user_chars": 2813,
+    "system_tokens": 2383,
+    "user_tokens": 992,
+    "total_tokens": 3375,
+    "user_head": "请根据以下输入资料，生成本项目的 Narrative Architecture。 ⏎  ⏎ 【输入数据】 ⏎  ⏎ 1. Story Kernel ⏎ - core_payoffs: 第一次回溯成功 / 发现自己遗忘的是苏晚 ⏎ - creative_bounda"
+  },
+  "blueprint": {
+    "system_chars": 4250,
+    "user_chars": 2408,
+    "system_tokens": 1748,
+    "user_tokens": 871,
+    "total_tokens": 2619,
+    "user_head": "## 本次规划目标单元 ⏎ <target_arc> ⏎ - arc_id: arc_01 ⏎ - summary: 避难所崩塌 ⏎ - volume_no: 1 ⏎ </target_arc> ⏎  ⏎ ## 上游核心依据 ⏎ - 单章目标字数：约 2500 字（单章 "
+  },
+  "contract": {
+    "system_chars": 3398,
+    "user_chars": 1942,
+    "system_tokens": 1268,
+    "user_tokens": 760,
+    "total_tokens": 2028,
+    "user_head": "根据以下资料编译 Baseline Contract v0。 ⏎  ⏎ ## Story Kernel ⏎ - core_payoffs: 第一次回溯成功 / 发现自己遗忘的是苏晚 ⏎ - creative_boundaries: ⏎   - must_avo"
+  },
+  "strategy": {
+    "system_chars": 1387,
+    "user_chars": 361,
+    "system_tokens": 573,
+    "user_tokens": 185,
+    "total_tokens": 758,
+    "user_head": "## 章节坐标 ⏎ - 第 1 章《第一章 空罐》 ⏎ - 本章目标（蓝图给定，必须被策略承接）：拿到能撑过今晚的食物 ⏎ - 入场前提：陈屿在废弃厨房清点余粮 ⏎ - 既有冲突与压力：外面有搜捕队，天亮前必须离开 ⏎ - 章型：mixed（决定对白与动作的配"
+  },
+  "director": {
+    "system_chars": 5002,
+    "user_chars": 1462,
+    "system_tokens": 1901,
+    "user_tokens": 558,
+    "total_tokens": 2459,
+    "user_head": "## 回合调度坐标 ⏎ - 当前进度：第 1 章《第一章 空罐》 | Turn 2 / 3 (is_final_turn=false) ⏎ - 本章自由发挥空间：怎么找、找的顺序 ⏎ - 本章预期钩子：hook_target=应急灯只剩 40 分钟, "
+  },
+  "reviewer": {
+    "system_chars": 336,
+    "user_chars": 851,
+    "system_tokens": 186,
+    "user_tokens": 383,
+    "total_tokens": 569,
+    "user_head": "## 逐项检查（每条只回答是/否，并给出正文原文证据） ⏎ - C1_hook：章末最后 100 字，读者是否知道「下一步会有什么危险、还有多久」？ ⏎ - C2_agency：主角本章是否主动做了一个有代价的选择（不是被动遭遇）？ ⏎ - C3_ev"
+  }
+}

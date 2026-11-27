@@ -43,6 +43,7 @@ from typing import Any
 
 from app.core.errors import HardValidationFailed
 from app.services.model_gateway import GatewayResponse, model_gateway
+from app.services.prompt_format import render_block
 
 logger = logging.getLogger("noveldirector.contract_compiler")
 
@@ -610,16 +611,13 @@ CONTRACT_USER_PROMPT = """根据以下资料编译 Baseline Contract v0。
 """
 
 
-def _json_block(value: Any) -> str:
-    """把 dict/list 渲染成缩进 JSON；空值给「未提供」。"""
+def _ctx_block(value: Any) -> str:
+    """紧凑 DSL（不再是缩进 JSON）；空值给「未提供」。"""
     if not value:
         return "（未提供）"
     if isinstance(value, str):
         return value.strip() or "（未提供）"
-    try:
-        return json.dumps(value, ensure_ascii=False, indent=2)
-    except (TypeError, ValueError):
-        return str(value)
+    return render_block(value)
 
 
 #: 放在**用户消息最末**的输出形状约束。
@@ -683,8 +681,8 @@ def build_contract_prompt(
     else:
         decisions = str(confirmed_decisions or "").strip()
     return CONTRACT_USER_PROMPT.format(
-        story_kernel=_json_block(kernel),
-        novel_bible=_json_block(bible),
+        story_kernel=_ctx_block(kernel),
+        novel_bible=_ctx_block(bible),
         confirmed_decisions=decisions or "（未提供）",
     )
 

@@ -1,10 +1,14 @@
-"""Narrator v3.0: 600~1000 字完整场景渲染与防复读服务。
+"""Narrator v3.1: 场景摘要 + 整章一次成稿（v3.0 的逐回合渲染保留为回滚路径）。
 
 特点：
-1. 单回合一对一渲染：彻底消灭原日志里 6 拍空跑同一个 delta_id、第 7 拍硬塞 15 条 delta 的乱象。
-2. 关闭 <think> 模式：单次渲染时间压缩到 10s 左右。
-3. 注入动态“防八股/防复读黑名单” + 禁用死板结尾原句照抄。
-4. 严格锁定主视角 (POV) 与字数预算。
+1. 摘要先行（`settings.chapter_summary_first`）：逐回合只产出 300~500 字摘要 +
+   3~6 个 beat，正文在整章末尾**一次**渲染。逐回合渲染是"写完才知道不行"——
+   一次 500 秒跑完，闸门不过就整章重来；而且正文太长，每次调用只看得到部分上文，
+   于是"Turn2 捡了手表、Turn3 又捡一次"。
+2. 整章渲染按 beat 的叙事权重预设字数区间（用户要求：重要性高的拍多分字），
+   一次调用输出 `{"beats":[{"beat_no","text"}]}`，全部 beat 同时在上下文里。
+3. 关掉 `chapter_summary_first` 即回到 v3.0 的逐回合渲染，用于 A/B 对比。
+4. 两代都保留：动态防复读黑名单、POV 锁定、字数预算、禁透红线。
 """
 
 from __future__ import annotations
@@ -16,12 +20,38 @@ from typing import Any
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.schemas.contract_v2 import StoryContractV2
-from app.schemas.execution_v3 import DirectorOptionV3, TurnRenderResponse
+from app.schemas.execution_v3 import (
+    DirectorOptionV3,
+    SceneBeat,
+    TurnRenderResponse,
+    TurnSceneSummary,
+)
 from app.schemas.runtime_state import RuntimeStateV2
 from app.services.common import count_words
 from app.services.model_gateway import GatewayResponse, model_gateway
 
 logger = logging.getLogger("noveldirector.narrator_v3")
+
+SCENE_SUMMARY_SYSTEM_PROMPT = """你是商业网文的场景结构设计师。
+
+## 任务
+你**不写正文**。把本回合的叙事意图拆成 3~6 个 beat，并给出 300~500 字的场景摘要。
+
+## 铁律
+1. 摘要写"发生了什么"，不写"怎么写的"。禁止比喻、氛围铺陈、心理独白、形容词堆砌。
+2. 每个 beat 必须是一次**读者能看见的状态位移**：谁做了什么 → 谁阻止 → 结果 → 付出了什么。
+3. beat 之间必须是**因果串联**，不能是三件并列的事。后一个 beat 的起因必须是前一个 beat 的结果。
+4. 只写本回合**新发生**的事。凡在【本章已经演过的内容】里出现过的动作、道具、台词，
+   一律不许再出现，也不许换个说法重演。
+5. `prop` 只填本 beat 真正被使用或改变的道具。同一个道具在全章只能被"得到"一次。
+6. 输出 JSON，不要任何解释。
+
+## 输出格式
+{"summary": "300~500 字场景摘要",
+ "beats": [{"action": "陈屿做了什么", "dialogue": "关键台词或潜台词（没有就留空）",
+            "prop": "涉及的道具（没有就留空）", "weight": 2}],
+ "end_state": "本回合结束时：谁在哪、手上还有什么、还剩多久"}
+weight 取 1~3，表示这个 beat 的叙事重要性（3 = 本章高潮，1 = 过场）。"""
 
 NARRATOR_SYSTEM_PROMPT = """你是商业网文共创系统的核心执笔节点（Narrator）。
 
@@ -337,7 +367,9 @@ async def render_turn_scene_v3(
             prompt_version="v3.0",
             temperature=0.72,
             max_tokens=16384,
-            no_think=False,  # 开启深度思考：结合思考约束推演镜头衔接、潜台词与防 OOC
+            no_think=False,
+            # 封顶到 low：medium 会把 32768 预算全烧在思考里（日志 2/2 截断）
+            reasoning_effort_cap="low",
         )
         if response and response.content.strip():
             prose = response.content.strip()
@@ -375,3 +407,371 @@ async def render_turn_scene_v3(
         timeline_event_summary=summary,
         banned_repetitions_added=new_cliches,
     )
+
+
+# ===========================================================================
+# 摘要先行：逐回合只出结构，正文在整章末尾一次成稿
+# ===========================================================================
+#
+# 为什么改：
+#   逐回合渲染 600~1000 字，一次 500 秒跑完才发现闸门不过，整章重来（2026-11-26
+#   的 440s + 62s 就是一次误判证据换来的整章重审）。而"Turn2 已经捡了表、Turn3
+#   又捡一次"这类串台，根源是模型只看得到部分上文——正文太长，塞不进每一次调用。
+#
+#   改成摘要后：回合级产物是 300~500 字 + 3~6 个 beat，短到可以全量喂给下一回合，
+#   也短到改一个场景只要几十秒。正文最后一次性渲染，此时模型同时看到全部 beat，
+#   "捡两次表"在结构上就不可能发生。
+
+#: 单次整章渲染的输出上限。3000 字正文 ≈ 4500 tokens，留足余量给 JSON 包装。
+_CHAPTER_RENDER_MAX_TOKENS = 16384
+
+CHAPTER_RENDER_SYSTEM_PROMPT = """你是商业网文的执笔者。你要把一份已经定好的场景清单，一次写成完整的一章正文。
+
+## 铁律
+1. **一次写完，只写一次**：清单里的每一件事只发生一次。特别注意道具与动作的连续性——
+   第 2 个 beat 捡到的手表，第 5 个 beat 绝不许再捡一次；已经破掉的衣服不许复原。
+2. **严格按 beat 顺序推进**：每个 beat 写成一个或几个自然段，字数落在给定区间内。
+3. 只写**正在发生的**（showing），禁止概述（telling）。"他很害怕"要改成身体反应，
+   "两人关系紧张"要改成一句具体的对白。
+4. 各 beat 之间必须用因果、动作或空间关系缝合，整章要读成一篇连贯的小说，
+   不是 6 段彼此独立的小作文。
+5. 严禁使用内部代号（C1、char_xxx），严禁提前写出【剧透保密区】的内容。
+6. 输出 JSON，不要任何解释：
+{"beats": [{"beat_no": 1, "text": "这一拍的正文（不要带编号）"}]}
+"""
+
+
+def _plan_beat_budgets(scenes: list[dict[str, Any]], target_total: int) -> list[dict[str, Any]]:
+    """按 beat 的叙事权重把整章字数配额分下去。
+
+    用户的要求是"预设每 beat 的字数范围（根据叙事重要性）"。权重由摘要阶段给出
+    （1=过场 / 2=推进 / 3=高潮），这里只做按比例分配 + 区间，不重新判断重要性。
+    """
+    rows: list[dict[str, Any]] = []
+    for scene in scenes:
+        for beat in scene.get("beats") or []:
+            rows.append({"beat": beat, "weight": max(1, min(3, int(beat.get("weight") or 1)))})
+    if not rows:
+        return []
+    total_weight = sum(row["weight"] for row in rows) or 1
+    # 单拍上限：一个 beat 写太长就不再是"一拍"，而是几拍挤在一起。
+    # 上限按平均值的 1.6 倍自适应——3 拍的章允许单拍 1300 字，12 拍的章只允许 500。
+    cap = max(400, round(target_total / len(rows) * 1.6))
+    budgets = [
+        min(cap, max(120, round(target_total * row["weight"] / total_weight))) for row in rows
+    ]
+    # 被上限削掉的字数按剩余空间补回去，尽量贴近整章目标字数。
+    deficit = target_total - sum(budgets)
+    while deficit > 0:
+        open_slots = [i for i, b in enumerate(budgets) if b < cap]
+        if not open_slots:
+            break
+        share = max(20, deficit // len(open_slots))
+        for index in open_slots:
+            add = min(share, cap - budgets[index], deficit)
+            budgets[index] += add
+            deficit -= add
+            if deficit <= 0:
+                break
+    for index, row in enumerate(rows, start=1):
+        row["beat_no"] = index
+        row["budget"] = budgets[index - 1]
+        row["min"] = max(80, round(row["budget"] * 0.75))
+        row["max"] = round(row["budget"] * 1.35)
+    return rows
+
+
+async def summarize_turn_scene_v3(
+    session: AsyncSession,
+    *,
+    chapter_no: int,
+    current_turn: int,
+    estimated_turns: int,
+    selected_option: DirectorOptionV3 | dict[str, Any],
+    runtime_state: RuntimeStateV2 | dict[str, Any],
+    chapter_title: str = "",
+    bible: dict[str, Any] | None = None,
+    previous_scenes: list[dict[str, Any]] | None = None,
+    beat_ledger_text: str = "",
+    required_new_events: list[str] | None = None,
+    user_id: str | None = None,
+) -> TurnSceneSummary:
+    """把一个回合的叙事意图压成 300~500 字摘要 + 3~6 个 beat（不写正文）。"""
+    opt = selected_option if isinstance(selected_option, dict) else selected_option.model_dump()
+    intent = opt.get("dramatic_intent", {}) or {}
+    outline = opt.get("turn_beat_outline", []) or []
+    deltas = opt.get("state_deltas", {}) or {}
+    must_result = deltas.get("timeline_event_summary", "")
+
+    characters = (bible or {}).get("characters", []) or []
+    roster = "、".join(
+        f"{c.get('name', '角色')}（{c.get('speech_style') or '自然'}）" for c in characters[:8]
+    )
+
+    prior_block = ""
+    if previous_scenes:
+        lines = [
+            f"- 回合{s.get('turn_no')}：{s.get('summary', '')}"
+            for s in previous_scenes
+            if s.get("summary")
+        ]
+        if lines:
+            prior_block = "\n## 本章已经演过的场景（承接它，不要重演）\n" + "\n".join(lines) + "\n"
+
+    ledger_block = ""
+    if beat_ledger_text and beat_ledger_text.strip():
+        ledger_block = (
+            "\n## 本章已经演过的具体拍（严禁重演其中任何一件事）\n"
+            f"{beat_ledger_text.strip()}\n"
+        )
+
+    required_block = ""
+    if required_new_events:
+        items = "\n".join(f"- {e}" for e in required_new_events if str(e).strip())
+        if items:
+            required_block = "\n## 本回合必须新发生的事（至少 1 件，不得与上面重复）\n" + items + "\n"
+
+    user_prompt = f"""## 叙事坐标
+- 第 {chapter_no} 章《{chapter_title}》 | Turn {current_turn} / {estimated_turns}
+- 场景地点：{opt.get('scene_location', '')}
+- 本回合核心目标：{intent.get('dramatic_goal', '')}
+- 情绪变化：{intent.get('emotional_shift', '')}
+- 信息差与潜台词：{intent.get('information_gap', '')} | {intent.get('dialogue_subtext', '')}
+- 推进脉络：{'；'.join(str(b) for b in outline)}
+- 本回合必须产生的结果：{must_result}
+- 在场人物：{roster or '（未提供）'}
+{prior_block}{ledger_block}{required_block}
+请输出本回合的场景摘要与 beat 清单："""
+
+    try:
+        response: GatewayResponse | None = await model_gateway.chat_completion(
+            node="narrator",
+            task_name=f"场景结构摘要 (Narrator v3.1 Turn {current_turn}/{estimated_turns})",
+            messages=[
+                {"role": "system", "content": SCENE_SUMMARY_SYSTEM_PROMPT},
+                {"role": "user", "content": user_prompt},
+            ],
+            session=session,
+            user_id=user_id,
+            prompt_template="narrator_scene_summary_v31",
+            prompt_version="v3.1",
+            temperature=0.5,
+            max_tokens=4096,
+            response_format={"type": "json_object"},
+            # 结构摘要不需要深思考；medium 会把预算烧光（日志实测）
+            reasoning_effort_cap="low",
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("场景摘要生成失败: %s", exc)
+        response = None
+
+    raw = response.parsed_json if response is not None else None
+    if isinstance(raw, list) and raw:
+        raw = raw[0]
+    beats: list[SceneBeat] = []
+    summary = ""
+    end_state = ""
+    if isinstance(raw, dict):
+        summary = str(raw.get("summary") or "").strip()
+        end_state = str(raw.get("end_state") or "").strip()
+        for index, item in enumerate(raw.get("beats") or [], start=1):
+            if not isinstance(item, dict):
+                continue
+            try:
+                beats.append(
+                    SceneBeat(
+                        beat_no=index,
+                        action=str(item.get("action") or ""),
+                        dialogue=str(item.get("dialogue") or ""),
+                        prop=str(item.get("prop") or ""),
+                        weight=item.get("weight", 1),
+                    )
+                )
+            except Exception:  # noqa: BLE001
+                continue
+
+    if not summary:
+        # 摘要都拿不到时，用选定方案的"必须产生的结果"兜底：宁可粗，不可空。
+        summary = must_result or f"Turn {current_turn}：{intent.get('dramatic_goal', '')}"
+        logger.warning("场景摘要为空，用方案结果兜底（Turn %s）", current_turn)
+    if not beats:
+        beats = [SceneBeat(beat_no=1, action=must_result or summary[:120], weight=2)]
+
+    return TurnSceneSummary(
+        turn_no=current_turn,
+        summary=summary,
+        beats=beats,
+        end_state=end_state,
+    )
+
+
+async def render_chapter_from_scenes(
+    session: AsyncSession,
+    *,
+    chapter_no: int,
+    scenes: list[TurnSceneSummary | dict[str, Any]],
+    chapter_title: str = "",
+    chapter_goal: str = "",
+    target_word_count: int = 2500,
+    pov_mode: str = "third_limited",
+    bible: dict[str, Any] | None = None,
+    contract: StoryContractV2 | dict[str, Any] | None = None,
+    previous_chapter_tail: str | None = None,
+    closing_pressure: str = "",
+    user_id: str | None = None,
+) -> tuple[str, list[dict[str, Any]]]:
+    """把整章的场景清单**一次**渲染成正文。
+
+    返回 `(prose, plan)`，`plan` 是实际使用的 beat 字数配额，便于排查
+    "某个 beat 写飞了"这类问题。
+
+    为什么必须一次调用：分次渲染时，第 2 次看不到第 1 次到底写了什么细节，
+    于是"捡到的手表"会被再捡一遍。一次调用时全部 beat 同时在上下文里，
+    道具与动作的连续性由模型自己盯住。
+    """
+    scene_dicts = [s if isinstance(s, dict) else s.model_dump() for s in scenes]
+    plan = _plan_beat_budgets(scene_dicts, target_word_count)
+    if not plan:
+        return "", []
+
+    c_dict = contract.model_dump() if isinstance(contract, StoryContractV2) else (contract or {})
+    style_guard = c_dict.get("style_and_tone_guard", {}) or {}
+    secrecy = [
+        f"- {sg.get('mystery_id')}: 严禁透露 {sg.get('must_hide_items')}"
+        for sg in (c_dict.get("secrecy_guards") or [])
+    ]
+    characters = (bible or {}).get("characters", []) or []
+    roster = "\n".join(
+        f"- {c.get('name', '角色')}（{c.get('gender') or '性别未定'}）："
+        f"{c.get('speech_style') or '自然'}"
+        for c in characters[:8]
+    )
+
+    if pov_mode == "first_person":
+        pov_detail = "第一人称“我”，严格贴住主角感官"
+    elif pov_mode == "third_multiple":
+        pov_detail = "第三人称多视角，切换须有清晰场景边界"
+    elif pov_mode == "third_omniscient":
+        pov_detail = "第三人称全知"
+    else:
+        pov_detail = "第三人称有限视角，只写主角能感知到的"
+
+    table_rows = []
+    cursor = 0
+    for scene in scene_dicts:
+        for _ in scene.get("beats") or []:
+            row = plan[cursor]
+            cursor += 1
+            beat = row["beat"]
+            table_rows.append(
+                f"| {row['beat_no']} | {scene.get('turn_no', '?')} | {beat.get('action', '')} "
+                f"| {beat.get('dialogue', '') or '—'} | {beat.get('prop', '') or '—'} "
+                f"| {row['budget']}（{row['min']}~{row['max']}） |"
+            )
+    table = "\n".join(table_rows)
+
+    scene_block = "\n".join(
+        f"- 场景{s.get('turn_no', '?')}：{s.get('summary', '')}"
+        + (f"（收在：{s.get('end_state')}）" if s.get("end_state") else "")
+        for s in scene_dicts
+    )
+
+    tail_block = ""
+    if previous_chapter_tail and previous_chapter_tail.strip():
+        tail_block = (
+            "\n## 上一章结尾（本章开篇要接得上，但不要复述）\n"
+            f"“...{previous_chapter_tail.strip()[-160:]}”\n"
+        )
+
+    # 章末压力：本章该落地的锚点里，有哪些最终没落地。它们不能凭空消失，
+    # 也不能假装已经发生——只能变成章末钩子的压力源（"没拿到的东西"比
+    # "拿到了"更能推着读者翻页）。
+    pressure_block = ""
+    if closing_pressure and closing_pressure.strip():
+        pressure_block = (
+            "\n## 章末必须交代的压力（本章没拿到的东西）\n"
+            f"{closing_pressure.strip()}\n"
+            "写法要求：不要用旁白总结它们，要让读者在最后一个 beat 里**看见**"
+            "这个缺口还在（一个没接的电话、一扇打不开的门、一句被打断的话）。\n"
+        )
+
+    user_prompt = f"""## 本章坐标
+- 第 {chapter_no} 章《{chapter_title}》
+- 本章目标：{chapter_goal}
+- 主视角：{pov_detail}
+- 全章目标字数：{target_word_count} 字（各 beat 配额见下表，合计即目标）
+
+## 场景摘要（按顺序，因果相连）
+{scene_block}
+{tail_block}{pressure_block}
+## 逐拍写作清单（必须按顺序写，字数落在区间内）
+| beat | 场景 | 要发生的事 | 台词钩子 | 道具 | 目标字数 |
+|---|---|---|---|---|---|
+{table}
+
+## 人物声线（性别不得写错）
+{roster or '- （未提供）'}
+
+## 文风与红线
+- 文风：{'; '.join(style_guard.get('tone_rules', [])) or '自然'}
+- 禁用套话：{', '.join(style_guard.get('banned_jargon_or_cliches', [])) or '无'}
+- 绝密禁透：{chr(10).join(secrecy) if secrecy else '无'}
+
+请按 beat 顺序一次写出整章正文："""
+
+    prose = ""
+    try:
+        response: GatewayResponse | None = await model_gateway.chat_completion(
+            node="narrator",
+            task_name=f"整章成稿渲染 (Narrator v3.1 第 {chapter_no} 章)",
+            messages=[
+                {"role": "system", "content": CHAPTER_RENDER_SYSTEM_PROMPT},
+                {"role": "user", "content": user_prompt},
+            ],
+            session=session,
+            user_id=user_id,
+            prompt_template="narrator_chapter_render_v31",
+            prompt_version="v3.1",
+            temperature=0.72,
+            max_tokens=_CHAPTER_RENDER_MAX_TOKENS,
+            response_format={"type": "json_object"},
+            # 整章成稿输出长，思考必须让位给正文
+            reasoning_effort_cap="low",
+        )
+        raw = response.parsed_json if response is not None else None
+        if isinstance(raw, list) and raw:
+            raw = raw[0]
+        texts: dict[int, str] = {}
+        if isinstance(raw, dict) and isinstance(raw.get("beats"), list):
+            for item in raw["beats"]:
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    beat_no = int(item.get("beat_no") or 0)
+                except (TypeError, ValueError):
+                    continue
+                text = str(item.get("text") or "").strip()
+                if beat_no and text:
+                    texts[beat_no] = text
+        if texts:
+            missing = [row["beat_no"] for row in plan if row["beat_no"] not in texts]
+            if missing:
+                logger.warning("整章渲染缺拍：%s（照常拼接已有部分）", missing)
+            prose = "\n\n".join(texts[key] for key in sorted(texts))
+            for row in plan:
+                got = count_words(texts.get(row["beat_no"], ""))
+                if got and not (row["min"] * 0.6 <= got <= row["max"] * 1.5):
+                    logger.warning(
+                        "beat %s 字数偏离配额：%s 字（目标 %s，区间 %s~%s）",
+                        row["beat_no"], got, row["budget"], row["min"], row["max"],
+                    )
+        elif response is not None and response.content.strip():
+            # 模型没按 JSON 输出：整段当正文用，总比丢稿好。
+            logger.warning("整章渲染未返回 beats 结构，按纯正文接收")
+            prose = response.content.strip()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("整章渲染失败: %s", exc)
+
+    if prose and "\ufffd" in prose:
+        prose = prose.replace("\ufffd", "")
+    return prose, plan

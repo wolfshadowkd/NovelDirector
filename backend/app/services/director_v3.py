@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.errors import HardValidationFailed
 
 from app.schemas.arc_blueprint import ChapterBlueprint
+from app.schemas.chapter_strategy import ConvergenceState
 from app.schemas.contract_v2 import StoryContractV2
 from app.schemas.execution_v3 import (
     CharacterUpdateV3,
@@ -33,9 +34,10 @@ from app.schemas.execution_v3 import (
 )
 from app.schemas.runtime_state import RuntimeStateV2
 from app.schemas.pressure import ChapterPressure, PressureCanon
-from app.services.common import json_dumps
 from app.services.model_gateway import GatewayResponse, model_gateway
-from app.services.story_pressure import build_l2_block, validate_matrix
+from app.services.story_pressure import build_l2_block, next_available, validate_matrix
+from app.services.chapter_strategy import validate_convergence, validate_option_divergence
+from app.services.prompt_format import render_inline
 
 logger = logging.getLogger("noveldirector.director_v3")
 
@@ -64,6 +66,8 @@ DIRECTOR_SYSTEM_PROMPT = """你是商业网文共创系统的场景导演节点�
 6. 从矩阵取组合，而不是凭空构思（v4.0 硬约束）：
    - 若提示词里给了【本回合的牌】，三个方案必须各自从 actor（谁在拦）/ method（怎么拦）/ cost（让主角付什么）三个维度各取一项。
    - 三个方案在 actor / method / cost 上至少有两项不同。只换标题、只换形容词，判为同构选项，直接打回。
+   - **代价必须引用 id，不是改写文案**：`cost_paid.cost_id` 要填【本回合的牌】里 cost 列表**冒号前面那个 id**（如 `cost_01`）。引擎按 id 判"是不是付了不同的代价"，只把 id 抄进 `cost_paid.cost` 文字里、`cost_id` 留空，三个方案在引擎眼里就是同一个代价，直接判同构打回。只有提示词里**根本没有** cost 列表时才允许留空。
+   - **牌不够时换维度，别硬凑 id**：牌面给的 id 尽量各不相同；但**牌数少于 3 张时不可能各用一张**——此时用同一张牌的两个方案，必须让「推进的锚点」或「状态增量」不同（谁失去什么、哪条线往前走、多知道了哪件事）。反复改 id 只会再撞一次。
    - 必须填 opposition / cost_paid / divergence 三个字段；divergence.three_turns_later 三案必须互不相同。
    - 严禁使用【已打过的牌】里的组合。
 7. 思考与推演收敛硬约束（Thinking Discipline）：
@@ -88,7 +92,7 @@ DIRECTOR_SYSTEM_PROMPT = """你是商业网文共创系统的场景导演节点�
         "target": "string（它这一拍要拿到什么）"
       },
       "cost_paid": {
-        "cost_id": "string（取自代价表；没有则留空）",
+        "cost_id": "string（填【本回合的牌】cost 列表冒号前的 id，如 cost_01；三案必须各不相同；提示词里没有 cost 列表时才留空）",
         "cost": "string（让主角付出什么，具体到可以拍出来）",
         "irreversible": "boolean"
       },
@@ -281,8 +285,15 @@ def build_director_user_prompt(
     pressure_block: str = "",
     played_beats: str = "",
     target_arc_id: str | None = None,
+    chapter_pressure: ChapterPressure | None = None,
+    strategy_block: str = "",
 ) -> str:
-    """构建 Director v3.0 User Prompt"""
+    """构建 Director v3.0 User Prompt
+
+    `strategy_block` 是本章已选定的策略（目标 / 冲突 / 锚点窗口 / 本场功能位 /
+    收敛余量）。它排在最前面，因为导演台最常见的失败不是想不出三个方案，
+    而是把后面场次的戏提前演完，导致收尾场无事可做。
+    """
     is_final_turn = current_turn >= estimated_turns
 
     # 1. 待抵达路标 (Pending Waypoints)
@@ -424,10 +435,13 @@ def build_director_user_prompt(
     }
 
     # 6. 时钟压力
-    clock_step = 1
-    if architecture and architecture.get("world_escalation_clock"):
-        steps = architecture["world_escalation_clock"]
-        clock_step = steps[min(current_turn - 1, len(steps) - 1)] if steps else 1
+    #
+    # 旧实现按 `current_turn` 索引 `world_escalation_clock`：换章 current_turn 归 1，
+    # 于是第 2 章 Turn 1 又演回"避难所资源紧张"，而人早就离开避难所了；同一章里
+    # Turn 2 还没捡到手表，时钟已经在演"回溯记忆损耗累积"。
+    # 世界时钟必须跟着**实际消耗**走：有压力包就读它的剩余时间，没有才退回
+    # 世界级时钟的静态描述（只作氛围，不按回合推进）。
+    clock_pressure = _clock_pressure_block(chapter_pressure, architecture)
 
     freedom_space = cb_dict.get("director_freedom_space", "允许自由设计破局手段与对峙走位")
     exit_hook = cb_dict.get("exit_hook", "章末留下强烈期待")
@@ -443,33 +457,33 @@ def build_director_user_prompt(
         ]
         arc_block = build_arc_gravity_block(active_arc, volume_arcs=same_volume)
 
-    return f"""{arc_block + chr(10) + chr(10) if arc_block else ""}## 回合调度坐标
+    return f"""{arc_block + chr(10) + chr(10) if arc_block else ""}{(strategy_block.strip() + chr(10) + chr(10)) if strategy_block.strip() else ""}## 回合调度坐标
 - 当前进度：第 {chapter_no} 章《{chapter_title}》 | Turn {current_turn} / {estimated_turns} (is_final_turn={str(is_final_turn).lower()})
 - 本章自由发挥空间：{freedom_space}
-- 本章预期钩子：{json_dumps(exit_hook)}
-- 待抵达路标（Pending Waypoints）：{json_dumps(pending_waypoints)}
+- 本章预期钩子：{render_inline(exit_hook)}
+- 待抵达路标（Pending Waypoints）：{render_inline(pending_waypoints)}
 
 ## 当前实时世界状态（RuntimeState 快照）
 - 当前地点与环境：{active_loc}
-- 出场及关联人物状态（含当前弧光阶段）：{json_dumps(characters_status)}
-- 现有关系与道具：{json_dumps({"relationships": relationships, "inventories": inventories})}
-- 各角色当前已知事实（fact_key）：{json_dumps(knowledge_keys)}
-- 外部时钟压力：{json_dumps(clock_step)}
+- 出场及关联人物状态（含当前弧光阶段）：{render_inline(characters_status)}
+- 现有关系与道具：{render_inline({"relationships": relationships, "inventories": inventories})}
+- 各角色当前已知事实（fact_key）：{render_inline(knowledge_keys)}
+- 外部时钟压力：{render_inline(clock_pressure)}
 
 ## 契约红线（不可违背）
-- 尚未解锁的时间线禁区（若本回合触发则必须在 unlocks_guard_ids 声明）：{json_dumps(locked_timeline_guards)}
-- 剧透保密锁（严禁提前透露）：{json_dumps(secrecy_guards)}
-- 文风与防 OOC 要求：{json_dumps(style_guard)}
+- 尚未解锁的时间线禁区（若本回合触发则必须在 unlocks_guard_ids 声明）：{render_inline(locked_timeline_guards)}
+- 剧透保密锁（严禁提前透露）：{render_inline(secrecy_guards)}
+- 文风与防 OOC 要求：{render_inline(style_guard)}
 
 ## 实体白名单（必须严格使用以下 ID）
-- characters: {json_dumps(char_whitelist)}
-- threads: {json_dumps(thread_whitelist)}
-- foreshadows: {json_dumps(foreshadow_whitelist)}
-- waypoints: {json_dumps(waypoint_whitelist)}
+- characters: {render_inline(char_whitelist)}
+- threads: {render_inline(thread_whitelist)}
+- foreshadows: {render_inline(foreshadow_whitelist)}
+- waypoints: {render_inline(waypoint_whitelist)}
 
 ## 去重参考
-- 本章前几回合已提交事件：{json_dumps(committed_events)}
-- 上一批已否决选项标题：{json_dumps(rejected_option_titles or [])}
+- 本章前几回合已提交事件：{render_inline(committed_events)}
+- 上一批已否决选项标题：{render_inline(rejected_option_titles or [])}
 {(chr(10) + "## 本章已经演过的拍（三个方案都不得重演其中任何一件）" + chr(10) + played_beats.strip()) if played_beats and played_beats.strip() else ""}
 {(chr(10) + pressure_block) if pressure_block else ""}
 
@@ -635,6 +649,20 @@ def _fallback_director_options(
     return DirectorOptionsOutputV3(options=[opt_a, opt_b, opt_c])
 
 
+def _available_cost_ids(cp: ChapterPressure | None) -> list[str]:
+    """本回合还能打的代价 id（用于重试时把清单原样贴给模型）。
+
+    只做展示，所以任何异常都吞掉——重试提示写不全不该把一次正常的生成变成 500。
+    """
+    if cp is None:
+        return []
+    try:
+        free, _ = next_available(cp)
+    except Exception:  # noqa: BLE001 - PressureExhausted 及任何账本异常都不该阻断重试
+        return []
+    return [str(c.cost_id) for c in free if getattr(c, "cost_id", "")]
+
+
 async def generate_director_options_v3(
     session: AsyncSession,
     *,
@@ -655,6 +683,8 @@ async def generate_director_options_v3(
     pressure_canon: PressureCanon | None = None,
     played_beats: str = "",
     target_arc_id: str | None = None,
+    strategy_block: str = "",
+    convergence: ConvergenceState | None = None,
 ) -> DirectorOptionsOutputV3:
     """生成 Director v3.0 三大差异化推进方案。
 
@@ -679,6 +709,8 @@ async def generate_director_options_v3(
         pressure_block=pressure_block,
         played_beats=played_beats,
         target_arc_id=target_arc_id,
+        chapter_pressure=chapter_pressure,
+        strategy_block=strategy_block,
     )
 
     # `response` 必须在 try 之外初始化：`chat_completion` 抛异常时它从未赋值，
@@ -717,13 +749,43 @@ async def generate_director_options_v3(
                     if pressure_block
                     else []
                 )
+                # P3 结构校验：同构选项 + 按 slack 判定的收敛要求。
+                # 这两条与矩阵校验互补——矩阵查"牌是不是重复"，它们查
+                # "选哪个是不是一样"和"这一章还收不收得住"。
+                # 把本回合真正可选的 id 一并传进去：牌不够时"各用一个不同的 id"
+                # 是做不到的，打回理由必须改口说"换锚点或状态增量"。
+                usable_ids = _available_cost_ids(chapter_pressure)
+                structure_errors = list(
+                    validate_option_divergence(list(output.options), cost_ids=usable_ids)
+                )
+                if convergence is not None:
+                    structure_errors += validate_convergence(list(output.options), convergence)
+                matrix_errors += structure_errors
                 if not matrix_errors:
                     return output
-                logger.info("director: 三案同构（%s 处），回灌重试", len(matrix_errors))
+                logger.info("director: 三案不合格（%s 处），回灌重试", len(matrix_errors))
                 extra = (
                     "\n\n【重试】上一次的三个方案有以下结构问题，请重新构思并输出完整 JSON：\n- "
                     + "\n- ".join(matrix_errors)
                 )
+                if usable_ids:
+                    # 只说"请引用代价 id"是不够的：模型手里没有 id 清单时会自己编一个，
+                    # 编出来的 id 又对不上账本。把可用的 id 原样贴给它，并说清
+                    # "够不够三个方案各用一张"——不够就别再逼它换 id。
+                    if len(usable_ids) >= len(output.options):
+                        extra += (
+                            "\n\n本章本回合**可用**的代价 id 只有这几个："
+                            + "、".join(f"`{cid}`" for cid in usable_ids)
+                            + "。`cost_paid.cost_id` 必须从这里原样取，三个方案各取一个不同的。"
+                        )
+                    else:
+                        extra += (
+                            f"\n\n本章本回合**只有 {len(usable_ids)} 张牌**："
+                            + "、".join(f"`{cid}`" for cid in usable_ids)
+                            + "。三个方案不可能各用一张不同的 id，不要在这上面纠缠——"
+                            "用同一张牌的两个方案，必须让「推进的锚点」或「状态增量」不同"
+                            "（谁失去什么、哪条线往前走、多知道了哪件事）。"
+                        )
                 continue
         except Exception as exc:
             logger.warning("模型生成 Director v3 选项失败: %s", exc)
@@ -738,10 +800,20 @@ async def generate_director_options_v3(
     if matrix_errors:
         # 两次都同构：这是"模型不会从矩阵选"的信号，不是偶发。宁可报错让作者
         # 换一批，也不要给他三个看起来不同、其实一样的选项——那正是交互失效的根源。
-        raise HardValidationFailed(
+        message = (
             "场景导演台: 三个方案在「谁在拦 / 怎么拦 / 付什么代价」上过于雷同，已连续两次打回。"
-            "请点击重试或换一批：\n- " + "\n- ".join(matrix_errors[:4])
         )
+        leftover = _available_cost_ids(chapter_pressure)
+        if leftover and len(leftover) < 3:
+            # 牌不够时反复重试是白等：每轮 50 秒以上，改的还是同一件事。
+            # 直接告诉作者该换的是牌，不是重试。
+            message += (
+                f"本章只剩 {len(leftover)} 张代价牌（{'、'.join(leftover)}），"
+                "三个方案本来就无法在代价上分开——先点「🔄 重出本章压力包」换一批牌，再重试。\n- "
+            )
+        else:
+            message += "请点击重试或换一批：\n- "
+        raise HardValidationFailed(message + "\n- ".join(matrix_errors[:4]))
     char_whitelist = {}
     if bible and bible.get("characters"):
         for c in bible["characters"]:
@@ -931,3 +1003,35 @@ def apply_state_deltas_v3(
     # 10. 版本自增
     state.state_version += 1
     return state
+
+
+def _clock_pressure_block(
+    chapter_pressure: ChapterPressure | None,
+    architecture: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """把"世界时钟"换算成这一段提示词要的事实。
+
+    有压力包：给剩余时间与到期后果——这是**真实**的推进依据。
+    没有压力包：只给世界级时钟的静态描述，且**不按回合索引**（那正是串台的根源）。
+    """
+    if chapter_pressure is not None:
+        clock = chapter_pressure.clock_state
+        if clock and (clock.name or clock.remaining):
+            return {
+                "clock": clock.name or "倒计时",
+                "remaining_hours": round(float(clock.remaining or 0), 2),
+                "visible_signal": clock.visible_signal,
+                "on_expire": clock.on_expire,
+                "source": "pressure",
+            }
+    steps = (architecture or {}).get("world_escalation_clock") or []
+    events = [
+        str(step.get("event") or step.get("description") or "")
+        for step in steps
+        if isinstance(step, dict)
+    ]
+    return {
+        "clock": "（本章无压力包，仅世界级氛围）",
+        "world_events": [e for e in events if e][:3],
+        "source": "architecture_static",
+    }

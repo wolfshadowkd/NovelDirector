@@ -27,7 +27,11 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.core.errors import BeatRepeated
 
-__all__ = ["Beat", "BeatLedger", "BeatRepeated", "jaccard"]
+__all__ = ["Beat", "BeatLedger", "BeatRepeated", "clip_result", "jaccard"]
+
+#: 账本里"结果"的字数上限。它同时进提示词和界面：300 字的场景摘要塞进来，
+#: Narrator 每回合都要多读 300 字，界面上一条拍会占掉五行。
+_MAX_RESULT_CHARS = 120
 
 _PUNCT = re.compile(r"[，。！？；、“”‘’：\s\n…—\-·]+")
 #: 动作指纹里要抹掉的虚词：它们不承担"做了什么"的信息
@@ -41,6 +45,21 @@ def jaccard(a: str, b: str) -> float:
     if not sa or not sb:
         return 0.0
     return len(sa & sb) / len(sa | sb)
+
+
+def clip_result(text: str, limit: int = _MAX_RESULT_CHARS) -> str:
+    """把"结果"压到一句话。按句号切，超了才截断——不要从半句中间砍。"""
+    raw = (text or "").strip()
+    if not raw:
+        return ""
+    if len(raw) <= limit:
+        return raw
+    head = raw[: limit + 20]
+    for sep in ("。", "；", "！", "？", "\n"):
+        idx = head.rfind(sep)
+        if idx >= limit // 2:
+            return head[: idx + 1]
+    return raw[:limit] + "…"
 
 
 def _signature(action: str) -> str:
@@ -139,7 +158,7 @@ class Beat(BaseModel):
             turn_no=turn_no,
             actor=actor,
             action=action,
-            result=summary or fallback_result,
+            result=clip_result(summary or fallback_result),
             cost=cost,
         )
 
@@ -203,7 +222,10 @@ class BeatLedger(BaseModel):
                 option=option,
                 deltas=item.get("state_deltas"),
             )
-            if not beat.result:
-                beat.result = str(item.get("timeline_summary") or "")
+            # 优先用专门的短字段；老记录没有 `beat_result`，只能拿 timeline_summary
+            # 截一句——那是整段场景摘要，不截会把账本撑成正文。
+            beat.result = clip_result(
+                str(item.get("beat_result") or item.get("timeline_summary") or "")
+            ) or beat.result
             ledger.add(beat)
         return ledger

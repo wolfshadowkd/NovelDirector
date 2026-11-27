@@ -28,6 +28,7 @@ from app.schemas.genesis import (
     build_genesis_with_validation,
 )
 from app.services.model_gateway import GatewayResponse, model_gateway
+from app.services.prompt_format import prune_bible_for_prompt, render_block
 
 logger = logging.getLogger("noveldirector.genesis")
 
@@ -133,24 +134,12 @@ GENESIS_USER_PROMPT = """\
 """
 
 
-def _json_block(value: Any) -> str:
-    if value is None:
-        return "{}"
-    if isinstance(value, str):
-        value = value.strip()
-        if not value:
-            return "{}"
-        try:
-            parsed = json.loads(value)
-            return json.dumps(parsed, ensure_ascii=False, indent=2)
-        except Exception:
-            return value
-    if hasattr(value, "model_dump"):
-        return json.dumps(value.model_dump(mode="json"), ensure_ascii=False, indent=2)
-    try:
-        return json.dumps(value, ensure_ascii=False, indent=2)
-    except Exception:
-        return str(value)
+def _ctx_block(value: Any) -> str:
+    """紧凑 DSL（不再是缩进 JSON）。字符串形态的旧文档会先尝试解析。
+
+    输入是给模型读的：同一份 Bible 在 indent=2 下要 979 字符，紧凑块只要 443。
+    """
+    return render_block(value)
 
 
 def _build_milestone_map(opening: Any = None, anchor: Any = None) -> dict[str, str]:
@@ -237,8 +226,8 @@ def build_genesis_prompt(
         excluded_bullets = f"- {_resolve_milestone_text(excluded_list, milestone_map)}"
 
     user_text = (
-        GENESIS_USER_PROMPT.replace("{{story_kernel_json}}", _json_block(kernel))
-        .replace("{{bible_json}}", _json_block(bible))
+        GENESIS_USER_PROMPT.replace("{{story_kernel_json}}", _ctx_block(kernel))
+        .replace("{{bible_json}}", _ctx_block(prune_bible_for_prompt(bible)))
         .replace("{{selected_anchor.label}}", label)
         .replace("{{selected_anchor.opening_scene_preview}}", preview)
         .replace("{{occurred_milestones_bullet_list}}", occurred_bullets)

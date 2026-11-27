@@ -62,6 +62,7 @@ from app.schemas.architecture import (
 )
 from app.services.common import transaction
 from app.services.model_gateway import GatewayResponse, model_gateway
+from app.services.prompt_format import prune_bible_for_prompt, render_block
 
 logger = logging.getLogger("noveldirector.architecture")
 
@@ -271,13 +272,16 @@ _OUTPUT_SHAPE_TAIL = """
 # ---------------------------------------------------------------------------
 # 提示词
 # ---------------------------------------------------------------------------
-def _json_block(value: Any) -> str:
+def _ctx_block(value: Any) -> str:
+    """把一份上游文档渲染成紧凑 DSL（不再是缩进 JSON）。
+
+    输入是给模型**读**的，不需要花括号、引号和每层两个空格的缩进。同一份数据
+    在 indent=2 下要 979 字符，紧凑块只要 443（-55%），信息量完全一样。
+    详见 `services/prompt_format.py`。
+    """
     if value is None:
         return "（未提供）"
-    try:
-        return json.dumps(value, ensure_ascii=False, indent=2)
-    except (TypeError, ValueError):
-        return str(value)
+    return render_block(value)
 
 
 def build_architecture_prompt(
@@ -309,10 +313,12 @@ def build_architecture_prompt(
 
     exec_reqs = [
         "1. 只使用上述输入及其明确支持的信息。",
-        "2. 按 System Prompt 定义的字段和规则生成完整叙事架构。",
-        "3. 保留所有尚未确定的事实、机制和结局，不得擅自补全。",
-        "4. 检查各叙事模块之间的引用、因果关系和契约一致性。",
-        "5. 输出符合规定结构的 JSON。",
+        # 原来这里还有「2. 按 System Prompt 定义的字段和规则生成完整叙事架构」和
+        # 「5. 输出符合规定结构的 JSON」——这两条与 System Prompt 末尾的
+        # 「最后一步：只输出一个 JSON 对象」逐字重复。同一条规则说两遍不会提高
+        # 遵循率，只会让模型在思考里核对"这两处是不是同一个要求"。
+        "2. 保留所有尚未确定的事实、机制和结局，不得擅自补全。",
+        "3. 检查各叙事模块之间的引用、因果关系和契约一致性。",
     ]
     if scale_line:
         exec_reqs.append(scale_line)
@@ -324,19 +330,27 @@ def build_architecture_prompt(
             "【输入数据】",
             "",
             "1. Story Kernel",
-            _json_block(kernel),
+            _ctx_block(kernel),
             "",
             "2. Novel Bible Seed",
-            _json_block(bible),
+            # 镜像字段只在落库时保留（老数据/老前端兼容），喂模型时只给正本：
+            # 同一句话出现两次，模型会以为那是两个设定，然后在思考里核对差异。
+            _ctx_block(prune_bible_for_prompt(bible)),
             "",
             "3. Baseline Contract",
-            _json_block(contract),
+            _ctx_block(contract),
             "",
             "4. Opening Conditions",
-            _json_block(opening),
+            _ctx_block(opening),
             "",
             "5. Genesis",
-            _json_block(genesis),
+            # initialization_manifest 是后端确定性算出来的 8 条 "initialized"，
+            # 对"架构怎么搭"零信息量，却占几百 token。
+            (
+                "（未提供）"
+                if genesis is None
+                else render_block(genesis, drop_fields=("initialization_manifest",))
+            ),
             "",
             "【执行要求】",
             "",

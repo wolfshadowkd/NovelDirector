@@ -264,7 +264,10 @@ def test_build_prompt_marks_missing_inputs_instead_of_leaving_holes():
     prompt = bible.build_bible_prompt(kernel={"story_premise": {"value": "P"}})
     assert "（未提供）" in prompt
     assert "Story Kernel" in prompt
-    assert '"story_premise"' in prompt
+    # 输入上下文是紧凑 DSL（`- story_premise:`），不再是 indent=2 的 JSON，
+    # 所以键名不再带引号。断言键名本身，而不是 JSON 语法。
+    assert "story_premise" in prompt
+    assert '"story_premise"' not in prompt
 
 
 def test_prompt_carries_the_confirmation_discipline():

@@ -2937,13 +2937,61 @@ export interface ChapterEditorResult {
   attempt: number;
 }
 
+/**
+ * 作者手动「AI 一键精修」的一轮结果。
+ *
+ * 精修后的正文本身不在这里——它就在 `full_prose` 里。同一段正文出现两份，
+ * 前端就会拿到两个可能不一致的副本，迟早显示成"报告说改了、正文是旧的"。
+ */
+export interface ChapterRefineResult {
+  /** 模型是否真的产出了不同文本。false 时不要把 `full_prose` 标成"精修后"。 */
+  changed: boolean;
+  /** 第几轮手动精修（从 1 开始）。 */
+  round: number;
+  before_words: number;
+  after_words: number;
+  /** 这一轮被要求修的检查项（精修前未过的那些）。 */
+  targeted_checks: string[];
+  /** 复检后仍未过的检查项。 */
+  remaining_checks: string[];
+  verdict_before: string;
+  /** 复检判决。`REVIEW_FAILED` = 复检本身没跑成（模型不可用），不是稿子的问题。 */
+  verdict_after: string;
+  /** 复检通过时才会跑冷读者；没跑就是空串。 */
+  cold_verdict: string;
+  /** 这一轮走的路：`edits` = 定点改写（病灶外零改动）；`whole_text` = 兜底全文重写。 */
+  mode?: string;
+  /** 定点编辑的审计记录：{check_id, op, anchor, occurrence, at}。 */
+  edits_applied?: RefineEdit[];
+  /** 被丢弃的编辑（锚点在正文里找不到 / 与另一处编辑重叠）。 */
+  edits_skipped?: RefineEdit[];
+  /** 全文重写兜底时，落在病灶之外的改动（按句）。定点模式恒为空。 */
+  off_target?: string[];
+  /** 护栏拦下的原因。非空表示这一稿被拒绝、原稿已保留。 */
+  guard?: string;
+  note: string;
+}
+
+/** 一条定点编辑的审计记录。`skip_reason` 只在 `edits_skipped` 里有值。 */
+export interface RefineEdit {
+  check_id: string;
+  op: string;
+  anchor: string;
+  occurrence?: string;
+  at?: number;
+  skip_reason?: string;
+}
+
 export interface TurnExecutionRecord {
   turn_no: number;
   selected_option: DirectorOptionV3;
   scene_text: string;
   word_count: number;
   state_deltas: StateDeltasV3;
+  /** 整段场景摘要（Canon 事实记录），摘要先行模式下 300+ 字 */
   timeline_summary: string;
+  /** 节拍账本里的"结果"：短句，≤120 字。界面不要拿 timeline_summary 当结果用。 */
+  beat_result?: string;
 }
 
 /** Reviewer v3.0 的一条二值检查项。 */
@@ -3013,6 +3061,166 @@ export interface ChapterBeat {
   cost: string;
 }
 
+/** 一个 beat = 一次读者能看见的状态位移（摘要先行模式的产物） */
+export interface SceneBeat {
+  beat_no: number;
+  action: string;
+  dialogue?: string;
+  prop?: string;
+  /** 叙事重要性 1~3，决定整章渲染时这一拍分到多少字 */
+  weight?: number;
+}
+
+/** 一回合的场景摘要，取代过去"每回合渲染 600~1000 字正文" */
+export interface SceneSummary {
+  turn_no: number;
+  summary: string;
+  beats: SceneBeat[];
+  end_state?: string;
+}
+
+/** 场景功能位。刻意用「功能」而不是「情节」——`escalate` 说的是「把代价抬上来」，
+ * 不是「反派在配电房堵住主角」。 */
+export type SceneSlotKind = "open" | "probe" | "escalate" | "cost" | "turn" | "converge";
+
+export interface SceneSlot {
+  index: number;
+  kind: SceneSlotKind;
+  /** 本场要完成的工作，不含具体情节 */
+  function: string;
+  /** 后端给的可读标签 */
+  label?: string;
+}
+
+/** 本章的一个叙事锚点 = 一件必须发生的事（通常来自路标）。 */
+export interface ChapterAnchor {
+  anchor_id: string;
+  label: string;
+  /** [earliest, deadline]，1-based 场景序号 */
+  window: [number, number];
+  substitutes?: string[];
+  must_hit?: boolean;
+}
+
+export type AnchorStatus = "open" | "due" | "missed" | "fulfilled" | "deferred";
+
+export interface AnchorState {
+  anchor_id: string;
+  label: string;
+  window: [number, number];
+  status: AnchorStatus;
+  substitutes?: string[];
+}
+
+/** 一组章节策略。三组之间比的是「本章怎么论证」，不是「本章演什么」。 */
+export interface ChapterStrategy {
+  strategy_id: string;
+  title: string;
+  /** 本章结束时必须成立的事实 */
+  chapter_goal: string;
+  /** 谁要什么、谁在拦、拦的方式 */
+  central_conflict: string;
+  anchor_ids: string[];
+  scene_budget: number;
+  scene_slots: SceneSlot[];
+  slot_plan?: SceneSlot[];
+  hook_target: string;
+  tone?: string;
+  risk?: string;
+  /** 选它，本章读起来会是什么样（三组必须不同） */
+  divergence?: string;
+  source?: "derived" | "llm" | "user";
+}
+
+export type ConvergenceMode = "free" | "advance" | "converge";
+
+export interface ConvergenceState {
+  scene_budget: number;
+  used_scenes: number;
+  /** 当前这场之后还剩几场。0 表示这一场就是最后一场。 */
+  slack: number;
+  mode: ConvergenceMode;
+  next_scene: number;
+  slot_kind?: SceneSlotKind | "";
+  slot_function?: string;
+  open_anchor_ids: string[];
+  due_anchor_ids: string[];
+  missed_anchor_ids: string[];
+  remaining_anchor_ids: string[];
+  note?: string;
+}
+
+export interface AnchorClosure {
+  substituted: { anchor_id: string; substitute_id: string; label: string }[];
+  /** 没落地且没有替代项的锚点：它们会变成章末钩子的压力源 */
+  carried_to_hook: { anchor_id: string; label: string; reason: string }[];
+  dropped: { anchor_id: string; label: string }[];
+  all_must_hit_landed: boolean;
+}
+
+/**
+ * L1 压力包（章级对抗结构）。三层压力体系里的中间层：
+ * L0 是"这本书怎么杀人"的法则，L1 是"这一章有哪些牌"，L2 是"这一拍打哪张"。
+ */
+export interface PressurePack {
+  chapter_no: number;
+  antagonist_id: string;
+  /** 对手名（取自 L0；认不出 id 时退回 id 本身） */
+  antagonist_name: string;
+  /** 它要什么，且与主角目标冲突 */
+  antagonist_want: string;
+  /** 本章它要达成什么 */
+  antagonist_intent: string;
+  /** 环境压力：这本书里什么会要人命 */
+  kill_rules: string[];
+  clock?: PressureClock | null;
+  costs: PressureCost[];
+  /** 已经打过的牌（同章不重复） */
+  spent: PressureSpent[];
+  escalation_ladder: PressureEscalation[];
+  /** 本章常规代价用完后必须升级到的那一档 */
+  next_escalation?: PressureEscalation | null;
+  required_material: string[];
+  /** 牌打完、阶梯也用完：Director 无法再从矩阵取组合 */
+  exhausted: boolean;
+}
+
+export interface PressureCost {
+  cost_id: string;
+  /** 触发场景：使用机制 / 救人 / 撒谎 */
+  action: string;
+  /** 让主角付出什么，具体到可以拍出来 */
+  cost: string;
+  irreversible: boolean;
+  /** 本章已经打过 */
+  spent: boolean;
+}
+
+export interface PressureClock {
+  clock_id: string;
+  name: string;
+  remaining: number;
+  total_hours: number;
+  /** 读者怎么看到它在走 */
+  visible_signal: string;
+  /** 到期发生什么坏结果 */
+  on_expire: string;
+}
+
+export interface PressureSpent {
+  turn_no: number;
+  actor: string;
+  method: string;
+  cost: string;
+}
+
+export interface PressureEscalation {
+  level: number;
+  trigger: string;
+  new_pressure: string;
+  new_cost: string;
+}
+
 export interface ChapterExecutionContextView {
   project_id: string;
   chapter_id: string;
@@ -3037,12 +3245,47 @@ export interface ChapterExecutionContextView {
   /** 本章执行上下文版本，提交时回传做乐观锁（防双击渲染两遍） */
   state_version?: number;
   full_prose: string;
+  /**
+   * 摘要先行（Narrator v3.1）：逐回合只产出场景摘要，正文在整章末尾一次渲染。
+   * `prose_rendered === false` 时 `full_prose` 里装的是**摘要**，不是正文。
+   */
+  scene_summaries?: SceneSummary[];
+  prose_rendered?: boolean;
+  /** 本章策略（目标 / 冲突 / 锚点 / 场景功能位 / 钩子指向）。后端总会派生一份，不会为 null。 */
+  chapter_strategy?: ChapterStrategy | null;
+  /** 待作者选定的 3 组策略。`strategy_pending_selection` 为真时先选策略，此时没有场景选项。 */
+  strategy_options?: ChapterStrategy[];
+  strategy_source?: "derived" | "llm" | "user";
+  strategy_pending_selection?: boolean;
+  /**
+   * 策略已定、但首批场景方案没生成出来时的原因。
+   *
+   * 与"整个请求失败"不同：策略那一步是成功的，页面必须照常切到"已定策略"，
+   * 同时把这条原因显式显示出来并给重试入口。
+   */
+  option_generation_error?: string;
+  /**
+   * L1 章级压力包：谁在拦 / 怎么拦 / 让主角付什么 / 还剩多久。
+   *
+   * `null` = 这本书没有 L0 压力法则，或本章压力包不可玩（Director 退回
+   * v3.0 行为，不从矩阵取组合）。此时整张压力卡片不该出现。
+   */
+  pressure?: PressurePack | null;
+  /** 锚点池与它们的实时状态（窗口 / 是否已落地 / 窗口是否已过） */
+  anchor_pool?: ChapterAnchor[];
+  anchor_states?: AnchorState[];
+  /** 章末结算：哪些锚点没落地、哪些被替代项顶上了、哪些转成了章末压力 */
+  anchor_closure?: AnchorClosure | null;
+  /** 收敛状态：`slack` 是当前这场之后还剩几场，`mode` 决定三个选项的硬要求 */
+  convergence?: ConvergenceState | null;
   /** `needs_human`：闸门两轮不过，等作者重出或人工放行 */
   status: "in_progress" | "turns_completed" | "reviewed" | "finalized" | "needs_human";
   review_result?: ChapterReviewOutputV3 | null;
   /** 闸门结果快照：verdict / route / failed_checks / must_add / override */
   gate_detail?: ChapterGateDetail | null;
   editor_result?: ChapterEditorResult | null;
+  /** 作者手动「AI 一键精修」的结果。闸门自动闭环不写它，只有点过按钮才有值。 */
+  refine_result?: ChapterRefineResult | null;
   reconciliation_result?: ChapterReconciliationOutput | null;
   chapter_snapshot?: Record<string, unknown> | null;
   is_committed?: boolean;

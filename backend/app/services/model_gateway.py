@@ -27,6 +27,7 @@ from app.core.model_config import (
     normalize_api_key,
 )
 from app.core.schema_repair import align_dict_to_schema
+from app.services.prompt_format import estimate_tokens
 
 #: 本机地址不该走环境变量里的代理。
 #: `httpx.AsyncClient` 默认 `trust_env=True`，会读 `HTTP_PROXY` / `ALL_PROXY`；
@@ -219,6 +220,29 @@ def _downgrade_effort(current: str | None) -> str:
         cur = "high"
     idx = _EFFORT_LADDER.index(cur)
     return _EFFORT_LADDER[min(idx + 1, len(_EFFORT_LADDER) - 1)]
+
+
+def _cap_effort(configured: str | None, cap: str | None) -> str | None:
+    """把思考强度**封顶**到某个档位（不是覆盖）。
+
+    为什么需要：`medium` 在本地量化小模型上会把 32768 输出预算全烧在思考里
+    （2026-11-26 日志：reviewer medium 2/2 截断、low 2/2 成功；narrator 同样
+    32,766 思考 token 只写 2 个正文字）。逐处改调用点没用——那要十几处都记得改，
+    而"这一处不需要深思考"只有调用点自己知道，所以由调用点声明上限。
+
+    语义是**上限**：用户设 `minimal` 就还是 minimal（不升档）；设 `high` / `medium` /
+    `auto` 才降到 cap。`auto`（不下发）遇到 cap 会变成显式下发 cap，因为
+    "不下发"意味着交给服务端默认，而服务端默认恰好就是会爆的那一档。
+    """
+    if not cap:
+        return configured if configured and configured != "auto" else None
+    cap = cap.strip().lower()
+    if cap not in _EFFORT_LADDER:
+        return configured if configured and configured != "auto" else None
+    if not configured or configured not in _EFFORT_LADDER:
+        return cap
+    # 索引越大档位越浅，取更浅的那个
+    return configured if _EFFORT_LADDER.index(configured) > _EFFORT_LADDER.index(cap) else cap
 
 
 def _degrade_payload(payload: dict[str, Any], attempt: int, reason: str) -> dict[str, Any]:
@@ -654,6 +678,7 @@ class ModelGateway:
         no_think: bool = False,
         max_retries: int = 3,
         schema_validator: Callable[[Any], Any] | type[BaseModel] | None = None,
+        reasoning_effort_cap: str | None = None,
         **kwargs: Any,
     ) -> GatewayResponse:
         config = model_config_manager.get_config()
@@ -834,8 +859,9 @@ class ModelGateway:
             # 远程端点上的非思考模型收到 reasoning_effort 可能直接 400。
             # `auto` 表示「不发送」，交给服务端默认。
             configured_effort = getattr(config, "reasoning_effort", "auto")
-            if configured_effort and configured_effort != "auto":
-                payload["reasoning_effort"] = configured_effort
+            effort = _cap_effort(configured_effort, reasoning_effort_cap)
+            if effort:
+                payload["reasoning_effort"] = effort
         if kwargs:
             for k, v in kwargs.items():
                 if k in ALLOWED_OPENAI_PAYLOAD_KEYS and k not in payload and v is not None:
@@ -947,7 +973,14 @@ class ModelGateway:
 
         # 每次尝试的输入估算：服务端没回 usage 时（超时/连接失败）用它，
         # 免得把 PENDING 行里已经算好的输入量刷成 0。
-        est_input_tokens = sum(len(m.get("content", "")) for m in outbound_messages)
+        #
+        # 以前这里是 `sum(len(content))` —— 数的是**字符**，却写进 `input_tokens`。
+        # 中文场景下这让记录值虚高约 1.7 倍（日志里"估 21k~27k / 实际 12.7k~15.6k"
+        # 就是这个原因），成本核算和"prompt 到底多长"的判断全跟着偏。
+        # 改用 CJK 感知的估算，量级正确；真实值仍以服务端 `usage.prompt_tokens` 为准。
+        est_input_tokens = sum(
+            estimate_tokens(str(m.get("content", ""))) for m in outbound_messages
+        )
 
         def _close_attempt(
             status: str,
@@ -1640,6 +1673,7 @@ class ModelGateway:
         json_repair: bool = False,
         max_retries: int = 3,
         schema_validator: Callable[[Any], Any] | type[BaseModel] | None = None,
+        reasoning_effort_cap: str | None = None,
         **kwargs: Any,
     ) -> GatewayResponse:
         fmt = None
@@ -1657,6 +1691,7 @@ class ModelGateway:
             json_repair=json_repair,
             max_retries=max_retries,
             schema_validator=schema_validator,
+            reasoning_effort_cap=reasoning_effort_cap,
             **kwargs,
         )
 

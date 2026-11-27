@@ -22,6 +22,12 @@ os.environ["DATABASE_URL_SYNC"] = SYNC_URL
 os.environ["AUTH_MODE"] = "dev"
 os.environ["MAX_RENDER_ROUNDS"] = "2"
 os.environ["LLM_PROVIDER"] = "fake"
+# 章节策略层（P2/P3）在真实应用里默认打开：打开一章会先花一次模型调用生成
+# 3 组策略。测试跑的是 fake provider，那次调用只会得到无法校验的假 JSON，
+# 于是每一次 `GET /execution/context` 都会多走一遍策略失败兜底。这里统一关掉，
+# 让既有用例继续跑"默认策略 + 逐回合选项"的老链路；
+# 需要覆盖策略层的用例在文件内用 monkeypatch 打开（见 test_chapter_strategy.py）。
+os.environ.setdefault("CHAPTER_STRATEGY_ENABLED", "0")
 # Tests must not append to the developer's real logs/ directory: the LLM log
 # viewer reads that file, and fake-provider fixtures would show up as if they
 # were real model calls.

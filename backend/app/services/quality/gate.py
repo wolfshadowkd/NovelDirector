@@ -24,8 +24,11 @@ __all__ = [
     "CHECKLIST",
     "HARD_CHECKS",
     "ROUTE",
+    "LENGTH_CHECK_ID",
+    "LENGTH_CHECK_QUESTION",
     "decide",
     "route",
+    "length_check",
     "evidence_failures",
     "validate_evidence",
     "build_checklist_prompt",
@@ -33,6 +36,8 @@ __all__ = [
 ]
 
 #: 固定 9 条。每条都必须能用"是/否 + 原文证据"回答——不能回答的检查项不该存在。
+#:
+#: 字数（`C10_length`）故意**不在**这里：它是数出来的，不是读出来的。见 `length_check()`。
 CHECKLIST: tuple[dict[str, str], ...] = (
     {
         "check_id": "C1_hook",
@@ -73,7 +78,11 @@ CHECKLIST: tuple[dict[str, str], ...] = (
 )
 
 #: 硬项：任意一项 false 就不能 PASS
-HARD_CHECKS = {"C1_hook", "C2_agency", "C3_event", "C4_mechanism"}
+#:
+#: `C10_length` 是**代码数出来**的，不在 `CHECKLIST` 里问模型——"1791 字"是可数的，
+#: 问模型只会得到漂移的答案。但它和 C1~C4 一样是硬项：平台按字数结算，字数不够
+#: 的章节不是"写得紧凑"，是没法发。
+HARD_CHECKS = {"C1_hook", "C2_agency", "C3_event", "C4_mechanism", "C10_length"}
 
 #: 病灶 → 手术台。取最上游的一层：蓝图改得动的事，不要交给 Editor 硬凑。
 ROUTE: dict[str, str] = {
@@ -86,7 +95,59 @@ ROUTE: dict[str, str] = {
     "C7_prop": "editor",
     "C5_voice": "editor",
     "C8_pov": "editor",
+    # 字数不够是"把戏写开"的问题：补新的动作与冲突，不是重排蓝图。
+    "C10_length": "editor",
 }
+
+#: 字数检查的固定 id / 问题。前端按 id 出人话标签，改 id 等于改契约。
+LENGTH_CHECK_ID = "C10_length"
+LENGTH_CHECK_QUESTION = "本章字数是否落在平台要求的区间内（低于下限即不达标）？"
+
+
+def length_check(
+    words: int,
+    *,
+    target_words: int,
+    range_min: int,
+    range_max: int,
+) -> dict[str, Any]:
+    """字数判定：**代码数，不问模型**。
+
+    这是这套闸门里最容易被假通过的一条：模型读完 1200 字的一章，很容易说
+    "节奏紧凑、信息密度高"，而平台只认字数。所以它不进 9 条清单，而是在模型
+    答完之后由代码补一条，`decide()` 照样把它算进硬项。
+
+    返回 `CheckItem` 的形状（dict），由调用方转成模型对象——`gate.py` 不依赖
+    pydantic schema，保持这个模块可以单独测试。
+    """
+    if range_min <= words <= range_max:
+        return {
+            "check_id": LENGTH_CHECK_ID,
+            "question": LENGTH_CHECK_QUESTION,
+            "passed": True,
+            "evidence": "",
+            "fix": "",
+        }
+
+    if words < range_min:
+        need = max(0, int(target_words) - words)
+        evidence = f"实际 {words} 字，平台区间 {range_min}–{range_max}（目标 {target_words}）"
+        fix = (
+            f"还差约 {need} 字到目标。补新的动作、对话与冲突把篇幅写开，"
+            "不许用环境描写、心理独白、排比和比喻凑字数。"
+        )
+    else:
+        over = words - range_max
+        evidence = f"实际 {words} 字，平台区间 {range_min}–{range_max}（目标 {target_words}）"
+        fix = f"超出上限 {over} 字：删重复桥段与空转描写，**不要删事件**。"
+
+    return {
+        "check_id": LENGTH_CHECK_ID,
+        "question": LENGTH_CHECK_QUESTION,
+        "passed": False,
+        "evidence": evidence,
+        "fix": fix,
+    }
 
 _LEVEL_ORDER = ("blueprint", "director", "editor")
 
@@ -160,6 +221,15 @@ def _evidence_probes(evidence: str) -> list[str]:
     return [normalized[:_MAX_PROBE]]
 
 
+def evidence_probes(evidence: str) -> list[str]:
+    """公开版 `_evidence_probes`：把一条证据拆成若干必须逐字命中的片段。
+
+    定点改写要用它：评审常把两处原文用「；」拼成一条证据，模型照着拼出来的
+    字符串去找锚点必然找不到——拆开之后每段才是一个可定位的锚点。
+    """
+    return _evidence_probes(evidence)
+
+
 def evidence_failures(checks: list[Any], text: str) -> list[dict[str, str]]:
     """逐条校验证据，返回 `[{check_id, evidence, message}]`。
 
@@ -197,7 +267,14 @@ def build_checklist_prompt(
     secrecy_items: list[str] | None = None,
     metrics_block: str = "",
 ) -> str:
-    """把 9 条清单渲染成提示词。清单是常量，模型只需要逐条回答。"""
+    """把 9 条清单渲染成提示词。清单是常量，模型只需要逐条回答。
+
+    输出格式里**没有** `scores`。以前这里有，而 system prompt 的铁律 1 写的是
+    「不要打分，不要给总体评价。分数会漂移，是与非不会」——同一份请求里既禁止
+    又要求，小模型会在 `<think>` 里反复核对"到底要不要打分"，日志里那次
+    32,766 思考 token 的截断就有它一份。判定已经全交给 `decide()`，分数只剩
+    趋势展示，不值得为它制造一处自相矛盾。
+    """
     lines = []
     for item in CHECKLIST:
         lines.append(f"- {item['check_id']}：{item['question']}")
@@ -218,9 +295,7 @@ def build_checklist_prompt(
 {"checks": [{"check_id": "C1_hook", "passed": false, "evidence": "正文原文片段（≤60字）", "fix": "可执行的修改指令"}],
  "rewrite_brief": {"must_add": ["必须新增的事件，写清谁想要什么→谁阻止→结果→付出什么"],
                    "must_cut": ["必须删掉的重复桥段"],
-                   "must_change": ["必须从说明改成动作的段落"]},
- "scores": {"hook_and_cliffhanger": 0, "tone_and_emotion_fit": 0, "pacing_and_anti_water": 0,
-            "payoff_and_tension": 0, "character_voice_and_ooc": 0, "pov_consistency": 0}}
+                   "must_change": ["必须从说明改成动作的段落"]}}
 
 判定由系统按你的检查结果计算，你不需要输出 verdict。
 passed=true 的项 evidence 可以留空；passed=false 的项**必须**引用正文原文，否则整份结果作废。"""

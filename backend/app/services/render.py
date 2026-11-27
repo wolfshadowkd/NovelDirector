@@ -189,7 +189,7 @@ async def update_chapter_settings(
             )
         project = await fetch_one(
             session,
-            "SELECT pp.chapter_word_min, pp.chapter_word_max "
+            "SELECT p.chapter_word_target, pp.chapter_word_min, pp.chapter_word_max "
             "FROM projects p LEFT JOIN platform_profiles pp ON pp.id = p.platform_id "
             "WHERE p.id = :pid",
             pid=project_id,
@@ -198,6 +198,7 @@ async def update_chapter_settings(
             (project or {}).get("chapter_word_min"),
             (project or {}).get("chapter_word_max"),
             length_preset,
+            preferred_target=(project or {}).get("chapter_word_target"),
         )
         updated = await fetch_one(
             session,
@@ -1639,7 +1640,8 @@ async def review_chapter(
             )
         project = await fetch_one(
             session,
-            "SELECT p.id, p.state_version, p.platform_id, pp.review_pass_score, "
+            "SELECT p.id, p.state_version, p.platform_id, p.chapter_word_target, "
+            "pp.review_pass_score, "
             "pp.chapter_word_min, pp.chapter_word_max "
             "FROM projects p LEFT JOIN platform_profiles pp ON pp.id = p.platform_id "
             "WHERE p.id = :pid",
@@ -1657,6 +1659,7 @@ async def review_chapter(
             project.get("chapter_word_min"),
             project.get("chapter_word_max"),
             chapter.get("length_preset"),
+            preferred_target=project.get("chapter_word_target"),
         )
         words = count_words(version["content"])
         hard_checks["chapter_length"] = {

@@ -41,6 +41,7 @@ from app.schemas.contracts import (
 )
 from app.services.model_gateway import GatewayResponse, model_gateway
 from app.services.quality.bible_gate import check_bible
+from app.services.prompt_format import render_block
 
 logger = logging.getLogger("noveldirector.bible")
 
@@ -863,27 +864,10 @@ BIBLE_USER_PROMPT = """根据以下资料生成 Novel Bible v2.0 (Core Bible)。
 ## 用户额外设定
 {additional_user_settings}
 
-要求：
-1. 严格遵循纯值输出与按需填充原则：
-   - 严禁输出 {{value, status, source}} 包装层！全部输出纯业务值。
-   - Kernel 明确提到的要素必须建档（主角、关键配角、关键物品/机制等）。
-   - 开篇 3 章涉及的地点至少 3 个；核心机制必须有 power_systems 且含 limitations_and_costs（代价与边界）；
-     核心道具必须有 physical_appearance；开篇对手所属 factions 不得为空。
-   - 非超凡/无修炼设定的题材，power_systems 可保持 []，但须在 unresolved_items 说明。
-2. 严格静动态分离：
-   - 只记录跨剧情阶段保持稳定的背景、外观、性格底色与客观规则。
-   - 严禁写入剧情推演中的当下状态（如“此刻受伤”、“好友已牺牲”、“已获得某特定随身物品”）。
-3. 人物必须具名且具区分度与动机：
-   - 角色必须有贴合题材的真实中文姓名，杜绝“主角”、“好友”代称。
-   - 严格包含且仅包含 1 名主角（role_tier='protagonist'）。
-   - 提供明确的性别（gender）、年龄（age，字符串格式，如'24岁' / '30岁出头'）与外貌特征（appearance，包含1~2个独特的视觉锚点，让读者一眼记住区别于他人）。
-   - 必须提供 baseline_goal（初始核心动机，承接Kernel目标与stakes代价）和准确具体的 initial_abilities_or_skills。
-   - 细化 speech_style（对话口癖）与 interaction_chemistry（互动化学反应）。
-4. 悬念与未定项规范对齐：
-   - mystery_registry 中的 truth_summary 必须给出真实答案（作者先知道），并提供 reveal_plan 与
-     must_hide_until_reveal；仅 reveal_stage 为 late/climax/finale 时允许 null，但须填 decision_deadline_chapter。
-   - unresolved_items 必须包含 importance，若涉及Kernel中关键机制/道具标为 "high"。
-5. 严格输出合法 JSON，无 Markdown 标记。
+要求（字段定义与规则见 System Prompt，这里只补它没明说的三条）：
+1. 严禁输出 {{value, status, source}} 包装层——全部输出纯业务值。
+2. 静态档案里不得出现「此刻受伤」「好友已牺牲」这类**当下状态**措辞。
+3. 人物外貌必须含 1~2 个独特的视觉锚点，让读者一眼区别于他人。
 """
 
 
@@ -898,7 +882,7 @@ def build_bible_prompt(
         return (value or "").strip() or "（未提供）"
 
     kernel_text = (
-        json.dumps(kernel, ensure_ascii=False, indent=2) if kernel else "（未提供）"
+        render_block(kernel) if kernel else "（未提供）"
     )
     return BIBLE_USER_PROMPT.format(
         story_kernel=kernel_text,

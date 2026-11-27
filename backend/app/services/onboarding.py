@@ -1218,6 +1218,53 @@ def _plan_sample(beat_count: int, p_name: str, genre_primary: str) -> dict[str, 
     }
 
 
+async def _resolve_chapter_word_target(
+    session: AsyncSession,
+    project_id: str | None,
+    platform_id: str,
+    preset: str,
+) -> int | None:
+    """单章字数目标 = 平台区间 + 篇幅档位 + 作者建书时填的字数。
+
+    以前蓝图生成根本没拿到这个数字，`generate_arc_blueprint_v3` 用默认值 2500，
+    于是不管作者填多少，蓝图、渲染提示词、字数硬校验全按 2500 走。三处口径必须
+    是同一个 `length.beat_plan()`，否则 Planner 出一套、校审判另一套。
+    """
+    preferred: int | None = None
+    if project_id:
+        try:
+            row = await fetch_one(
+                session,
+                "SELECT chapter_word_target FROM projects WHERE id = :pid",
+                pid=project_id,
+            )
+            raw = (row or {}).get("chapter_word_target")
+            preferred = int(raw) if raw else None
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("chapter_word_target: 读项目失败，退回档位默认值：%s", exc)
+
+    profile = None
+    try:
+        profile = await fetch_one(
+            session,
+            "SELECT chapter_word_min, chapter_word_max FROM platform_profiles WHERE id = :pid",
+            pid=platform_id,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("chapter_word_target: 读平台档案失败，退回作者设定值：%s", exc)
+
+    if profile and profile.get("chapter_word_min") is not None:
+        return int(
+            length.beat_plan(
+                profile["chapter_word_min"],
+                profile["chapter_word_max"],
+                preset,
+                preferred_target=preferred,
+            )["target_words"]
+        )
+    return preferred
+
+
 async def generate_story_plan(
     session: AsyncSession,
     title: str,
@@ -1286,6 +1333,12 @@ async def generate_story_plan(
             contract=contract_data or {},
             architecture=architecture,
             target_arc_id="arc_01",
+            # 作者在第 1 步填的单章字数（或平台默认值）必须进蓝图：它是渲染提示词、
+            # 每回合预算、字数硬校验的唯一来源。
+            chapter_word_target=await _resolve_chapter_word_target(
+                session, project_id, platform_id, length_preset
+            )
+            or 2500,
             user_id=user_id,
             pressure_canon=pressure_canon,
         )
