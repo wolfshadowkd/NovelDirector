@@ -3428,6 +3428,41 @@ export interface AuditReport {
   cached?: boolean;
 }
 
+/** 一条被采纳的软警告修改。`cascade` 是被它连带影响、且能证明是同一份数据的字段。 */
+export interface WarningFixEdit {
+  field_path: string;
+  kind: "fix" | "cascade";
+  old_value?: any;
+  new_value?: any;
+  reason: string;
+  /** 引擎自己补的镜像同步（tier_system[n].tier_name ↔ tiers_or_stages[n]） */
+  auto?: boolean;
+}
+
+export interface WarningFixSkipped {
+  field_path: string;
+  reason: string;
+}
+
+export interface WarningFixReference {
+  field_path: string;
+  snippet: string;
+}
+
+export interface WarningFixResult {
+  applied: WarningFixEdit[];
+  skipped: WarningFixSkipped[];
+  warnings_before: AuditIssue[];
+  warnings_after: AuditIssue[];
+  blocking_after: AuditIssue[];
+  /** 警告里点到、但这一轮没能改掉的路径 */
+  unresolved: string[];
+  /** 改名后别处仍出现的旧名（可能是另一个实体的同名设定，不能一律替换） */
+  remaining_references: WarningFixReference[];
+  note: string;
+  audit?: AuditReport;
+}
+
 export interface DecisionOption {
   option_id: string;
   title: string;

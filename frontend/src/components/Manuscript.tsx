@@ -37,7 +37,7 @@ const HARD_CHECK_LABEL: Record<string, string> = {
   has_content: "正文非空",
   has_beat_map: "拍子映射完整",
   state_version_matches: "状态版本一致",
-  chapter_length: "章节字数在平台区间",
+  chapter_length: "章节字数在目标区间（±10%）",
   model_degraded: "模型未降级",
 };
 
@@ -1104,7 +1104,14 @@ export function Manuscript({
                               <div className="muted small" style={{ fontSize: "11px", lineHeight: 1.5, marginTop: "2px" }}>
                                 实际: <b>{String(detail.words)}</b> 字 · 目标: {String(detail.target_words)} 字
                                 <br />
-                                合规区间: [{String(detail.range_min)} ~ {String(detail.range_max)}] 字
+                                可接受区间: [
+                                {String(detail.accept_min ?? detail.range_min)} ~{" "}
+                                {String(detail.accept_max ?? detail.range_max)}] 字
+                                {detail.range_min !== undefined && (
+                                  <span className="muted">
+                                    （平台 {String(detail.range_min)}~{String(detail.range_max)}）
+                                  </span>
+                                )}
                               </div>
                             )}
                           </div>

@@ -16,7 +16,14 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-from app.core.errors import BeatRepeated, Conflict, ConflictGateFailed, IdempotencyMismatch, NotFound
+from app.core.errors import (
+    BeatRepeated,
+    Conflict,
+    ConflictGateFailed,
+    GateNotPassed,
+    IdempotencyMismatch,
+    NotFound,
+)
 from app.db.session import fetch_one
 from app.schemas.arc_blueprint import (
     ChapterBlueprint,
@@ -64,7 +71,7 @@ from app.services.chapter_committer import (
     run_chapter_state_committer,
 )
 from app.services.common import count_hanzi, count_words, word_count_label
-from app.services.length import beat_plan
+from app.services.length import accept_band, beat_plan
 from app.services.director_v3 import (
     apply_state_deltas_v3,
     generate_director_options_v3,
@@ -1871,7 +1878,7 @@ async def _length_plan_for(
     chapter_id: str,
     ctx: dict[str, Any],
 ) -> dict[str, Any] | None:
-    """本章的字数区间：平台档位优先，缺平台档案时退回蓝图目标 ±15%。
+    """本章的字数区间：平台档位优先，缺平台档案时退回蓝图目标 ±10%。
 
     必须和 `render.review_chapter` 里那条 hard check 用同一个 `length.beat_plan()`：
     两个地方各算一套区间，就会出现"校审说超了、闸门说没超"。
@@ -1903,11 +1910,16 @@ async def _length_plan_for(
     target = int(ctx.get("target_word_count") or 0)
     if target <= 0:
         return None
+    # 没有平台档案时按"目标 ±10%"给区间，和 `beat_plan()` 的验收口径一致；
+    # 这里没有平台数可报，所以 range_* 也填验收区间，免得下游两套数字打架。
+    accept_min, accept_max = accept_band(target)
     return {
         "preset": "derived",
         "target_words": target,
-        "range_min": int(target * 0.85),
-        "range_max": int(target * 1.15),
+        "range_min": accept_min,
+        "range_max": accept_max,
+        "accept_min": accept_min,
+        "accept_max": accept_max,
     }
 
 
@@ -2052,18 +2064,22 @@ def _refine_guard(
     """
     if not length_plan:
         return ""
-    low = int(length_plan.get("range_min") or 0)
-    high = int(length_plan.get("range_max") or 0)
+    # 护栏和 C10 用同一对边界（目标 ±10%），否则会出现"闸门判超限、护栏放行"。
+    target = int(length_plan.get("target_words") or 0)
+    low = int(length_plan.get("accept_min") or 0)
+    high = int(length_plan.get("accept_max") or 0)
+    if low <= 0 or high <= 0:
+        low, high = accept_band(target)
     if low <= 0:
         return ""
     if after_words < before_words and before_words < low:
         return (
             f"这一稿在需要扩写时反而短了（{before_words} → {after_words} 字，"
-            f"下限 {low}）"
+            f"可接受下限 {low}）"
         )
     if before_words >= low and after_words < low:
         return (
-            f"这一稿跌破了平台下限（{before_words} → {after_words} 字，下限 {low}）"
+            f"这一稿跌破了可接受下限（{before_words} → {after_words} 字，下限 {low}）"
         )
     if high > 0 and before_words > high and after_words > before_words:
         return (
@@ -2954,6 +2970,41 @@ async def reconcile_and_commit_chapter(
         cid=chapter_id,
     )
     if not current_version:
+        # 没有 is_current 版本有两种完全不同的原因，必须分开说：
+        #
+        #   a) 一条版本都没有 → 真的还没渲染，去正文校审台；
+        #   b) 有版本但都不是 current → 闸门判死，草稿是 `is_current=false` 落库的。
+        #      这时建议作者"去重新渲染"是错的（正文明明在库里），他真正该做的是
+        #      人工放行或先改掉未过项。以前两种情况共用一句"正文还没入库"，
+        #      作者点「确认定稿并跨章」只看到一句指错方向的提示，像"没反应"。
+        latest = await fetch_one(
+            session,
+            "SELECT version, gate_status FROM chapter_versions "
+            "WHERE chapter_id = :cid ORDER BY version DESC LIMIT 1",
+            cid=chapter_id,
+        )
+        if latest:
+            gate_detail = ctx.get("gate_detail") or {}
+            verdict = str(gate_detail.get("verdict") or "REJECT")
+            failed = gate_detail.get("failed_checks") or []
+            raise GateNotPassed(
+                f"本章闸门判 {verdict}"
+                f"{f'（{len(failed)} 项未过）' if failed else ''}，"
+                f"草稿 v{latest['version']} 已保存但未置为定稿版本，不能直接跨章结算："
+                "请先「人工放行」填写理由，或「AI 一键精修」把未过项改掉后重试。",
+                details={
+                    "verdict": verdict,
+                    "version": int(latest["version"]),
+                    "gate_status": latest.get("gate_status"),
+                    "failed_checks": failed,
+                    "route": gate_detail.get("route"),
+                    "must_add": gate_detail.get("must_add") or [],
+                    "override_endpoint": (
+                        f"/api/projects/{project_id}/chapters/{chapter_id}"
+                        "/execution/override-gate"
+                    ),
+                },
+            )
         raise Conflict(
             "本章正文还没入库，无法结算定稿：请先在「正文与校审」完成渲染与校审，"
             "或在导演台点「终审交付」。"

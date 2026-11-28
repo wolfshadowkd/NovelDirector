@@ -73,6 +73,21 @@ class ConflictGateFailed(Conflict):
     code = "GATE_FAILED"
 
 
+class GateNotPassed(Conflict):
+    """事后结算时才发现本章没有可结算的定稿版本。
+
+    和 `ConflictGateFailed` 的区别：那个是"刚跑完闸门、产物不合格"（带 failed_checks，
+    发生在终审那一刻）；这个是"闸门早就判死了，作者直接点「确认定稿并跨章」"
+    ——闸门 REJECT 后草稿以 `is_current=false` 落库，结算找不到当前版本。
+
+    以前这里复用 `Conflict("本章正文还没入库…")`，于是界面建议作者"去正文校审台
+    重新渲染"——而正文明明在库里，只是没被置为定稿。错误建议比没提示更浪费时间。
+    前端拿到这个码就直接弹人工放行，不再让作者自己去找入口。
+    """
+
+    code = "GATE_NOT_PASSED"
+
+
 class BeatRepeated(Conflict):
     """本回合要演的这一拍，本章已经演过了（v4.0 P1-7）。
 

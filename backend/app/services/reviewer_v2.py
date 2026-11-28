@@ -42,6 +42,7 @@ from app.services.quality.gate import (
 from app.services.quality.metrics import metrics as prose_metrics
 from app.services.quality.edits import apply_edits, find_all, parse_edits
 from app.services.common import count_words
+from app.services.length import accept_band
 from app.services.prompt_format import render_inline
 
 logger = logging.getLogger("noveldirector.reviewer_v2")
@@ -538,15 +539,18 @@ async def run_reviewer_v3(
                 continue
 
         # 字数：代码数，不问模型。放在证据校验**之后**——它的 evidence 是
-        # "实际 N 字 / 区间 a–b"，不是正文片段，进了校验就会被判成编造。
-        if length_plan and int(length_plan.get("range_max") or 0) > 0:
+        # "实际 N 字 / 目标 M 字"，不是正文片段，进了校验就会被判成编造。
+        #
+        # 判定口径是"目标 ±10%"，不是平台区间：作者要 2500 字，2707 字就是合格的
+        # 2500 字。见 `length.accept_band()`。
+        if length_plan and int(length_plan.get("target_words") or 0) > 0:
             checks.append(
                 CheckItem(
                     **length_check(
                         count_words(chapter_text),
                         target_words=int(length_plan.get("target_words") or 0),
-                        range_min=int(length_plan.get("range_min") or 0),
-                        range_max=int(length_plan.get("range_max") or 0),
+                        accept_min=int(length_plan.get("accept_min") or 0),
+                        accept_max=int(length_plan.get("accept_max") or 0),
                     )
                 )
             )
@@ -654,25 +658,32 @@ def _editor_length_section(
     """字数硬要求。返回 (提示段, 是否需要扩写)。
 
     `need_expand` 供调用方做缩水保护：需要扩写却写短了，这一稿必然还是不达标。
+
+    区间用 `accept_min/accept_max`（目标 ±10%），不用平台区间——否则 2707 字的
+    稿子会被要求"至少删 207 字"，而它其实只比目标多 8%。
     """
     words_now = count_words(draft_text)
-    if not length_plan or int(length_plan.get("range_max") or 0) <= 0:
+    if not length_plan:
         return "", False
     target = int(length_plan.get("target_words") or 0)
-    low = int(length_plan.get("range_min") or 0)
-    high = int(length_plan.get("range_max") or 0)
+    low = int(length_plan.get("accept_min") or 0)
+    high = int(length_plan.get("accept_max") or 0)
+    if low <= 0 or high <= 0:
+        low, high = accept_band(target)
+    if high <= 0:
+        return "", False
     if words_now < low:
         return (
             "## 字数硬要求（这一条不满足，其它改得再好也不算过）\n"
-            f"当前 {words_now} 字；本章目标 {target} 字，平台区间 {low}–{high}。\n"
-            f"这一稿必须落在区间内：**至少还要写约 {max(0, target - words_now)} 字**。\n"
+            f"当前 {words_now} 字；本章目标 {target} 字，可接受 {low}–{high} 字。\n"
+            f"这一稿必须补到区间内：**至少还要写约 {max(0, target - words_now)} 字**。\n"
             "扩写只能靠新的动作、对话与冲突；不许用环境描写、心理独白、排比和比喻凑字数。\n\n",
             True,
         )
     if words_now > high:
         return (
             "## 字数硬要求（这一条不满足，其它改得再好也不算过）\n"
-            f"当前 {words_now} 字；本章目标 {target} 字，平台区间 {low}–{high}。\n"
+            f"当前 {words_now} 字；本章目标 {target} 字，可接受 {low}–{high} 字。\n"
             f"这一稿必须删到区间内：至少删 {words_now - high} 字，"
             "**只删重复桥段与空转描写，不许删事件**。\n\n",
             False,
@@ -932,7 +943,6 @@ async def run_chapter_editor_edits(
                 prompt_template="chapter_editor_edits_v1",
                 prompt_version="v1.0",
                 temperature=temperature,
-                max_tokens=8192,
                 no_think=True,
                 response_format={"type": "json_object"},
             )

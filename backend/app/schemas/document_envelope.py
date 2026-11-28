@@ -133,3 +133,51 @@ class DecisionProposeRequest(BaseModel):
 class DecisionProposeResponse(BaseModel):
     decision_key: str
     options: list[DecisionOption]
+
+
+# ---------------------------------------------------------------------------
+# 软警告一键修复
+# ---------------------------------------------------------------------------
+
+
+class WarningFixRequest(BaseModel):
+    expected_working_version: int
+
+
+class WarningFixEdit(BaseModel):
+    """一条被采纳的修改。`kind="fix"` 改的是警告点名的字段，`kind="cascade"`
+    改的是被它连带影响、且能证明是同一份数据/同一处引用的字段。"""
+
+    field_path: str
+    kind: Literal["fix", "cascade"] = "fix"
+    old_value: Any = None
+    new_value: Any = None
+    reason: str = ""
+    #: 引擎自己补的级联（如 tier_system[n].tier_name 与 tiers_or_stages[n] 是同一份数据的镜像）
+    auto: bool = False
+
+
+class WarningFixSkipped(BaseModel):
+    field_path: str
+    reason: str
+
+
+class WarningFixReference(BaseModel):
+    """修复后仍然出现旧值的其他位置，留给作者人工判断。"""
+
+    field_path: str
+    snippet: str
+
+
+class WarningFixResult(BaseModel):
+    applied: list[WarningFixEdit] = Field(default_factory=list)
+    skipped: list[WarningFixSkipped] = Field(default_factory=list)
+    warnings_before: list[AuditIssue] = Field(default_factory=list)
+    warnings_after: list[AuditIssue] = Field(default_factory=list)
+    blocking_after: list[AuditIssue] = Field(default_factory=list)
+    #: 警告里点到、但这一轮没能改掉的字段路径
+    unresolved: list[str] = Field(default_factory=list)
+    #: 改名后别处仍出现的旧值（可能是另一个实体的同名设定，不能一律替换）
+    remaining_references: list[WarningFixReference] = Field(default_factory=list)
+    note: str = ""
+    audit: Optional[AuditReport] = None

@@ -467,3 +467,27 @@ async def test_reasoning_models_preserve_existing_thinking_directive(monkeypatch
     # 确认没有重复追加
     assert system_msg["content"].count("Thinking Directive") == 1
 
+
+@pytest.mark.asyncio
+async def test_400_on_thinking_extension_fields_is_retried_without_them(monkeypatch):
+    """我们加的思考扩展字段不是协议的一部分：换一台严格网关就可能被 400。
+
+    `enable_thinking` / `thinking_budget` / `chat_template_kwargs` 全是锦上添花，
+    400 时摘掉重试一次，别让「想少一点」变成「整次调用失败」。
+    """
+    client = _RecordingClient(
+        reject_times=1, reject_text="unknown field: enable_thinking"
+    )
+    _install(monkeypatch, client)  # BASE_URL 是 127.0.0.1 → 本地端点
+
+    response = await gw.model_gateway.invoke(
+        node="editor",
+        messages=[{"role": "user", "content": "给一条编辑"}],
+        no_think=True,
+    )
+
+    assert len(client.payloads) == 2, "扩展字段的 400 应该摘字段重试，而不是直接失败"
+    assert client.payloads[0]["enable_thinking"] is False
+    for key in gw.THINKING_EXTENSION_KEYS:
+        assert key not in client.payloads[1]
+    assert response.content == '{"options": [1]}'

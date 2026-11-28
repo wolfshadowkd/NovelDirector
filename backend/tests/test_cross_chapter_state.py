@@ -339,3 +339,54 @@ async def test_commit_refuses_when_chapter_has_no_prose_version():
     )
 
     ce._EXECUTION_STATE_CACHE.pop(cache_key, None)
+
+
+@pytest.mark.asyncio
+async def test_commit_explains_the_gate_rejection_instead_of_blaming_missing_prose():
+    """闸门判死后草稿是 `is_current=false` 落库的，结算必须说"去放行/去改"。
+
+    2026-11-28 的真实体验：点「确认定稿并跨章」像"没反应"——后端回的是
+    「本章正文还没入库」，而正文明明在库里；真正该点的「人工放行」按钮在页面
+    另一块区域，作者得自己找。现在换成 `GATE_NOT_PASSED` + 缺项清单，前端据此
+    直接把按钮改道成「人工放行并跨章结算」。
+    """
+    from app.core.errors import GateNotPassed
+
+    cache_key = "proj_z:chap_z"
+    ce._EXECUTION_STATE_CACHE[cache_key] = {
+        "project_id": "proj_z",
+        "chapter_id": "chap_z",
+        "chapter_no": 2,
+        "blueprint": None,
+        "runtime_state": None,
+        "full_prose": "闸门判死的稿子。",
+        "turn_history": [],
+        "gate_detail": {
+            "verdict": "REJECT",
+            "route": "blueprint",
+            "failed_checks": [{"check_id": "C3_event"}],
+        },
+    }
+
+    session = AsyncMock()
+    with (
+        patch.object(
+            ce,
+            "fetch_one",
+            AsyncMock(side_effect=[None, {"version": 3, "gate_status": "rejected"}]),
+        ),
+        patch.object(ce, "run_chapter_state_committer", AsyncMock()) as committer,
+    ):
+        with pytest.raises(GateNotPassed) as exc:
+            await ce.reconcile_and_commit_chapter(session, "proj_z", "chap_z")
+
+    msg = str(exc.value)
+    assert "REJECT" in msg
+    assert "人工放行" in msg, "提示必须指向真正的下一步，而不是让作者去重新渲染"
+    assert exc.value.details["version"] == 3
+    assert exc.value.details["gate_status"] == "rejected"
+    assert exc.value.details["failed_checks"][0]["check_id"] == "C3_event"
+    assert exc.value.details["override_endpoint"].endswith("/execution/override-gate")
+    committer.assert_not_awaited(), "拦在花 LLM 对账之前"
+
+    ce._EXECUTION_STATE_CACHE.pop(cache_key, None)

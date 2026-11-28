@@ -18,6 +18,7 @@ import type {
   DocumentVersionEnvelope,
   ProjectDocPointer,
   VolumePlanDocument,
+  WarningFixResult,
 } from "../types";
 import { Badge, Empty, errorText, isTaskCancelled, Spinner } from "./ui";
 import { StageBlock, StageNav } from "./onboarding/StageBlock";
@@ -305,6 +306,11 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
   const [biblePointer, setBiblePointer] = useState<ProjectDocPointer | null>(null);
   const [bibleAudit, setBibleAudit] = useState<AuditReport | null>(null);
   const [isAuditingBible, setIsAuditingBible] = useState(false);
+  const [bibleFix, setBibleFix] = useState<WarningFixResult | null>(null);
+  const [isFixingBible, setIsFixingBible] = useState(false);
+
+  const [kernelFix, setKernelFix] = useState<WarningFixResult | null>(null);
+  const [isFixingKernel, setIsFixingKernel] = useState(false);
 
   const refreshKernelEnvelope = useCallback(async () => {
     const id = draftIdRef.current;
@@ -343,10 +349,35 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
     try {
       const rep = await api.auditDocument(id, "kernel");
       setKernelAudit(rep);
+      setKernelFix(null);
     } catch (e) {
       setError(errorText(e));
     } finally {
       setIsAuditingKernel(false);
+    }
+  };
+
+  const handleFixKernelWarnings = async () => {
+    const id = draftIdRef.current;
+    if (!id) return;
+    setIsFixingKernel(true);
+    try {
+      const res = await api.fixDocumentWarnings(
+        id,
+        "kernel",
+        kernelPointer?.working_version ?? 1,
+      );
+      setKernelFix(res.fix);
+      setKernelEnvelope(res.envelope);
+      setKernelPointer(res.pointer);
+      if (res.envelope?.data && isKernelDocument(res.envelope.data)) {
+        setKernel(res.envelope.data as StoryKernel);
+      }
+      if (res.fix.audit) setKernelAudit(res.fix.audit);
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setIsFixingKernel(false);
     }
   };
 
@@ -369,10 +400,33 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
     try {
       const rep = await api.auditDocument(id, "bible");
       setBibleAudit(rep);
+      setBibleFix(null);
     } catch (e) {
       setError(errorText(e));
     } finally {
       setIsAuditingBible(false);
+    }
+  };
+
+  const handleFixBibleWarnings = async () => {
+    const id = draftIdRef.current;
+    if (!id) return;
+    setIsFixingBible(true);
+    try {
+      const res = await api.fixDocumentWarnings(
+        id,
+        "bible",
+        biblePointer?.working_version ?? 1,
+      );
+      setBibleFix(res.fix);
+      setBibleEnvelope(res.envelope);
+      setBiblePointer(res.pointer);
+      if (res.envelope?.data) setBible(res.envelope.data as NovelBibleV0);
+      if (res.fix.audit) setBibleAudit(res.fix.audit);
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setIsFixingBible(false);
     }
   };
 
@@ -1772,6 +1826,9 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                         isAuditing={isAuditingKernel}
                         isRegenerating={busy === "kernel"}
                         onRunAudit={handleAuditKernel}
+                        onFixWarnings={handleFixKernelWarnings}
+                        isFixingWarnings={isFixingKernel}
+                        warningFix={kernelFix}
                         onDiscardDraft={handleDiscardKernelDraft}
                         onRegenerate={() => {
                           if (window.confirm("确定要重新生成故事内核吗？这将由 AI 重新推炼并覆盖当前的所有内核数据。")) {
@@ -1878,6 +1935,9 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                       isAuditing={isAuditingBible}
                       isRegenerating={busy === "bible"}
                       onRunAudit={handleAuditBible}
+                      onFixWarnings={handleFixBibleWarnings}
+                      isFixingWarnings={isFixingBible}
+                      warningFix={bibleFix}
                       onDiscardDraft={handleDiscardBibleDraft}
                       onRegenerate={generateBible}
                     />

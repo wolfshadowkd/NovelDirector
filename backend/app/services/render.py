@@ -173,9 +173,9 @@ async def update_chapter_settings(
 ) -> dict[str, Any]:
     """调整章节篇幅档位（FR-ONB-08）。
 
-    档位只决定目标字数与每拍预算，不改已写正文：字数硬校验按平台区间判定，
-    所以改档后若现有版本已落在新区间之外，返回 `needs_rerender=True` 提示重渲染，
-    而不是悄悄把旧正文判成不合格。定稿/发布后的章节不允许再改。
+    档位只决定目标字数与每拍预算，不改已写正文：字数硬校验按「目标 ±10%」判定，
+    所以改档后若现有版本已落在新目标的可接受区间之外，返回 `needs_rerender=True`
+    提示重渲染，而不是悄悄把旧正文判成不合格。定稿/发布后的章节不允许再改。
     """
     async with transaction(session):
         await session.execute(
@@ -220,8 +220,9 @@ async def update_chapter_settings(
             "chapter": updated,
             "length_plan": plan,
             "current_word_count": words if version else None,
+            # 和 C10 同一口径（目标 ±10%）：2707 字的 2500 字章节不需要重渲染。
             "needs_rerender": bool(version)
-            and not (plan["range_min"] <= words <= plan["range_max"]),
+            and not (plan["accept_min"] <= words <= plan["accept_max"]),
         }
 
 
@@ -1652,7 +1653,8 @@ async def review_chapter(
         hard_checks["state_version_matches"] = int(version["state_version"]) == int(
             project["state_version"]
         )
-        # FR-ONB-08 字数硬校验：区间只认 PlatformProfile，目标值由本章 preset 决定。
+        # FR-ONB-08 字数硬校验：验收区间 = 目标 ±10%（`length.accept_band()`），
+        # 平台区间只作参考展示。目标值由本章 preset 决定。
         # 模型自报的 chapter_length 一律覆盖掉 —— 否则审稿模型写一个宽松区间就能把
         # 硬校验架空（v1.3.2 review P0-2）。
         length_plan = length.beat_plan(
@@ -1667,9 +1669,11 @@ async def review_chapter(
             "target_words": length_plan["target_words"],
             "range_min": length_plan["range_min"],
             "range_max": length_plan["range_max"],
+            "accept_min": length_plan["accept_min"],
+            "accept_max": length_plan["accept_max"],
             "preset": length_plan["preset"],
             "hard": True,
-            "in_range": length_plan["range_min"] <= words <= length_plan["range_max"],
+            "in_range": length_plan["accept_min"] <= words <= length_plan["accept_max"],
         }
         if degraded_review:
             hard_checks["model_degraded"] = True

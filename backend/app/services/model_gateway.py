@@ -61,6 +61,17 @@ _JSON_MODE_REJECTED: set[str] = set()
 #: 不再翻倍——作者主动选的大预算不该被系统悄悄翻倍，直接降思考档位。
 THINKING_MAX_TOKENS = 32768
 
+#: 我们自己加的「思考扩展字段」。严格网关 HTTP 400 时逐个摘掉重试——
+#: 别让"想少一点"变成"整次调用失败"。
+#:
+#: 这些字段都不是 OpenAI 协议的一部分：omlx / vLLM 认，别的网关未必认。
+THINKING_EXTENSION_KEYS: tuple[str, ...] = (
+    "enable_thinking",
+    "thinking_budget",
+    "chat_template_kwargs",
+    "reasoning_effort",
+)
+
 #: 标准 OpenAI Chat Completions 协议允许下发到底层 HTTP 载荷的参数白名单。
 #: 过滤掉调用栈中意外泄露的 kwargs（如 json_mode=True、内部 session 或 user_id），防止严格网关返回 400。
 ALLOWED_OPENAI_PAYLOAD_KEYS: set[str] = {
@@ -258,12 +269,15 @@ def _degrade_payload(payload: dict[str, Any], attempt: int, reason: str) -> dict
     对 `architecture` 这种 16k 起步的节点，实际就是「16k → 32k → medium → low」，
     与作者定的规则一致；对 4k 起步的节点会先 4k→8k→16k→32k，把窗口用尽再动思考。
 
-    **为什么不直接关掉思考**：这台服务上 `enable_thinking=False` 与
-    `chat_template_kwargs.enable_thinking=False` 都是空操作（实测仍在思考），
-    而 `thinking_budget=0` 四次里两次没生效、生效的两次答案全错。用一道需要
-    多步推理的题做对照：自然思考 6/6 全对，闸压到自然值一半就出现 900 而不是
-    470 这种"带着半截推理下结论"的错误。截断思考会换来错误答案，所以这里只
-    降档位、不设硬闸——档位是让模型"少想一点"，硬闸是"想到一半掐断"。
+    **为什么不直接关掉思考**：`enable_thinking` 生效与否**取决于模型的 chat
+    template**，不是网关能决定的（2026-11-28 同一台 omlx 实测：Qwen3.8-27B 上
+    `enable_thinking=false` → 0 reasoning token，真的关掉了；而
+    `Inkling-2-Mini-Unbound-v3` 上 107 / 114 / 117，关与不关一模一样）。
+    在不认这个开关的模型上，`thinking_budget=0` 也四次里两次没生效，生效的两次
+    答案全错。用一道需要多步推理的题做对照：自然思考 6/6 全对，闸压到自然值
+    一半就出现 900 而不是 470 这种"带着半截推理下结论"的错误。截断思考会换来
+    错误答案，所以这里只降档位、不设硬闸——档位是让模型"少想一点"，硬闸是
+    "想到一半掐断"。
     """
     new = dict(payload)
     if reason == "length":
@@ -849,6 +863,13 @@ class ModelGateway:
             "stream": False,
         }
         if no_think:
+            # 这三个字段**发得出去**，但生不生效取决于模型的 chat template：
+            #
+            #   2026-11-28 对 omlx 实测（同一道题）：
+            #   Qwen3.8-27B      enable_thinking=false → 0 reasoning token（生效）
+            #   Inkling-Unbound  enable_thinking=false → 107（裸请求 117，等于没管）
+            #
+            # 也就是说"关了还在想"不是网关漏发，是那个模型压根没有这个开关。
             payload["chat_template_kwargs"] = {"enable_thinking": False}
             payload["enable_thinking"] = False
             payload["thinking_budget"] = 0
@@ -1144,7 +1165,11 @@ class ModelGateway:
                     else:
                         msg_choice = choice.get("message") or {}
                         reasoning_text = msg_choice.get("reasoning_content") or ""
-                        reasoning_tokens = len(reasoning_text) if reasoning_text else 0
+                        # 字符数不是 token 数：实测同一段思考 365 字符 = 107 token
+                        # （约 3.4 倍）。旧写法 `len()` 直出会把日志虚高 3 倍，
+                        # 并且 `content_tokens = output - reasoning` 被压成 0，
+                        # `_is_reasoning_heavy` 于是误判"想了一大堆、正文没写"。
+                        reasoning_tokens = estimate_tokens(reasoning_text)
                     content_tokens = max(0, output_tokens - reasoning_tokens)
 
                     # 1. 检测是否被最大长度限制截断 (finish_reason 为 length 或 max_tokens)
@@ -1513,6 +1538,25 @@ class ModelGateway:
                     and "response_format" not in str(exc)
                 ):
                     last_error_text = f"{type(exc).__name__}: {exc!s}"[:300]
+                    # 400 有可能是在抱怨**我们自己加的**思考扩展字段（换一台网关就
+                    # 可能不认 `reasoning_effort` / `thinking_budget`）。这些字段全
+                    # 是锦上添花，摘掉它们重试一次，比让整次调用失败好。
+                    stripped = [k for k in THINKING_EXTENSION_KEYS if k in payload]
+                    if stripped and attempt < max_retries:
+                        for k in stripped:
+                            payload.pop(k, None)
+                        # 必须清掉 last_failure：下一轮开头的 `_degrade_payload()`
+                        # 会按上一次的失败类型把 `reasoning_effort` / `enable_thinking`
+                        # 重新塞回去，刚摘掉的字段立刻又回来了。
+                        last_failure = ""
+                        logger.warning(
+                            "[ModelGateway] %s HTTP 400，摘掉思考扩展字段后重试：%s",
+                            node,
+                            ", ".join(stripped),
+                        )
+                        _close_attempt("ERROR", last_error_text)
+                        await asyncio.sleep(0.5)
+                        continue
                     _close_attempt("ERROR", last_error_text)
                     _finish_task("failed", last_error_text)
                     raise

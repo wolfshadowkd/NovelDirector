@@ -5,13 +5,15 @@
 而模型很容易把它读成"节奏紧凑、信息密度高"。平台按字数结算，这种假通过比写崩
 更常见——写崩了作者看得见，字数不够却顶着"✅ 终审合格"。
 
-锁四件事：
+锁五件事：
 
-1. `length_check()` 三态（区间内 / 不足 / 超出），证据里带实际值与区间。
-2. `run_reviewer_v3(length_plan=...)` 在模型答完**之后**补这一条，且它不参与
+1. `length_check()` 三态（区间内 / 不足 / 超出），证据里带实际值与可接受区间。
+2. **区间是「目标 ±10%」，不是平台区间**（2026-11-28）：作者要 2500 字，
+   2707 字就是合格的 2500 字；2000 字才是不足。
+3. `run_reviewer_v3(length_plan=...)` 在模型答完**之后**补这一条，且它不参与
    证据校验——"实际 1200 字"这句话不在正文里，进了校验就会被判成编造。
-3. C10 是硬项：只有它失败也判 REWRITE，并路由到 editor（补戏，不是重排蓝图）。
-4. Editor 的提示词必须写清"当前 N 字 / 目标 M 字 / 至少还要写 X 字"，否则
+4. C10 是硬项：只有它失败也判 REWRITE，并路由到 editor（补戏，不是重排蓝图）。
+5. Editor 的提示词必须写清"当前 N 字 / 目标 M 字 / 至少还要写 X 字"，否则
    "补完戏还是 1200 字"。
 """
 
@@ -22,6 +24,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from app.services.length import accept_band, beat_plan
 from app.services.quality.gate import decide, length_check, route
 from app.services.reviewer_v2 import run_chapter_editor, run_reviewer_v3
 
@@ -40,7 +43,15 @@ ALL_CHECKS = (
 SHORT_CHAPTER = "他推开门，冷柜空着。" * 20  # ~200 字
 LONG_CHAPTER = "他推开门，冷柜空着，脚步声从走廊尽头压过来。" * 95  # ~2090 字
 
-PLAN = {"preset": "standard", "target_words": 2250, "range_min": 2000, "range_max": 2500}
+#: 目标 2250 → 可接受 2025–2475（±10%）；平台区间 2000–2500 只作展示。
+PLAN = {
+    "preset": "standard",
+    "target_words": 2250,
+    "range_min": 2000,
+    "range_max": 2500,
+    "accept_min": 2025,
+    "accept_max": 2475,
+}
 
 
 def _all_passed() -> dict:
@@ -56,27 +67,53 @@ def _resp(payload: dict):
 # ---------------------------------------------------------------------------
 
 
+def test_accept_band_is_target_plus_minus_ten_percent():
+    """作者说 2500 字，就是"大约 2500"——不是"2000–2500 之间随便哪个数"。"""
+    assert accept_band(2500) == (2250, 2750)
+    # 2707 只超目标 8%，是合格的 2500 字章节
+    assert length_check(2707, target_words=2500)["passed"] is True
+    # 2000 差目标 20%，该判不足（旧口径会放行）
+    assert length_check(2000, target_words=2500)["passed"] is False
+    # 真正的水文（超 10% 以上）照样拦
+    assert length_check(2800, target_words=2500)["passed"] is False
+
+
+def test_accept_band_never_dips_below_the_platform_floor():
+    """平台下限是硬的：compact 档目标 2000 时不能把下限放到 1800。"""
+    assert accept_band(2000, 2000) == (2000, 2200)
+    # 没有目标 = 没有字数计划，不该凭空判不合格
+    assert accept_band(0) == (0, 0)
+    assert length_check(1200, target_words=0)["passed"] is True
+
+
+def test_beat_plan_carries_both_the_platform_range_and_the_acceptance_band():
+    plan = beat_plan(2000, 2500, "rich")
+    assert plan["target_words"] == 2500
+    assert (plan["range_min"], plan["range_max"]) == (2000, 2500)  # 平台口径
+    assert (plan["accept_min"], plan["accept_max"]) == (2250, 2750)  # 验收口径
+
+
 def test_length_check_passes_inside_range():
-    item = length_check(2200, target_words=2250, range_min=2000, range_max=2500)
+    item = length_check(2200, target_words=2250, accept_min=2025, accept_max=2475)
     assert item["check_id"] == "C10_length"
     assert item["passed"] is True
     assert item["evidence"] == ""
 
 
 def test_length_check_reports_the_gap_when_short():
-    item = length_check(1200, target_words=2250, range_min=2000, range_max=2500)
+    item = length_check(1200, target_words=2250, accept_min=2025, accept_max=2475)
     assert item["passed"] is False
     assert "实际 1200 字" in item["evidence"]
-    assert "2000–2500" in item["evidence"]
+    assert "可接受 2025–2475" in item["evidence"]
     # 修改指令必须给到"还差多少"，否则 Editor 不知道该写多长
     assert "还差约 1050 字" in item["fix"]
     assert "不许用环境描写" in item["fix"]
 
 
 def test_length_check_tells_editor_to_cut_when_too_long():
-    item = length_check(3200, target_words=2250, range_min=2000, range_max=2500)
+    item = length_check(3200, target_words=2250, accept_min=2025, accept_max=2475)
     assert item["passed"] is False
-    assert "超出上限 700 字" in item["fix"]
+    assert "超出上限 725 字" in item["fix"]
     assert "不要删事件" in item["fix"]
 
 

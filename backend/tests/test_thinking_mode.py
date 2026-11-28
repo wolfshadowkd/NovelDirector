@@ -329,6 +329,10 @@ class TestReasoningEffort:
 
     远程端点上的非思考模型收到 `reasoning_effort` 可能直接 400，所以不能跟着
     `is_reasoning` 之外的任何条件走；`no_think` 的调用更是连思考都不开。
+
+    注：`no_think` 那三个字段**是否生效取决于模型的 chat template**（2026-11-28
+    实测：Qwen3.8 认，Inkling-Unbound 不认）。所以这里只断言"发了什么"，
+    不断言"服务端一定照办"——那不是客户端能保证的事。
     """
 
     @pytest.mark.asyncio

@@ -1424,7 +1424,8 @@ async def generate_story_plan(
 隐藏秘密：{world_bible.get('hidden_truth', '')}
 
 篇幅约束（硬性）：
-- 每章目标 {plan['target_words']} 字，平台区间 {plan['range_min']}-{plan['range_max']} 字
+- 每章目标 {plan['target_words']} 字（可接受 {plan['accept_min']}-{plan['accept_max']} 字，
+  平台区间 {plan['range_min']}-{plan['range_max']} 只作参考）
 - 每章必须恰好 {beat_count} 个 Beat，每个 Beat 约 {plan['beat_words']} 字
 - 三章合计 {beat_count * 3} 个 Beat，不多不少
 

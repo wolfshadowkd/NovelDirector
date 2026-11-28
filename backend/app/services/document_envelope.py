@@ -4,6 +4,7 @@ import copy
 import hashlib
 import json
 import logging
+import re
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Tuple
@@ -63,31 +64,13 @@ def compute_content_hash(data: Any) -> str:
 
 
 def get_field_by_path(data: Any, path: str) -> Any:
-    """按点号或语义 ID 获取字段值。"""
+    """按点号或语义 ID 获取字段值。支持 `tier_system[3]` 这类下标。"""
     if not path:
         return data
-    parts = path.split(".")
     curr = data
-    for part in parts:
-        if isinstance(curr, dict):
-            if part in curr:
-                curr = curr[part]
-            else:
-                return None
-        elif isinstance(curr, list):
-            found = False
-            for item in curr:
-                if isinstance(item, dict):
-                    for id_key in SEMANTIC_ID_KEYS:
-                        if item.get(id_key) == part:
-                            curr = item
-                            found = True
-                            break
-                if found:
-                    break
-            if not found:
-                return None
-        else:
+    for part in path.split("."):
+        curr = _descend(curr, part)
+        if curr is _MISSING:
             return None
     return curr
 
@@ -98,32 +81,200 @@ def set_field_by_path(data: Any, path: str, new_value: Any) -> Tuple[Any, bool]:
         return new_value, True
     parts = path.split(".")
     curr = data
-    for i, part in enumerate(parts[:-1]):
-        if isinstance(curr, dict):
-            if part not in curr:
-                curr[part] = {}
-            curr = curr[part]
-        elif isinstance(curr, list):
-            found_item = None
-            for item in curr:
-                if isinstance(item, dict):
-                    for id_key in SEMANTIC_ID_KEYS:
-                        if item.get(id_key) == part:
-                            found_item = item
-                            break
-                if found_item:
-                    break
-            if found_item is None:
-                return data, False
-            curr = found_item
-        else:
+    for part in parts[:-1]:
+        nxt = _descend(curr, part)
+        if nxt is _MISSING:
+            # 缺失的字典键按老行为补出来；带下标的路径补不出来，直接失败。
+            key, sel = _parse_part(part)
+            if isinstance(curr, dict) and sel is None:
+                curr[key] = {}
+                curr = curr[key]
+                continue
             return data, False
+        curr = nxt
 
-    last_part = parts[-1]
+    key, sel = _parse_part(parts[-1])
     if isinstance(curr, dict):
-        curr[last_part] = new_value
-        return data, True
+        if sel is None:
+            curr[key] = new_value
+            return data, True
+        target = curr.get(key)
+        if isinstance(target, list):
+            index = _selector_index(target, sel)
+            if index is not None:
+                target[index] = new_value
+                return data, True
+        return data, False
+    if isinstance(curr, list) and sel is not None:
+        index = _selector_index(curr, sel)
+        if index is not None:
+            curr[index] = new_value
+            return data, True
     return data, False
+
+
+def resolve_field_slot(data: Any, path: str) -> Tuple[Any, str, int | None] | None:
+    """把路径解析成「父容器 + 键 + 下标」。
+
+    同一条字段常有多种写法（`power_systems.sys_01` / `power_systems[0]` /
+    `characters[char_x].appearance`），比对两条路径是不是同一个字段时，比字符串
+    不如比它们落到的槽位。通配路径（`characters[*].x`）没有单一槽位，返回 None。
+    """
+    if not path:
+        return None
+    expanded = expand_field_paths(data, path)
+    if len(expanded) != 1:
+        return None
+    parts = expanded[0].split(".")
+    curr = data
+    for part in parts[:-1]:
+        curr = _descend(curr, part)
+        if curr is _MISSING:
+            return None
+    key, sel = _parse_part(parts[-1])
+    if isinstance(curr, dict):
+        return curr, key, sel if isinstance(sel, int) else None
+    if isinstance(curr, list) and isinstance(sel, int):
+        return curr, "", sel
+    return None
+
+
+_INDEXED_PART = re.compile(r"^(?P<name>[^\[\]]+)\[(?P<sel>[^\[\]]+)\]$")
+_MISSING = object()
+
+
+def _parse_part(part: str) -> Tuple[str, int | str | None]:
+    """`tier_system[3]` → ("tier_system", 3)；`characters[char_x]` → ("characters", "char_x")；
+    `characters[*]` → ("characters", "*")；普通键 → (part, None)。"""
+    m = _INDEXED_PART.match(part)
+    if not m:
+        return part, None
+    sel = m.group("sel").strip()
+    if sel == "*":
+        return m.group("name"), "*"
+    if sel.isdigit():
+        return m.group("name"), int(sel)
+    return m.group("name"), sel
+
+
+def _selector_index(items: list, sel: int | str | None) -> int | None:
+    if sel is None or sel == "*":
+        return None
+    if isinstance(sel, int):
+        return sel if -len(items) <= sel < len(items) else None
+    for index, item in enumerate(items):
+        if isinstance(item, dict) and any(item.get(k) == sel for k in SEMANTIC_ID_KEYS):
+            return index
+    return None
+
+
+def _descend(curr: Any, part: str) -> Any:
+    """走一层：字典按键、列表按语义 ID，末尾的 `[n]` / `[id]` 取元素。走不到返回 `_MISSING`。"""
+    key, sel = _parse_part(part)
+    if isinstance(curr, dict):
+        if key not in curr:
+            return _MISSING
+        nxt = curr[key]
+    elif isinstance(curr, list):
+        nxt = _MISSING
+        for item in curr:
+            if isinstance(item, dict):
+                for id_key in SEMANTIC_ID_KEYS:
+                    if item.get(id_key) == key:
+                        nxt = item
+                        break
+            if nxt is not _MISSING:
+                break
+        if nxt is _MISSING:
+            return _MISSING
+    else:
+        return _MISSING
+
+    if sel is None:
+        return nxt
+    if not isinstance(nxt, list):
+        return _MISSING
+    index = _selector_index(nxt, sel)
+    if index is None:
+        return _MISSING
+    return nxt[index]
+
+
+def expand_field_paths(data: Any, path: str) -> list[str]:
+    """把一条路径展开成它能落到的**具体**字段路径。
+
+    `characters[*].speech_style` → 每个角色的 `speech_style`；
+    `characters[char_x].appearance` → `characters.char_x.appearance`；
+    普通路径原样返回（能定位到时）。定位不到返回空列表。
+    """
+    if not path:
+        return []
+    prefixes: list[str] = [""]
+    nodes: list[Any] = [data]
+    for part in path.split("."):
+        if part == "*":
+            # `characters.*.speech_style`：整段就是通配，展开成每一个元素
+            next_prefixes = []
+            next_nodes = []
+            for prefix, node in zip(prefixes, nodes):
+                if not isinstance(node, list):
+                    continue
+                for index, item in enumerate(node):
+                    sid = _semantic_id(item)
+                    next_prefixes.append(f"{prefix}.{sid}" if sid else f"{prefix}[{index}]")
+                    next_nodes.append(item)
+            prefixes, nodes = next_prefixes, next_nodes
+            if not prefixes:
+                return []
+            continue
+        key, sel = _parse_part(part)
+        next_prefixes: list[str] = []
+        next_nodes: list[Any] = []
+        for prefix, node in zip(prefixes, nodes):
+            if isinstance(node, dict):
+                if key not in node:
+                    continue
+                child = node[key]
+            elif isinstance(node, list):
+                index = _selector_index(node, key)
+                if index is None:
+                    continue
+                child = node[index]
+            else:
+                continue
+            seg = f"{prefix}.{key}" if prefix else key
+            if sel is None:
+                next_prefixes.append(seg)
+                next_nodes.append(child)
+                continue
+            if not isinstance(child, list):
+                continue
+            if sel == "*":
+                for index, item in enumerate(child):
+                    sid = _semantic_id(item)
+                    next_prefixes.append(f"{seg}.{sid}" if sid else f"{seg}[{index}]")
+                    next_nodes.append(item)
+                continue
+            index = _selector_index(child, sel)
+            if index is None:
+                continue
+            sid = _semantic_id(child[index])
+            next_prefixes.append(f"{seg}.{sid}" if sid else f"{seg}[{index}]")
+            next_nodes.append(child[index])
+        prefixes, nodes = next_prefixes, next_nodes
+        if not prefixes:
+            return []
+    return prefixes
+
+
+def _semantic_id(item: Any) -> str | None:
+    if not isinstance(item, dict):
+        return None
+    for id_key in SEMANTIC_ID_KEYS:
+        value = item.get(id_key)
+        if isinstance(value, str) and value:
+            return value
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -254,6 +405,44 @@ async def get_working_envelope(
         )
         await save_envelope(session, envelope)
     return envelope
+
+
+async def fork_working_draft(
+    session: AsyncSession,
+    project_id: str,
+    doc_type: DocType,
+    pointer: ProjectDocPointer,
+    envelope: DocumentVersionEnvelope,
+) -> DocumentVersionEnvelope:
+    """当前工作版本就是已确认版本时，先 fork 一份草稿再改。
+
+    直接改已确认的那一版会让「确认过的快照」被就地篡改，下游引用它的版本号
+    却不变——那是最难查的一类不一致。
+    """
+    if pointer.confirmed_version is None or pointer.working_version != pointer.confirmed_version:
+        return envelope
+    new_version = pointer.confirmed_version + 1
+    await session.execute(
+        text(
+            """
+            UPDATE project_doc_pointers
+            SET working_version = :new_version, updated_at = NOW()
+            WHERE project_id = :project_id AND doc_type = :doc_type
+            """
+        ),
+        {"project_id": project_id, "doc_type": doc_type, "new_version": new_version},
+    )
+    pointer.working_version = new_version
+    return DocumentVersionEnvelope(
+        project_id=project_id,
+        doc_type=doc_type,
+        version=new_version,
+        lifecycle_status="draft",
+        data=copy.deepcopy(envelope.data),
+        field_sources=copy.deepcopy(envelope.field_sources),
+        dependencies=copy.deepcopy(envelope.dependencies),
+        outdated_reason=None,
+    )
 
 
 def log_document_persist(

@@ -17,9 +17,11 @@ from app.schemas.document_envelope import (
     FieldPatchRequest,
     ResetDraftRequest,
     RevisionPreview,
+    WarningFixRequest,
 )
 from app.services import document_envelope as doc_service
 from app.services import projects as project_service
+from app.services import warning_fix as warning_fix_service
 
 router = APIRouter(prefix="/api/projects/{project_id}/docs", tags=["documents"])
 decision_router = APIRouter(prefix="/api/projects/{project_id}/decisions", tags=["decisions"])
@@ -131,6 +133,28 @@ async def audit_document_endpoint(
     report = await doc_service.audit_document(session, project_id, doc_type)
     await session.commit()
     return report
+
+
+@router.post("/{doc_type}/warnings/fix")
+async def fix_document_warnings(
+    project_id: str,
+    doc_type: DocType,
+    req: WarningFixRequest,
+    user: UserDep,
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    """一键修复当前审计的全部软警告；只改警告点名的字段，改完立刻复审。"""
+    await project_service.get_project(session, project_id, str(user["id"]))
+    envelope, result = await warning_fix_service.fix_audit_warnings(
+        session, project_id, doc_type, req
+    )
+    await session.commit()
+    pointer = await doc_service.get_or_create_pointer(session, project_id, doc_type)
+    return {
+        "pointer": pointer.model_dump(),
+        "envelope": envelope.model_dump(),
+        "fix": result.model_dump(),
+    }
 
 
 @router.post("/{doc_type}/confirm")

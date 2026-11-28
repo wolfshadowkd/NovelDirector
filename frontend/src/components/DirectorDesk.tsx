@@ -28,7 +28,7 @@ const CHECK_LABEL: Record<string, string> = {
   C7_prop: "必现的具体物至少出现 2 个",
   C8_pov: "没有视角越界（写他人内心）",
   C9_leak: "没有提前透露禁区的真相",
-  C10_length: "字数落在平台要求的区间内（代码数出来的，不问模型）",
+  C10_length: "字数落在目标区间内（目标 ±10%，代码数出来的）",
   // 旧报告里的历史 check_id，保留以免老数据渲染成空白
   C2_waypoints: "必达路标必须全部兑现",
   C3_exit_hook: "章末钩子必须落地",
@@ -444,6 +444,10 @@ export function DirectorDesk({
   const [gateDetail, setGateDetail] = useState<ChapterGateDetail | null>(null);
   /** 最近一次 409 的针对性提示，比笼统的 errorText 更有用 */
   const [execHint, setExecHint] = useState<string | null>(null);
+  /** 跨章结算失败的原因，就地显示在按钮上方。
+   *  报告区在页面底部，顶部那条 notice 常常在视野外——作者点了「确认定稿并跨章」
+   *  看到的就是"没反应"，实际是错误提示在屏幕另一头。 */
+  const [commitError, setCommitError] = useState<string | null>(null);
   const inFlightRef = useRef(false);
 
   // 缺项清单可能来自视图（gate_detail）或 409 的 details，形状不同；统一在这里
@@ -452,6 +456,20 @@ export function DirectorDesk({
     () => normalizeFailedChecks(gateDetail?.failed_checks),
     [gateDetail]
   );
+
+  /**
+   * 闸门判死、作者还没放行：此时库里没有 `is_current` 版本，跨章结算必然被拒。
+   *
+   * 以前这个状态下按钮照常显示「确认定稿并跨章」，点下去后端回一句
+   * 「本章正文还没入库」——正文明明在库里，只是被闸门以 `is_current=false` 落库。
+   * 作者的正确动作是"人工放行"或"先改掉未过项"，而那个按钮在页面另一块区域。
+   * 现在按钮自己改道：点一次 → 填放行理由 → 放行 → 继续结算。
+   */
+  const gateBlocked =
+    !!execCtx &&
+    !execCtx.is_committed &&
+    !gateDetail?.override &&
+    (execCtx.status === "needs_human" || gateDetail?.verdict === "REJECT");
 
   /**
    * 「一键精修」的目标项：直接取自 `review_result`，不取 `gateDetail`。
@@ -606,6 +624,7 @@ export function DirectorDesk({
   async function handleFinalizeGate() {
     setExecBusy("gate");
     setExecHint(null);
+    setCommitError(null);
     try {
       const finalCtx = await api.finalizeChapterGate(projectId, chapter.id, 1);
       setExecCtx(finalCtx);
@@ -642,6 +661,7 @@ export function DirectorDesk({
     setExecBusy("refine");
     setExecHint(null);
     setRefineError(null);
+    setCommitError(null);
     try {
       const next = await api.refineChapterWithAI(projectId, chapter.id);
       setExecCtx(next);
@@ -693,27 +713,67 @@ export function DirectorDesk({
     }
   }
 
-  async function handleOverrideGate() {
-    const reason = window.prompt(
-      "人工放行需要留下理由（会写进 chapters.gate_detail.override，可追溯）：\n" +
-        "例如「开篇留白是刻意的，第 2 章回收」"
-    );
-    if (!reason || reason.trim().length < 2) return;
+  /**
+   * 人工放行的理由输入框。把"为什么被拦"写进对话框，作者才知道自己在放行什么。
+   *
+   * 用 `window.prompt` 而不是自建弹窗：这里必须**阻塞**——理由没填就不能往下走，
+   * 而自建弹窗一旦被 Esc 关掉，作者会以为放行成功了。
+   */
+  function askOverrideReason(): string {
+    const verdict = gateDetail?.verdict ? String(gateDetail.verdict) : "未通过";
+    const head =
+      `质量闸门判 ${verdict}` +
+      (failedChecks.length > 0 ? `（${failedChecks.length} 项未过）` : "") +
+      "：\n";
+    const items = failedChecks
+      .slice(0, 5)
+      .map(
+        (c) =>
+          `· ${c.check_id} — ${CHECK_LABEL[c.check_id] ?? c.question ?? "见审查报告"}`
+      )
+      .join("\n");
+    const more =
+      failedChecks.length > 5 ? `\n· 还有 ${failedChecks.length - 5} 项…` : "";
+    const tail =
+      "\n\n放行后本章会以「人工放行」状态定稿并推进跨章结算，" +
+      "理由会写进 chapters.gate_detail.override（可追溯）。\n" +
+      "请输入放行理由（至少 2 个字）：";
+    return window.prompt(head + (items ? `${items}${more}` : "（未记录具体缺项）") + tail) ?? "";
+  }
+
+  /** 人工放行。返回是否成功，供「放行并定稿」串联下一步。 */
+  async function handleOverrideGate(reasonInput?: string): Promise<boolean> {
+    const reason = (reasonInput ?? askOverrideReason()).trim();
+    if (reason.length < 2) {
+      if (reason) setLocalNotice("放行理由至少 2 个字，否则无法追溯。");
+      return false;
+    }
     setExecBusy("override");
+    setCommitError(null);
     try {
-      await api.overrideChapterGate(projectId, chapter.id, reason.trim());
+      await api.overrideChapterGate(projectId, chapter.id, reason);
       setGateDetail((prev) => ({
         ...(prev ?? {}),
-        override: { reason: reason.trim(), at: new Date().toISOString() },
+        override: { reason, at: new Date().toISOString() },
       }));
       setLocalNotice("✅ 已人工放行本章，放行理由已记录。");
       await loadExecutionContext();
       onChanged();
+      return true;
     } catch (err) {
-      setLocalNotice(errorText(err));
+      const msg = errorText(err);
+      setCommitError(`人工放行失败：${msg}`);
+      setLocalNotice(msg);
+      return false;
     } finally {
       setExecBusy(null);
     }
+  }
+
+  /** 闸门判死时的定稿入口：先人工放行（填理由），再跨章结算。 */
+  async function handleOverrideThenCommit() {
+    if (!(await handleOverrideGate())) return;
+    await handleCommitRollover(false);
   }
 
   async function handleRegeneratePressure() {
@@ -742,15 +802,36 @@ export function DirectorDesk({
     }
   }
 
-  async function handleCommitRollover() {
+  /**
+   * 跨章结算。
+   *
+   * `allowOverrideChain`：后端回 `GATE_NOT_PASSED` 时自动接着弹人工放行。
+   * 这条是给"前端状态过期"兜底的——正常情况下 `gateBlocked` 已经让按钮改道，
+   * 根本走不到这里。只链一层，放行失败或理由没填就停。
+   */
+  async function handleCommitRollover(allowOverrideChain = true) {
     setExecBusy("commit");
+    setCommitError(null);
     try {
       const commCtx = await api.commitAndRolloverChapter(projectId, chapter.id);
       setExecCtx(commCtx);
+      if (commCtx.gate_detail) setGateDetail(commCtx.gate_detail);
       setLocalNotice("✅ 本章终稿状态已对账并提交！已封印 Canon 快照，成功推进跨章起跑线。");
       onChanged();
     } catch (err) {
-      setLocalNotice(errorText(err));
+      const msg = errorText(err);
+      // 就地显示：这条错误决定作者下一步做什么，不能只写进视野外的顶部 notice。
+      setCommitError(msg);
+      setLocalNotice(msg);
+      if (err instanceof ApiError && err.code === "GATE_NOT_PASSED" && allowOverrideChain) {
+        // 后端说得很清楚："闸门判 REJECT，草稿在库里但没置为定稿版本"。
+        // 用它的 details 补上前端缺的快照，然后直接进入放行流程。
+        const details = (err.details ?? {}) as ChapterGateDetail;
+        setGateDetail((prev) => ({ ...(prev ?? {}), ...details }));
+        // 不在这里清 busy：放行对话框是阻塞的，清掉会让按钮在串联过程中重新可点。
+        await handleOverrideThenCommit();
+        return;
+      }
     } finally {
       setExecBusy(null);
     }
@@ -759,7 +840,8 @@ export function DirectorDesk({
   async function handleFinalize() {
     if (!workingState?.session) {
       if (execCtx && !execCtx.is_committed) {
-        await handleCommitRollover();
+        // 闸门判死的章节走"放行 → 结算"，否则会被后端拒成 GATE_NOT_PASSED
+        await (gateBlocked ? handleOverrideThenCommit() : handleCommitRollover());
         return;
       }
       setLocalNotice("当前章节已接入 Director v3.0 推演；如需终稿入库发布，请前往正文与校审台点击「🏆 定稿并入库」。");
@@ -993,10 +1075,20 @@ export function DirectorDesk({
                     <button
                       className="primary small"
                       disabled={!!execBusy}
-                      onClick={handleCommitRollover}
-                      title="对账本章状态并提交 Canon 快照，推进跨章结算"
+                      onClick={gateBlocked ? handleOverrideThenCommit : () => void handleCommitRollover()}
+                      title={
+                        gateBlocked
+                          ? "闸门未过：先人工放行（需填理由），再推进跨章结算"
+                          : "对账本章状态并提交 Canon 快照，推进跨章结算"
+                      }
                     >
-                      {execBusy === "commit" ? <Spinner /> : "跨章对账结算"}
+                      {execBusy === "commit" ? (
+                        <Spinner />
+                      ) : gateBlocked ? (
+                        "🔓 人工放行并跨章"
+                      ) : (
+                        "跨章对账结算"
+                      )}
                     </button>
                   )}
                   {chapter.status !== "finalized" && onOpenManuscript && (
@@ -1411,7 +1503,7 @@ export function DirectorDesk({
                     <button
                       type="button"
                       className="ghost"
-                      onClick={handleOverrideGate}
+                      onClick={() => void handleOverrideGate()}
                       disabled={!!execBusy}
                       style={{ borderColor: "#e74c3c", color: "#ff7b72" }}
                     >
@@ -1552,7 +1644,7 @@ export function DirectorDesk({
                           <b style={{ color: "#e6c387", fontSize: "14px" }}>✨ AI 一键精修</b>
                           <div className="muted small" style={{ marginTop: "2px", lineHeight: 1.65 }}>
                             把下面 {refineTargets.length} 项未过问题一次性交给编辑：
-                            先补缺的戏 → 把字数补到平台区间 → 再改说明 → 最后删水。
+                            先补缺的戏 → 把字数补到目标区间（±10%）→ 再改说明 → 最后删水。
                             完成后自动复检，并输出精修后的完整文章。
                           </div>
                         </div>
@@ -1834,20 +1926,56 @@ export function DirectorDesk({
                         </div>
                       )}
 
-                      <div style={{ display: "flex", justifyContent: "flex-end", marginTop: "12px", gap: "10px" }}>
-                        {!execCtx.is_committed && (
-                          <button
-                            className="primary"
-                            onClick={handleCommitRollover}
-                            disabled={!!execBusy}
-                            style={{ background: "#238636", borderColor: "#2ea043" }}
+                      <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: "8px", marginTop: "12px" }}>
+                        {/* 闸门判死时先把话说清楚，而不是让作者点一次空转 */}
+                        {gateBlocked && !commitError && (
+                          <div
+                            className="muted small"
+                            style={{ fontSize: "12px", textAlign: "right", maxWidth: "620px", color: "#f0d5a3", lineHeight: 1.6 }}
                           >
-                            {execBusy === "commit" ? <Spinner label="对账提交中…" /> : "🔒 确认定稿并跨章结算 (Commit & Rollover)"}
-                          </button>
+                            ⚠️ 质量闸门判 {String(gateDetail?.verdict ?? "未通过")}
+                            {failedChecks.length > 0 ? `（${failedChecks.length} 项未过）` : ""}：
+                            草稿已保存但未置为定稿版本，直接跨章结算会被拒绝。
+                            点右侧按钮会先让你填放行理由；也可以先点「AI 一键精修」把问题改掉。
+                          </div>
                         )}
-                        <button className="ghost" onClick={onOpenManuscript}>
-                          前往正文校审与导出 →
-                        </button>
+                        {commitError && (
+                          <div style={{ fontSize: "12px", textAlign: "right", maxWidth: "620px", color: "#ff7b72", lineHeight: 1.6 }}>
+                            {commitError}
+                          </div>
+                        )}
+                        <div style={{ display: "flex", justifyContent: "flex-end", gap: "10px" }}>
+                          {!execCtx.is_committed && (
+                            <button
+                              className="primary"
+                              onClick={gateBlocked ? handleOverrideThenCommit : () => handleCommitRollover()}
+                              disabled={!!execBusy}
+                              title={
+                                gateBlocked
+                                  ? "闸门未过：先人工放行（需填理由），再推进跨章结算"
+                                  : "对账本章状态并提交 Canon 快照，推进跨章结算"
+                              }
+                              style={
+                                gateBlocked
+                                  ? { background: "#8b2f2f", borderColor: "#e74c3c" }
+                                  : { background: "#238636", borderColor: "#2ea043" }
+                              }
+                            >
+                              {execBusy === "commit" ? (
+                                <Spinner label="对账提交中…" />
+                              ) : execBusy === "override" ? (
+                                <Spinner label="放行中…" />
+                              ) : gateBlocked ? (
+                                "🔓 人工放行并跨章结算"
+                              ) : (
+                                "🔒 确认定稿并跨章结算 (Commit & Rollover)"
+                              )}
+                            </button>
+                          )}
+                          <button className="ghost" onClick={onOpenManuscript}>
+                            前往正文校审与导出 →
+                          </button>
+                        </div>
                       </div>
                     </>
                   )}
@@ -1872,7 +2000,11 @@ export function DirectorDesk({
                       </p>
                     </div>
                     {!execCtx.is_committed && (
-                      <button className="primary" onClick={handleCommitRollover} disabled={!!execBusy}>
+                      <button
+                        className="primary"
+                        onClick={gateBlocked ? handleOverrideThenCommit : () => void handleCommitRollover()}
+                        disabled={!!execBusy}
+                      >
                         {execBusy === "commit" ? <Spinner label="对账提交中…" /> : "🚀 立即执行终稿对账"}
                       </button>
                     )}

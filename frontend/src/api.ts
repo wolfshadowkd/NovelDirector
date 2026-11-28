@@ -878,8 +878,12 @@ export const api = {
         target_words: number;
         beat_count: number;
         beat_words: number;
+        /** 平台档案区间（只作参考展示） */
         range_min: number;
         range_max: number;
+        /** 验收区间：目标 ±10% */
+        accept_min: number;
+        accept_max: number;
       };
       current_word_count: number | null;
       needs_rerender: boolean;
@@ -1805,6 +1809,20 @@ export const api = {
         method: "POST",
       },
     ),
+
+  fixDocumentWarnings: (
+    projectId: string,
+    docType: import("./types").DocType,
+    expectedWorkingVersion: number,
+  ) =>
+    request<{
+      pointer: import("./types").ProjectDocPointer;
+      envelope: import("./types").DocumentVersionEnvelope;
+      fix: import("./types").WarningFixResult;
+    }>(`/api/projects/${projectId}/docs/${docType}/warnings/fix`, {
+      method: "POST",
+      body: JSON.stringify({ expected_working_version: expectedWorkingVersion }),
+    }),
 
   confirmDocument: (
     projectId: string,

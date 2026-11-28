@@ -20,6 +20,8 @@ from __future__ import annotations
 import re
 from typing import Any, Iterable
 
+from app.services.length import accept_band
+
 __all__ = [
     "CHECKLIST",
     "HARD_CHECKS",
@@ -101,15 +103,15 @@ ROUTE: dict[str, str] = {
 
 #: 字数检查的固定 id / 问题。前端按 id 出人话标签，改 id 等于改契约。
 LENGTH_CHECK_ID = "C10_length"
-LENGTH_CHECK_QUESTION = "本章字数是否落在平台要求的区间内（低于下限即不达标）？"
+LENGTH_CHECK_QUESTION = "本章字数是否落在目标的可接受区间内（目标 ±10%）？"
 
 
 def length_check(
     words: int,
     *,
     target_words: int,
-    range_min: int,
-    range_max: int,
+    accept_min: int = 0,
+    accept_max: int = 0,
 ) -> dict[str, Any]:
     """字数判定：**代码数，不问模型**。
 
@@ -117,10 +119,21 @@ def length_check(
     "节奏紧凑、信息密度高"，而平台只认字数。所以它不进 9 条清单，而是在模型
     答完之后由代码补一条，`decide()` 照样把它算进硬项。
 
+    **判定区间是"目标 ±10%"，不是平台区间**（2026-11-28）：作者把单章定成
+    2500 时，2707 字只多 8%，属于"大约 2500 字"，不该被判超限要求删稿；
+    而 2000 字差目标 20%，反倒该判不足。`accept_min/accept_max` 由
+    `length.accept_band()` 算好传进来；没传就按目标现算（老调用点不必改）。
+
     返回 `CheckItem` 的形状（dict），由调用方转成模型对象——`gate.py` 不依赖
     pydantic schema，保持这个模块可以单独测试。
     """
-    if range_min <= words <= range_max:
+    target = int(target_words or 0)
+    low = int(accept_min or 0)
+    high = int(accept_max or 0)
+    if low <= 0 or high <= 0:
+        low, high = accept_band(target)
+    if high <= 0:
+        # 没有目标也没有区间 = 没有字数计划，不该凭空判不合格。
         return {
             "check_id": LENGTH_CHECK_ID,
             "question": LENGTH_CHECK_QUESTION,
@@ -129,16 +142,27 @@ def length_check(
             "fix": "",
         }
 
-    if words < range_min:
-        need = max(0, int(target_words) - words)
-        evidence = f"实际 {words} 字，平台区间 {range_min}–{range_max}（目标 {target_words}）"
+    band = f"目标 {target or high} 字，可接受 {low}–{high}"
+
+    if low <= words <= high:
+        return {
+            "check_id": LENGTH_CHECK_ID,
+            "question": LENGTH_CHECK_QUESTION,
+            "passed": True,
+            "evidence": "",
+            "fix": "",
+        }
+
+    if words < low:
+        need = max(0, target - words) if target > 0 else max(0, low - words)
+        evidence = f"实际 {words} 字，{band}"
         fix = (
             f"还差约 {need} 字到目标。补新的动作、对话与冲突把篇幅写开，"
             "不许用环境描写、心理独白、排比和比喻凑字数。"
         )
     else:
-        over = words - range_max
-        evidence = f"实际 {words} 字，平台区间 {range_min}–{range_max}（目标 {target_words}）"
+        over = words - high
+        evidence = f"实际 {words} 字，{band}"
         fix = f"超出上限 {over} 字：删重复桥段与空转描写，**不要删事件**。"
 
     return {
