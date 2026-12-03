@@ -80,6 +80,19 @@ class ManifestEntry(BaseModel):
     reason: str
 
 
+class GenesisUpstream(BaseModel):
+    """这份初始状态是照着哪几版上游推出来的。
+
+    没有它，`projects.genesis` 就只是一段孤立的事实——圣经重生成之后，没人
+    说得清「初始状态还算不算数」。`0` 表示「旧数据没记录」，调用方据此要求
+    作者重新校验一次，而不是默认它还有效。
+    """
+
+    bible_version: int = 0
+    kernel_version: int = 0
+    opening_anchor_version: int = 0
+
+
 class GenesisV2(BaseModel):
     """由后端组装 state_id、anchor、deterministic manifest 后落库的完整 Genesis"""
 
@@ -90,6 +103,7 @@ class GenesisV2(BaseModel):
     excluded_events: list[str] = Field(default_factory=list)
     state: GenesisLLMOutput
     initialization_manifest: list[ManifestEntry] = Field(default_factory=list)
+    upstream: GenesisUpstream | None = None
 
     # -----------------------------------------------------------------------
     # 向下兼容属性桥接

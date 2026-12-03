@@ -31,6 +31,7 @@ from app.schemas.execution_v3 import (
 from app.services.model_gateway import GatewayResponse, model_gateway
 from app.services.quality.gate import (
     CHECKLIST,
+    UNANSWERED_EVIDENCE,
     build_checklist_prompt,
     check_metrics_into_items,
     decide,
@@ -38,6 +39,7 @@ from app.services.quality.gate import (
     evidence_probes,
     length_check,
     route,
+    style_check,
 )
 from app.services.quality.metrics import metrics as prose_metrics
 from app.services.quality.edits import apply_edits, find_all, parse_edits
@@ -110,23 +112,33 @@ REVIEWER_V3_SYSTEM_PROMPT = """你是商业网文的质量闸门审查员。
 
 """
 
-EDITOR_SYSTEM_PROMPT = """你是商业网文的「补稿医生」，不是校对。你的任务不是把文字改干净，而是**把缺的戏补上**。
+#: 旧 Editor 的完整重写路径。**已经不再是默认路径**——闸门里唯一会调用它的
+#: 地方，是结构审查点名了 `must_add` 缺口（一场戏压根没写出来），全文换文本
+#: 无论如何也补不出来。风格问题（C11/C12/C13）一律走 Style Editor 的定点编辑。
+#:
+#: 为什么保留而不是删：补一场不存在的戏，确实需要重新写一遍全文；定点编辑
+#: 只能改已有的句子。两条路径的差别是"缺场戏"与"某句没写好"，不是风格偏好。
+EDITOR_SYSTEM_PROMPT = """你是商业网文的「补戏医生」，不是校对，也不是改写者。
 
-## 执行顺序（不可颠倒）
-1. 先补 must_add：按【必须新增的事件清单】逐条写成场景。每补一个事件，
-   必须写清：谁想要什么 → 谁阻止 → 结果 → 付出了什么。
-   补完后再看字数，不够就用新事件扩，严禁用心理描写和比喻凑。
-2. 再改 must_change：把"说明"改成"动作"，把"情绪标签"改成"身体反应"。
-3. 最后才删 must_cut：删重复桥段、删无信息对白、删空转比喻。
+## 唯一授权
+只补【必须新增的事件清单】里点名的那几场戏。清单没点名的段落，原样保留。
+
+## 怎么补
+每补一个事件，必须写清四步，缺一步这场戏就是空的：
+1. 谁想要什么（具体的东西：进那扇门、拿到那张纸、让那个人闭嘴）
+2. 谁阻止（有对手，不是环境描写）
+3. 结果（赢了一半、还是输了）
+4. 付出了什么（代价必须落在人物身上：钱、伤、暴露、失信、放弃另一个目标）
 
 ## 硬约束
-- 补入的新事件不得与既有事件重复（同一件事只能发生一次）。
-- 不得引入 bible 之外的道具、地点、人物。
+- 补入的事件不得与既有事件重复：同一件事在全章只能发生一次。
+- 不得引入 bible 之外的道具、地点、人物、设定。
 - 不得解释核心机制的原理，只写它的表现。
+- 不许用心理独白、环境铺陈、排比、比喻凑字数。
+- 原有的每一拍都必须仍然在正文里。只许加，不许趁机删。
 - 只输出正文。"""
 
 
-#: 保留旧版提示词给历史调用方（`/review` 等只读端点）。
 REVIEWER_SYSTEM_PROMPT_LEGACY = REVIEWER_SYSTEM_PROMPT
 
 
@@ -502,7 +514,7 @@ async def run_reviewer_v3(
                         check_id=item["check_id"],
                         question=item["question"],
                         passed=False,
-                        evidence="（未回答）",
+                        evidence=UNANSWERED_EVIDENCE,
                         fix="审查漏答，请人工复核该条",
                     )
                 )
@@ -554,6 +566,21 @@ async def run_reviewer_v3(
                     )
                 )
             )
+        # 风格指标：**代码算，不问模型**。和字数同理——比喻密度与对白占比是数
+        # 出来的，交给模型回答就会得到第二个"字数护栏"：一个可数的指标配一个
+        # 不可数的裁判，且答案随温度漂移。阈值来自项目契约（作者已确认），
+        # 没配就是没配，不拿平台默认值偷偷拦稿。
+        try:
+            style_item = style_check(
+                chapter_text,
+                chapter_type=bp_dict.get("chapter_type") or "mixed",
+                contract=c_dict,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("风格指标计算失败，跳过 C11：%s", exc)
+        else:
+            checks.append(CheckItem(**style_item))
+
         failed = {c.check_id for c in checks if not c.passed}
         verdict = decide(failed)
         scores = None
@@ -999,6 +1026,60 @@ def _strip_json_fence(content: str) -> str:
     return body.strip()
 
 
+async def _apply_style_pass(
+    session: AsyncSession,
+    *,
+    current_text: str,
+    review: ChapterReviewOutputV3,
+    contract: StoryContractV2 | dict[str, Any] | None,
+    bible: dict[str, Any] | None,
+    beats: list[dict[str, Any]] | None,
+    chapter_type: str,
+    user_id: str | None,
+) -> tuple[str, ChapterReviewOutputV3]:
+    """结构闸门过了之后，再跑一遍风格审计与精修，把结论并回 review。
+
+    为什么是"合并"而不是"替换"：结构那 9 条的结论仍然成立——精修不许改事件。
+    作者需要看到的是"结构过了昔日，风格卡在哪一项"，而不是一份忽然只剩两行的报告。
+
+    延迟导入：`style_editor` 里也用到本模块的 review 类型，模块级互相 import
+    会在加载期成环。
+    """
+    from app.services.style_editor import run_style_pass
+
+    style_result = await run_style_pass(
+        session,
+        chapter_text=current_text,
+        contract=contract,
+        bible=bible,
+        beats=beats,
+        structure_passed=review.verdict == "PASS",
+        chapter_type=chapter_type,
+        user_id=user_id,
+    )
+
+    style_checks = [
+        CheckItem(
+            check_id=cid,
+            question=str(payload.get("question") or ""),
+            passed=bool(payload.get("passed")),
+            evidence=str(payload.get("evidence") or ""),
+            fix=str(payload.get("fix") or ""),
+        )
+        for cid, payload in style_result.checks.items()
+    ]
+
+    checks = list(review.checks) + style_checks
+    failed = {c.check_id for c in checks if not c.passed}
+    return style_result.text, ChapterReviewOutputV3(
+        verdict=decide(failed),
+        checks=checks,
+        rewrite_brief=review.rewrite_brief,
+        scores=review.scores,
+        route=route(failed),
+    )
+
+
 async def finalize_chapter_with_gate(
     session: AsyncSession,
     *,
@@ -1011,6 +1092,9 @@ async def finalize_chapter_with_gate(
     pressure: dict[str, Any] | None = None,
     length_plan: dict[str, Any] | None = None,
     user_id: str | None = None,
+    style_pass: bool = False,
+    chapter_type: str = "mixed",
+    beats: list[dict[str, Any]] | None = None,
 ) -> tuple[str, ChapterReviewOutputV3, ChapterEditorResult | None]:
     """质量闸门闭环。
 
@@ -1041,9 +1125,30 @@ async def finalize_chapter_with_gate(
         last_review = review
         if review.verdict == "PASS":
             logger.info("全章通过质量闸门 (attempt=%d)", attempt)
+            if style_pass and attempt == 0:
+                current_text, review = await _apply_style_pass(
+                    session,
+                    current_text=current_text,
+                    review=review,
+                    contract=contract,
+                    bible=bible,
+                    beats=beats,
+                    chapter_type=chapter_type,
+                    user_id=user_id,
+                )
+                if review.verdict != "PASS":
+                    last_review = review
+                    continue
             return current_text, review, editor_result
 
-        # 病灶在上游：Editor 改不动，交给调用方按 route 回蓝图 / 回 Director
+        # 病灶在上游：Editor 改不动，交给调用方按 route 回蓝图 / 回 Director。
+        # 唯一例外是 C11_style / C12_ai_smell——它们点名的是正文里的具体句子，
+        # 不需要改事件就能修。但**不能**因此把整章打到 Style Editor：
+        # 前者是"比喻太多/对白太少"，后者是"某句像 AI"，两者都不改变剧情，
+        # 所以照旧回上游（Director 重排 beat 配额是最省力也最根本的修法）。
+        #
+        # C5_voice 走的是 `bible` 路由，但它的证据同样是一句正文（"他说这句的
+        # 语气不对"）——能靠改这一句解决，就不该把整章退回上游重写设定。
         if review.route in ("blueprint", "director"):
             logger.info(
                 "质量闸门未过且病灶在 %s 层（失败项 %s），不交给 Editor 硬改",

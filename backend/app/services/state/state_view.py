@@ -143,14 +143,27 @@ async def load_state(session: AsyncSession, project_id: str) -> dict[str, Any]:
         """,
         pid=project_id,
     )
-    world = await fetch_one(
+    # 运行时列（plugin_state / loop_policy）都在 world_runtime_state，不再拼 Bible
+    # rules / power_system 已经是 Bible 内容，从 v3 聚合投影取。
+    runtime = await fetch_one(
         session,
-        """
-        SELECT current_version, rules, power_system, plugin_state, loop_policy
-        FROM world_bibles WHERE project_id = :pid
-        """,
+        "SELECT plugin_state, loop_policy FROM world_runtime_state WHERE project_id = :pid",
         pid=project_id,
     )
+    from app.services import bible_store
+
+    aggregate = await bible_store.current_bible(session, project_id)
+    document = aggregate.to_legacy_dict() if aggregate is not None else {}
+    systems = [s for s in (document.get("power_systems") or []) if isinstance(s, dict)]
+    world = {
+        "current_version": aggregate.version if aggregate is not None else 0,
+        "rules": (document.get("world") or {}).get("world_rules")
+        or document.get("world_rules")
+        or [],
+        "power_system": {"systems": systems} if systems else {},
+        "plugin_state": (runtime or {}).get("plugin_state") or {},
+        "loop_policy": (runtime or {}).get("loop_policy"),
+    }
     goals = await fetch_all(
         session,
         """

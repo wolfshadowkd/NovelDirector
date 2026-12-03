@@ -122,7 +122,7 @@ def test_resolve_accepts_handle_uuid_and_unique_label():
 
 #: 真实故障（2026-11-14 turn 7）：模型写 `{"type":"world","id":"g3"}`。`g3` 是
 #: **目标**的代号，解析器当时只看全局代号表，换出了 goal 的 UUID，硬过滤拿它
-#: 去 `world_bibles` 查不到 → 一个「让世界威胁等级上升」的合法选项被判死。
+#: 去 `world_runtime_state` 查不到 → 一个「让世界威胁等级上升」的合法选项被判死。
 GOAL = "99999999-9999-9999-9999-999999999999"
 
 

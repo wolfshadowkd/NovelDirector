@@ -395,6 +395,47 @@ _ANCHOR = {
     "excluded_events": ["好友牺牲"],
 }
 
+#: 一份骨架级 Bible：核心字段齐、扩写期字段（外貌 / 硬边界 / 揭示清单）为空。
+#: 刻意不带 `lifecycle_status`——真实客户端传的就是 `NovelBibleV2`，它没有这个键。
+_BLUEPRINT_BIBLE = {
+    "world": {"background": "被黑雾笼罩的城市", "world_rules": []},
+    "power_systems": [
+        {
+            "system_id": "ps_anchor",
+            "name": "时间锚点",
+            "limitations_and_costs": ["每次回溯消耗十年寿命"],
+            "hard_rules": [],
+            "benefits_or_uses": ["短暂回溯五分钟"],
+        }
+    ],
+    "locations": [
+        {"location_id": "loc_1", "name": "钟楼", "strategic_value": "主角据点"},
+        {"location_id": "loc_2", "name": "黑雾区", "strategic_value": "威胁来源"},
+        {"location_id": "loc_3", "name": "旧港区", "strategic_value": "补给目标"},
+    ],
+    "factions": [{"faction_id": "fac_1", "name": "守夜人"}],
+    "key_items": [{"item_id": "item_1", "name": "铜怀表", "physical_appearance": ""}],
+    "characters": [
+        {
+            "character_id": "char_mc",
+            "name": "林澈",
+            "role_tier": "protagonist",
+            "gender": "男",
+            "age": "24",
+            "appearance": "",
+        }
+    ],
+    "mystery_registry": [
+        {
+            "mystery_id": "mys_1",
+            "title": "钟声来源",
+            "truth_summary": "钟声来自城底的古代计时器",
+            "reveal_stage": "early",
+            "must_hide_until_reveal": [],
+        }
+    ],
+}
+
 #: 除 reveal_plan 外全部闭合的 Bible——正是作者那次"已完成"的状态
 _CLOSED_BIBLE_EXCEPT_REVEAL_PLAN = {
     "bible_version": "2.0",
@@ -479,3 +520,49 @@ async def test_genesis_still_blocks_on_world_defects(client, project):
     # reveal_plan 属于 advisory，可以出现在 details.advisory 里，但不能进拦截清单
     assert "reveal_plan" not in joined
     assert any("reveal_plan" in a for a in err["details"]["advisory"])
+
+
+@pytest.mark.asyncio
+async def test_genesis_allows_blueprint_ready_bible_without_expansion_fields(client, project):
+    """新流程：圣经处于 blueprint_ready 骨架阶段时，跳过扩写期字段校验直接放行 Genesis。"""
+    project_id = project["project"]["id"]
+    blueprint_bible = {"lifecycle_status": "blueprint_ready", **_BLUEPRINT_BIBLE}
+    res = await client.post(
+        f"/api/projects/{project_id}/genesis/generate",
+        json={"bible": blueprint_bible, "selected_anchor": _ANCHOR},
+    )
+    assert res.status_code == 200, res.text
+
+
+@pytest.mark.asyncio
+async def test_genesis_reads_lifecycle_from_store_when_payload_omits_it(
+    client, project, session_factory
+):
+    """回归：阶段判定必须看库里工作版本，不能只看 payload。
+
+    payload 是 `NovelBibleV2`，天生没有 `lifecycle_status`；草稿写入还会显式
+    剥掉这个键。只看 payload 就永远判成「完整圣经」，于是 `hard_rules` /
+    `must_hide_until_reveal` / `physical_appearance` 这些**扩写期**字段把
+    Genesis 挡在第 4 步——而 Genesis 根本不消费它们。
+    """
+    from sqlalchemy import text
+
+    from app.services import bible_store
+
+    project_id = project["project"]["id"]
+    async with session_factory() as session:
+        aggregate = await bible_store.write_legacy_document(
+            session, project_id, dict(_BLUEPRINT_BIBLE), source="test"
+        )
+        await session.execute(
+            text("UPDATE bibles SET lifecycle_status = 'blueprint_ready' WHERE id = :bid"),
+            {"bid": aggregate.id},
+        )
+        await session.commit()
+
+    # 刻意不带 lifecycle_status
+    res = await client.post(
+        f"/api/projects/{project_id}/genesis/generate",
+        json={"bible": dict(_BLUEPRINT_BIBLE), "selected_anchor": _ANCHOR},
+    )
+    assert res.status_code == 200, res.text

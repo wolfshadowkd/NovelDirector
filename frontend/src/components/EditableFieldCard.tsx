@@ -20,6 +20,11 @@ interface EditableFieldCardProps {
   label: string;
   value: any;
   sourceType?: FieldControlType;
+  /**
+   * 按字段语义受保护（如 Kernel 的 must_preserve）：与「谁写的」无关，
+   * 这个字段的定义就是作者事实，AI 不许改写。来源标记不再替它撒谎。
+   */
+  protectedField?: boolean;
   isConfirmedDoc?: boolean;
   workingVersion: number;
   multiline?: boolean;
@@ -39,6 +44,7 @@ export const EditableFieldCard: React.FC<EditableFieldCardProps> = ({
   label,
   value,
   sourceType,
+  protectedField = false,
   isConfirmedDoc: _isConfirmedDoc = false,
   workingVersion,
   multiline = false,
@@ -76,12 +82,21 @@ export const EditableFieldCard: React.FC<EditableFieldCardProps> = ({
 
   const isUserInput = sourceType === "user_input";
   const isUserEdited = sourceType === "user_edited";
+  /** 不可被 AI 改写：作者亲手改过，或字段本身按定义属于作者。 */
+  const isProtected = isUserInput || protectedField;
 
   const renderBadge = () => {
     if (isUserInput) {
       return (
-        <span title="忠实于用户原始事实，AI 绝不篡改">
+        <span title="作者亲手写下的事实，AI 绝不篡改">
           <Badge tone="warn">📌 原文事实</Badge>
+        </span>
+      );
+    }
+    if (protectedField) {
+      return (
+        <span title="这条是作者要求保住的事实，AI 只读不改；需要调整请直接编辑">
+          <Badge tone="warn">📌 作者事实</Badge>
         </span>
       );
     }
@@ -272,7 +287,7 @@ export const EditableFieldCard: React.FC<EditableFieldCardProps> = ({
             {isSaving ? "⏳ 保存中..." : editing ? "✓ 完成" : "✏️ 编辑"}
           </button>
 
-          {!isUserInput && (
+          {!isProtected && (
             <button
               type="button"
               onClick={() => {
@@ -400,6 +415,11 @@ export const EditableFieldCard: React.FC<EditableFieldCardProps> = ({
                     padding: "2px 8px",
                     fontSize: 12,
                     color: "#f0f6fc",
+                    // 长条目（如特殊叙事机制）要在卡片内换行读全，不能被挤出边界。
+                    maxWidth: "100%",
+                    whiteSpace: "normal",
+                    overflowWrap: "anywhere",
+                    lineHeight: 1.5,
                   }}
                 >
                   {labelText}

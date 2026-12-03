@@ -161,39 +161,21 @@ async def test_two_stage_contract_compiler(session_factory) -> None:
             {"pid": project_id, "uid": user_id},
         )
 
-        from app.services.common import json_dumps
-
-        # 写入版本与圣经规则
+        # 写入契约条款（v3：`contract_clauses` 按版本一行一类规则）。
+        # `layer` 必须显式写 hard：列默认是 structural，而只有 hard 条款才会
+        # 被编译成世界硬不变量。
         await session.execute(
             text(
                 """
-                INSERT INTO world_bible_versions (project_id, version, snapshot)
-                VALUES (:pid, 1, '{}'::jsonb)
+                INSERT INTO contract_clauses
+                    (project_id, contract_version, clause_id, name, content,
+                     layer, category, judge, status, source)
+                VALUES
+                    (:pid, 0, 'loop_rule_1', '循环回溯法则', '每次回溯不得超过24小时',
+                     'hard', 'world', 'code:entity.timeline_order', 'confirmed', 'author')
                 """
             ),
             {"pid": project_id},
-        )
-        await session.execute(
-            text(
-                """
-                INSERT INTO world_bibles (project_id, current_version, rules)
-                VALUES (:pid, 1, CAST(:rules AS JSONB))
-                """
-            ),
-            {
-                "pid": project_id,
-                "rules": json_dumps([
-                    {
-                        "id": str(uuid.uuid4()),
-                        "name": "循环回溯法则",
-                        "layer": "hard",
-                        "category": "world",
-                        "judge": "code:entity.timeline_order",
-                        "content": "每次回溯不得超过24小时",
-                        "status": "confirmed",
-                    }
-                ]),
-            },
         )
 
         # 创建一条剧情弧

@@ -6,12 +6,11 @@
 
     protagonist / deuteragonist / antagonist / supporting / minor
 
-但角色档位在上游有**四套不同的词汇**：
+但角色档位在上游有**多套不同的词汇**：
 
 | 来源 | 字段 | 取值 |
 |---|---|---|
-| `NovelBibleV2` | `role_tier` | protagonist / primary_support / key_partner / antagonist / recurring_guest / supporting |
-| `bible_sync` / `runtime_state` | `role_tier` | protagonist / key_partner / antagonist / supporting |
+| `app.schemas.roles`（唯一权威） | `role_tier` | protagonist / primary_support / key_partner / antagonist / recurring_guest / supporting / minor / other |
 | 旧版 Bible 包装层 | `role.value` | 模型自由发挥（mentor / foil / mc / lead / 反派…） |
 | 前端表单 | `role` | 同上 |
 
@@ -64,13 +63,18 @@ _ALIASES: dict[str, str] = {
     "extra": "minor",
     "background": "minor",
     "龙套": "minor",
-    # 其余（supporting / mentor / foil / side / 未知）
+    "路人": "minor",
+    # 其余（supporting / mentor / foil / side / other / 未知）
+    # `other` 是「没想清楚算什么」的兜底档位，落库时按普通配角处理——
+    # 归到 minor 会让它在配角池里消失，反而更不像作者本意。
     "supporting": "supporting",
     "support": "supporting",
     "mentor": "supporting",
     "foil": "supporting",
     "side": "supporting",
+    "other": "supporting",
     "配角": "supporting",
+    "次要": "supporting",
 }
 
 #: 角色 id 命中这些值时直接判为主角——模型常把 role 写错，但 id 是稳定的。

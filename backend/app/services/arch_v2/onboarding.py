@@ -22,6 +22,9 @@ from app.core.errors import Conflict, HardValidationFailed, NotFound
 from app.db.session import fetch_one
 from app.schemas.contracts import OnboardingCompleteRequest
 from app.services import genesis as genesis_service
+from app.services import bible_spec, bible_store
+from app.services import contract_document as contract_document_service
+from app.services import document_envelope as doc_envelope
 from app.services import kernel as kernel_service
 from app.services import onboarding as legacy_onboarding
 from app.services import opening_conditions as opening_service
@@ -69,6 +72,30 @@ async def state(session: AsyncSession, project_id: str) -> dict[str, Any]:
         raise NotFound("project not found", details={"project_id": project_id})
 
     kernel = await kernel_service.current_kernel(session, project_id)
+    # Kernel 的草稿可能只存在于文档信封（`reset_working_draft` 不写
+    # `projects.kernel`）。只看列里的 `lifecycle_status` 会把「刚生成、还没确认」
+    # 误判成已确认，页面上「下一步」于是绕过审计直接进 Bible。
+    kernel_pointer = await fetch_one(
+        session,
+        """
+        SELECT confirmed_version, working_version
+          FROM project_doc_pointers
+         WHERE project_id = :pid AND doc_type = 'kernel'
+        """,
+        pid=project_id,
+    )
+    kernel_doc = kernel.get("kernel") or {}
+    kernel_confirmed = (
+        int(kernel.get("version") or 0) > 0
+        and not bool(kernel.get("has_draft"))
+        and kernel_doc.get("lifecycle_status") == "confirmed"
+    )
+    if kernel_pointer is not None:
+        kernel_confirmed = kernel_confirmed and (
+            kernel_pointer.get("confirmed_version") is not None
+            and int(kernel_pointer["working_version"])
+            == int(kernel_pointer["confirmed_version"])
+        )
     bible = await documents.current_bible(session, project_id)
     genesis = await fetch_one(
         session,
@@ -77,6 +104,9 @@ async def state(session: AsyncSession, project_id: str) -> dict[str, Any]:
     )
     drafts = ((genesis or {}).get("setup_state") or {}).get("drafts") or {}
     contract_confirmed = bool(drafts.get("contract_confirmed")) or int(project["contract_version"] or 0) > 0
+    genesis_step = await _genesis_step(
+        session, project_id, (genesis or {}).get("genesis"), bible
+    )
 
     plan = await fetch_one(
         session,
@@ -89,9 +119,9 @@ async def state(session: AsyncSession, project_id: str) -> dict[str, Any]:
     )
     steps = {
         "kernel": {
-            "done": int(project["kernel_version"] or 0) > 0,
+            "done": kernel_confirmed,
             "version": int(project["kernel_version"] or 0),
-            "status": (kernel.get("kernel") or {}).get("lifecycle_status"),
+            "status": "confirmed" if kernel_confirmed else "draft",
             "problems": kernel.get("problems") or [],
         },
         "bible": {
@@ -99,11 +129,15 @@ async def state(session: AsyncSession, project_id: str) -> dict[str, Any]:
             "version": (bible or {}).get("version") or 0,
             "status": (bible or {}).get("status"),
             "document": (bible or {}).get("document"),
+            # 骨架还是已扩写：界面据此决定扩写字段是「待补」还是「真缺」。
+            "phase": (bible or {}).get("phase"),
+            # 当前内容是否已有一份**通过且没过期**的审计。这是「下一步」能不能
+            # 跳过审计的唯一依据——不能再用「lifecycle_status 像不像已确认」去猜。
+            "audit_current": await doc_envelope.audit_is_current(
+                session, project_id, "bible"
+            ),
         },
-        "genesis": {
-            "done": bool((genesis or {}).get("genesis")),
-            "document": (genesis or {}).get("genesis"),
-        },
+        "genesis": genesis_step,
         "contract": {
             "done": contract_confirmed,
             "version": int(project["contract_version"] or 0),
@@ -136,6 +170,71 @@ def _next_step(steps: dict[str, Any]) -> str | None:
         if not steps[step]["done"]:
             return step
     return None
+
+
+async def _genesis_step(
+    session: AsyncSession,
+    project_id: str,
+    document: dict[str, Any] | None,
+    bible: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """初始状态这一步到底算不算「做完」。
+
+    「`projects.genesis` 有值」只说明它**存在**，不说明它**还有效**。圣经重生成
+    之后，旧初始状态描述的是一个已经不存在的世界，界面却仍然显示「已完成」，
+    作者会直接跳到扩写，带着一份错位的开局往下走。
+
+    所以这里比三件事：记录的上游版本、当前工作版本、以及两版圣经的**骨架字段**
+    有没有实质差异。只有骨架变了才要求重新校验——扩写细节改了不影响初始状态，
+    因为 Genesis 在流水线上先于扩写，它从来只读骨架。
+    """
+    if not document:
+        return {"done": False, "status": "missing", "stale_reason": None, "document": None}
+
+    upstream = document.get("upstream")
+    upstream = upstream if isinstance(upstream, dict) else {}
+    recorded = int(upstream.get("bible_version") or 0)
+    current = int((bible or {}).get("version") or 0)
+    base = {"document": document, "upstream_bible_version": recorded, "bible_version": current}
+
+    if str(document.get("lifecycle_status") or "") != "confirmed":
+        return {**base, "done": False, "status": "draft", "stale_reason": None}
+
+    if not recorded:
+        # 旧数据：没有记录来源就无从判断。要求重新校验一次，而不是默认它还有效。
+        return {
+            **base,
+            "done": False,
+            "status": "needs_revalidation",
+            "stale_reason": "初始状态没有记录所依据的圣经版本（旧数据），无法确认是否仍然一致",
+        }
+
+    if recorded == current:
+        return {**base, "done": True, "status": "confirmed", "stale_reason": None}
+
+    previous = await bible_store.get_bible(session, project_id, recorded)
+    latest = await bible_store.get_bible(session, project_id, current) if current else None
+    if previous is None or latest is None:
+        return {
+            **base,
+            "done": False,
+            "status": "needs_revalidation",
+            "stale_reason": f"圣经已更新到 v{current}，初始状态基于 v{recorded}",
+        }
+
+    scope = bible_spec.change_scope(previous.to_legacy_dict(), latest.to_legacy_dict())
+    if bible_spec.PHASE_SKELETON in scope:
+        return {
+            **base,
+            "done": False,
+            "status": "needs_revalidation",
+            "stale_reason": (
+                f"圣经骨架已从 v{recorded} 更新到 v{current}，"
+                "初始状态需要按新骨架重新校验"
+            ),
+        }
+    # 只动了扩写字段：Genesis 读不到这些字段，初始状态仍然成立。
+    return {**base, "done": True, "status": "confirmed", "stale_reason": None}
 
 
 async def confirm_kernel(
@@ -175,6 +274,7 @@ async def confirm_bible(
     user_id: str,
     document: dict[str, Any],
     change_reason: str | None = None,
+    force: bool = False,
 ) -> dict[str, Any]:
     """第二步：确认 Bible 文档，并编出 Baseline Contract（只读预览）。
 
@@ -185,7 +285,31 @@ async def confirm_bible(
         raise Conflict("Bible 文档为空，不能确认", details={"project_id": project_id})
 
     from app.services import bible as bible_service
+    from app.services.quality import check_bible_report
+
     clean_document = bible_service.standardize_bible_document(document)
+
+    # 最后一次硬校验。
+    #
+    # `hard_rules` / `must_hide_until_reveal` / 道具外观 / 人物外貌这些**扩写期**
+    # 字段，在骨架闸门里是被刻意跳过的（那时它们本来就还没生成）。但确认时再跳过，
+    # 就没有任何地方 fail-closed 校验它们了：扩写漏了照样能确认，正文于是能力无限
+    # 膨胀、谜底第一段就写出来。作者要带着缺口走，必须显式 force。
+    if not force:
+        current = await kernel_service.current_kernel(session, project_id)
+        report = check_bible_report(clean_document, current["confirmed"] or current["kernel"])
+        if report.blocking:
+            raise HardValidationFailed(
+                "故事圣经还没补齐，先补全再确认（以下字段为空，正文只能现编）：\n- "
+                + "\n- ".join(report.blocking[:10]),
+                details={
+                    "label": "Novel Bible",
+                    "gate": "bible_closure",
+                    "problems": report.blocking,
+                    "advisory": report.advisory,
+                },
+            )
+
     version_row = await documents.write_bible_document(
         session,
         project_id,
@@ -460,7 +584,7 @@ async def finalize(
     `payload` 直接复用 `OnboardingCompleteRequest` 的字段（书名/规划/契约/
     Genesis/架构）。这里额外做两件旧向导没做的事：
 
-    - 把 Structural 契约编译并**落库**（`world_bibles.rules` + `.contract`），
+    - 把 Structural 契约编译并**落库**（`contract_clauses` + `contract_documents`），
       让闸门从第一章起就有判定器可查；
     - 把 Bible 文档确认与依赖边登记补齐，Provenance 页面才能回答「改 Bible
       会影响哪些章」。
@@ -488,9 +612,15 @@ async def finalize(
             "problems": [],
         }
     else:
-        # 尝试从 world_bibles 读取已编译的 contract v2
-        wb_row = await fetch_one(session, "SELECT contract FROM world_bibles WHERE project_id = :pid", pid=project_id)
-        wb_contract = wb_row.get("contract") if wb_row else None
+        # 尝试从契约文档表读取已编译的 contract v2
+        stored_contract = await contract_document_service.get_contract_document(
+            session, project_id
+        )
+        wb_contract = (
+            stored_contract.document.model_dump(mode="json")
+            if hasattr(stored_contract.document, "model_dump")
+            else (stored_contract.document if isinstance(stored_contract.document, dict) else None)
+        )
         if wb_contract and isinstance(wb_contract, dict) and (wb_contract.get("contract_version") == "2.0" or "timeline_guards" in wb_contract):
             structural = {
                 "contract": wb_contract,

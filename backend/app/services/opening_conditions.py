@@ -463,6 +463,30 @@ async def write_opening_conditions(
     return dumped
 
 
+async def get_raw_opening_conditions(
+    session: AsyncSession, project_id: str
+) -> dict[str, Any] | None:
+    """原样取出 `projects.opening_conditions`，不做形态转换。
+
+    `get_opening_conditions` 返回的是给界面看的**视图**：遇到提案形态
+    （`anchor_options`）时它只挑一个 label 塞进 `view.anchor`，`document` 留空。
+    想拿锚点去做提示词就不能走那条路——`document is None` 会让整段开局约束
+    被静默跳过，提示词里既没有锚点也没有事件边界，作者看不出少了什么。
+    """
+    row = await fetch_one(
+        session,
+        "SELECT opening_conditions FROM projects WHERE id = CAST(:pid AS UUID)",
+        pid=project_id,
+    )
+    raw = (row or {}).get("opening_conditions")
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except Exception:
+            return None
+    return raw if isinstance(raw, dict) and raw else None
+
+
 async def get_opening_conditions(
     session: AsyncSession, project_id: str
 ) -> OpeningConditionsView:
@@ -540,6 +564,76 @@ def enforce_anchor_confirmed(document: Any) -> str:
     if isinstance(document, OpeningConditionsDocument):
         return document.opening_anchor.relative_position.value or "默认开局"
     return "默认开局"
+
+
+def resolve_anchor(document: Any) -> dict[str, Any]:
+    """取出「已锁定的那个开局锚点」：标签、开篇画面、已发生 / 未发生事件。
+
+    `opening_conditions` 有两种落库形态，上游却都当同一个东西传：
+
+    - **提案文档**：`story_milestones` + `anchor_options`，选中项靠 `is_recommended`
+      标记，事件是 `occurred_milestone_ids` / `excluded_milestone_ids`；
+    - **扁平文档**：`opening_anchor.relative_position.value` + 顶层 `excluded_events`。
+
+    只读其中一种，另一种就会拿到空标签——扩写提示词里出现
+    「已锁定开局锚点：（）」就是这么来的：库里存的是提案形态，代码却去读
+    `opening_anchor.label`（这个键在任何形态里都不存在）。
+
+    返回空字典表示「没有任何可用锚点」，调用方应据此跳过整段，而不是打印空括号。
+    """
+    doc = document
+    if hasattr(doc, "model_dump"):
+        doc = doc.model_dump(mode="json")
+    if not isinstance(doc, dict) or not doc:
+        return {}
+
+    milestones = {
+        str(m.get("milestone_id")).strip(): str(m.get("summary") or "").strip()
+        for m in (doc.get("story_milestones") or [])
+        if isinstance(m, dict) and m.get("milestone_id")
+    }
+
+    def _events(ids: Any) -> list[str]:
+        out: list[str] = []
+        for item in ids or []:
+            key = str(item).strip()
+            if not key:
+                continue
+            out.append(f"{key}：{milestones[key]}" if milestones.get(key) else key)
+        return out
+
+    options = [o for o in (doc.get("anchor_options") or []) if isinstance(o, dict)]
+    anchor = doc.get("opening_anchor") if isinstance(doc.get("opening_anchor"), dict) else {}
+    relative = ((anchor.get("relative_position") or {}).get("value")) or ""
+    description = ((anchor.get("description") or {}).get("value")) or ""
+
+    chosen = next((o for o in options if o.get("is_recommended")), None)
+    if chosen is None and relative:
+        chosen = next((o for o in options if o.get("label") == relative), None)
+    if chosen is not None:
+        return {
+            "label": str(chosen.get("label") or relative or "").strip(),
+            "preview": str(chosen.get("opening_scene_preview") or description or "").strip(),
+            "occurred": _events(chosen.get("occurred_milestone_ids")),
+            "excluded": _events(chosen.get("excluded_milestone_ids")),
+        }
+
+    # 扁平形态：没有选项列表，只有 opening_anchor 与顶层事件。
+    excluded_flat: list[str] = []
+    for item in doc.get("excluded_events") or []:
+        text = item.get("event") if isinstance(item, dict) else item
+        if text and str(text).strip():
+            excluded_flat.append(str(text).strip())
+
+    label = str(relative or "").strip()
+    if not label and not description and not excluded_flat:
+        return {}
+    return {
+        "label": label,
+        "preview": str(description or "").strip(),
+        "occurred": _events(doc.get("occurred_events")),
+        "excluded": excluded_flat,
+    }
 
 
 def confirm_anchor(document: Any, anchor_label: str) -> Any:

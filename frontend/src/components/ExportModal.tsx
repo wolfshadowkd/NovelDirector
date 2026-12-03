@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { api } from "../api";
 import type { ExportPreviewData } from "../types";
-import { Badge } from "./ui";
+import { Badge, Notice } from "./ui";
 
 
 interface ExportModalProps {
@@ -121,18 +121,15 @@ export const ExportModal: React.FC<ExportModalProps> = ({ isOpen, onClose, proje
           {loading && <div style={{ textAlign: "center", padding: "40px", color: "#8b949e" }}>正在排版并生成小说文本...</div>}
 
           {error && (
-            <div
-              style={{
-                backgroundColor: "#da363322",
-                border: "1px solid #f85149",
-                color: "#ff7b72",
-                padding: "10px 14px",
-                borderRadius: "6px",
-                marginBottom: "16px",
-              }}
+            <Notice
+              tone="bad"
+              key={error}
+              icon="⚠"
+              style={{ marginBottom: 16 }}
+              onDismiss={() => setError(null)}
             >
               {error}
-            </div>
+            </Notice>
           )}
 
           {data && (

@@ -12,7 +12,7 @@ from app.schemas.contracts import ProjectCreate
 from app.services import contract as contract_service
 from app.services import length
 from app.services import runtime as runtime_service
-from app.services.common import json_dumps, transaction
+from app.services.common import ambient_transaction, json_dumps, transaction
 
 logger = logging.getLogger("noveldirector.projects")
 
@@ -40,14 +40,14 @@ PLATFORM_CREATION_DEFAULTS: dict[str, dict[str, Any]] = {
     "fanqie": {
         "story_scale": "long",
         "word_count_target": 500_000,
-        "chapter_word_target": 2000,
+        "chapter_word_target": 2500,
         "pov_mode": "third_limited",
         "opening_style": "auto",
     },
     "qidian": {
         "story_scale": "long",
         "word_count_target": 800_000,
-        "chapter_word_target": 2500,
+        "chapter_word_target": 2800,
         "pov_mode": "third_limited",
         "opening_style": "auto",
     },
@@ -945,22 +945,60 @@ async def get_project(
 
 
 async def get_bible(session: AsyncSession, project_id: str) -> dict[str, Any]:
-    bible = await fetch_one(
+    """Bible 详情：v3 聚合投影 + 运行时人物/关系 + 版本历史。
+
+    返回形状保持向后兼容：`bible` 是旧形状的 Bible 文档，`characters` /
+    `relationships` 仍是**运行时**表的行（正文里的状态），两者不是一回事。
+    """
+    from app.services import bible_store
+
+    runtime = await fetch_one(
         session,
-        """
-        SELECT id, project_id, current_version, rules, power_system, geography,
-               factions, plugin_state, loop_policy, hidden_truth, updated_at
-        FROM world_bibles WHERE project_id = :pid
-        """,
+        "SELECT plugin_state, loop_policy, hidden_truth, updated_at FROM world_runtime_state "
+        "WHERE project_id = :pid",
         pid=project_id,
     )
-    if not bible:
+    aggregate = await bible_store.current_bible(session, project_id)
+    document = (
+        aggregate.to_legacy_dict()
+        if aggregate is not None
+        else await bible_store.load_document(session, project_id)
+    )
+    if aggregate is None and not document:
         raise NotFound("world bible not found", details={"project_id": project_id})
+
+    bible: dict[str, Any] = dict(document)
+    if aggregate is not None:
+        bible.update(
+            {
+                "id": aggregate.id,
+                "project_id": aggregate.project_id,
+                "current_version": aggregate.version,
+                "lifecycle_status": aggregate.lifecycle_status,
+                "spec_version": aggregate.spec_version,
+                "module_status": aggregate.module_status,
+                "open_decisions": [
+                    d.model_dump(mode="json") for d in aggregate.open_decisions
+                ],
+                "confirmed_at": aggregate.confirmed_at,
+            }
+        )
+    bible["plugin_state"] = (runtime or {}).get("plugin_state") or {}
+    bible["loop_policy"] = (runtime or {}).get("loop_policy")
+    bible["hidden_truth"] = bible.get("hidden_truth") or (runtime or {}).get("hidden_truth")
+    # 老前端读 `rules` / `power_system` / `geography` / `factions` 这几个键。
+    bible.setdefault("rules", document.get("world", {}).get("world_rules") or [])
+    bible.setdefault("geography", document.get("locations") or [])
+    bible.setdefault("factions", document.get("factions") or [])
+    if not bible.get("power_system"):
+        systems = document.get("power_systems") or []
+        bible["power_system"] = {"systems": systems} if systems else {}
+
     versions = await fetch_all(
         session,
         """
-        SELECT id, version, change_reason, created_at
-        FROM world_bible_versions WHERE project_id = :pid ORDER BY version DESC
+        SELECT id, version, lifecycle_status AS status, change_reason, created_at
+        FROM bibles WHERE project_id = :pid ORDER BY version DESC
         """,
         pid=project_id,
     )
@@ -1091,6 +1129,168 @@ async def list_chapters(session: AsyncSession, project_id: str) -> list[dict[str
     )
 
 
+async def _write_bootstrap_bible(
+    session: AsyncSession,
+    project_id: str,
+    world: dict[str, Any],
+    user_id: str | None,
+) -> None:
+    """把演示项目的世界设定写进 v3 实体表（旧形状 -> 实体，走 store 的映射表）。
+
+    这份文档要**过得了自己的完整性闸门**（`quality/bible_gate`）：演示项目
+    建完就能直接生成初始状态、开第 1 章，不该因为"地点只有两个"卡在门口。
+    所以下面的内容按闸门的硬性要求补齐：力量体系带边界、地点 ≥3 且各有
+    战略价值、主要人物有性别/年龄/外貌、谜题写清要藏什么、核心道具写外观。
+    """
+    from app.services import bible_store
+
+    await bible_store.write_legacy_document(
+        session,
+        project_id,
+        {
+            "world": {
+                "background": "常被海雾覆盖的港口城市雾港，钟声每十三声重置一次时间。",
+                "name": "雾港",
+                "world_type": "fictional",
+                "core_premise": "每十三声钟响，雾港回到同一天的午夜；只有极少数人记得上一次。",
+                "era": "近现代，电气化初期",
+                "world_rules": [
+                    {
+                        "rule_id": rule["id"],
+                        "name": rule["name"],
+                        "description": rule["content"],
+                        "scope": "universal",
+                    }
+                    for rule in world["rules"]
+                ],
+            },
+            "power_systems": [
+                {
+                    "system_id": "sys_echo",
+                    "name": world["power_system"]["name"],
+                    "category": "special_ability",
+                    "core_mechanic": world["power_system"]["description"],
+                    "benefits_or_uses": ["重置后保留记忆，能提前规避已经发生过的事"],
+                    "limitations_and_costs": [
+                        "每次回溯都会有人失去一段记忆",
+                        "保留记忆的人会被钟声盯上",
+                    ],
+                    "hard_rules": [
+                        "只能回到十一点五十九分，不能选择落点",
+                        "一昼夜最多回溯一次，重复使用会丢掉自己的名字",
+                    ],
+                }
+            ],
+            "locations": [
+                {
+                    "location_id": f"loc_{index:02d}",
+                    "name": item["name"],
+                    "location_type": "场景",
+                    "strategic_value": item.get("note") or "",
+                }
+                for index, item in enumerate(world["geography"], start=1)
+            ],
+            "factions": [
+                {
+                    "faction_id": f"fac_{index:02d}",
+                    "name": item["name"],
+                    "faction_type": "组织",
+                    "purpose": item.get("note") or item.get("stance") or "",
+                    "narrative_value": item.get("stance") or "",
+                }
+                for index, item in enumerate(world["factions"], start=1)
+            ],
+            "characters": [
+                {
+                    "character_id": "char_01",
+                    "name": "林昭",
+                    "role_tier": "protagonist",
+                    "gender": "男",
+                    "age": "二十四岁",
+                    "appearance": "瘦高，旧呢外套的袖口磨得发白，右手总插在口袋里。",
+                    "public_identity": "钟表铺学徒",
+                    "core_contrast": "嘴上只谈修表，心里只找妹妹",
+                    "baseline_goal": "查明第十三声钟与妹妹失踪的关系",
+                    "narrative_value": "读者跟着他第一次听见第十三声钟",
+                },
+                {
+                    "character_id": "char_02",
+                    "name": "苏晚",
+                    "role_tier": "key_partner",
+                    "gender": "女",
+                    "age": "二十三岁",
+                    "appearance": "齐耳短发，左眉有一道旧疤，常穿深色工装。",
+                    "public_identity": "码头记账员",
+                    "core_contrast": "对所有人都说谎，唯独对林昭说真话",
+                    "baseline_goal": "确认林昭是否也记得上一次循环",
+                    "narrative_value": "第一个能证实「时间真的重来过」的人",
+                },
+                {
+                    "character_id": "char_03",
+                    "name": "陈默",
+                    "role_tier": "antagonist",
+                    "gender": "男",
+                    "age": "四十岁上下",
+                    "appearance": "个子不高，永远戴着一副没有度数的圆框眼镜。",
+                    "public_identity": "钟楼管理员",
+                    "core_contrast": "想守住这座城，做法却是让所有人停在同一天",
+                    "baseline_goal": "让雾港永远停在十一点五十九分",
+                    "narrative_value": "把「循环是保护还是牢笼」这个问题具象化",
+                },
+                {
+                    "character_id": "char_04",
+                    "name": "老周",
+                    "role_tier": "supporting",
+                    "gender": "男",
+                    "age": "六十岁",
+                    "appearance": "背有点驼，左手少了半截小指，总提着一盏煤油灯。",
+                    "public_identity": "钟楼守夜人",
+                    "core_contrast": "嘴上劝人别上楼，自己每晚都上去",
+                    "baseline_goal": "阻止林昭登上钟楼顶层",
+                    "narrative_value": "开篇的「谁在拦」由他提供",
+                },
+            ],
+            "mystery_registry": [
+                {
+                    "mystery_id": "mys_01",
+                    "title": "第十三声钟",
+                    "question": "第十三声钟为什么在没有钟摆的钟楼里响起？",
+                    "truth_summary": "钟楼不是计时器，而是这座城的记忆锚点；第十三声是重置信号。",
+                    "reveal_stage": "mid",
+                    "decision_deadline_chapter": 12,
+                    "reveal_plan": [
+                        "表象：指针停在十一点五十九分",
+                        "机制：钟声抹去一个人的记忆来重置全城",
+                        "代价：被抹去的人再也无法被任何人想起",
+                    ],
+                    "must_hide_until_reveal": [
+                        "钟楼没有钟摆",
+                        "林昭的妹妹就是第一个被抹去的人",
+                    ],
+                }
+            ],
+            "key_items": [
+                {
+                    "item_id": "item_01",
+                    "name": "停摆的怀表",
+                    "item_type": "artifact",
+                    "physical_appearance": "黄铜壳，表盘玻璃有一道斜裂，指针停在十一点五十九分。",
+                    "abnormal_detail": "背面刻着一个「夏」字，字迹会在钟声响起时发热。",
+                    "inherent_properties": "永远指向重置发生的那一刻",
+                    "narrative_value": "林昭确认自己真的重来过，也是老周放他上楼的凭证",
+                }
+            ],
+        },
+        source="mvp_bootstrap",
+        change_reason="MVP bootstrap",
+        user_id=user_id,
+    )
+    # 演示项目的 Bible 是**已完成**的基线（内核、契约、开篇都已经预置），
+    # 不确认的话 `projects.bible_version` 停在 0，任何读「已确认 Bible」的
+    # 下游（闸门、导出）都会把这份演示稿当成没有 Bible 的空项目。
+    await bible_store.confirm_bible(session, project_id, user_id=user_id)
+
+
 async def create_project(
     session: AsyncSession,
     user_id: str,
@@ -1189,6 +1389,10 @@ async def create_project(
             "geography": [
                 {"name": "雾港", "note": "常年被海雾覆盖的港口城市"},
                 {"name": "第十三钟楼", "note": "全城唯一一座停摆的钟楼"},
+                {
+                    "name": "回声会据点",
+                    "note": "旧码头仓库改的据点，是拿走怀表和抹去记忆的人待的地方",
+                },
             ],
             "factions": [
                 {"name": "钟楼守夜人", "stance": "中立"},
@@ -1198,39 +1402,30 @@ async def create_project(
             "loop_policy": {"enabled": True, "reset_signal": "第十三声钟"},
             "hidden_truth": "每一次钟声重置都会抹去一个人的记忆，而林昭的妹妹正是第一个被抹去的人。",
         }
-        await _returning_id(
-            session,
-            """
-            INSERT INTO world_bibles
-                (project_id, current_version, rules, power_system, geography, factions,
-                 plugin_state, loop_policy, hidden_truth)
-            VALUES
-                (:pid, 1, CAST(:rules AS JSONB), CAST(:power AS JSONB),
-                 CAST(:geo AS JSONB), CAST(:factions AS JSONB),
-                 CAST(:plugin AS JSONB), CAST(:loop AS JSONB), :truth)
-            RETURNING id
-            """,
-            pid=project_id,
-            rules=json_dumps(world["rules"]),
-            power=json_dumps(world["power_system"]),
-            geo=json_dumps(world["geography"]),
-            factions=json_dumps(world["factions"]),
-            plugin=json_dumps(world["plugin_state"]),
-            loop=json_dumps(world["loop_policy"]),
-            truth=world["hidden_truth"],
+        # 运行时状态单独一行；Bible 内容走 v3 实体表（见下方的 write_legacy_document）。
+        await session.execute(
+            text(
+                """
+                INSERT INTO world_runtime_state (project_id, plugin_state, loop_policy, hidden_truth)
+                VALUES (:pid, CAST(:plugin AS JSONB), CAST(:loop AS JSONB), :truth)
+                """
+            ),
+            {
+                "pid": project_id,
+                "plugin": json_dumps(
+                    {
+                        **(world["plugin_state"] or {}),
+                        # 能力上限是运行时策略，跟 plugin_state 一起走。
+                        "power_ceilings": (world["power_system"] or {}).get("ceilings") or {},
+                    }
+                ),
+                "loop": json_dumps(world["loop_policy"]),
+                "truth": world["hidden_truth"],
+            },
         )
-        await _returning_id(
-            session,
-            """
-            INSERT INTO world_bible_versions
-                (project_id, version, snapshot, change_reason, created_by)
-            VALUES (:pid, 1, CAST(:snapshot AS JSONB), 'MVP bootstrap', :uid)
-            RETURNING id
-            """,
-            pid=project_id,
-            snapshot=json_dumps(world),
-            uid=user_id,
-        )
+
+        async with ambient_transaction(session):
+            await _write_bootstrap_bible(session, project_id, world, user_id)
 
         # ---- characters ----------------------------------------------------
         characters: dict[str, dict[str, Any]] = {}

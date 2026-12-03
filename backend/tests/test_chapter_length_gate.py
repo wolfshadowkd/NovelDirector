@@ -12,7 +12,8 @@
    2707 字就是合格的 2500 字；2000 字才是不足。
 3. `run_reviewer_v3(length_plan=...)` 在模型答完**之后**补这一条，且它不参与
    证据校验——"实际 1200 字"这句话不在正文里，进了校验就会被判成编造。
-4. C10 是硬项：只有它失败也判 REWRITE，并路由到 editor（补戏，不是重排蓝图）。
+4. C10 是硬项：只有它失败也判 REWRITE，并路由到 director（篇幅不够的根因是
+   beat 配额，补戏该由 Director 重排，不是让 Editor 在现有事件里硬凑字数）。
 5. Editor 的提示词必须写清"当前 N 字 / 目标 M 字 / 至少还要写 X 字"，否则
    "补完戏还是 1200 字"。
 """
@@ -28,6 +29,9 @@ from app.services.length import accept_band, beat_plan
 from app.services.quality.gate import decide, length_check, route
 from app.services.reviewer_v2 import run_chapter_editor, run_reviewer_v3
 
+#: 清单是 11 条：C10 由代码补、C11 由指标补，模型答的是剩下 9 条 +
+#: C12（AI 腔）/ C13（文风可识别度）。少给两条，评审器会按「漏答 = 未通过」
+#: 补上，然后因为证据是「（未回答）」整份判 REJECT——这是清单扩充后留下的陈旧夹具。
 ALL_CHECKS = (
     "C1_hook",
     "C2_agency",
@@ -38,6 +42,8 @@ ALL_CHECKS = (
     "C7_prop",
     "C8_pov",
     "C9_leak",
+    "C12_ai_smell",
+    "C13_style_quality",
 )
 
 SHORT_CHAPTER = "他推开门，冷柜空着。" * 20  # ~200 字
@@ -117,9 +123,14 @@ def test_length_check_tells_editor_to_cut_when_too_long():
     assert "不要删事件" in item["fix"]
 
 
-def test_length_failure_alone_is_a_rewrite_routed_to_editor():
+def test_length_failure_alone_is_a_rewrite_routed_to_director():
+    """只有字数一条不合格也是硬伤：REWRITE，且回 Director 重排 beat 配额。
+
+    2026-11-28 之后 C10 不再路由到 editor：Editor 的职责是删与压，
+    让它在现有事件里"补够字数"只会灌水，事件数并不会变。
+    """
     assert decide({"C10_length"}) == "REWRITE"
-    assert route({"C10_length"}) == "editor"
+    assert route({"C10_length"}) == "director"
 
 
 # ---------------------------------------------------------------------------
@@ -140,7 +151,7 @@ async def test_short_chapter_cannot_pass_even_if_model_says_all_yes():
     c10 = {c.check_id: c for c in out.checks}["C10_length"]
     assert c10.passed is False
     assert "实际" in c10.evidence
-    assert out.route == "editor"
+    assert out.route == "director"
 
 
 @pytest.mark.asyncio

@@ -36,12 +36,12 @@ VALIDATION: Final = "validation"
 #: 所以这里把事实与语义分成两行，投影只吃 Delta。
 AUTHORITY: Final[dict[str, str]] = {
     "story_identity": "projects.kernel",
-    "world_definition": "story_bibles.document",
+    "world_definition": "bibles + bible_* 实体表",
     "initial_state": "projects.genesis",
     "committed_facts": "state_deltas + delta_items",
     "committed_semantics": "canon_events",
     "future_intent": "plan_versions + project_snapshots(planning)",
-    "constraints": "world_bibles.rules + world_bibles.contract",
+    "constraints": "contract_clauses + contract_documents",
     "current_world_state": "state_snapshots（可重建投影，不是事实源）",
     "narrative_signals": "narrative_state_entries（派生，永不阻断）",
     "foreshadow_lifecycle": "foreshadows + foreshadow_events",

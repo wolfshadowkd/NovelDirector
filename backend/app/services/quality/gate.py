@@ -18,23 +18,31 @@
 from __future__ import annotations
 
 import re
-from typing import Any, Iterable
+from collections.abc import Iterable
+from typing import Any
 
 from app.services.length import accept_band
 
 __all__ = [
     "CHECKLIST",
+    "CODE_CHECKS",
     "HARD_CHECKS",
-    "ROUTE",
     "LENGTH_CHECK_ID",
     "LENGTH_CHECK_QUESTION",
-    "decide",
-    "route",
-    "length_check",
-    "evidence_failures",
-    "validate_evidence",
+    "ROUTE",
+    "STYLE_CHECKLIST",
+    "STYLE_CHECK_ID",
+    "STYLE_CHECK_QUESTION",
+    "UNANSWERED_EVIDENCE",
     "build_checklist_prompt",
+    "build_style_checklist_prompt",
     "check_metrics_into_items",
+    "decide",
+    "evidence_failures",
+    "length_check",
+    "route",
+    "style_check",
+    "validate_evidence",
 ]
 
 #: 固定 9 条。每条都必须能用"是/否 + 原文证据"回答——不能回答的检查项不该存在。
@@ -77,7 +85,68 @@ CHECKLIST: tuple[dict[str, str], ...] = (
         "check_id": "C9_leak",
         "question": "是否提前透露了 secrecy_guards 里禁止透露的内容？若存在则判 false。",
     },
+    {
+        "check_id": "C12_ai_smell",
+        "question": (
+            "正文是否存在可直接定位的 AI 腔句子（情绪先演后解释、总结式金句收尾、"
+            "机械排比、抽象形容词堆叠）？若存在，引用原句；无法定位则判 true。"
+        ),
+    },
+    {
+        "check_id": "C13_style_quality",
+        "question": (
+            "本章的文风是否仍能读出作者本人的口吻（而不是可套在任何一本同题材书上）？"
+            "若整章读下来可以逐段换成另一本书而不违和，判 false。"
+        ),
+    },
 )
+
+#: 由**代码**计算、不放进 `CHECKLIST` 问模型的检查项。
+#:
+#: C10 已经立了先例（字数数出来，不问模型）。C11 同理：比喻密度与对白占比在
+#: `quality/metrics.py` 里能精确算出来，交给模型判断只会得到第二个"字数护栏"——
+#: 一个可数的指标，配一个不可数的裁判。C12 不同：判断一句"钱像水一样少了"是
+#: 情绪先演后解释还是有效比喻，需要上下文，只能问模型。
+CODE_CHECKS = {"C10_length", "C11_style"}
+
+#: 模型漏答某条清单时填的证据占位。它**不是**引用，别拿去做正文检索：
+#: 否则"模型没回答"会被判成"编造证据"，白跑一轮补问再 fail-closed。
+UNANSWERED_EVIDENCE = "（未回答）"
+
+#: C11 的阈值来源：**只认**项目级的 `StyleAndToneGuard.thresholds`。
+#: 没配置 = 作者没有对这本书提这个要求 = 不判（不拿平台默认值偷偷拦稿）。
+#: 平台默认模板在 `metrics.DEFAULT_STYLE_THRESHOLDS`，只在建契约时预填。
+STYLE_CHECK_ID = "C11_style"
+STYLE_CHECK_QUESTION = "正文的比喻密度与对白占比是否落在项目风格阈值内？"
+
+#: 追加在 9 条之后的 4 条（C10 字数由代码补、C11 指标由代码补、C12 AI 腔、
+#: C13 文风可识别度）。不并进 `CHECKLIST` 主表，是为了让老版本的评审器少答
+#: 几条时仍然可用；新版本通过 `build_style_checklist_prompt()` 拿全 13 条。
+STYLE_CHECKLIST: tuple[dict[str, str], ...] = tuple(
+    item
+    for item in CHECKLIST
+    if item["check_id"] in ("C12_ai_smell", "C13_style_quality")
+)
+
+
+def build_style_checklist_prompt() -> str:
+    """风格审校环节专用的清单：只问那两条问模型才能答的事。
+
+    C10/C11 是数出来的，不问模型（`CODE_CHECKS`）。所以这一环**只加一个问题，
+    不是六个维度**——"情绪重复/修辞堆叠/对白机械化/过度解释/句式重复/注水"
+    这六类在提示词里是判定依据，不是六次独立调用。
+    """
+    lines = [f"- {item['check_id']}：{item['question']}" for item in STYLE_CHECKLIST]
+    return (
+        "## 逐项检查（每条只回答是/否，并给出正文原文证据）\n"
+        + "\n".join(lines)
+        + "\n\n## 输出格式\n"
+        '{"checks": [{"check_id": "C12_ai_smell", "passed": false, '
+        '"evidence": "正文原文片段（≤60字）", "fix": "可执行的修改指令"}], '
+        '"rewrite_brief": {"must_cut": ["必须删掉的重复桥段"], '
+        '"must_change": ["必须从解释改成动作的段落"]}}\n\n'
+        "只有存在具体且影响阅读质量的问题时才判 false。"
+    )
 
 #: 硬项：任意一项 false 就不能 PASS
 #:
@@ -87,6 +156,13 @@ CHECKLIST: tuple[dict[str, str], ...] = (
 HARD_CHECKS = {"C1_hook", "C2_agency", "C3_event", "C4_mechanism", "C10_length"}
 
 #: 病灶 → 手术台。取最上游的一层：蓝图改得动的事，不要交给 Editor 硬凑。
+#:
+#: `C5_voice` 与 `C10_length` 曾经都路由到 `editor`，这是错的：
+#:   C5 是"换个人说也一样"，根因是没有给这个角色独立的声线（Bible），
+#:      Editor 拿到正文后只能凭猜改台词，改完还是同一个人；
+#:   C10 是"事件不够/篇幅没撑开"，根因是 beat 配额不对（Director 层），
+#:      Editor 的职责是删除与压缩，补戏会让事件凭空出现。
+#: 两者都需要带着病灶重新生成，不是编辑现有文字。
 ROUTE: dict[str, str] = {
     "C3_event": "blueprint",
     "C4_mechanism": "blueprint",
@@ -95,10 +171,12 @@ ROUTE: dict[str, str] = {
     "C9_leak": "director",
     "C6_repeat": "editor",
     "C7_prop": "editor",
-    "C5_voice": "editor",
     "C8_pov": "editor",
-    # 字数不够是"把戏写开"的问题：补新的动作与冲突，不是重排蓝图。
-    "C10_length": "editor",
+    "C5_voice": "bible",
+    "C10_length": "director",
+    "C11_style": "editor",
+    "C12_ai_smell": "editor",
+    "C13_style_quality": "editor",
 }
 
 #: 字数检查的固定 id / 问题。前端按 id 出人话标签，改 id 等于改契约。
@@ -173,7 +251,83 @@ def length_check(
         "fix": fix,
     }
 
-_LEVEL_ORDER = ("blueprint", "director", "editor")
+def _style_guard_dict(contract: Any) -> dict[str, Any]:
+    """取出 contract 里的 `style_and_tone_guard`（pydantic 模型或 dict 都接受）。"""
+    if contract is None:
+        return {}
+    if isinstance(contract, dict):
+        raw = contract.get("style_and_tone_guard") or {}
+    else:
+        raw = getattr(contract, "style_and_tone_guard", None) or {}
+        if hasattr(raw, "model_dump"):
+            raw = raw.model_dump(mode="json")
+    return raw if isinstance(raw, dict) else {}
+
+
+#: 从最上游到最下游。`narrator` 与 `bible` 缺了它们的时候，`route()` 算出的
+#: 名字在调用方不存在对应出口，409 承诺"可重出该层"而 API 无此端点。
+_LEVEL_ORDER = ("bible", "blueprint", "director", "narrator", "editor")
+
+
+def style_check(
+    text: str,
+    *,
+    chapter_type: str = "mixed",
+    contract: Any = None,
+    event_count: int | None = None,
+) -> dict[str, Any]:
+    """比喻密度 + 对白占比：**代码算，不问模型**。返回 `CheckItem` 形状。
+
+    阈值优先级：`contract.style_and_tone_guard.thresholds`（项目级，已确认）>
+    `metrics` 里的 defaults（平台默认值）。两者只取其一，不合并——合并会让
+    "作者把对白下限从 22% 改成 15%" 这件事在实际行为上不生效。
+
+    没有 threshold 就是"没有配置"：判 passed=True 而不是拿平台默认值偷偷覆盖，
+    否则新建的项目会在作者没确认风格前先被一套硬编码规则拦一次稿。
+    """
+    from app.services.quality.metrics import metrics as _metrics
+
+    guard = _style_guard_dict(contract)
+    thresholds = guard.get("thresholds") or {}
+    chapter_type_key = (chapter_type or "mixed").lower()
+    spec = thresholds.get(chapter_type_key) or thresholds.get("default") or {}
+    simile_cap = spec.get("simile_per_500")
+    dialogue_floor = spec.get("dialogue_ratio")
+
+    stats = _metrics(text)
+    problems: list[str] = []
+    if simile_cap is not None and float(stats["simile_per_500"]) > float(simile_cap):
+        problems.append(
+            f"每 500 字 {stats['simile_per_500']:.1f} 个比喻，超出上限 {float(simile_cap):.1f}"
+        )
+    if dialogue_floor is not None and float(stats["dialogue_ratio"]) < float(dialogue_floor):
+        problems.append(
+            f"对白占比 {stats['dialogue_ratio'] * 100:.0f}%，"
+            f"低于下限 {float(dialogue_floor) * 100:.0f}%"
+        )
+
+    if not problems:
+        return {
+            "check_id": STYLE_CHECK_ID,
+            "question": STYLE_CHECK_QUESTION,
+            "passed": True,
+            "evidence": (
+                f"每 500 字 {stats['simile_per_500']:.1f} 个比喻，"
+                f"对白占比 {stats['dialogue_ratio'] * 100:.0f}%"
+            ),
+            "fix": "",
+        }
+    return {
+        "check_id": STYLE_CHECK_ID,
+        "question": STYLE_CHECK_QUESTION,
+        "passed": False,
+        # 这一条的证据是数出来的，不是抄的原文：evidence_failures 会跳过 CODE_CHECKS。
+        "evidence": "；".join(problems),
+        "fix": (
+            "删掉只服务于修辞、不服务于人物/场景/冲突的比喻；把省下的篇幅换成"
+            "人物之间的对白。对白承担事件最省字，但不要用对白解释设定。"
+        ),
+    }
 
 
 def decide(failed: Iterable[str]) -> str:
@@ -266,7 +420,14 @@ def evidence_failures(checks: list[Any], text: str) -> list[dict[str, str]]:
         if getattr(check, "passed", True):
             continue
         cid = str(getattr(check, "check_id", "?"))
+        if cid in CODE_CHECKS:
+            # C10/C11 的证据是数出来的（"实际 1200 字"），不在正文里。
+            # 以前 C10 靠调用方"补完再校验"的顺序绕开，C11 进来后必须显式跳过。
+            continue
         evidence = (getattr(check, "evidence", "") or "").strip()
+        if evidence == UNANSWERED_EVIDENCE:
+            # 模型压根没答这一条：它已经按 false 记着了，不该再当成"引用不到"。
+            continue
         probes = _evidence_probes(evidence) if evidence else []
         if not probes:
             failures.append(

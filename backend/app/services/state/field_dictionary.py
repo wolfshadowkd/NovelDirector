@@ -74,9 +74,9 @@ LEGACY_FIELDS: dict[str, dict[str, str]] = {
         "secrets": "character_relationships.secrets",
     },
     "world": {
-        "danger": "world_bibles.plugin_state->danger_index",
+        "danger": "world_runtime_state.plugin_state->danger_index",
         # 整体合并 plugin_state（不带后缀），文档口径是 plugin_state.*。
-        "plugin_state": "world_bibles.plugin_state",
+        "plugin_state": "world_runtime_state.plugin_state",
     },
     "goal": {
         "progress": "goals.progress",
@@ -96,7 +96,7 @@ ENTITY_TABLE = {
     "foreshadow": "foreshadows",
     "truth_fragment": "truth_fragments",
     "timeline": "timeline_events",
-    "world": "world_bibles",  # singleton per project: keyed by project_id
+    "world": "world_runtime_state",  # singleton per project: keyed by project_id
     "goal": "goals",
     "character_goal": "character_goals",
 }

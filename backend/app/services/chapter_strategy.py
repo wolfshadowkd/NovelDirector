@@ -26,7 +26,6 @@ from app.schemas.chapter_strategy import (
     ChapterStrategy,
     ChapterStrategyOptions,
     ConvergenceState,
-    SceneSlot,
     anchor_closure,
     anchor_states,
     convergence_state,
@@ -662,10 +661,6 @@ def resolve_substitutes(
     if declared:
         return declared
     return [a for a in anchors if a.anchor_id != missed_id]
-
-
-def next_slot_hint(strategy: ChapterStrategy, used_scenes: int) -> SceneSlot | None:
-    return strategy.slot_at(int(used_scenes) + 1)
 
 
 def convergence_for(

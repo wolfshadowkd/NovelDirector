@@ -39,6 +39,8 @@ class TestNeverProducesValuesOutsideTheEnum:
             "antagonist",
             "recurring_guest",
             "supporting",
+            "minor",
+            "other",
             # 旧版 Bible 的自由发挥
             "mentor",
             "foil",
@@ -98,6 +100,45 @@ class TestSemanticTiersArePreserved:
         # 枚举里没有这两个原型——它们是人物功能，不是档位
         assert normalize_character_role("mentor") == "supporting"
         assert normalize_character_role("foil") == "supporting"
+
+    def test_other_degrades_to_supporting_not_minor(self):
+        """`other` 是「没想清楚算什么」的兜底档位。
+
+        归到 minor 会让它在配角池里彻底消失，比留在 supporting 更偏离作者本意。
+        """
+        assert normalize_character_role("other") == "supporting"
+
+    def test_minor_stays_minor(self):
+        assert normalize_character_role("minor") == "minor"
+        assert normalize_character_role("路人") == "minor"
+
+
+class TestRoleTierVocabularyIsSingleSourced:
+    """`role_tier` 的合法取值只允许有一份定义（`app.schemas.roles`）。"""
+
+    def test_canonical_tiers_are_all_normalizable(self):
+        from app.schemas.roles import ROLE_TIER_VALUES
+
+        for tier in ROLE_TIER_VALUES:
+            assert normalize_character_role(tier) in CHARACTER_ROLE_ENUM, tier
+
+    def test_core_and_minor_split_covers_every_tier(self):
+        from app.schemas.roles import CORE_ROLE_TIERS, MINOR_ROLE_TIERS, ROLE_TIER_VALUES
+
+        assert CORE_ROLE_TIERS | MINOR_ROLE_TIERS == set(ROLE_TIER_VALUES)
+        assert not (CORE_ROLE_TIERS & MINOR_ROLE_TIERS)
+
+    def test_requested_tiers_are_present(self):
+        from app.schemas.roles import ROLE_TIER_VALUES
+
+        for tier in ("supporting", "minor", "other"):
+            assert tier in ROLE_TIER_VALUES
+
+    def test_contracts_enum_matches_canonical(self):
+        from app.schemas.contracts import ROLE_TIER_VALUES as contract_values
+        from app.schemas.roles import ROLE_TIER_VALUES as canonical
+
+        assert list(canonical) == list(contract_values)
 
 
 class TestLegacyWrapperAndCharacterIdFallback:

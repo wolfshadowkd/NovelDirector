@@ -21,7 +21,7 @@ DocLifecycleStatus = Literal["draft", "confirmed", "outdated"]
 
 
 class AuditIssue(BaseModel):
-    field_path: str
+    field_paths: list[str] = Field(default_factory=list)
     issue: str
     suggested_value: Any = None
 
@@ -112,6 +112,13 @@ class AuditReport(BaseModel):
     blocking_conflicts: list[AuditIssue] = Field(default_factory=list)
     warnings: list[AuditIssue] = Field(default_factory=list)
     cached: bool = False
+    #: 审计依据的文档阶段（`skeleton` / `expansion`）。只有 Bible 有阶段之分；
+    #: 其它文档为 None。界面据此说明「骨架期不要求扩写字段」，作者才不会把
+    #: 一堆空字段当成自己没写。
+    phase: Optional[str] = None
+    #: 本次审计对应的内容指纹。与当前内容不一致就说明审计已过期，必须重跑
+    #: （见 `document_envelope.audit_is_current`）。
+    content_hash: Optional[str] = None
 
 
 class DecisionOption(BaseModel):

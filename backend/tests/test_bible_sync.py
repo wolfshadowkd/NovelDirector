@@ -21,12 +21,13 @@ def base_bible():
                 "system_id": "ps_loop",
                 "name": "时间回溯",
                 "core_rules": "触发生命危险时回溯",
+                "hard_rules": ["只能回溯到本人昏迷前最后一个清醒时刻"],
                 "limitations_and_costs": ["每次回溯有未知代价"],
             }
         ],
         factions=[],
         locations=[
-            {"location_id": "loc_base", "name": "地下庇护所", "location_type": "base", "features": "防黑雾"}
+            {"location_id": "loc_base", "name": "地下庇护所", "location_type": "base", "strategic_value": "背风、有柴油发电机、入口只有一条能守"}
         ],
         key_items=[],
         characters=[
@@ -70,7 +71,7 @@ def test_apply_bible_patch(base_bible):
                 faction_id="f_garrison",
                 name="铁壁卫队",
                 faction_type="军警势力",
-                stance_and_goal="维持戒严秩序",
+                doctrine="维持戒严秩序",
             )
         ],
         new_locations=[
@@ -78,7 +79,7 @@ def test_apply_bible_patch(base_bible):
                 location_id="loc_checkpoint",
                 name="内城三号闸门",
                 location_type="checkpoint",
-                features="重兵把守，配备热成像与黑雾过滤器",
+                strategic_value="出内城唯一的活人通道，林巡查官在这里设卡",
             )
         ],
         new_key_items=[

@@ -13,7 +13,12 @@ from app.core.errors import HardValidationFailed
 from app.schemas.contract_v2 import (
     ChapterObligation,
     CharacterVoiceGuard,
+    DialogueStyleSpec,
+    EmotionalExpressionSpec,
     ForeshadowWindow,
+    NarrativeVoiceSpec,
+    PacingStyleSpec,
+    ProseStyleSpec,
     RuleCeiling,
     SecrecyGuard,
     SemanticGuardrailsLLMOutput,
@@ -32,12 +37,29 @@ CONTRACT_GUARDRAILS_SYSTEM_PROMPT = """你是商业网络小说的创作契约�
 ## 任务
 根据已确认的 Story Kernel 与 Novel Bible，提炼两部分不可由程序机械生成的“可执行创作护栏”：
 1. 人物防 OOC 护栏（character_voice_guards）：把每个角色的性格与语言指纹转化为具体的“必须体现”和“严禁违背”条款。
-2. 文风与基调护栏（style_and_tone_guard）：把题材基调与表达要求转化为可检查的写作动作，并列出可能破坏该作品基调的套路化用语或违和腔调（banned_jargon_or_cliches）。
+2. 文风与基调护栏（style_and_tone_guard）：把题材基调与表达要求转化为**分层的**、可检查的写作动作。
 
 ## 核心原则
 - 严禁复述设定正文，只写“下游写手必须怎么做 / 绝对不能怎么做”。
 - 护栏必须极具操作性：禁止出现“保持节奏”、“平衡氛围”等无法判定对错的空泛口号。
 - 严格检查 Kernel、Bible 与 Genesis 之间是否存在逻辑冲突；若无冲突，baseline_conflict_warnings 返回 []。
+
+## StyleAndToneGuard Generation Rules
+你需要根据作者提供的创意意图、Story Kernel、Novel Bible 和 Planning 信息，生成当前小说专属的 StyleAndToneGuard。
+StyleAndToneGuard 用于定义本小说的语言表达、叙述风格、人物对白特点和节奏倾向。
+
+生成要求：
+1. 只生成与当前小说有关的项目级风格配置。
+2. 不得生成平台通用写作质量规则（WQ-01~WQ-08 由系统固定维护，不在这里重复）。
+3. 不得生成或改写 Anti-AI 规则（它们同样属于系统基线）。
+4. 不得将一般性的写作常识重复填入 project_specific_avoidances。
+5. 不得将人物具体的语言习惯重复写入项目级风格配置，应保留在人物 VoiceProfile 中。
+6. 不得将场景级的临时风格要求写入项目级配置。
+7. 只根据已有信息推断风格偏好，不得为了填满字段而创造不存在的要求。
+8. 对于没有明确依据的内容，允许留空字符串或空数组。
+9. 如果项目风格需要对系统通用写作原则作出例外，必须明确引用对应的 rule_id（WQ-01~WQ-08），
+   并说明适用原因和范围；不得引用不存在的 rule_id。
+10. 所有推断内容必须保留原始来源和审批状态，未经作者确认不得自动成为已确认的项目风格约束。
 
 ## 输出 JSON Schema
 只输出合法 JSON 对象（首字符 `{`，尾字符 `}`，禁止 Markdown 围栏与额外解释）：
@@ -52,7 +74,45 @@ CONTRACT_GUARDRAILS_SYSTEM_PROMPT = """你是商业网络小说的创作契约�
   ],
   "style_and_tone_guard": {
     "tone_rules": ["string（1~4条具体的场面描写/对话/情绪呈现约束）"],
-    "banned_jargon_or_cliches": ["string（应避免的破坏基调词类或AI套路，如脱离设定的专业黑话、千篇一律的动作套词等）"]
+    "banned_jargon_or_cliches": ["string（应避免的破坏基调词类或AI套路）"],
+    "narrative_voice": {
+      "narrative_tone": "string（如：轻松、惊悚、带黑色幽默）",
+      "narrative_distance": "close | medium | far",
+      "narrator_personality": "string（叙述者姿态，如：克制，不替读者解释）",
+      "emotional_attitude": "string（情绪随场景变化的方式）"
+    },
+    "prose_style": {
+      "sentence_rhythm": "string",
+      "paragraph_rhythm": "string",
+      "description_density": "sparse | moderate | dense",
+      "figurative_language": "string",
+      "language_preference": "string"
+    },
+    "dialogue_style": {
+      "naturalness": "string",
+      "character_distinction": "string",
+      "exposition": "string（对白承担设定解释的程度与方式）",
+      "dialogue_rhythm": "string"
+    },
+    "emotional_expression": {
+      "preferred_methods": ["action", "dialogue", "specific_details", "internal_thought"],
+      "principle": "string",
+      "psychological_description": "string"
+    },
+    "pacing_style": {
+      "description": "string",
+      "dialogue": "string",
+      "suspense": "string"
+    },
+    "genre_expression": {
+      "humor": "string",
+      "horror": "string",
+      "notes": ["string"]
+    },
+    "project_specific_avoidances": ["string（仅本书特有的禁忌，不要写通用写作常识）"],
+    "baseline_exceptions": [
+      {"rule_id": "WQ-01~WQ-08 之一", "reason": "string", "scope": "scene | chapter | book"}
+    ]
   },
   "baseline_conflict_warnings": ["string（仅在发现上游设定自相矛盾时填写，否则 []）"]
 }
@@ -143,7 +203,14 @@ def build_guardrails_prompt(
 
 
 def _fallback_semantic_guardrails(bible: Any, kernel: Any) -> SemanticGuardrailsLLMOutput:
-    """当 LLM 不可用或降级时的兜底语义护栏。"""
+    """当 LLM 不可用或降级时的兜底语义护栏。
+
+    兜底值必须**说出来**：一本惊悚幽默和一本甜宠拿到同一份护栏，作者不该
+    在不知情的情况下继续写。所以这里打 warning，而不是静默返回。
+    """
+    logger.warning(
+        "契约语义护栏使用降级兜底值（LLM 未产出或调用失败）：文风护栏为通用默认，非本书专属"
+    )
     characters = _dict_get(bible, "characters", [])
     guards: list[CharacterVoiceGuard] = []
     for c in characters:
@@ -174,6 +241,33 @@ def _fallback_semantic_guardrails(bible: Any, kernel: Any) -> SemanticGuardrails
         style_and_tone_guard=StyleAndToneGuard(
             tone_rules=["注重当下场景动作与感官细节", "对话符合角色阶层与性格，拒绝机械口癖"],
             banned_jargon_or_cliches=["AI套话", "千篇一律的感叹词"],
+            # 降级兜底不配置阈值：没配 = 不拿平台默认值偷偷拦稿（见 gate.style_check）。
+            # 这里是"文风护栏生成失败"，不是"作者确认过这本书要多少对白"。
+            narrative_voice=NarrativeVoiceSpec(
+                narrative_tone=", ".join(
+                    str(t)
+                    for t in (_dict_get(kernel, "story_identity.narrative_tone", []) or [])
+                    if str(t).strip()
+                )
+                or "",
+                narrator_personality="克制，不替读者解释情绪与意义",
+            ),
+            prose_style=ProseStyleSpec(
+                sentence_rhythm="长短句自然交替",
+                description_density="moderate",
+                figurative_language="允许自然使用比喻，避免刻意堆叠",
+            ),
+            dialogue_style=DialogueStyleSpec(
+                naturalness="允许不完整表达、停顿和打断",
+                character_distinction="不同人物具有可辨识的语言特征",
+                exposition="避免对白承担过多设定解释",
+            ),
+            emotional_expression=EmotionalExpressionSpec(
+                principle="避免重复解释已经表现出来的情绪",
+            ),
+            pacing_style=PacingStyleSpec(
+                suspense="通过信息差、风险和未知后果建立",
+            ),
         ),
         baseline_conflict_warnings=[],
     )

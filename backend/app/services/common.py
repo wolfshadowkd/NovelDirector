@@ -6,11 +6,13 @@ import math
 import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from typing import Any
 from uuid import UUID
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import SessionTransactionOrigin
 
 
 def json_dumps(value: Any) -> str:
@@ -242,6 +244,18 @@ def normalize_knowledge_value(value: Any) -> Any:
     return value
 
 
+#: 由 `ambient_transaction()` 置位：此时 `transaction()` 不再开新事务/提前提交。
+_AMBIENT_TX: ContextVar[bool] = ContextVar("egc_ambient_tx", default=False)
+
+
+def _transaction_origin(session: AsyncSession) -> SessionTransactionOrigin | None:
+    """这条事务是谁开的：`AUTOBEGIN` 是读操作留下的，`BEGIN` 是调用方显式开的。"""
+    current = session.sync_session.get_transaction()
+    if current is None:
+        return None
+    return getattr(current, "origin", SessionTransactionOrigin.BEGIN)
+
+
 @asynccontextmanager
 async def transaction(session: AsyncSession) -> AsyncIterator[None]:
     """Run a write workflow in one transaction.
@@ -250,10 +264,43 @@ async def transaction(session: AsyncSession) -> AsyncIterator[None]:
     (auth lookup, ownership check). Commit that read before opening the
     write transaction so PostgreSQL advisory xact locks behave predictably.
     """
-    if session.in_transaction():
-        await session.commit()
-    async with session.begin():
+    if _AMBIENT_TX.get():
+        # 外层已经在管理事务：这里再 begin 一次会提前 COMMIT 出半截状态
+        # （典型场景：建书流程里先写 Bible 再写章节，中间不能提交）。
         yield
+        return
+    origin = _transaction_origin(session)
+    if origin is None:
+        async with session.begin():
+            yield
+        return
+    if origin is SessionTransactionOrigin.AUTOBEGIN:
+        # 会话里只有一条「读」留下的隐式事务（validate_taxonomy、归属校验之类）。
+        # 它不属于任何调用方，但也不能就这么并进去：并进去以后没人负责 commit，
+        # 接口返回 201 而库里一行没有。提交掉这条读事务，再开一条真正的写事务。
+        await session.commit()
+        async with session.begin():
+            yield
+        return
+    # 调用方显式 `session.begin()` 开的：并进去，由调用方提交。早先这里无条件
+    # commit() 会把调用方的事务提前提交掉，紧接着 `async with session.begin()`
+    # 撞上 "Can't operate on closed transaction inside context manager"。
+    yield
+
+
+@asynccontextmanager
+async def ambient_transaction(session: AsyncSession) -> AsyncIterator[None]:
+    """把若干服务调用并进外层事务。
+
+    进入后所有 `transaction()` 变成空操作，由本上下文统一提交/回滚。调用方
+    负责在成功路径自己 `commit()`——这样即使中间某步需要先读后写也不会被
+    子调用的提交打断。
+    """
+    token = _AMBIENT_TX.set(True)
+    try:
+        yield
+    finally:
+        _AMBIENT_TX.reset(token)
 
 
 async def touch_project(session: AsyncSession, project_id: str) -> None:

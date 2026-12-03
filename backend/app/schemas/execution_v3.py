@@ -9,8 +9,12 @@
 
 from __future__ import annotations
 
+import logging
+
 from typing import Any, Literal, Optional
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+logger = logging.getLogger("noveldirector.execution_v3")
 
 
 # ===========================================================================
@@ -227,10 +231,62 @@ class SceneBeat(BaseModel):
 
     beat_no: int = 0
     action: str = Field(default="", description="谁做了什么、付出或得到了什么")
-    dialogue: str = Field(default="", description="关键台词或潜台词，没有就留空")
+    #: 关键台词。**必须是人物会当真说出口的话**，用引号括起来；没有台词就留空。
+    #:
+    #: 旧版描述是"关键台词或潜台词"，于是模型填的是描述：日志里 15 个 beat 的
+    #: dialogue 字段全是一句话概括（"他记得那里有人叫他吃"、"（条文官：规则必须
+    #: 执行）"），没有一句带引号——整章对白占比 5%。字段契约不写清楚，下游就只能
+    #: 拿到摘要。潜台词改由 `subtext` 承载，两者不再共用一格。
+    dialogue: str = Field(
+        default="",
+        description='人物会说出口的关键台词，必须用引号，例如：“别碰那个开关。”没有就留空',
+    )
+    #: 潜台词：这句台词底下真正在说的是什么。不给读者，给 Narrator 定语气。
+    subtext: str = Field(default="", description="对白底下真正在表达的东西，没有就留空")
     prop: str = Field(default="", description="本 beat 涉及的道具/线索，用于跨 beat 连续性校验")
     #: 叙事重要性 1~3，决定整章渲染时这个 beat 分到多少字。
     weight: int = Field(default=1, ge=1, le=3)
+
+    @field_validator("dialogue")
+    @classmethod
+    def _dialogue_must_be_quoted(cls, value: str) -> str:
+        """台词字段里没有引号，就当没过填。
+
+        "（条文官：规则必须执行）" 这种写法在提示词里会被渲染器当成舞台指示，
+        正文里一个字都不会多出对白。与其让下游猜，不如在入口处就把这格清掉，
+        让渲染器知道"这一拍没有说话"。
+        """
+        text = (value or "").strip()
+        if not text:
+            return ""
+        if any(mark in text for mark in ("“", "”", "\"", "「", "」", "‘", "’")):
+            return text
+        logger.warning("beat 的 dialogue 没有引号，已视为空台词: %r", text[:40])
+        return ""
+
+
+class SceneStyleDirectives(BaseModel):
+    """场景级风格指令（Director 管辖）。
+
+    四层风格里的最内层：只作用于**当前场景**，不允许修改项目级
+    StyleAndToneGuard，也不允许改变 beat 里的事件。没有特殊要求时保持全空，
+    Style Context Builder 会整块跳过——空对象不该在提示词里占位置。
+    """
+
+    narrative_focus: list[str] = Field(default_factory=list)   # 本场要突出的东西
+    dialogue_emphasis: str = ""                                # 对白的局部要求
+    description_emphasis: str = ""                             # 描写的局部要求
+    emotional_intensity: Literal["low", "medium", "high", ""] = ""
+    humor_level: Literal["low", "medium", "high", ""] = ""
+
+    def is_empty(self) -> bool:
+        return not (
+            self.narrative_focus
+            or self.dialogue_emphasis
+            or self.description_emphasis
+            or self.emotional_intensity
+            or self.humor_level
+        )
 
 
 class TurnSceneSummary(BaseModel):
@@ -244,6 +300,8 @@ class TurnSceneSummary(BaseModel):
     summary: str = Field(default="", description="300~500 字，只写发生了什么，不写怎么写的")
     beats: list[SceneBeat] = Field(default_factory=list)
     end_state: str = Field(default="", description="本回合结束时的处境：谁在哪、还剩什么、剩多久")
+    #: 场景级风格指令。没有特殊要求时留空对象。
+    scene_style_directives: SceneStyleDirectives = Field(default_factory=SceneStyleDirectives)
 
 
 # ===========================================================================
@@ -525,6 +583,10 @@ class ChapterExecutionContextView(BaseModel):
     review_result: Optional[ChapterReviewOutputV3] = None
     #: 闸门结果快照：{verdict, route, failed_checks, must_add, override}
     gate_detail: Optional[dict[str, Any]] = None
+    #: 方案 §十二：这次成稿用的写作上下文版本（基线 / 契约 / Bible / Director / 提示词）。
+    #: 只记版本号，不记风格报告正文——报告可能上万字，塞进上下文视图会让前端每次
+    #: 轮询都拉一遍，也已经随 `chapter_versions` 的历史快照一起保存了。
+    writing_context_version: Optional[dict[str, Any]] = None
     editor_result: Optional[ChapterEditorResult] = None
     #: 作者手动「AI 一键精修」的结果。只有点过按钮才有值，闸门自动闭环不会写它。
     refine_result: Optional[ChapterRefineResult] = None

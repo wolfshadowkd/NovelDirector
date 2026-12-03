@@ -29,6 +29,7 @@ from app.schemas.genesis import (
 )
 from app.services.model_gateway import GatewayResponse, model_gateway
 from app.services.prompt_format import prune_bible_for_prompt, render_block
+from app.services.bible_spec import skeleton_only
 
 logger = logging.getLogger("noveldirector.genesis")
 
@@ -497,6 +498,10 @@ async def compile_genesis(
     project_id: str = "",
 ) -> dict[str, Any]:
     """生成 Genesis v2.0 初始世界状态（Step 3B）。"""
+    # Genesis 在流水线上先于扩写：它读到的永远是骨架。前端会把「当前那份
+    # Bible」原样传上来，若那份已经扩写，Genesis 就会读到扩写字段——于是
+    # 「改扩写不影响初始状态」这条设计当场失效。投影放在服务端，不信客户端。
+    bible = skeleton_only(bible) if isinstance(bible, dict) else bible
     if not selected_anchor and opening:
         opts = opening.get("anchor_options") or []
         confirmed_label = ((opening.get("opening_anchor") or {}).get("relative_position") or {}).get("value")
@@ -567,6 +572,9 @@ async def compile_genesis(
     )
 
     doc_dict = genesis_v2.model_dump(mode="json")
+    # 记录「这份初始状态是照着哪一版 Bible 推的」。下游靠它判断圣经改动是否
+    # 影响初始状态（见 `arch_v2.onboarding.state`）。
+    doc_dict["upstream"] = await record_upstream(session, project_id)
     return {
         "document": doc_dict,
         "source": source,
@@ -624,6 +632,35 @@ async def get_genesis(
     return raw if isinstance(raw, dict) else None
 
 
+async def record_upstream(session: AsyncSession, project_id: str) -> dict[str, int]:
+    """记下这份 Genesis 依据的上游版本。
+
+    没有这三个数字，「圣经改了、初始状态还算不算数」就只能靠猜：`projects.genesis`
+    是个 jsonb，写完就不知道它对应哪一版 Bible。记下来之后，
+    `arch_v2.onboarding.state` 才能拿它跟当前工作版本比，并在骨架变了的时候把
+    初始状态标成待重新校验。
+    """
+    rows = await fetch_one(
+        session,
+        """
+        SELECT
+          (SELECT working_version FROM project_doc_pointers
+            WHERE project_id = CAST(:pid AS UUID) AND doc_type = 'bible') AS bible_version,
+          (SELECT working_version FROM project_doc_pointers
+            WHERE project_id = CAST(:pid AS UUID) AND doc_type = 'kernel') AS kernel_version,
+          (SELECT working_version FROM project_doc_pointers
+            WHERE project_id = CAST(:pid AS UUID) AND doc_type = 'opening_anchor') AS opening_anchor_version
+        """,
+        pid=project_id,
+    )
+    row = rows or {}
+    return {
+        "bible_version": int(row.get("bible_version") or 0),
+        "kernel_version": int(row.get("kernel_version") or 0),
+        "opening_anchor_version": int(row.get("opening_anchor_version") or 0),
+    }
+
+
 async def confirm_genesis(
     session: AsyncSession,
     project_id: str,
@@ -640,6 +677,10 @@ async def confirm_genesis(
         doc_dict = {}
 
     doc_dict["lifecycle_status"] = "confirmed"
+    # 草案里已经带上了生成时的上游版本（`compile_genesis` 写的）。只在缺失时
+    # 才现查——确认这一刻的指针可能已经往前走了，不能覆盖掉更准确的记录。
+    if not doc_dict.get("upstream"):
+        doc_dict["upstream"] = await record_upstream(session, project_id)
     written = await write_genesis(session, project_id, doc_dict)
     return {
         "document": written,

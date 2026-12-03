@@ -54,6 +54,9 @@ class KernelConfirmRequest(BaseModel):
 class BibleConfirmRequest(BaseModel):
     document: dict[str, Any]
     change_reason: str | None = None
+    #: 作者明知有缺口仍要确认（例如这一版故意不写某个道具的外观）。
+    #: 默认 fail-closed：扩写期字段没补齐就拦下，别让缺口渗进正文。
+    force: bool = False
 
 
 class BibleWriteRequest(BaseModel):
@@ -158,7 +161,11 @@ async def conflict_matrix(project_id: str, session: SessionDep, user: UserDep) -
 @router.get("/onboarding")
 async def onboarding_state(project_id: str, session: SessionDep, user: UserDep) -> dict:
     await _owned(session, project_id, user)
-    return await onboarding.state(session, project_id)
+    result = await onboarding.state(session, project_id)
+    # 读指针时会顺手把 `project_doc_pointers(bible)` 与服务端版本对齐（旧项目的
+    # 指针可能停在旧版本）。那是写操作，不提交就白做，下一页还要再修一次。
+    await session.commit()
+    return result
 
 
 @router.post("/onboarding/kernel/confirm")
@@ -192,6 +199,7 @@ async def onboarding_bible(
         user_id=str(user["id"]),
         document=payload.document,
         change_reason=payload.change_reason,
+        force=payload.force,
     )
 
 

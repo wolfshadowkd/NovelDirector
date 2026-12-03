@@ -219,7 +219,11 @@ def collect() -> dict[str, dict[str, object]]:
         build_architecture_prompt,
     )
     from app.services.arc_blueprint import build_arc_blueprint_prompt
-    from app.services.bible import BIBLE_SYSTEM_PROMPT, build_bible_prompt
+    from app.services.bible_pipeline import (
+        BibleContext,
+        blueprint_system_prompt,
+        build_blueprint_prompt,
+    )
     from app.services.chapter_strategy import (
         STRATEGY_SYSTEM_PROMPT,
         build_strategy_user_prompt,
@@ -252,8 +256,13 @@ def collect() -> dict[str, dict[str, object]]:
         except Exception as exc:  # noqa: BLE001
             out[name] = {"error": f"{type(exc).__name__}: {exc}"}
 
-    # --- Bible ---
-    record("bible", BIBLE_SYSTEM_PROMPT, build_bible_prompt(kernel=KERNEL))
+    # --- Bible（v3：骨架 phase 的 system + user）---
+    bible_ctx = BibleContext(kernel=KERNEL, platform_id="qidian")
+    record(
+        "bible_blueprint",
+        blueprint_system_prompt(),
+        build_blueprint_prompt(bible_ctx),
+    )
 
     # --- Opening Anchor ---
     attempt(

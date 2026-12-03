@@ -9,6 +9,8 @@ from __future__ import annotations
 from typing import Any, Literal, Optional
 from pydantic import BaseModel, Field
 
+from app.schemas.roles import RoleTier
+
 CharStatus = Literal["alive", "dead", "missing", "unknown", "not_introduced"]
 PersistenceScope = Literal["standard", "persistent_across_resets"]
 ThreadState = Literal["open", "advancing", "climax", "closed", "abandoned"]
@@ -20,7 +22,7 @@ ForeshadowStatus = Literal["unplanted", "planted", "reinforced", "closed", "aban
 class CharacterRuntimeState(BaseModel):
     character_id: str
     name: str
-    role_tier: Literal["protagonist", "key_partner", "antagonist", "supporting"] = "supporting"
+    role_tier: RoleTier = "supporting"
     status: CharStatus = "alive"
     physical_condition: Optional[str] = None
     emotional_state: str = "平静"

@@ -7,6 +7,9 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from app.schemas.roles import ROLE_TIER_VALUES as _ROLE_TIER_VALUES
+from app.schemas.roles import RoleTier
+
 EntityType = Literal[
     "character",
     "relationship",
@@ -337,9 +340,6 @@ ItemType = Literal[
     "weapon", "tool", "relic", "artifact", "ordinary",
     "goldfinger_carrier", "key_artifact", "clue_item", "resource", "other"
 ]
-RoleTier = Literal[
-    "protagonist", "primary_support", "key_partner", "antagonist", "recurring_guest", "supporting"
-]
 RevealStage = Literal["early", "mid", "late", "climax", "finale"]
 Importance = Literal["high", "medium", "low"]
 DomainName = Literal[
@@ -382,6 +382,13 @@ class WorldRule(BaseModel):
     absolute_limits: str | None = None
     rule_status: str = Field(default="proposed", exclude=True)
     rule_source: str | None = Field(default="ai_inferred", exclude=True)
+    #: v3 `bible_rules` 的扩写字段：规则属于哪个域、什么条件下生效、
+    #: 生效后发生什么、已确定的例外、与哪些规则互相制约。
+    domain: str = "other"
+    conditions: list[str] | None = None
+    effects: list[str] | None = None
+    exceptions: list[str] | None = None
+    related_rule_ids: list[str] | None = None
 
     @property
     def rule(self) -> PureValueStr:
@@ -400,6 +407,16 @@ class WorldSetting(BaseModel):
     era_and_tech_level: str | None = Field(default=None, exclude=True)
     macro_environment: str = Field(default="", exclude=True)
     world_rules: list[WorldRule] = Field(default_factory=list)
+    #: 以下是 v3 的 `bible_worlds` 字段。旧形状只留一段 background，于是
+    #: 世界名 / 世界类型 / 核心前提 / 时代 / 文明 / 空间格局全在投影时蒸发。
+    name: str = ""
+    world_type: str = "other"
+    core_premise: str = ""
+    #: 老形状写一句人话（"现代"），v3 写 `{name, description}`：两种都要收，
+    #: 否则作者写过的时代在拆表/投影时静默消失。
+    era: dict[str, Any] | str | None = None
+    civilization: dict[str, Any] | None = None
+    spatial_structure: dict[str, Any] | None = None
 
     @property
     def setting(self) -> str:
@@ -456,27 +473,35 @@ class PowerSystem(BaseModel):
     system_id: str
     name: str
     category: PowerCategory = "supernatural"
+    #: 核心运转机制与底层逻辑。
     core_mechanic: str = ""
-    core_function: str = ""
+    #: 主角可主动利用该机制获得的优势、破局手段或爽点。
+    benefits_or_uses: list[str] = Field(default_factory=list)
+    #: 历史镜像字段：旧实现把 core_mechanic 复制一份叫 core_function。现在只作为
+    #: 旧数据的读入口（见 normalize_nulls），落盘时不再输出（exclude=True）。
+    core_function: str = Field(default="", exclude=True)
     tier_system: list[PowerTier] = Field(default_factory=list)
+    #: tier_system 的扁平名字索引。`warning_fix` 按字段路径寻址它，属于地址层而非
+    #: 业务事实，保留。
     tiers_or_stages: list[str] = Field(default_factory=list)
+    #: 该体系绝对做不到的事（能力天花板）。
     hard_rules: list[str] = Field(default_factory=list)
     activation_and_rules: str | None = None
+    #: 每次动用必须付出的代价、消耗或前提限制。与 hard_rules 是两件事：
+    #: 代价是"用了要付什么"，边界是"永远做不到什么"。旧实现让两者互相镜像，
+    #: 于是闸门要求"必须写代价"永远能靠 hard_rules 蒙混过关——现在不再镜像。
     limitations_and_costs: list[str] = Field(default_factory=list)
+    #: v3 扩写字段：能力怎么变强，以及它受哪些世界规则约束。
+    progression_description: str | None = None
+    related_rule_ids: list[str] | None = None
 
     @model_validator(mode="after")
     def normalize_nulls(self) -> PowerSystem:
         self.activation_and_rules = _clean_nullable_str(self.activation_and_rules)
         if not self.core_mechanic and self.core_function:
             self.core_mechanic = self.core_function
-        elif not self.core_function and self.core_mechanic:
-            self.core_function = self.core_mechanic
         if not self.tiers_or_stages and self.tier_system:
             self.tiers_or_stages = [t.tier_name for t in self.tier_system if t.tier_name]
-        if not self.hard_rules and self.limitations_and_costs:
-            self.hard_rules = list(self.limitations_and_costs)
-        elif not self.limitations_and_costs and self.hard_rules:
-            self.limitations_and_costs = list(self.hard_rules)
         return self
 
     @property
@@ -489,18 +514,27 @@ class Faction(BaseModel):
     name: str
     nature: str = ""
     faction_type: str = "organization"
+    #: 核心宗旨、利益诉求或行事准则。
     doctrine: str = ""
-    stance_and_goal: str = ""
+    #: 历史镜像字段：旧实现把 doctrine 复制一份叫 stance_and_goal。现在只作为旧数据
+    #: 的读入口，落盘时不再输出（exclude=True）。
+    stance_and_goal: str = Field(default="", exclude=True)
     social_status: str = ""
     influence_scope: str | None = None
+    #: v3 `bible_factions` 字段。`purpose` 与 `doctrine` 是两件事：
+    #: 前者是"要什么"，后者是"怎么做事"。
+    purpose: str = ""
+    narrative_value: str = ""
+    base_location_id: str | None = None
+    structure: dict[str, Any] | None = None
+    methods: list[str] | None = None
+    limitations: list[str] | None = None
 
     @model_validator(mode="after")
     def normalize_nulls(self) -> Faction:
         self.influence_scope = _clean_nullable_str(self.influence_scope)
         if not self.doctrine and self.stance_and_goal:
             self.doctrine = self.stance_and_goal
-        elif not self.stance_and_goal and self.doctrine:
-            self.stance_and_goal = self.doctrine
         return self
 
 
@@ -510,13 +544,22 @@ class Location(BaseModel):
     location_type: str = "scene"
     terrain_and_climate: str = ""
     strategic_value: str = ""
+    #: 历史字段：旧实现由 terrain_and_climate + strategic_value 拼出 features。
+    #: 保留读入口以兼容旧数据与增量补丁，但不再自动合成。
     features: str = ""
+    #: v3 `bible_locations` 扩写字段。`sensory_detail` 曾在旧版被当成幽灵字段
+    #: 撤掉，v3 重新把它定义为"正文里可直接复用的一个感官锚点"。
+    sensory_detail: str | None = None
+    stable_features: list[str] | None = None
+    access_conditions: list[str] | None = None
+    connected_location_ids: list[str] | None = None
+    related_rule_ids: list[str] | None = None
 
     @model_validator(mode="after")
     def normalize_fields(self) -> Location:
-        if not self.features and (self.terrain_and_climate or self.strategic_value):
-            parts = [p for p in (self.terrain_and_climate, self.strategic_value) if p]
-            self.features = "；".join(parts)
+        if not self.terrain_and_climate and self.features:
+            # 旧数据只有 features 时补到正本字段，避免信息只停在兼容字段里。
+            self.terrain_and_climate = self.features
         return self
 
 
@@ -525,9 +568,18 @@ class KeyItem(BaseModel):
     name: str
     item_type: ItemType = "artifact"
     physical_appearance: str | None = None
+    #: 道具身上一个独特的异常细节（磨损、裂纹、不该出现的刻度…），
+    #: 是正文里"一眼认出它"的抓手。
+    abnormal_detail: str = ""
     inherent_properties: str = ""
     linked_system_id: str | None = Field(default=None, exclude=True)
     origin_lore: str | None = Field(default=None, exclude=True)
+    #: v3 `bible_items` 字段。`origin` 是正本，`origin_lore` 只作为旧数据的读入口。
+    narrative_value: str = ""
+    origin: str | None = None
+    usage_conditions: list[str] | None = None
+    limitations: list[str] | None = None
+    related_rule_ids: list[str] | None = None
 
     @property
     def description(self) -> str:
@@ -556,6 +608,50 @@ class KeyItem(BaseModel):
         return self
 
 
+class VoiceProfile(BaseModel):
+    """人物级语言特征（Bible 管辖，不进 Contract）。
+
+    为什么必须结构化：`speech_style` 是一个自由字符串，Bible 生成时容易写成
+    "口头禅是'规则必须执行'"这种机器人设定——而它和 Contract 里"不许把角色
+    写成只会喊口号的机器"的红线直接打架。结构化之后，`catchphrase` 是显式
+    字段，可以被校验器与 `banned_jargon_or_cliches` 交叉检查。
+
+    次要人物可以不填，避免给 Narrator 塞无意义的上下文。
+    """
+
+    speech_style: str = ""          # 说话方式的整体印象
+    sentence_pattern: str = ""      # 句式习惯：短句为主 / 长句 / 爱用反问
+    vocabulary: str = ""            # 用词范围：日常口语 / 书面 / 行业黑话
+    emotional_expression: str = ""  # 情绪上来时的表达倾向
+    dialogue_habits: list[str] = Field(default_factory=list)  # 具体习惯（≤4 条）
+    catchphrase: str = ""           # 口头禅；没有就留空，不要硬编
+    voice_distinction: str = ""     # 与其他主要人物的差异点
+
+    @model_validator(mode="after")
+    def _trim_habits(self) -> "VoiceProfile":
+        # 超过 4 条的"习惯"在提示词里会变成噪音，模型反而记不住。
+        if len(self.dialogue_habits) > 4:
+            object.__setattr__(self, "dialogue_habits", self.dialogue_habits[:4])
+        return self
+
+    def render(self) -> str:
+        """压成一行，供 roster / 提示词使用。"""
+        bits: list[str] = []
+        for label, value in (
+            ("风格", self.speech_style),
+            ("句式", self.sentence_pattern),
+            ("用词", self.vocabulary),
+            ("情绪", self.emotional_expression),
+            ("口头禅", self.catchphrase),
+            ("区分度", self.voice_distinction),
+        ):
+            if value:
+                bits.append(f"{label}：{value}")
+        if self.dialogue_habits:
+            bits.append("习惯：" + "；".join(self.dialogue_habits))
+        return "｜".join(bits)
+
+
 class CharacterProfile(BaseModel):
     character_id: str
     name: str
@@ -566,9 +662,15 @@ class CharacterProfile(BaseModel):
     public_identity: str = ""
     personality: str = ""
     speech_style: str = ""
+    voice_profile: VoiceProfile | None = None
     stable_traits: list[str] = Field(default_factory=list)
     initial_abilities_or_skills: list[str] = Field(default_factory=list)
     baseline_goal: str = ""
+    #: v3 `bible_characters` 字段。`core_contrast` 是骨架阶段就定下的记忆点，
+    #: `narrative_value` 说明"这个角色为什么必须存在"，都是防同质化的抓手。
+    core_contrast: str = ""
+    narrative_value: str = ""
+    background: dict[str, Any] | None = None
 
     @property
     def identity(self) -> str:
@@ -772,9 +874,16 @@ class NovelBibleV2(BaseModel):
 
 class BibleProposalResponse(BaseModel):
     bible: NovelBibleV2
-    lifecycle_status: Literal["draft", "confirmed"] = "draft"
+    #: v3 是两阶段：骨架成功但扩写没全成时停在 `blueprint_ready`，
+    #: 不是失败——作者可以先读骨架，再单独重试某一路。
+    lifecycle_status: Literal[
+        "draft", "blueprint_ready", "expanded", "confirmed"
+    ] = "draft"
     source: str = "model"
     problems: list[str] = Field(default_factory=list)
+    #: 模块 -> pending / blueprint / expanded / not_applicable / failed
+    module_status: dict[str, str] = Field(default_factory=dict)
+    spec_version: str = "1.0"
 
 
 # 保持别名对齐以平滑兼容既有导入与 FastAPI 路由 response_model
@@ -784,6 +893,11 @@ OnboardingBibleResponse = NovelBibleV2
 # ---------------------------------------------------------------------------
 # Novel Bible v2.0 规范 JSON Schema（唯一权威结构定义，禁止额外非受控属性）
 # ---------------------------------------------------------------------------
+#: JSON Schema 里的枚举常量。与上面的 Literal 别名同源，避免两处各写一份。
+ROLE_TIER_VALUES: list[str] = list(_ROLE_TIER_VALUES)
+POWER_CATEGORY_VALUES: list[str] = list(PowerCategory.__args__)
+ITEM_TYPE_VALUES: list[str] = list(ItemType.__args__)
+
 BIBLE_V2_JSON_SCHEMA: dict[str, Any] = {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "title": "NovelBibleV2",
@@ -836,9 +950,9 @@ BIBLE_V2_JSON_SCHEMA: dict[str, Any] = {
                 "properties": {
                     "system_id": {"type": "string"},
                     "name": {"type": "string"},
-                    "category": {"type": "string"},
+                    "category": {"type": "string", "enum": POWER_CATEGORY_VALUES},
                     "core_mechanic": {"type": "string"},
-                    "core_function": {"type": "string"},
+                    "benefits_or_uses": {"type": "array", "items": {"type": "string"}},
                     "tier_system": {
                         "type": "array",
                         "items": {
@@ -852,7 +966,6 @@ BIBLE_V2_JSON_SCHEMA: dict[str, Any] = {
                             },
                         },
                     },
-                    "tiers_or_stages": {"type": "array", "items": {"type": "string"}},
                     "hard_rules": {"type": "array", "items": {"type": "string"}},
                     "activation_and_rules": {"type": ["string", "null"]},
                     "limitations_and_costs": {"type": "array", "items": {"type": "string"}},
@@ -871,7 +984,6 @@ BIBLE_V2_JSON_SCHEMA: dict[str, Any] = {
                     "nature": {"type": "string"},
                     "faction_type": {"type": "string"},
                     "doctrine": {"type": "string"},
-                    "stance_and_goal": {"type": "string"},
                     "social_status": {"type": "string"},
                     "influence_scope": {"type": ["string", "null"]},
                 },
@@ -889,7 +1001,6 @@ BIBLE_V2_JSON_SCHEMA: dict[str, Any] = {
                     "location_type": {"type": "string"},
                     "terrain_and_climate": {"type": "string"},
                     "strategic_value": {"type": "string"},
-                    "features": {"type": "string"},
                 },
             },
         },
@@ -902,8 +1013,9 @@ BIBLE_V2_JSON_SCHEMA: dict[str, Any] = {
                 "properties": {
                     "item_id": {"type": "string"},
                     "name": {"type": "string"},
-                    "item_type": {"type": "string"},
+                    "item_type": {"type": "string", "enum": ITEM_TYPE_VALUES},
                     "physical_appearance": {"type": ["string", "null"]},
+                    "abnormal_detail": {"type": "string"},
                     "inherent_properties": {"type": "string"},
                 },
             },
@@ -917,13 +1029,28 @@ BIBLE_V2_JSON_SCHEMA: dict[str, Any] = {
                 "properties": {
                     "character_id": {"type": "string"},
                     "name": {"type": "string"},
-                    "role_tier": {"type": "string"},
+                    "role_tier": {"type": "string", "enum": ROLE_TIER_VALUES},
                     "gender": {"type": "string"},
                     "age": {"type": "string"},
                     "appearance": {"type": "string"},
                     "public_identity": {"type": "string"},
                     "personality": {"type": "string"},
                     "speech_style": {"type": "string"},
+                    "voice_profile": {
+                        "type": ["object", "null"],
+                        "properties": {
+                            "speech_style": {"type": "string"},
+                            "sentence_pattern": {"type": "string"},
+                            "vocabulary": {"type": "string"},
+                            "emotional_expression": {"type": "string"},
+                            "dialogue_habits": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                            },
+                            "catchphrase": {"type": "string"},
+                            "voice_distinction": {"type": "string"},
+                        },
+                    },
                     "stable_traits": {"type": "array", "items": {"type": "string"}},
                     "initial_abilities_or_skills": {"type": "array", "items": {"type": "string"}},
                     "baseline_goal": {"type": "string"},
@@ -998,6 +1125,29 @@ class BibleGenerateRequest(BaseModel):
 
     #: 已确认的内核。缺省时服务端从项目 `projects.kernel` 取。
     kernel: dict[str, Any] | None = None
+    #: 作者已确认的补充信息（逐条文本）。
+    user_confirmed_decisions: list[str] = Field(default_factory=list)
+    #: 作者额外设定的其他内容（自由文本）。
+    additional_user_settings: str = ""
+    #: 仅生成 Phase 1 骨架（blueprint_ready），留待初始状态确认后再扩写。
+    blueprint_only: bool = False
+
+
+class BibleExpandRequest(BaseModel):
+    """只补扩写（不重生成骨架）。
+
+    空 `waves` = 全部四波；给定子集时只跑那几波。方案要求「某一路格式错只需
+    单独重试那一波」，所以这里允许 wave1 / wave2a / wave2b / wave2c 任意组合。
+    """
+
+    #: 要跑的波次；空 = 全部。
+    waves: list[str] = Field(default_factory=list)
+    #: 已确认的内核。缺省时服务端从库里取。
+    kernel: dict[str, Any] | None = None
+    #: 已确认的初始世界状态（Genesis v2.0）。缺省时服务端从库里取。
+    genesis: dict[str, Any] | None = None
+    #: 已确认的开局锚点条件（Opening Conditions）。缺省时服务端从库里取。
+    opening_conditions: dict[str, Any] | None = None
     #: 作者已确认的补充信息（逐条文本）。
     user_confirmed_decisions: list[str] = Field(default_factory=list)
     #: 作者额外设定的其他内容（自由文本）。
@@ -1201,9 +1351,9 @@ class OnboardingCompleteRequest(BaseModel):
     #: 第 4 步作者确认过的 Baseline Contract v0 文档（提示词 §5 Schema）。
     #: 开书向导会带上它，但**建书以服务端重新编译的结构性契约为准**：
     #: 那一份同时产出文档与闸门条款，两者不会各说各话。这里保留字段是为了
-    #: 让「作者确认过什么」留痕；文档本身写进 `world_bibles.contract`。
+    #: 让「作者确认过什么」留痕；文档本身写进 `contract_documents`。
     contract: dict[str, Any] | None = None
-    #: 同一份契约的**闸门条款**（`world_bibles.rules`），由内置编译器投影而来，
+    #: 同一份契约的**闸门条款**（`contract_clauses`），由内置编译器投影而来，
     #: 每条带 `judge` / `params` / `scope`。给了就不再用内核重新派生一套——
     #: 否则作者确认的文档与闸门实际检查的规则会对不上。
     contract_clauses: list[dict[str, Any]] | None = None
@@ -1311,7 +1461,7 @@ class NextVolumeRequest(BaseModel):
 class ContractRuleIn(BaseModel):
     """契约规则（设计文档 v2.0 §6.2 的 ContractRule）。
 
-    存进 `world_bibles.rules`。`params` / `effective` / `source` 是实现必需的三
+    存进 `contract_clauses`。`params` / `effective` / `source` 是实现必需的三
     个扩展字段：阈值要有地方放，生效区间要有地方放，「这条谁定的」决定内核重新
     派生时会不会覆盖作者手写的规则。
     """
@@ -1369,21 +1519,36 @@ class KernelSaveRequest(BaseModel):
 class KernelProposeRequest(BaseModel):
     """让模型按 Stage 1 方案生成 Story Kernel。
 
-    输入就是 USER PROMPT 的三个占位符：
-    `original_idea` / `user_preferences` / `user_constraints`。
-    原始创意直接进内核生成，中间不再有独立的「创意解析」节点。
+    输入是 USER PROMPT 的全部占位符：创意、约束、题材、基调、避雷、平台、
+    体量与结构预期。**任何一项缺省时都从项目本身回退**（setup_state.drafts →
+    projects 的列 → 平台默认值），前端不必把第一屏的全部状态再抄一遍。
 
     这里**没有** `bible`：文档 §4.1 把定内核排在建圣经之前，内核不该反过来读圣经。
     """
 
     #: 原始创意。缺省时从项目 `seed_idea` 取。
+    raw_idea: str | None = None
+    #: 兼容旧调用方：等价的别名，三者给一个即可。
     original_idea: str | None = None
-    #: 作者在界面上选的创作偏好（题材 / 平台等），文本或结构均可。
-    user_preferences: Any = None
-    #: 作者明确写下的创作约束。
-    user_constraints: str | None = None
-    #: 兼容旧调用方：等价的 `original_idea` 别名，二者给一个即可。
     seed_idea: str | None = None
+    #: 作者明确写下的创作约束（硬约束，AI 推断不得覆盖）。
+    constraints: str | None = None
+    user_constraints: str | None = None
+    #: 题材代码（`apocalypse` 等）；空表示「由模型判断」。
+    selected_genre: str | None = None
+    #: 第一屏的基调 / 避雷快捷标签。
+    tone_tags: list[str] = Field(default_factory=list)
+    avoid_tags: list[str] = Field(default_factory=list)
+    platform_id: str | None = None
+    #: 体量档位（`long_50w_plus` 等）与字数预期。
+    volume_tier: str | None = None
+    target_total_words: int | None = None
+    target_chapter_words: int | None = None
+    #: 视角与开局偏好。
+    pov_mode: str | None = None
+    opening_preference: str | None = None
+    #: 兼容旧调用方：作者在界面上选的创作偏好（题材 / 平台等）。
+    user_preferences: Any = None
 
 
 class WaiverCreateRequest(BaseModel):

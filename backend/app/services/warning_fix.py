@@ -50,6 +50,7 @@ from app.services.document_envelope import (
     get_field_by_path,
     get_or_create_pointer,
     get_working_envelope,
+    protected_paths,
     resolve_field_slot,
     run_layer1_validation,
     save_envelope,
@@ -90,7 +91,7 @@ SYSTEM_PROMPT = """你是商业网络小说的设定微调编辑。任务是**�
 4. `new_value` 必须与字段原值同类型：字符串字段给**完整的替换文本**（不是 diff、不是说明），
    数组给完整数组，对象给完整对象。
 5. 不要照抄「审计建议」里那句建议。要写出真正能用的设定文本。
-6. 不许改动 `user_input` 字段（下方清单里的路径）。
+6. 不许改动受保护字段（下方清单里的路径，都是作者原文事实）。
 7. 改不动就跳过：写进 `skipped` 并说明原因，不要硬改，也不要为了消除警告而编造新设定。
 8. `field_path` 只能是**单个**字段路径，不要用 `/`、`、`、`；` 拼接多个字段。
    一条警告点名了两个字段时，分别提交两条 fix。
@@ -285,22 +286,26 @@ def _narrow(data: dict[str, Any], path: str, issue: str) -> list[str]:
 def _warning_fragments(data: dict[str, Any], warning: AuditIssue) -> list[str]:
     """一条警告真正能落地的字段路径。
 
-    审计偶尔会写成 `characters.char_protagonist.appearance / characters.char_recurring_01.appearance`
-    —— 一条警告点名两处。整条路径当然定位不到，但拆开后两处都是有效目标。
+    审计返回的 field_paths 是数组，每条路径都是有效目标。
     """
-    raw = (warning.field_path or "").strip()
-    if not raw:
-        return []
-    expanded = expand_field_paths(data, raw)
-    if expanded:
-        return expanded
     out: list[str] = []
-    for part in _PATH_SEP.split(raw):
-        if not part:
+    for raw in (warning.field_paths or []):
+        raw = raw.strip()
+        if not raw:
             continue
-        for path in expand_field_paths(data, part):
-            if path not in out:
-                out.append(path)
+        expanded = expand_field_paths(data, raw)
+        if expanded:
+            for path in expanded:
+                if path not in out:
+                    out.append(path)
+            continue
+        # 路径展开失败时，退回拆分（兼容旧格式）
+        for part in _PATH_SEP.split(raw):
+            if not part:
+                continue
+            for path in expand_field_paths(data, part):
+                if path not in out:
+                    out.append(path)
     return out
 
 
@@ -376,7 +381,7 @@ def _build_user_prompt(
     for index, warning in enumerate(warnings, start=1):
         targets = _target_paths(data, warning)
         lines.append(f"{index}. 问题：{warning.issue}")
-        lines.append(f"   （审计原文路径：{warning.field_path}）")
+        lines.append(f"   （审计原文路径：{' '.join(warning.field_paths or [])}）")
         if warning.suggested_value:
             lines.append(f"   审计建议（仅供参考，别照抄）：{warning.suggested_value}")
         if len(targets) > 1:
@@ -400,7 +405,7 @@ def _build_user_prompt(
     lines.append("## 当前完整文档")
     lines.append(json_dumps(data))
     lines.append("")
-    lines.append("## 受保护字段（user_input，禁止修改）")
+    lines.append("## 受保护字段（作者原文事实，禁止修改）")
     lines.append(json_dumps(protected) if protected else "（无）")
     lines.append("")
     lines.append("## 上游权威依据")
@@ -458,7 +463,8 @@ async def fix_audit_warnings(
         )
 
     data = copy.deepcopy(envelope.data)
-    protected = [p for p, src in envelope.field_sources.items() if src == "user_input"]
+    # 受保护 = 作者亲手改过的字段 + 按定义属于作者的字段（must_preserve）。
+    protected = protected_paths(envelope.field_sources)
     # 收窄要在**改之前**算：改完之后旧名已经不在文档里，再收窄就收不到了
     warnings_targets = [_target_paths(data, w) for w in warnings]
 
@@ -545,7 +551,7 @@ async def fix_audit_warnings(
             warnings_before=warnings,
             warnings_after=warnings,
             blocking_after=list(report.blocking_conflicts),
-            unresolved=[w.field_path for w in warnings],
+            unresolved=[p for w in warnings for p in (w.field_paths or [])],
             note=note,
             audit=report,
         )
@@ -573,18 +579,18 @@ async def fix_audit_warnings(
     unresolved: list[str] = []
     for index, warning in enumerate(warnings):
         # 一条警告可能点名多个字段（`a / b`、`characters[*].x`）：**全都改到**才算修完
-        fragments = warnings_targets[index] or [warning.field_path]
+        fragments = warnings_targets[index] or (warning.field_paths or [])
         edited_all = all(
             any(_same_field(data, fragment, p) for p in fixed_paths)
             for fragment in fragments
         )
         # 改过不等于改好：复审还报同一个字段，就得如实说没修掉
         still_flagged = any(
-            any(_same_field(data, fragment, w.field_path) for w in after_warnings)
+            any(_same_field(data, fragment, w_path) for w in after_warnings for w_path in (w.field_paths or []))
             for fragment in fragments
         )
         if not edited_all or still_flagged:
-            unresolved.append(warning.field_path)
+            unresolved.extend(warning.field_paths or [])
 
     renamed = [
         (str(e.old_value), str(e.new_value))
@@ -612,7 +618,7 @@ async def fix_audit_warnings(
         same = sum(
             1
             for w in after_warnings
-            if any(_same_field(saved.data, w.field_path, b.field_path) for b in warnings)
+            if any(_same_field(saved.data, w_path, b_path) for w in warnings for w_path in (w.field_paths or []) for b in warnings for b_path in (b.field_paths or []))
         )
         note_parts.append(f"复审仍有 {len(after_warnings)} 处软警告（{same} 处与修复前相同）")
     else:
@@ -688,7 +694,7 @@ def _apply_edits(
                 reject(path, "不在本次警告清单里，一键修复只改警告字段")
                 continue
             if target in protected or path in protected:
-                reject(path, "该字段是用户原文事实（user_input），不允许自动改写")
+                reject(path, "该字段属于作者原文事实，不允许自动改写")
                 continue
             if resolve_field_slot(data, target) is None:
                 reject(path, "路径无法在文档中定位")
@@ -757,7 +763,7 @@ def _apply_edits(
             reject(path, f"级联条数超过上限 {MAX_CASCADES} 条")
             continue
         if path in protected:
-            reject(path, "该字段是用户原文事实（user_input），不允许自动改写")
+            reject(path, "该字段属于作者原文事实，不允许自动改写")
             continue
         if resolve_field_slot(data, path) is None:
             reject(path, "路径无法在文档中定位")

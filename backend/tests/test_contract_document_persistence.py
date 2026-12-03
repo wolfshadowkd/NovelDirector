@@ -1,19 +1,21 @@
-"""契约文档的落库、读回与建书时的写入（Stage 4 / `world_bibles.contract`）。
+"""契约文档的落库、读回与建书时的写入（Stage 4 / `contract_documents.document`）。
 
 这一组钉的是「作者看到的」和「库里存的」是同一份东西：
 
 1. 指纹只跟内容有关，键顺序变了不算改；
 2. 写入**不升版本**——版本归 `contract_service.insert_contract`，
    两边各升一次就会出现「条款第 1 版、文档第 2 版」；
-3. 没有圣经行时写入要报错，而不是静默丢掉；
+3. 项目行不存在时写入要报错，而不是静默丢掉；
 4. 立项期的项目读出来是 `document=null, version=0`，不是「空契约」；
-5. 建书时带 `contract` 才落库，不带就留 NULL，空契约直接 422。
+5. 建书时带 `contract` 才落库，不带就一条都不写，空契约直接 422。
 
 第 5 条最容易被改坏：把 `contract` 从请求里漏掉，接口照样 200，
 书也照样建出来，只是作者在第 4 步确认的东西没了——没有任何报错。
 """
 
 from __future__ import annotations
+
+import uuid
 
 import pytest
 from sqlalchemy import text
@@ -186,25 +188,21 @@ def test_enforce_compiled_accepts_a_document_with_rules():
 
 
 @pytest.mark.asyncio
-async def test_write_without_a_bible_row_is_an_error(client, session_factory):
-    """没有圣经行时不能静默成功。
+async def test_write_without_a_project_row_is_an_error(client, session_factory):
+    """项目不存在时不能静默成功。
 
     静默成功的话，作者确认过的契约就凭空消失了，而且下次读是「没契约」，
     看起来像从没编译过——比报错难查得多。
 
-    这里用**立项草稿**而不是 `project` 夹具：`POST /api/projects` 建的是完整
-    项目（带圣经、章节、Genesis），草稿才有「有项目行、没圣经行」的状态。
+    v3 之后契约文档按 `(project_id, contract_version)` 落 `contract_documents`，
+    不再挂在圣经行上：立项草稿（有项目行、还没圣经）写契约是合法中间态，
+    真正该报错的是项目根本不存在。
     """
-    draft = await client.post(
-        "/api/onboarding/drafts",
-        json={"seed_idea": IDEA, "step": 4, "drafts": {}},
-    )
-    assert draft.status_code == 201, draft.text
-    draft_id = draft.json()["id"]
+    missing_project = str(uuid.uuid4())
 
     async with session_factory() as session:
         with pytest.raises(NotFound):
-            await service.write_contract_document(session, draft_id, _raw_document())
+            await service.write_contract_document(session, missing_project, _raw_document())
 
 
 @pytest.mark.asyncio
@@ -342,7 +340,10 @@ async def test_complete_persists_the_contract_the_author_confirmed(client, sessi
     async with session_factory() as session:
         row = (
             await session.execute(
-                text("SELECT contract FROM world_bibles WHERE project_id = :pid"),
+                text(
+                    "SELECT document AS contract FROM contract_documents "
+                    "ORDER BY contract_version DESC LIMIT 1"
+                ),
                 {"pid": response.json()["project_id"]},
             )
         ).mappings().one()
@@ -352,11 +353,12 @@ async def test_complete_persists_the_contract_the_author_confirmed(client, sessi
 
 
 @pytest.mark.asyncio
-async def test_complete_without_contract_leaves_the_column_null(client, session_factory):
-    """没带 `contract` 就是「这本书没契约」。
+async def test_complete_without_contract_writes_no_document_row(client, session_factory):
+    """没带 `contract` 就是「这本书没契约」：一条契约文档都不写。
 
     不能替作者补一份空的：空文档和没文档在读的一方看来一样，
-    却会让作者以为第 4 步做过了。
+    却会让作者以为第 4 步做过了。v3 把契约文档从圣经行里挪进
+    `contract_documents` 之后，「没有契约」就是**没有行**。
     """
     draft_id = await _draft(client)
     payload = await _onboarding_payload(client, draft_id)
@@ -365,13 +367,15 @@ async def test_complete_without_contract_leaves_the_column_null(client, session_
     assert response.status_code == 200, response.text
 
     async with session_factory() as session:
-        row = (
+        count = (
             await session.execute(
-                text("SELECT contract FROM world_bibles WHERE project_id = :pid"),
+                text(
+                    "SELECT count(*) AS c FROM contract_documents WHERE project_id = :pid"
+                ),
                 {"pid": response.json()["project_id"]},
             )
-        ).mappings().one()
-    assert row["contract"] is None
+        ).mappings().one()["c"]
+    assert count == 0
 
 
 @pytest.mark.asyncio
@@ -393,7 +397,10 @@ async def test_complete_refuses_an_empty_contract_and_writes_nothing(client, ses
     async with session_factory() as session:
         bibles = (
             await session.execute(
-                text("SELECT count(*) AS c FROM world_bibles WHERE project_id = :pid"),
+                text(
+                    "SELECT count(*) AS c FROM contract_documents "
+                    "WHERE project_id = :pid"
+                ),
                 {"pid": draft_id},
             )
         ).mappings().one()

@@ -265,6 +265,27 @@ def test_normalize_converts_a_legacy_wrapped_kernel():
     assert len(kernel["open_questions"]) >= 1
 
 
+def test_narrative_mechanisms_keep_a_full_sentence():
+    """特殊叙事机制是一句结构说明，不能按 20 字标签上限截成「…」。"""
+    mechanism = "双线交替叙事：现实线与回忆线每三章交汇一次，交汇点揭示一条旧案线索"
+    kernel, _ = kernel_service.normalize_kernel(
+        {"story_identity": {"narrative_mechanisms": [mechanism]}}
+    )
+    assert kernel["story_identity"]["narrative_mechanisms"] == [mechanism]
+    assert "…" not in kernel["story_identity"]["narrative_mechanisms"][0]
+
+
+def test_short_labels_still_use_the_label_limit():
+    """放宽机制不等于放宽标签：题材、基调仍是短标签。"""
+    long_genre = "一个非常非常长的题材标签用来确认短标签上限仍然生效并截断"
+    kernel, _ = kernel_service.normalize_kernel(
+        {"story_identity": {"secondary_genres": [long_genre]}}
+    )
+    genre = kernel["story_identity"]["secondary_genres"][0]
+    assert genre.endswith("…")
+    assert len(genre) <= kernel_service.LABEL_LIMIT
+
+
 def test_legacy_rejected_fields_do_not_reach_the_contract():
     """旧文档里被作者否决的内容不能变成条款。"""
     kernel = _kernel()

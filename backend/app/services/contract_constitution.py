@@ -7,7 +7,7 @@
     Novel Contract 后续必须遵守什么？    可执行约束
 
 Contract **不重复存储** Kernel / Bible。每条规则只记 `source_refs`（指向
-`kernel.story_premise`、`bible.ability_systems[0].core_function` 这样的字段路径）。
+`kernel.story_premise`、`bible.power_systems[0].core_mechanic` 这样的字段路径）。
 于是作者改了一条设定，系统能顺着引用找出受影响的规则重新评估，
 而不是把两份长文本再喂给模型，让它自己「看看有没有冲突」。
 
@@ -693,7 +693,7 @@ def kernel_paths(kernel: dict[str, Any] | None) -> set[str]:
 
 
 def bible_paths(bible: dict[str, Any] | None) -> set[str]:
-    """Bible 文档的合法来源路径，形如 `bible.ability_systems.core_function`。
+    """Bible 文档的合法来源路径，形如 `bible.power_systems.core_mechanic`。
 
     数组下标被抹掉：同一条规则引用第 0 条还是第 1 条能力体系，都是同类来源，
     按位置引用只会让作者调换顺序时白断一次引用。

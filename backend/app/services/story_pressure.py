@@ -156,7 +156,6 @@ def _build_prompt(
             "location_id": loc.get("location_id"),
             "name": loc.get("name"),
             "strategic_value": loc.get("strategic_value"),
-            "features": loc.get("features"),
         }
         for loc in ((bible or {}).get("locations") or [])
         if isinstance(loc, dict)

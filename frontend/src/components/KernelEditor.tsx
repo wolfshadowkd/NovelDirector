@@ -223,7 +223,9 @@ const ListEditor: React.FC<{
   onChange: (items: string[]) => void;
   placeholder?: string;
   badge?: React.ReactNode;
-}> = ({ label, hint, items, onChange, placeholder, badge }) => (
+  /** 单条内容偏长（如特殊叙事机制）时用多行输入，否则单行只看得见前半句。 */
+  itemRows?: number;
+}> = ({ label, hint, items, onChange, placeholder, badge, itemRows }) => (
   <div style={{ marginBottom: label ? 8 : 2 }}>
     {label && (
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
@@ -237,16 +239,30 @@ const ListEditor: React.FC<{
     <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
       {items.map((item, index) => (
         <div key={`item-${index}`} style={ROW}>
-          <input
-            style={{ ...INPUT, padding: "5px 8px", fontSize: 12 }}
-            value={item}
-            placeholder={placeholder}
-            onChange={(e) => {
-              const next = [...items];
-              next[index] = e.target.value;
-              onChange(next);
-            }}
-          />
+          {itemRows ? (
+            <textarea
+              rows={itemRows}
+              style={{ ...INPUT, padding: "5px 8px", fontSize: 12 }}
+              value={item}
+              placeholder={placeholder}
+              onChange={(e) => {
+                const next = [...items];
+                next[index] = e.target.value;
+                onChange(next);
+              }}
+            />
+          ) : (
+            <input
+              style={{ ...INPUT, padding: "5px 8px", fontSize: 12 }}
+              value={item}
+              placeholder={placeholder}
+              onChange={(e) => {
+                const next = [...items];
+                next[index] = e.target.value;
+                onChange(next);
+              }}
+            />
+          )}
           <button
             type="button"
             className="ghost"
@@ -494,6 +510,7 @@ export const KernelEditor: React.FC<{
                   <ListEditor
                     items={kernel.story_identity.narrative_mechanisms ?? []}
                     placeholder="如：无限流、双线叙事"
+                    itemRows={2}
                     onChange={(items) => setIdentity("narrative_mechanisms", items)}
                   />
                 }
@@ -530,6 +547,7 @@ export const KernelEditor: React.FC<{
                 label="特殊叙事机制"
                 items={kernel.story_identity.narrative_mechanisms ?? []}
                 placeholder="如：无限流、双线叙事"
+                itemRows={2}
                 onChange={(items) => setIdentity("narrative_mechanisms", items)}
               />
               <ListEditor
@@ -1324,6 +1342,7 @@ export const KernelEditor: React.FC<{
                 label="📌 必须保留（原文硬边界·不可篡改）"
                 value={kernel.creative_boundaries.must_preserve}
                 sourceType={fieldSources["creative_boundaries.must_preserve"]}
+                protectedField
                 isConfirmedDoc={kernel.lifecycle_status === "confirmed"}
                 workingVersion={workingVersion}
                 hint="忠实于用户原始事实与指令，AI 绝不篡改"

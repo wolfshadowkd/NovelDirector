@@ -297,3 +297,145 @@ async def test_onboarding_opening_draft_endpoint(client, project, session_factor
     data = response.json()
     assert data["source"] in {"model", "fallback", "fake"}
     assert "proposal" in data or "anchor_options" in data["document"]
+
+
+# ===========================================================================
+# resolve_anchor：扩写提示词里的开局锚点不能是空括号
+#
+# 线上现象：扩写提示词出现「- 已锁定开局锚点：（）」，模型拿到空锚点等于没有约束。
+# 根因：`initial_state_block` 读的是 `opening_anchor.label` / `opening_anchor.story_moment`，
+# 但库里存的是提案形态（`story_milestones` + `anchor_options[].is_recommended`），
+# 那两个键在任何形态里都不存在。
+# ===========================================================================
+
+_PROPOSAL_DOC = {
+    "opening_conditions_version": "2.0",
+    "story_milestones": [
+        {"milestone_id": "M1", "summary": "陈屿与苏晚在废弃医院并肩逃亡"},
+        {"milestone_id": "M2", "summary": "苏晚为救陈屿而牺牲"},
+        {"milestone_id": "M3", "summary": "陈屿捡到具备回溯能力的手表"},
+    ],
+    "anchor_options": [
+        {
+            "option_id": "A",
+            "label": "危机爆发：废弃医院中苏晚为救陈屿牺牲",
+            "opening_scene_preview": "废弃医院走廊，危险声响逼近，苏晚挡在陈屿前",
+            "pacing_note": "强冲突切入",
+            "occurred_milestone_ids": ["M1"],
+            "excluded_milestone_ids": ["M2", "M3"],
+            "is_recommended": True,
+        },
+        {
+            "option_id": "B",
+            "label": "回溯之后：第二次醒来",
+            "opening_scene_preview": "陈屿在病床上惊醒",
+            "pacing_note": "悬念倒叙切入",
+            "occurred_milestone_ids": ["M1", "M2", "M3"],
+            "excluded_milestone_ids": [],
+            "is_recommended": False,
+        },
+    ],
+}
+
+
+def test_resolve_anchor_reads_proposal_shape():
+    """提案形态：标签取自 is_recommended 那一项，事件 id 要展开成「M1：摘要」。"""
+    anchor = service.resolve_anchor(_PROPOSAL_DOC)
+
+    assert anchor["label"] == "危机爆发：废弃医院中苏晚为救陈屿牺牲"
+    assert anchor["preview"] == "废弃医院走廊，危险声响逼近，苏晚挡在陈屿前"
+    assert anchor["occurred"] == ["M1：陈屿与苏晚在废弃医院并肩逃亡"]
+    assert anchor["excluded"] == ["M2：苏晚为救陈屿而牺牲", "M3：陈屿捡到具备回溯能力的手表"]
+
+
+def test_resolve_anchor_falls_back_to_flat_shape():
+    """扁平形态（旧文档）：只有 opening_anchor 与顶层 excluded_events。"""
+    flat = {
+        "opening_anchor": {
+            "relative_position": {"value": "故事开始前三天", "status": "confirmed"},
+            "description": {"value": "城市尚未陷落", "status": "confirmed"},
+        },
+        "excluded_events": [{"event": "丧尸潮爆发"}, "苏晚死亡"],
+    }
+    anchor = service.resolve_anchor(flat)
+
+    assert anchor["label"] == "故事开始前三天"
+    assert anchor["preview"] == "城市尚未陷落"
+    assert anchor["excluded"] == ["丧尸潮爆发", "苏晚死亡"]
+
+
+def test_resolve_anchor_returns_empty_when_nothing_usable():
+    """空文档要返回 {}，调用方据此跳过整段——而不是打印「（）」。"""
+    for empty in (None, {}, {"opening_anchor": {}}, {"story_milestones": []}):
+        assert service.resolve_anchor(empty) == {}
+
+
+def test_initial_state_block_never_emits_empty_anchor():
+    """扩写提示词里不能再出现「已锁定开局锚点：（）」这种空锚点。"""
+    from app.services.bible_pipeline import BibleContext
+
+    ctx = BibleContext(kernel={}, opening_conditions=_PROPOSAL_DOC)
+    block = ctx.initial_state_block
+
+    assert "已锁定开局锚点" in block
+    assert "（）" not in block
+    # 锚点标签本身带冒号，必须用「」括住，否则读成两层冒号
+    assert "「危机爆发：废弃医院中苏晚为救陈屿牺牲」" in block
+    # 已发生 / 未发生事件都要落进提示词，且带缩进（不能拼成「：- M1：…」）
+    assert "  - M1：陈屿与苏晚在废弃医院并肩逃亡" in block
+    assert "  - M2：苏晚为救陈屿而牺牲" in block
+    assert "：- M1" not in block
+
+
+def test_initial_state_block_skips_anchor_section_when_absent():
+    """没有开局条件时整段省略，不留空标题。"""
+    from app.services.bible_pipeline import BibleContext
+
+    ctx = BibleContext(kernel={})
+    assert ctx.initial_state_block == ""
+    assert "开局时间锚点" not in BibleContext(kernel={}, opening_conditions={}).initial_state_block
+
+
+def test_opening_block_keeps_time_anchor_for_proposal_shape():
+    """规划师提示词也要拿到时间起点。
+
+    `_opening_block` 原来只读 `opening_anchor.relative_position`，提案形态的库
+    直接返回 ""——规划师既不知道三章从哪一刻开始，也看不到哪些事件尚未发生，
+    于是自己挑一个起点，跟作者确认的锚点打架。
+    """
+    from app.services.onboarding import _opening_block
+
+    block = _opening_block(_PROPOSAL_DOC)
+
+    assert "故事开局" in block
+    assert "「危机爆发：废弃医院中苏晚为救陈屿牺牲」" in block
+    assert "起点之前已发生：M1：" in block
+    # 「尚未发生」不能写成禁令，否则三章之后全被这条约束住
+    assert "此刻尚未发生" in block
+    assert "M3：陈屿捡到具备回溯能力的手表" in block
+    # 扁平形态一条都没有时不能凭空造出「一无所有」之外的世界条件
+    assert "开局人物状态" not in block
+
+
+@pytest.mark.asyncio
+async def test_build_context_loads_raw_opening_conditions_from_store(client, project):
+    """`/bible/expand` 不带 opening_conditions 时要能从库里补上，且不能丢锚点。
+
+    `get_opening_conditions` 返回的是界面视图，提案形态的 `document` 是 None，
+    照它取会让整段开局锚点被静默跳过。
+    """
+    from app.db.session import SessionLocal
+    from app.services import opening_conditions as oc
+    from app.services.bible_pipeline import build_context
+
+    project_id = project["project"]["id"]
+    async with SessionLocal() as session:
+        await oc.write_opening_conditions(session, project_id, _PROPOSAL_DOC)
+        await session.commit()
+
+    async with SessionLocal() as session:
+        ctx = await build_context(session, project_id, kernel={})
+
+    assert ctx.opening_conditions, "库里明明有开局条件，却被当成没有"
+    assert "「危机爆发：废弃医院中苏晚为救陈屿牺牲」" in ctx.initial_state_block
+    assert "（）" not in ctx.initial_state_block

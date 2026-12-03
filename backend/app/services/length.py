@@ -5,7 +5,14 @@ A preset never widens the hard range: the range always comes from
 inside it (compact = min, standard = midpoint, rich = max) and derives how many
 Beats the planner should emit.
 
-  番茄 2000/2250/2500   起点 2000/2500/3000
+  番茄 2000/2500/2500   起点 2000/2800/3000
+
+> 番茄单章建议 2500 = 区间上限：平台按 2500 封顶算推荐位，再写长不加权，
+> 所以标准档与丰厚档都落在 2500。
+> 起点区间宽到 3000，中间档取 2800 而不是中点 2500：按章订阅的书，一章 2800
+> 字比 2500 多约一成收入，又不至于越过 3000 的推荐上限。
+> 两个数字只是 `platform_profiles` 种子里的默认目标；作者在建书第 1 步可以改，
+> 改完之后 `projects.chapter_word_target` 才是这本书的权威值。
 
 Beat counts are derived, never written into prompts as literals: the same
 `beat_plan()` feeds the Planner prompt, the Narrator word guide and the length
@@ -13,10 +20,11 @@ hard check, so all three agree on one number.
 
 **两个口径，别混用**（2026-11-28）：
 
-- `range_min/range_max` = 平台档案里的区间（番茄 2000–2500）。这是"平台怎么算
-  全勤/推荐"，只用于展示与提示词。
-- `accept_min/accept_max` = **验收区间**，由目标字数 ±10% 得来（目标 2500 →
-  2250–2750）。作者把单章定成 2500 时，2300 和 2700 都是"大约 2500 字"。
+- `range_min/range_max` = 平台档案里的区间（番茄 2000–2500、起点 2000–3000）。这是
+  "平台怎么算全勤/推荐"，只用于展示与提示词。
+- `accept_min/accept_max` = **验收区间**，由目标字数 ±10% 得来（起点目标 2800 →
+  2520–3080；番茄目标 2500 → 2250–2750）。作者把单章定成 2800 时，2600 和 3000
+  都是"大约 2800 字"。
 
 旧实现拿平台区间当验收区间，于是 2707 字（只超目标 8%）被判超限、要求删稿，
 而 2000 字（差目标 20%）反而过关。见 `accept_band()`。

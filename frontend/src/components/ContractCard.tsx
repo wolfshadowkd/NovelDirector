@@ -94,7 +94,7 @@ export const ContractCard: React.FC<{
             </Badge>
           </div>
           <p style={{ ...MUTED, margin: 0 }}>
-            硬约束 100% 由代码确定性编译自世界圣经与初始基线，LLM 提炼角色防 OOC 红线与文风防线。
+            硬约束 100% 由代码确定性编译自小说圣经与初始基线，LLM 提炼角色防 OOC 红线与文风防线。
           </p>
         </div>
 

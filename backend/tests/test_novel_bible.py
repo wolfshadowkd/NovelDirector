@@ -16,6 +16,7 @@ from app.core.errors import HardValidationFailed
 from app.schemas import contracts
 from app.schemas.contracts import BibleField
 from app.services import bible
+from app.services.quality.bible_gate import check_bible_report
 
 
 # ---------------------------------------------------------------------------
@@ -211,7 +212,9 @@ def test_a_clean_bible_has_no_problems():
                     "name": "黄铜表盘回溯机制",
                     "category": "supernatural",
                     "core_mechanic": "逆转局部物理时间一小时",
-                    "hard_rules": ["每次消耗使用者一段近期记忆"],
+                    "benefits_or_uses": ["把刚发生的致命一击拖回前一小时重排"],
+                    "limitations_and_costs": ["每次消耗使用者一段近期记忆"],
+                    "hard_rules": ["救不回已经死透的人"],
                 }
             ],
             "key_items": [
@@ -233,7 +236,29 @@ def test_a_clean_bible_has_no_problems():
                     "speech_style": "短句为主，极少使用情绪化副词",
                     "stable_traits": ["谨慎", "逻辑冷静"],
                     "initial_abilities_or_skills": ["急救医疗", "应急器械组装"],
-                }
+                },
+                {
+                    "character_id": "char_rival",
+                    "name": "韩铁",
+                    "role_tier": "antagonist",
+                    "public_identity": "地下医馆的坐堂大夫",
+                    "personality": "精于算计，把人命当筹码按价出售",
+                    "speech_style": "开口先谈价钱，笑的时候也在掂量别人还剩多少",
+                    "stable_traits": ["唯利是图", "记仇"],
+                    "initial_abilities_or_skills": ["配药", "缝合外伤"],
+                    "baseline_goal": "把仅剩的抗生素全部囤在自己手里，抬到天价",
+                },
+                {
+                    "character_id": "char_neighbor",
+                    "name": "赵阿婆",
+                    "role_tier": "supporting",
+                    "public_identity": "医院后巷捡废品的老人",
+                    "personality": "嘴上刻薄，实际上心软",
+                    "speech_style": "语速慢，爱拿旧年月的事作比方",
+                    "stable_traits": ["念旧", "护短"],
+                    "initial_abilities_or_skills": ["鉴药瓶", "认路"],
+                    "baseline_goal": "把老伴的遗物守到最后一口气",
+                },
             ],
             "mystery_registry": [
                 {
@@ -260,8 +285,11 @@ def test_a_clean_bible_has_no_problems():
 # ---------------------------------------------------------------------------
 # 生成与提示词约束
 # ---------------------------------------------------------------------------
-def test_build_prompt_marks_missing_inputs_instead_of_leaving_holes():
-    prompt = bible.build_bible_prompt(kernel={"story_premise": {"value": "P"}})
+def test_blueprint_prompt_marks_missing_inputs_instead_of_leaving_holes():
+    from app.services.bible_pipeline import BibleContext, build_blueprint_prompt
+
+    ctx = BibleContext(kernel={"story_premise": {"value": "P"}})
+    prompt = build_blueprint_prompt(ctx)
     assert "（未提供）" in prompt
     assert "Story Kernel" in prompt
     # 输入上下文是紧凑 DSL（`- story_premise:`），不再是 indent=2 的 JSON，
@@ -270,64 +298,36 @@ def test_build_prompt_marks_missing_inputs_instead_of_leaving_holes():
     assert '"story_premise"' not in prompt
 
 
-def test_prompt_carries_the_confirmation_discipline():
-    text = bible.BIBLE_SYSTEM_PROMPT
+def test_blueprint_system_carries_the_confirmation_discipline():
+    """骨架 system prompt 的硬约束：静动态分离、零占位符、开篇可演性。"""
+    from app.services.bible_pipeline import blueprint_system_prompt
+
+    text = blueprint_system_prompt()
     assert "严格静动态分离" in text
-    # v4.0：从"按需填充"改成"按需建满"。旧口径允许"未明确的规则/谜底设为 null"，
-    # 于是 power_systems/locations/factions 全空，正文只能现编。
-    assert "纯值与按需建满" in text
-    assert "留白" in text and "占位符" in text
-    # v4.0：真相必须存在，只是暂时不说。悬念靠下游 secrecy_guards 保护，
-    # 不靠"作者也不知道"——否则伏笔永远无法回收。
-    assert "真相必须存在" in text
+    assert "零占位符" in text
     assert "truth_summary" in text
     # 代价与边界必须落到真实字段名（PowerSystem 里没有 costs/limitations）
     assert "limitations_and_costs" in text
-    assert "杜绝千人一面" in text
+    # 骨架必须含具名对手 + 具名本土关联人物（开篇可出场）
+    assert "antagonist" in text
+    assert "core_contrast" in text
+    # Schema 已经内联进 system prompt，不再是"看文档去填表"
+    assert "输出 JSON Schema" in text
 
 
 @pytest.mark.asyncio
-async def test_real_provider_without_json_raises_422(monkeypatch, session_factory):
-    from app.services.model_gateway import GatewayResponse
-
-    async def empty(**_kwargs) -> GatewayResponse:
-        return GatewayResponse(
-            content="",
-            parsed_json=None,
-            node="onboarding",
-            provider="omlx",
-            model="stub",
-            latency_ms=1,
-        )
-
-    monkeypatch.setattr(bible.model_gateway, "chat_completion", empty)
-    async with session_factory() as session:
-        with pytest.raises(HardValidationFailed) as caught:
-            await bible.proposal_from_kernel(session, kernel={"story_premise": {"value": "P"}})
+async def test_proposal_without_project_context_writes_nothing():
+    """新管线直接落库，没有项目上下文必须当场打回，而不是写半截。"""
+    with pytest.raises(HardValidationFailed) as caught:
+        await bible.proposal_from_kernel(None, kernel={"story_premise": {"value": "P"}})
     assert caught.value.details["label"] == "Novel Bible"
 
 
-@pytest.mark.asyncio
-async def test_fake_provider_returns_an_honest_blank_bible(monkeypatch, session_factory):
-    from app.services.model_gateway import GatewayResponse
+def test_blueprint_schema_and_spec_are_in_sync():
+    """规格自检：`bible_blueprint_spec` 里的字段必须真的存在于 Pydantic 模型。"""
+    from app.services.bible_spec import validate_spec
 
-    async def empty(**_kwargs) -> GatewayResponse:
-        return GatewayResponse(
-            content="",
-            parsed_json=None,
-            node="onboarding",
-            provider="fake",
-            model="stub",
-            latency_ms=1,
-        )
-
-    monkeypatch.setattr(bible.model_gateway, "chat_completion", empty)
-    async with session_factory() as session:
-        result = await bible.proposal_from_kernel(session, kernel={"story_premise": {"value": "P"}})
-    assert result["source"] == "fallback"
-    assert result["lifecycle_status"] == "draft"
-    assert result["bible"].bible_version == "2.0"
-    assert "lifecycle_status" not in result["bible"].model_dump()
+    assert validate_spec() == []
 
 
 def test_blank_bible_and_novel_bible_v2_have_no_inner_lifecycle_status():
@@ -552,3 +552,141 @@ def test_character_gender_age_appearance_normalized_and_serialized():
     assert "appearance" in schema_props
 
 
+
+
+# ---------------------------------------------------------------------------
+# 回归：镜像字段退场 + 开篇可演性
+# ---------------------------------------------------------------------------
+def test_power_system_cost_is_not_a_mirror_of_hard_rules():
+    """代价和边界是两件事。旧实现让两者互填，闸门「必须写代价」永远能蒙混过关。"""
+    system = contracts.PowerSystem(
+        system_id="ps_1",
+        name="回溯",
+        core_mechanic="回到十秒前",
+        hard_rules=["救不回已死的人"],
+    )
+    dumped = system.model_dump(mode="json")
+    assert dumped["hard_rules"] == ["救不回已死的人"]
+    assert dumped["limitations_and_costs"] == []
+
+
+def test_legacy_mirror_aliases_still_read_but_never_serialize():
+    """老库里的 core_function / stance_and_goal 要读得进来，但不再往外写。"""
+    system = contracts.PowerSystem.model_validate(
+        {"system_id": "ps_1", "name": "回溯", "core_function": "回到十秒前"}
+    )
+    assert system.core_mechanic == "回到十秒前"
+    assert "core_function" not in system.model_dump(mode="json")
+
+    faction = contracts.Faction.model_validate(
+        {"faction_id": "f1", "name": "铁壁卫队", "stance_and_goal": "维持戒严"}
+    )
+    assert faction.doctrine == "维持戒严"
+    assert "stance_and_goal" not in faction.model_dump(mode="json")
+
+
+def test_location_carries_the_v3_sensory_anchor():
+    """`sensory_detail` 在 v3 重新成为正本字段：正文里可直接复用的感官锚点。
+
+    旧版曾把它当幽灵字段撤掉（地点只留 terrain_and_climate / strategic_value），
+    结果是模型写出来的气味、声音、光线无处落地。v3 的 `bible_locations` 把它
+    定义为扩写字段，投影与归一化都必须保留它，否则作者在界面上看不到。
+    """
+    fields = contracts.Location.model_fields
+    assert {"sensory_detail", "stable_features", "access_conditions"} <= set(fields)
+    assert {"terrain_and_climate", "strategic_value"} <= set(fields)
+
+    location = contracts.Location(
+        location_id="l1",
+        name="配给站",
+        terrain_and_climate="潮湿阴冷",
+        strategic_value="每天放粮",
+        sensory_detail="铁锈混着柴油的味道，从早到晚不散",
+    )
+    assert location.terrain_and_climate == "潮湿阴冷"
+    assert location.sensory_detail == "铁锈混着柴油的味道，从早到晚不散"
+    assert location.features == ""
+
+
+def test_v3_only_fields_survive_normalization():
+    """投影出来的 v3 字段不能再被 `normalize_bible` 按字段重建时丢掉。"""
+    from app.services.bible import normalize_bible
+
+    bible = normalize_bible(
+        {
+            "world": {
+                "background": "末日废土",
+                "name": "旧世界",
+                "world_type": "fictional",
+                "world_rules": [
+                    {
+                        "rule_id": "rule_01",
+                        "name": "严寒法则",
+                        "description": "体温低于零度即冻结",
+                        "domain": "physical",
+                        "conditions": ["暴露在室外"],
+                    }
+                ],
+            },
+            "characters": [
+                {
+                    "character_id": "char_01",
+                    "name": "陆沉",
+                    "core_contrast": "嘴上算计，手上救人",
+                    "narrative_value": "唯一听得懂钟声的人",
+                }
+            ],
+            "locations": [
+                {
+                    "location_id": "loc_01",
+                    "name": "配给站",
+                    "sensory_detail": "铁锈混着柴油的味道",
+                }
+            ],
+        }
+    )
+    assert bible.world.name == "旧世界"
+    assert bible.world.world_type == "fictional"
+    assert bible.world.world_rules[0].domain == "physical"
+    assert bible.world.world_rules[0].conditions == ["暴露在室外"]
+    assert bible.characters[0].core_contrast == "嘴上算计，手上救人"
+    assert bible.characters[0].narrative_value == "唯一听得懂钟声的人"
+    assert bible.locations[0].sensory_detail == "铁锈混着柴油的味道"
+
+
+def test_clean_bible_warns_when_only_cost_is_written():
+    """只有惩罚没有收益，主角没有使用它的理由——这一条只提醒，不拦。"""
+    payload = {
+        "world": {"background": "极寒废土", "world_rules": []},
+        "power_systems": [
+            {
+                "system_id": "ps_1",
+                "name": "回溯",
+                "core_mechanic": "回到十秒前",
+                "limitations_and_costs": ["瘦二两"],
+                "hard_rules": ["救不回已死的人"],
+            }
+        ],
+        "locations": [
+            {"location_id": f"l{i}", "name": f"地点{i}", "strategic_value": "出城口"}
+            for i in range(1, 4)
+        ],
+        "characters": [
+            {"character_id": "c1", "name": "陆沉", "role_tier": "protagonist",
+             "gender": "男", "age": "32", "appearance": "断疤"},
+        ],
+        "mystery_registry": [
+            {
+                "mystery_id": "m1",
+                "question": "雾从哪来",
+                "truth_summary": "地层失压漏出惰性瓦斯",
+                "reveal_stage": "mid",
+                "reveal_plan": ["表象", "机制", "代价"],
+                "must_hide_until_reveal": ["雾不会进到闸门内侧"],
+            }
+        ],
+        "factions": [{"faction_id": "f1", "name": "配给署"}],
+    }
+    report = check_bible_report(contracts.NovelBibleV2.model_validate(payload), {"story_identity": {"narrative_mechanisms": ["时间回溯"]}})
+    assert any("benefits_or_uses" in w for w in report.advisory)
+    assert not any("benefits_or_uses" in e for e in report.blocking)

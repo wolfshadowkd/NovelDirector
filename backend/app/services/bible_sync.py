@@ -35,7 +35,7 @@ BIBLE_SYNC_SYSTEM_PROMPT = """你是商业网络小说创作系统的 Bible Expa
 ## 核心原则
 1. 只输出增量补丁（Delta Patch），严禁重复输出 Core Bible 中已经存在的旧角色、旧地点或旧条目。
 2. 严禁把一次性路人甲写入 new_characters；只收录有明确姓名或承担多场戏份、阵营交互的新角色。
-3. 每个新增角色必须具备具体的中文姓名（name）、准确的 role_tier、清晰的性格及可区分的 speech_style（语言指纹）。
+3. 每个新增角色必须具备具体的中文姓名（name）、准确的 role_tier、清晰的性格及可区分的 speech_style（语言指纹）。只为承担多场戏份的关键角色填写 voice_profile，次要人物留 null。
 4. 严禁把分章细纲里的具体事件进度或剧透谜底写进人物稳定属性；若细纲引入了新的未解谜题或能力限制，按对应字段归档。
 5. 若某一栏位没有任何新增实体，返回空数组 []。
 
@@ -50,6 +50,15 @@ BIBLE_SYNC_SYSTEM_PROMPT = """你是商业网络小说创作系统的 Bible Expa
       "identity": "string",
       "personality": "string",
       "speech_style": "string",
+      "voice_profile": {
+        "speech_style": "string",
+        "sentence_pattern": "string",
+        "vocabulary": "string",
+        "emotional_expression": "string",
+        "dialogue_habits": ["string（≤4条具体说话习惯）"],
+        "catchphrase": "string（口头禅；没有就留空，严禁写口号）",
+        "voice_distinction": "string"
+      },
       "stable_traits": ["string（2~4个稳定特征）"],
       "baseline_goal": "string"
     }
@@ -67,16 +76,17 @@ BIBLE_SYNC_SYSTEM_PROMPT = """你是商业网络小说创作系统的 Bible Expa
       "faction_id": "string",
       "name": "string",
       "faction_type": "string",
-      "stance_and_goal": "string",
+      "doctrine": "string（核心宗旨、利益诉求或行事准则）",
+      "social_status": "string",
       "influence_scope": "string | null"
     }
   ],
   "new_locations": [
     {
       "location_id": "string",
-      "name": "string",
+      "name": "string（具体可感的场景或地标名称，不要抽象概念词）",
       "location_type": "string",
-      "features": "string"
+      "strategic_value": "string（主角为何必须来这儿）"
     }
   ],
   "new_key_items": [
@@ -243,6 +253,7 @@ def apply_bible_patch(
                 identity=nc.identity,
                 personality=nc.personality,
                 speech_style=nc.speech_style,
+                voice_profile=nc.voice_profile,
                 stable_traits=nc.stable_traits,
                 baseline_goal=nc.baseline_goal,
             )
@@ -279,7 +290,8 @@ def apply_bible_patch(
                 faction_id=nf.faction_id,
                 name=nf.name,
                 faction_type=nf.faction_type,
-                stance_and_goal=nf.stance_and_goal,
+                doctrine=nf.doctrine,
+                social_status=nf.social_status,
                 influence_scope=nf.influence_scope,
             )
         )
@@ -295,7 +307,7 @@ def apply_bible_patch(
                 location_id=nl.location_id,
                 name=nl.name,
                 location_type=nl.location_type,
-                features=nl.features,
+                strategic_value=nl.strategic_value,
             )
         )
         existing_loc_ids.add(nl.location_id)
@@ -310,7 +322,7 @@ def apply_bible_patch(
                 item_id=ni.item_id,
                 name=ni.name,
                 item_type=ni.item_type,
-                description=ni.description,
+                physical_appearance=ni.description,
                 linked_system_id=ni.linked_system_id,
                 origin_lore=ni.origin_lore,
             )
@@ -326,8 +338,8 @@ def apply_bible_patch(
                 if ref.newly_clarified_rules:
                     if hasattr(target_sys, "hard_rules") and isinstance(target_sys.hard_rules, list):
                         target_sys.hard_rules.append(ref.newly_clarified_rules)
-                    elif hasattr(target_sys, "core_function"):
-                        target_sys.core_function = f"{target_sys.core_function}; {ref.newly_clarified_rules}".strip("; ")
+                    elif hasattr(target_sys, "core_mechanic"):
+                        target_sys.core_mechanic = f"{target_sys.core_mechanic}; {ref.newly_clarified_rules}".strip("; ")
                 if ref.newly_clarified_limitations:
                     for lim in ref.newly_clarified_limitations:
                         if lim not in target_sys.limitations_and_costs:

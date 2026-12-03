@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api, sendSetupStateBeacon } from "../api";
+import { api, ApiError, sendSetupStateBeacon } from "../api";
 import type {
   AnchorOption,
   ArchitectureDocument,
@@ -20,12 +20,13 @@ import type {
   VolumePlanDocument,
   WarningFixResult,
 } from "../types";
-import { Badge, Empty, errorText, isTaskCancelled, Spinner } from "./ui";
+import { Badge, Empty, errorText, isTaskCancelled, Notice, Spinner } from "./ui";
 import { StageBlock, StageNav } from "./onboarding/StageBlock";
 import { ArchitectureCard, isArchitectureDocument } from "./ArchitectureCard";
 import { BibleCard } from "./BibleCard";
 import { ContractCard, isContractV2 } from "./ContractCard";
-import { DocumentVersionHeader } from "./DocumentVersionHeader";
+import { DocumentAuditPanel } from "./DocumentAuditPanel";
+import { GateTitleBar, type GateDocumentActions } from "./GateTitleBar";
 import { GenesisCard, isGenesisDocument } from "./GenesisCard";
 import { KernelEditor } from "./KernelEditor";
 import {
@@ -60,7 +61,7 @@ const normalizeOpeningStyle = (val: unknown): OpeningStyle => {
   return "auto";
 };
 
-type Gate = 1 | 2 | 3 | 4 | 5 | 6;
+type Gate = 1 | 2 | 3 | 4 | 5 | 6 | 7;
 
 type LengthPreset = "compact" | "standard" | "rich";
 
@@ -77,14 +78,14 @@ const PLATFORM_CREATION_DEFAULTS: Record<
   fanqie: {
     storyScale: "long_50w_plus",
     wordCountTarget: 500000,
-    chapterWordTarget: 2000,
+    chapterWordTarget: 2500,
     povMode: "third_limited",
     openingStyle: "auto",
   },
   qidian: {
     storyScale: "long_50w_plus",
     wordCountTarget: 800000,
-    chapterWordTarget: 2500,
+    chapterWordTarget: 2800,
     povMode: "third_limited",
     openingStyle: "auto",
   },
@@ -115,6 +116,8 @@ const STEPS: {
   num: Gate;
   title: string;
   hint: string;
+  /** 标题栏上的文档图标：只有存在可审计文档版本的步骤才配。 */
+  icon?: string;
   heading: string;
   desc: string;
 }[] = [
@@ -129,38 +132,72 @@ const STEPS: {
     num: 2,
     title: "故事内核",
     hint: "这本书是谁",
+    icon: "🧬",
     heading: "2. 故事内核 (Story Kernel)",
-    desc: "基于小说设定提炼全书核心事实、主角行动目标与动机、核心矛盾、叙事引擎、读者承诺与戏剧回报。确认后进入世界圣经。",
+    desc: "基于小说设定提炼全书核心事实、主角行动目标与动机、核心矛盾、叙事引擎、读者承诺与戏剧回报。确认后进入小说圣经。",
   },
   {
     num: 3,
-    title: "世界圣经",
-    hint: "设定集",
-    heading: "3. 世界圣经 (Novel Bible)",
-    desc: "按已确认的内核展开世界与人物（背景、规则、道具、势力、人物与谜题边界）。确认后进入开局状态设计。",
+    title: "故事圣经",
+    hint: "骨架 → 补全",
+    icon: "📖",
+    heading: "3. 故事圣经 (Story Bible)",
+    desc: "先按已确认的内核立起世界前提、核心规则、关键人物与谜题骨架；确认骨架后去第 4 步定下开局初始状态，再回到这里对齐初始状态补全细节。",
   },
   {
     num: 4,
     title: "初始状态",
     hint: "锚点与基线",
     heading: "4. 初始状态（开局锚点 + Genesis v2.0）",
-    desc: "先排时间轴并选定开局切入点（Step 4A），再生成纯值初始世界基线（Step 4B，唯一真相源）。",
+    desc: "基于故事内核与圣经骨架排定时间轴并选定开局切入点（4A），生成并校验纯值初始世界基线（4B，唯一真相源）。",
   },
   {
     num: 5,
-    title: "创作契约",
-    hint: "硬门禁与防OOC",
-    heading: "5. 创作契约（Story Contract v2.0）",
-    desc: "将世界圣经与初始状态编译为时间线禁区、剧透锁与规则上限等硬约束，并提炼角色防 OOC 红线与文风防线。契约在规划之前锁定，为后续细纲把关。",
+    title: "圣经扩写",
+    hint: "对齐开局补全",
+    icon: "🌍",
+    heading: "5. 圣经扩写与终审 (Bible Expansion)",
+    desc: "基于故事内核、圣经骨架与已确认的初始状态，并发扩写外貌、声线、道具细节、三层揭示路径与常识基线，终审后锁定。",
   },
   {
     num: 6,
+    title: "创作契约",
+    hint: "硬门禁与防OOC",
+    heading: "5. 创作契约（Story Contract v2.0）",
+    desc: "将完整小说圣经与初始状态编译为时间线禁区、剧透锁与规则上限等硬约束，并提炼角色防 OOC 红线与文风防线。",
+  },
+  {
+    num: 7,
     title: "规划与建书",
     hint: "战略架构与章节路标",
     heading: "6. 战略架构、章节路标与建书",
     desc: "推演全书因果链、单元剧情弧与章节必达路标（Blueprint v3.0）。规划完成后自动受控增量同步圣经，并确定性初始化运行时状态机进入导演台。",
   },
 ];
+
+/**
+ * 导航栏可见的步骤。
+ *
+ * 第 3 步（骨架）与第 5 步（补全）是**同一份文档的两个阶段**：扩写要拿已确认的
+ * 初始状态做对齐基准，所以流程上必须经过第 4 步；但展示上不该出现两条「圣经」，
+ * 那会让作者以为是两份不同的东西。这里把 5 折进 3，标题栏按当前阶段换文案。
+ *
+ * 内部 gate 号保持不变——`setup_state.drafts` 里存着 step 号，重排要迁移数据。
+ */
+const RAIL_STEPS = STEPS.filter((s) => s.num !== 5);
+
+/**
+ * 后端 fail-closed 的「故事圣经还没补齐」。
+ *
+ * 返回缺口清单；不是这个错误就返回 null，交给调用方照常抛。作者可以显式放行，
+ * 但必须先把缺什么摆在眼前——静默降级成「确认成功」正是这个闸门要防的事。
+ */
+function bibleClosureProblems(err: unknown): string[] | null {
+  if (!(err instanceof ApiError) || err.code !== "HARD_VALIDATION_FAILED") return null;
+  const details = err.details as { gate?: string; problems?: string[] } | undefined;
+  if (details?.gate !== "bible_closure") return null;
+  return Array.isArray(details.problems) ? details.problems : [];
+}
 
 /** 折叠状态下用一句话交代当前配置，不必展开也知道自己选了什么。 */
 const POV_LABEL: Record<string, string> = {
@@ -183,6 +220,116 @@ const OPENING_LABEL: Record<string, string> = {
   crisis_in_medias_res: "突发危机·半路杀入",
   flashback_suspense: "倒叙悬念·预告逆转",
 };
+
+/** Bible 九个模块的展示名（顺序与后端 `BIBLE_MODULES` 一致）。 */
+const BIBLE_MODULE_LABEL: Record<string, string> = {
+  worlds: "世界",
+  rules: "规则",
+  power_systems: "能力体系",
+  characters: "人物",
+  relationships: "关系",
+  factions: "势力",
+  locations: "地点",
+  items: "道具",
+  mysteries: "谜题",
+};
+
+/**
+ * 模块 -> 扩写波次。
+ *
+ * 单独重试的粒度是「波」而不是「模块」：Wave 1 是 Wave 2 的上下文基础，
+ * 2A/2B/2C 之间才互不依赖。所以这里只用来把失败模块归并成要重跑的那几波。
+ */
+const BIBLE_WAVE_MODULES: Record<string, string[]> = {
+  wave1: ["worlds", "rules", "power_systems"],
+  wave2a: ["characters", "relationships"],
+  wave2b: ["factions", "locations", "items"],
+  wave2c: ["mysteries"],
+};
+
+const BIBLE_MODULE_TONE: Record<string, { color: string; label: string }> = {
+  expanded: { color: "#3fb950", label: "已扩写" },
+  blueprint: { color: "#d29922", label: "仅骨架" },
+  pending: { color: "#8b949e", label: "未开始" },
+  failed: { color: "#f85149", label: "失败" },
+  not_applicable: { color: "#6e7681", label: "不适用" },
+};
+
+/**
+ * 基调 / 避雷快捷标签。
+ *
+ * 为什么不只靠「创作约束」那个文本框：作者往往只写一句脑洞就点生成，
+ * 模型于是自己挑基调——想要轻松搞笑，出来的却是沉重悲情。给一排可点的词，
+ * 填它的成本接近零，而它进提示词之后就是硬约束。
+ */
+const TONE_TAG_OPTIONS = [
+  "轻松幽默",
+  "热血燃向",
+  "悬疑紧张",
+  "温情治愈",
+  "冷峻写实",
+  "爽快打脸",
+  "细腻情感",
+  "暗黑压抑",
+];
+
+const AVOID_TAG_OPTIONS = [
+  "苦情绝症",
+  "慢热说教",
+  "主角圣母",
+  "降智反派",
+  "无脑龙傲天",
+  "后宫堆砌",
+  "大段设定说明",
+  "强行虐主",
+];
+
+/** 一排可多选的标签。选中项高亮，再点一次取消。 */
+function TagPicker({
+  options,
+  value,
+  onChange,
+  emptyHint,
+}: {
+  options: string[];
+  value: string[];
+  onChange: (next: string[]) => void;
+  emptyHint: string;
+}) {
+  const toggle = (tag: string) =>
+    onChange(value.includes(tag) ? value.filter((t) => t !== tag) : [...value, tag]);
+  return (
+    <div>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+        {options.map((tag) => {
+          const active = value.includes(tag);
+          return (
+            <button
+              key={tag}
+              type="button"
+              onClick={() => toggle(tag)}
+              style={{
+                padding: "4px 10px",
+                fontSize: 12,
+                borderRadius: 999,
+                cursor: "pointer",
+                backgroundColor: active ? "#1f6feb33" : "transparent",
+                border: `1px solid ${active ? "#58a6ff" : "#30363d"}`,
+                color: active ? "#58a6ff" : "#8b949e",
+              }}
+            >
+              {active ? "✓ " : ""}
+              {tag}
+            </button>
+          );
+        })}
+      </div>
+      <div style={{ fontSize: 11, color: "#6e7681", marginTop: 5 }}>
+        {value.length > 0 ? `已选：${value.join("、")}` : emptyHint}
+      </div>
+    </div>
+  );
+}
 
 function isKernelDocument(value: unknown): value is StoryKernel {
   if (!value || typeof value !== "object") return false;
@@ -234,11 +381,14 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
   const [platformId, setPlatformId] = useState("fanqie");
   const [genrePrimary, setGenrePrimary] = useState("");
   const [constraints, setConstraints] = useState("");
+  /** 基调 / 避雷快捷标签：比自由文本更容易被作者填，也比"未指定"更能约束模型。 */
+  const [toneTags, setToneTags] = useState<string[]>([]);
+  const [avoidTags, setAvoidTags] = useState<string[]>([]);
   const [lengthPreset, setLengthPreset] = useState<LengthPreset>("standard");
   const [povMode, setPovMode] = useState<POVMode>("third_limited");
   const [storyScale, setStoryScale] = useState<StoryScale>("long_50w_plus");
   const [wordCountTarget, setWordCountTarget] = useState<number>(500000);
-  const [chapterWordTarget, setChapterWordTarget] = useState<number>(2000);
+  const [chapterWordTarget, setChapterWordTarget] = useState<number>(2500);
   const [openingStyle, setOpeningStyle] = useState<OpeningStyle>("auto");
 
   const [kernel, setKernel] = useState<StoryKernel | null>(null);
@@ -248,6 +398,14 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
   const [openingProblems, setOpeningProblems] = useState<Array<{ field?: string; issue: string }>>([]);
   const [genesis, setGenesis] = useState<GenesisDocument | null>(null);
   const [genesisProblems, setGenesisProblems] = useState<Array<{ field?: string; issue: string }>>([]);
+  /**
+   * 初始状态「需要重新校验」的原因（服务端算的）。
+   *
+   * 圣经骨架改过之后，旧初始状态描述的是一个已经不存在的世界。以前页面只看
+   * 「有没有 genesis」，于是把它显示成已完成，作者直接跳到扩写。这里把服务端
+   * 的判定原因原样带出来，作者才知道为什么被退回来。
+   */
+  const [genesisStaleReason, setGenesisStaleReason] = useState<string | null>(null);
   const [architecture, setArchitecture] = useState<ArchitectureDocument | null>(null);
   const [architectureProblems, setArchitectureProblems] = useState<Array<{ field?: string; issue: string }>>([]);
   const [plan, setPlan] = useState<OnboardingPlanResult | null>(null);
@@ -268,6 +426,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
     4: false,
     5: false,
     6: false,
+    7: false,
   });
 
   const [busy, setBusy] = useState<string | null>(null);
@@ -305,12 +464,21 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
   const [bibleEnvelope, setBibleEnvelope] = useState<DocumentVersionEnvelope | null>(null);
   const [biblePointer, setBiblePointer] = useState<ProjectDocPointer | null>(null);
   const [bibleAudit, setBibleAudit] = useState<AuditReport | null>(null);
+  //: v3 两阶段：每个模块走到哪一步。没有它，作者只能看到「某几个字段是空的」，
+  //: 不知道该点哪一路重试，只能整份重生成——那会把已扩写好的模块再赌一次。
+  const [bibleModules, setBibleModules] = useState<Record<string, string>>({});
+  //: 生成/扩写过程中报出来的问题（哪一波没返回、骨架缺了哪个模块）。
+  const [biblePipelineProblems, setBiblePipelineProblems] = useState<string[]>([]);
   const [isAuditingBible, setIsAuditingBible] = useState(false);
   const [bibleFix, setBibleFix] = useState<WarningFixResult | null>(null);
   const [isFixingBible, setIsFixingBible] = useState(false);
+  /** 确认被阻塞时，把审计面板闪一下——不然按钮看起来像没反应。 */
+  const [auditPulse, setAuditPulse] = useState<"kernel" | "bible" | null>(null);
 
   const [kernelFix, setKernelFix] = useState<WarningFixResult | null>(null);
   const [isFixingKernel, setIsFixingKernel] = useState(false);
+  /** 正在应用审计建议的字段路径（按钮转圈用） */
+  const [applyingSuggestion, setApplyingSuggestion] = useState<string | null>(null);
 
   const refreshKernelEnvelope = useCallback(async () => {
     const id = draftIdRef.current;
@@ -354,6 +522,36 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
       setError(errorText(e));
     } finally {
       setIsAuditingKernel(false);
+    }
+  };
+
+  /**
+   * 应用审计给出的单条建议值，然后立刻复审。
+   *
+   * 必须复审：一条建议常常只是把冲突挪了个位置（改对了 stakes，却和
+   * ending_direction 对不上了）。不复审的话作者看到的是过期的审计结果。
+   */
+  const applyKernelSuggestion = async (fieldPath: string, value: unknown) => {
+    const id = draftIdRef.current;
+    if (!id) return;
+    setApplyingSuggestion(fieldPath);
+    try {
+      const res = await api.patchDocumentField(
+        id,
+        "kernel",
+        fieldPath,
+        value,
+        kernelPointer?.working_version ?? 1,
+      );
+      setKernelPointer(res.pointer);
+      await refreshKernelEnvelope();
+      setKernelFix(null);
+      const audit = await api.auditDocument(id, "kernel");
+      setKernelAudit(audit);
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setApplyingSuggestion(null);
     }
   };
 
@@ -467,6 +665,8 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
         if (typeof drafts.platform_id === "string") setPlatformId(drafts.platform_id);
         if (typeof drafts.genre_primary === "string") setGenrePrimary(drafts.genre_primary);
         if (typeof drafts.constraints === "string") setConstraints(drafts.constraints);
+        if (Array.isArray(drafts.tone_tags)) setToneTags(drafts.tone_tags.map(String));
+        if (Array.isArray(drafts.avoid_tags)) setAvoidTags(drafts.avoid_tags.map(String));
         if (
           drafts.length_preset === "compact" ||
           drafts.length_preset === "standard" ||
@@ -505,28 +705,69 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
         if (drafts.plan) setPlan(drafts.plan as OnboardingPlanResult);
         if (drafts.volume_plan) setVolumePlan(drafts.volume_plan as VolumePlanDocument);
 
-        const steps = state.steps as Record<string, { done?: boolean }>;
+        const steps = state.steps as Record<
+          string,
+          {
+            done?: boolean;
+            status?: string;
+            stale_reason?: string | null;
+            phase?: string | null;
+            audit_current?: boolean;
+          }
+        >;
         const hasKernel = isKernelDocument(drafts.kernel);
+        const bibleConfirmed = steps.bible?.done ?? false;
+        const genesisStatus = steps.genesis?.status ?? (steps.genesis?.done ? "confirmed" : "missing");
+        const genesisDone = genesisStatus === "confirmed";
+        const loadedBible = drafts.bible as NovelBibleV0 | undefined;
+        const blueprintDone = Boolean(
+          drafts.bible_blueprint_ready ||
+            bibleConfirmed ||
+            (loadedBible &&
+              ["blueprint_ready", "expanded", "confirmed"].includes(
+                String(loadedBible.lifecycle_status || ""),
+              )),
+        );
+        // 「骨架确认过」= 当前内容有一份通过且没过期的审计，不是「阶段字段看起来
+        // 像已确认」。后者刷新一次就成立，作者会跳过审计直接进初始状态。
+        //
+        // 已经扩写/已确认的稿子不再退回这一步：扩写会让内容指纹变化，用它单独
+        // 判定会把走完第 5 步的书又拽回第 3 步。
+        const bibleAuditCurrent = steps.bible?.audit_current ?? false;
+        const skeletonSettled =
+          bibleAuditCurrent ||
+          bibleConfirmed ||
+          steps.bible?.phase === "expansion";
+        setGenesisStaleReason(steps.genesis?.stale_reason ?? null);
         setGateDone({
           1: Boolean(drafts.idea || state.project.seed_idea || hasKernel),
           2: steps.kernel?.done ?? false,
-          3: steps.bible?.done ?? false,
-          4: steps.genesis?.done ?? false,
-          5: steps.contract?.done ?? Boolean(drafts.contract_confirmed),
-          6: steps.planning?.done ?? false,
+          3: skeletonSettled,
+          4: genesisDone,
+          5: bibleConfirmed,
+          6: steps.contract?.done ?? Boolean(drafts.contract_confirmed),
+          7: steps.planning?.done ?? false,
         });
         const next = state.next_step;
         setGate(
           next === "bible"
-            ? 3
+            ? // 骨架还没有：先做骨架。骨架有了：初始状态还没站住（没做过 / 圣经
+              // 骨架改了 / 还是草案）就回第 4 步，只有它确实有效才往扩写走。
+              !blueprintDone
+              ? 3
+              : genesisDone
+                ? 5
+                : 4
             : next === "genesis"
               ? 4
               : next === "contract"
-                ? 5
-                : next === "planning"
+                ? bibleConfirmed
                   ? 6
+                  : 5
+                : next === "planning"
+                  ? 7
                   : next === null
-                    ? 6
+                    ? 7
                     : hasKernel
                       ? 2
                       : 1,
@@ -599,6 +840,22 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
 
   const busyRef = useRef<string | null>(null);
 
+  /**
+   * 确认被阻塞时把审计面板带到视野里并闪一下边框。
+   *
+   * 阻塞冲突只在 `DocumentAuditPanel` 里列一次就够了——那里每条都带字段名、
+   * 原文和「套用建议值」按钮。顶上再抛一条同样内容的红条，只是把同一份清单
+   * 说两遍，还把页面撑长。但不给任何反馈，作者点了确认会觉得按钮坏了，
+   * 所以这里滚过去 + 闪边框。
+   */
+  const pulseAuditPanel = (which: "kernel" | "bible") => {
+    document
+      .getElementById(`audit-panel-${which}`)
+      ?.scrollIntoView({ behavior: "smooth", block: "center" });
+    setAuditPulse(which);
+    window.setTimeout(() => setAuditPulse(null), 1100);
+  };
+
   const run = async (label: string, fn: () => Promise<void>) => {
     if (busyRef.current) return;
     busyRef.current = label;
@@ -628,6 +885,8 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
         {
           idea: ideaText,
           constraints,
+          tone_tags: toneTags,
+          avoid_tags: avoidTags,
           platform_id: platformId,
           genre_primary: genrePrimary,
           length_preset: lengthPreset,
@@ -644,6 +903,8 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
   }, [
     ideaText,
     constraints,
+    toneTags,
+    avoidTags,
     platformId,
     genrePrimary,
     lengthPreset,
@@ -666,6 +927,8 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
         drafts: {
           idea: ideaText,
           constraints,
+          tone_tags: toneTags,
+          avoid_tags: avoidTags,
           platform_id: platformId,
           genre_primary: genrePrimary,
           length_preset: lengthPreset,
@@ -683,6 +946,8 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
     gate,
     ideaText,
     constraints,
+    toneTags,
+    avoidTags,
     platformId,
     genrePrimary,
     lengthPreset,
@@ -711,6 +976,8 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
         {
           idea: ideaText,
           constraints,
+          tone_tags: toneTags,
+          avoid_tags: avoidTags,
           platform_id: platformId,
           genre_primary: genrePrimary,
           length_preset: lengthPreset,
@@ -734,10 +1001,19 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
       if (!ideaText.trim()) throw new Error("先写下故事创意：内核需要原始输入。");
       const id = await ensureDraft();
       // 原始创意直接进内核：中间不再有独立的「创意解析」节点。
+      // 第一屏的每一项都随请求走——少传一项，模型就少一条硬约束。
       const res = await api.proposeKernel(id, {
-        original_idea: ideaText,
-        user_preferences: { genre_primary: genrePrimary, platform_id: platformId },
-        user_constraints: constraints,
+        raw_idea: ideaText,
+        constraints,
+        selected_genre: genrePrimary || undefined,
+        tone_tags: toneTags,
+        avoid_tags: avoidTags,
+        platform_id: platformId,
+        volume_tier: storyScale,
+        target_total_words: wordCountTarget,
+        target_chapter_words: chapterWordTarget,
+        pov_mode: povMode,
+        opening_preference: openingStyle,
       });
       setKernel(res.kernel);
       setKernelProblems(
@@ -761,26 +1037,86 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
     run("confirm-kernel", async () => {
       if (!kernel) throw new Error("还没有内核可以确认。");
       const id = await ensureDraft();
+      // 审计、同步都会改库里的工作版本；用这一份局部变量往后走，
+      // 不要再用闭包里那份可能已经过期的 `kernel`。
+      // 刷新后本地 pointer 可能还没加载完——不能因为它是 null 就跳过审计，
+      // 否则「生成后刷新再点下一步」会绕过审计直接确认。以服务端当前工作版本为准。
+      const fresh = await api.getDocumentEnvelope(id, "kernel");
+      const freshData = fresh.envelope?.data;
+      let current: StoryKernel =
+        freshData && isKernelDocument(freshData) ? (freshData as StoryKernel) : kernel;
+      setKernelEnvelope(fresh.envelope);
+      setKernelPointer(fresh.pointer);
+      let workingVersion = fresh.pointer.working_version;
       // 1. 语义审计与冲突防线
-      if (kernelPointer) {
+      {
         setIsAuditingKernel(true);
         try {
           const audit = await api.auditDocument(id, "kernel");
           setKernelAudit(audit);
+          let latest = audit;
           if (audit.blocking_conflicts.length > 0) {
-            throw new Error(`存在阻塞冲突，必须修正后才能确认：\n${audit.blocking_conflicts.map((c) => c.issue).join("\n")}`);
+            // 局部改动（改了主角身份，core_payoffs 还留着旧身份）最常见。
+            // 与其让作者自己去逐条找，不如把 AI 给出的建议值一次性同步掉，
+            // 同步完再复审一次——通不过才把剩下的交回给作者。
+            const syncable = audit.blocking_conflicts.filter(
+              (c) => c.field_paths && c.field_paths.length > 0 && c.suggested_value !== null && c.suggested_value !== undefined,
+            );
+            const lines = audit.blocking_conflicts
+              .map((c) => `· ${c.field_paths.join(" 与 ") || "（未标注字段）"}：${c.issue}`)
+              .join("\n");
+            if (syncable.length === 0) {
+              // 没有可套用的建议值：交给面板（那里连字段名和原文一起列着）。
+              pulseAuditPanel("kernel");
+              return;
+            }
+            const ok = window.confirm(
+              `检测到 ${audit.blocking_conflicts.length} 处阻塞冲突：\n${lines}\n\n` +
+                `其中 ${syncable.length} 处 AI 已给出建议值。\n` +
+                "是否先「一键同步受影响字段」，同步后自动复审并继续确认？",
+            );
+            if (!ok) {
+              throw new Error("已停止确认。可以逐条手动修改后再点确认。");
+            }
+            for (const fix of syncable) {
+              const patched = await api.patchDocumentField(
+                id,
+                "kernel",
+                fix.field_paths[0],
+                fix.suggested_value,
+                workingVersion,
+              );
+              workingVersion = patched.pointer.working_version;
+            }
+            await refreshKernelEnvelope();
+            const recheck = await api.auditDocument(id, "kernel");
+            setKernelAudit(recheck);
+            latest = recheck;
+            if (recheck.blocking_conflicts.length > 0) {
+              pulseAuditPanel("kernel");
+              return;
+            }
+            const refreshed = await api.getDocumentEnvelope(id, "kernel");
+            if (refreshed.envelope?.data && isKernelDocument(refreshed.envelope.data)) {
+              current = refreshed.envelope.data as StoryKernel;
+              setKernel(current);
+            }
+            workingVersion = refreshed.pointer.working_version;
           }
-          if (audit.warnings.length > 0) {
-            const proceed = window.confirm(`检测到提醒项：\n${audit.warnings.map((w) => w.issue).join("\n")}\n\n是否继续确认？`);
+          if (latest.warnings.length > 0) {
+            const proceed = window.confirm(
+              `检测到提醒项：\n${latest.warnings.map((w) => w.issue).join("\n")}\n\n` +
+                "可以用下方「一键修复软警告」自动改掉，也可以直接继续确认。\n\n是否继续确认？",
+            );
             if (!proceed) return;
           }
         } finally {
           setIsAuditingKernel(false);
         }
-        await api.confirmDocument(id, "kernel", kernelPointer.working_version, true);
+        await api.confirmDocument(id, "kernel", workingVersion, true);
       }
       const res = await api.confirmArchitectureKernel(id, {
-        kernel: kernel as unknown as Record<string, unknown>,
+        kernel: current as unknown as Record<string, unknown>,
       });
       // 确认会把 proposed 批量升级为 confirmed；用服务端返回的那份覆盖本地状态，
       // 否则界面还挂着「待确认」，作者会以为确认没生效。
@@ -788,12 +1124,12 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
       if (confirmed) setKernel(confirmed);
       setGateDone((prev) => ({ ...prev, 2: true }));
       setGate(3);
-      await persist({ kernel: confirmed ?? kernel }, 3);
+      await persist({ kernel: confirmed ?? current }, 3);
       await refreshKernelEnvelope();
     });
 
   // -----------------------------------------------------------------------
-  // Gate 2：圣经
+  // Gate 3：圣经骨架（仅生成 Blueprint，确认后先进入初始状态）
   // -----------------------------------------------------------------------
   const generateBible = () =>
     run("bible", async () => {
@@ -801,27 +1137,155 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
       const id = await ensureDraft();
       const res = await api.proposeBible(id, {
         kernel: kernel as unknown as Record<string, unknown>,
+        blueprint_only: true,
       });
-      const bibleData = (res as any)?.bible ?? res;
+      const rawBible = (res as any)?.bible ?? res;
+      const bibleData = res.lifecycle_status
+        ? { ...rawBible, lifecycle_status: res.lifecycle_status }
+        : rawBible;
       setBible(bibleData);
-      await persist({ bible: bibleData }, 3);
+      setBibleModules(res.module_status ?? {});
+      setBiblePipelineProblems(res.problems ?? []);
+      await persist({ bible: bibleData, bible_blueprint_ready: false }, 3);
       await api.resetDocumentDraft(id, "bible", bibleData as unknown as Record<string, any>);
       setBibleAudit(null);
-      setGateDone((prev) => ({ ...prev, 3: false }));
+      setGateDone((prev) => ({ ...prev, 3: false, 5: false }));
       await refreshBibleEnvelope();
     });
+
+  const confirmBibleBlueprint = () =>
+    run("confirm-blueprint", async () => {
+      if (!bible) throw new Error("还没有圣经骨架可以确认。");
+      const id = await ensureDraft();
+      // 骨架也要过审计：Genesis 会按骨架里的事实推初始状态，跨阶段矛盾
+      // （主角身份被改、核心能力丢失、没有具名对手）在这一步还拦得住；
+      // 放行到第 4 步就只能带着病往下走，等正文写出来才发现。
+      //
+      // 与内核同理：刷新后本地 pointer 可能还没加载完，不能因为它是 null 就
+      // 跳过审计——以服务端当前工作版本为准。
+      const fresh = await api.getDocumentEnvelope(id, "bible");
+      setBibleEnvelope(fresh.envelope);
+      setBiblePointer(fresh.pointer);
+      setIsAuditingBible(true);
+      try {
+        const audit = await api.auditDocument(id, "bible");
+        setBibleAudit(audit);
+        if (audit.blocking_conflicts.length > 0) {
+          // 面板已经逐条列出来了，不再在顶部重复一遍。
+          pulseAuditPanel("bible");
+          return;
+        }
+        if (audit.warnings.length > 0) {
+          const proceed = window.confirm(
+            `检测到提醒项：\n${audit.warnings.map((w) => w.issue).join("\n")}\n\n` +
+              "这些多是扩写阶段才补的细节，可以先带着进初始状态，之后再补。\n\n是否继续确认骨架？",
+          );
+          if (!proceed) return;
+        }
+      } finally {
+        setIsAuditingBible(false);
+      }
+      await persist({ bible, bible_blueprint_ready: true }, 4);
+      setGateDone((prev) => ({ ...prev, 3: true }));
+      setGate(4);
+    });
+
+  /**
+   * 圣经扩写与补全：基于内核、已确认的初始状态（Genesis + 开局锚点）在骨架上扩写细节。
+   *
+   * 传空数组时后端跑全部四波；传子集时只跑那几波。不新建版本，所以已扩写好的
+   * 模块不会被重抽。
+   */
+  const retryBibleWaves = (waves: string[]) =>
+    run("bible-expand", async () => {
+      if (!bible) throw new Error("还没有圣经骨架可以扩写。");
+      const id = await ensureDraft();
+      const res = await api.expandBible(id, {
+        waves,
+        kernel: (kernel ?? null) as Record<string, unknown> | null,
+        genesis: (genesis ?? null) as Record<string, unknown> | null,
+        opening_conditions: (opening ?? null) as Record<string, unknown> | null,
+      });
+      const rawBible = (res as any)?.bible ?? res;
+      const bibleData = res.lifecycle_status
+        ? { ...rawBible, lifecycle_status: res.lifecycle_status }
+        : rawBible;
+      setBible(bibleData);
+      setBibleModules(res.module_status ?? {});
+      setBiblePipelineProblems(res.problems ?? []);
+      setBibleAudit(null);
+      await persist({ bible: bibleData }, 5);
+      await refreshBibleEnvelope();
+    });
+
+  //: 还没跑完的波次：只要该波里有任何一个模块停在 failed / pending / blueprint，
+  //: 这一波就值得单独重跑。全绿时为空数组，按钮不出现。
+  const pendingBibleWaves = Object.entries(BIBLE_WAVE_MODULES)
+    .filter(([, modules]) =>
+      modules.some((m) =>
+        ["failed", "pending", "blueprint"].includes(bibleModules[m] || ""),
+      ),
+    )
+    .map(([wave]) => wave);
+
+  /**
+   * 骨架阶段只渲染骨架字段（扩写期字段折叠成一行「待扩写」）。
+   *
+   * 判据是**内容**而不是 `lifecycle_status`：刷新后本地拿的是文档信封，里面
+   * 没有这个键，按它判会把已经扩写好的字段藏起来。也不按 gate 判——第 5 步
+   * 刚进来还没点扩写时，文档仍然只有骨架，这时更该看到「待扩写」清单。
+   */
+  const bibleHasExpansion =
+    (bible?.characters || []).some(
+      (c) => String((c as { appearance?: string })?.appearance ?? "").trim() !== "",
+    ) ||
+    (bible?.mystery_registry || []).some(
+      (m) => Array.isArray(m?.must_hide_until_reveal) && m.must_hide_until_reveal.length > 0,
+    ) ||
+    (bible?.power_systems || []).some(
+      (p) => Array.isArray(p?.hard_rules) && p.hard_rules.length > 0,
+    );
+
+  const biblePhase: "skeleton" | "full" =
+    bible?.phase === "expansion"
+      ? "full"
+      : bible?.phase === "skeleton"
+        ? "skeleton"
+        : bibleHasExpansion
+          ? "full"
+          : "skeleton";
+
+  /**
+   * 还需不需要扩写。与 `biblePhase` 用同一套判据：
+   * `lifecycle_status` 在文档信封里可能缺失（旧草稿、旧信封），只认它会让
+   * 「扩写已完成」的页面刷新后又退回「阶段 2 / 2：补全」，作者以为没生效。
+   * 模块状态只知道某一路失败了；内容能证明扩写真的写进去了。
+   */
+  const bibleNeedsExpansion =
+    pendingBibleWaves.length > 0 ||
+    (!bibleHasExpansion &&
+      bible?.lifecycle_status !== "expanded" &&
+      bible?.lifecycle_status !== "confirmed");
 
   const confirmBible = () =>
     run("confirm-bible", async () => {
       if (!bible) throw new Error("还没有圣经可以确认。");
       const id = await ensureDraft();
-      if (biblePointer) {
+      // 与内核同理：刷新后本地 pointer 可能还没加载完，不能因此跳过审计。
+      const fresh = await api.getDocumentEnvelope(id, "bible");
+      const freshData = fresh.envelope?.data;
+      const current: NovelBibleV0 = freshData ? (freshData as NovelBibleV0) : bible;
+      setBibleEnvelope(fresh.envelope);
+      setBiblePointer(fresh.pointer);
+      if (freshData) setBible(current);
+      {
         setIsAuditingBible(true);
         try {
           const audit = await api.auditDocument(id, "bible");
           setBibleAudit(audit);
           if (audit.blocking_conflicts.length > 0) {
-            throw new Error(`存在阻塞冲突，必须修正后才能确认：\n${audit.blocking_conflicts.map((c) => c.issue).join("\n")}`);
+            pulseAuditPanel("bible");
+            return;
           }
           if (audit.warnings.length > 0) {
             const proceed = window.confirm(`检测到提醒项：\n${audit.warnings.map((w) => w.issue).join("\n")}\n\n是否继续确认？`);
@@ -830,16 +1294,28 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
         } finally {
           setIsAuditingBible(false);
         }
-        await api.confirmDocument(id, "bible", biblePointer.working_version, true);
+        await api.confirmDocument(id, "bible", fresh.pointer.working_version, true);
       }
-      await api.confirmArchitectureBible(
-        id,
-        bible as unknown as Record<string, unknown>,
-        "开书第二步：作者确认世界圣经",
-      );
-      setGateDone((prev) => ({ ...prev, 3: true }));
-      setGate(4);
-      await persist({ bible }, 4);
+      const changeReason = "开书第五步：作者确认完整小说圣经";
+      const payload = current as unknown as Record<string, unknown>;
+      try {
+        await api.confirmArchitectureBible(id, payload, changeReason);
+      } catch (err) {
+        const problems = bibleClosureProblems(err);
+        if (!problems) throw err;
+        // 扩写期字段（硬边界 / 揭示保护 / 道具外观 / 人物外貌）没补齐。
+        // 不静默放行：先让作者看见缺什么，再由他决定是回去补还是带着缺口走。
+        const proceed = window.confirm(
+          `故事圣经还有 ${problems.length} 处缺口，确认后正文只能现编：\n` +
+            problems.map((p) => `· ${p}`).join("\n") +
+            "\n\n建议先回上一步点「补齐剩余扩写」。\n\n仍然确认？",
+        );
+        if (!proceed) return;
+        await api.confirmArchitectureBible(id, payload, changeReason, true);
+      }
+      setGateDone((prev) => ({ ...prev, 5: true }));
+      setGate(6);
+      await persist({ bible: current }, 6);
       await refreshBibleEnvelope();
     });
 
@@ -917,6 +1393,9 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
       });
       setGenesis(res.document);
       setGenesisProblems(Array.isArray(res.problems) ? res.problems : []);
+      // 新推导出来的这一份就是照着当前圣经写的，旧的「需重新校验」到此解除；
+      // 确认之后服务端会重新记一次上游版本。
+      setGenesisStaleReason(null);
       await persist({ genesis: res.document }, 4);
     });
 
@@ -934,6 +1413,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
         setGenesis(doc);
         await persist({ genesis: doc }, 4);
       }
+      setGenesisStaleReason(null);
       setGateDone((prev) => ({ ...prev, 4: true }));
       setGate(5);
     });
@@ -1062,7 +1542,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
       });
       setBaselineContract(res.contract);
       setContractProblems(res.problems ?? []);
-      await persist({ contract: res.contract }, 5);
+      await persist({ contract: res.contract }, 6);
     });
 
   const confirmBaselineContract = () =>
@@ -1070,9 +1550,9 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
       if (!baselineContract) throw new Error("请先编译基础创作契约。");
       const id = await ensureDraft();
       await api.confirmContractStep(id, baselineContract as unknown as Record<string, unknown>);
-      setGateDone((prev) => ({ ...prev, 5: true }));
-      await persist({ contract: baselineContract, contract_confirmed: true }, 5);
-      setGate(6);
+      setGateDone((prev) => ({ ...prev, 6: true }));
+      await persist({ contract: baselineContract, contract_confirmed: true }, 6);
+      setGate(7);
     });
 
   const performBibleSync = async (arch: ArchitectureDocument, currentPlan: OnboardingPlanResult) => {
@@ -1167,8 +1647,17 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
     if (target === 2) return gateDone[1] || Boolean(ideaText.trim()) || Boolean(kernel);
     if (target === 3) return gateDone[2] || Boolean(bible);
     if (target === 4) return gateDone[3] || Boolean(opening) || Boolean(genesis);
-    if (target === 5) return gateDone[4] || Boolean(structuralContract) || Boolean(baselineContract);
-    if (target === 6) return gateDone[5] || Boolean(architecture) || Boolean(plan);
+    if (target === 5) {
+      return (
+        gateDone[4] ||
+        Boolean(
+          bible &&
+            (bible.lifecycle_status === "expanded" || bible.lifecycle_status === "confirmed"),
+        )
+      );
+    }
+    if (target === 6) return gateDone[5] || Boolean(structuralContract) || Boolean(baselineContract);
+    if (target === 7) return gateDone[6] || Boolean(architecture) || Boolean(plan);
     return false;
   };
 
@@ -1180,7 +1669,20 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
     setGate(target);
   };
 
-  const currentStep = STEPS.find((s) => s.num === gate) ?? STEPS[0];
+  const currentStep =
+    gate === 5
+      ? {
+          ...(STEPS.find((s) => s.num === 3) ?? STEPS[0]),
+          heading: "3. 故事圣经 · 补全 (Bible Expansion)",
+          desc: "基于已确认的初始状态补齐外貌、声线、道具细节、三层揭示路径与常识基线，终审后锁定。",
+        }
+      : STEPS.find((s) => s.num === gate) ?? STEPS[0];
+
+  /** 导航栏里的序号：第 5 步折进第 3 步后，可见序号必须连续。 */
+  const stepNo = (g: Gate): number => {
+    const idx = RAIL_STEPS.findIndex((s) => s.num === (g === 5 ? 3 : g));
+    return idx >= 0 ? idx + 1 : g;
+  };
 
   // -----------------------------------------------------------------------
   // 阶段化：一步之内只展开「此刻该动手的那一个」
@@ -1258,7 +1760,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
         };
       }
       return {
-        label: "下一步：世界圣经 →",
+        label: "下一步：故事圣经 →",
         onClick: () => setGate(3),
         disabled: false,
       };
@@ -1267,15 +1769,15 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
     if (gate === 3) {
       if (!bible) {
         return {
-          label: busy === "bible" ? "正在按内核生成设定集与角色..." : "下一步：按内核展开世界圣经 →",
+          label: busy === "bible" ? "正在生成圣经骨架..." : "下一步：生成圣经骨架 →",
           onClick: generateBible,
           disabled: saving,
         };
       }
       if (!gateDone[3]) {
         return {
-          label: busy === "confirm-bible" ? "正在确认圣经..." : "确认圣经，进入下一步 →",
-          onClick: confirmBible,
+          label: busy === "confirm-blueprint" ? "正在确认骨架..." : "确认圣经骨架，进入初始状态 →",
+          onClick: confirmBibleBlueprint,
           disabled: saving,
         };
       }
@@ -1301,28 +1803,64 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
           disabled: saving,
         };
       }
-      if (!genesis) {
+      if (!genesis || genesisStaleReason) {
+        // 圣经骨架改过之后，旧初始状态是「一个不存在的世界」的底片：不能直接
+        // 确认，必须先按当前骨架重新推导一份。
         return {
-          label: busy === "genesis" ? "正在推导初始状态..." : "下一步：生成初始状态 →",
+          label:
+            busy === "genesis"
+              ? "正在按当前圣经重新推导..."
+              : genesisStaleReason
+                ? "圣经骨架已更新：重新生成初始状态 →"
+                : "下一步：生成初始状态 →",
           onClick: generateGenesis,
           disabled: saving,
         };
       }
       if (!gateDone[4]) {
         return {
-          label: busy === "confirm-genesis" ? "正在校验并确认..." : "确认初始状态，进入下一步 →",
+          label: busy === "confirm-genesis" ? "正在校验并确认..." : "确认初始状态，去补全故事圣经 →",
           onClick: confirmGenesis,
           disabled: saving,
         };
       }
       return {
-        label: "下一步：创作契约 →",
+        label: "下一步：补全故事圣经 →",
         onClick: () => setGate(5),
         disabled: false,
       };
     }
 
     if (gate === 5) {
+      if (!bible) {
+        return {
+          label: busy === "bible" ? "正在生成圣经骨架..." : "先生成圣经骨架 →",
+          onClick: generateBible,
+          disabled: saving,
+        };
+      }
+      if (bibleNeedsExpansion) {
+        return {
+          label: busy === "bible-expand" ? "正在对齐初始状态扩写圣经..." : "下一步：基于初始状态扩写圣经 →",
+          onClick: () => retryBibleWaves(pendingBibleWaves),
+          disabled: saving,
+        };
+      }
+      if (!gateDone[5]) {
+        return {
+          label: busy === "confirm-bible" ? "正在终审确认..." : "确认完整圣经，进入创作契约 →",
+          onClick: confirmBible,
+          disabled: saving,
+        };
+      }
+      return {
+        label: "下一步：创作契约 →",
+        onClick: () => setGate(6),
+        disabled: false,
+      };
+    }
+
+    if (gate === 6) {
       if (!baselineContract) {
         return {
           label: busy === "compile-contract" ? "正在编译创作契约..." : "下一步：编译创作契约 →",
@@ -1330,7 +1868,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
           disabled: saving,
         };
       }
-      if (!gateDone[5]) {
+      if (!gateDone[6]) {
         return {
           label: busy === "confirm-contract" ? "正在确认契约..." : "确认创作契约，进入规划 →",
           onClick: confirmBaselineContract,
@@ -1339,7 +1877,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
       }
       return {
         label: "下一步：规划与建书 →",
-        onClick: () => setGate(6),
+        onClick: () => setGate(7),
         disabled: false,
       };
     }
@@ -1372,6 +1910,58 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
     };
   })();
 
+  /**
+   * 版本状态与文档级动作只属于内核与圣经这两步：其余步骤手上没有一份可审计、
+   * 可回退的文档版本，标题栏就只是标题栏。
+   *
+   * 重新生成会覆盖作者已经改过的数据，所以两个入口都先确认再动手；按钮上的
+   * 说明文案原来长在页面底部那一行里，底部那行删掉后搬进 title。
+   */
+  const gateDocument: GateDocumentActions | undefined =
+    gate === 2 && kernel
+      ? {
+          pointer: kernelPointer,
+          envelope: kernelEnvelope,
+          isRegenerating: busy === "kernel",
+          regenerateDisabled: saving,
+          isAuditing: isAuditingKernel,
+          regenerateHint:
+            "基于第 1 步的原始创意与偏好重新推炼全部内核数据，并覆盖当前草稿。",
+          onRegenerate: () => {
+            if (
+              window.confirm(
+                "确定要重新生成故事内核吗？这将由 AI 重新推炼并覆盖当前的所有内核数据。",
+              )
+            ) {
+              generateKernel();
+            }
+          },
+          onDiscardDraft: handleDiscardKernelDraft,
+          onRunAudit: handleAuditKernel,
+        }
+      : (gate === 3 || gate === 5) && bible
+        ? {
+            pointer: biblePointer,
+            envelope: bibleEnvelope,
+            isRegenerating: busy === "bible",
+            regenerateDisabled: saving,
+            isAuditing: isAuditingBible,
+            regenerateHint:
+              "重新生成圣经骨架会覆盖当前这份未确认的草案（包括手动修改过的字段）。",
+            onRegenerate: () => {
+              if (
+                window.confirm(
+                  "确定要重新生成小说圣经骨架草案吗？当前这份草案（包括你手动改过的部分）会被丢掉。",
+                )
+              ) {
+                generateBible();
+              }
+            },
+            onDiscardDraft: handleDiscardBibleDraft,
+            onRunAudit: handleAuditBible,
+          }
+        : undefined;
+
   return (
     <div className="onboarding-page">
       <header className="onboarding-head">
@@ -1381,7 +1971,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
         <div className="onboarding-head-title">
           <h2>新的立项</h2>
           <Badge tone="accent">
-            {gateDone[5] ? "立项中 · 待建书" : `立项中 · 第 ${gate} 步`}
+            {gateDone[6] ? "立项中 · 待建书" : `立项中 · 第 ${stepNo(gate)} 步`}
           </Badge>
         </div>
         <span className={`onboarding-save is-${saveState}`}>
@@ -1392,11 +1982,17 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
 
       <div className="onboarding-body">
         <nav className="onboarding-rail">
-          {STEPS.map((s) => {
-            const isDone = Boolean(gateDone[s.num]);
+          {RAIL_STEPS.map((s, railIdx) => {
+            // 第 3 步同时代表骨架与补全两个阶段：gate 5 时仍然高亮它。
+            const isBibleEntry = s.num === 3;
+            const isCurrent = gate === s.num || (isBibleEntry && gate === 5);
+            const isDone = isBibleEntry
+              ? Boolean(gateDone[3] && gateDone[5])
+              : Boolean(gateDone[s.num]);
             const isReachable = canVisit(s.num);
-            const isCurrent = gate === s.num;
             const isInProgress = isReachable && !isDone;
+            // 骨架确认后，点「故事圣经」应该回到补全阶段，而不是又进骨架页。
+            const target: Gate = isBibleEntry && gateDone[4] ? 5 : s.num;
 
             const classNames = [
               "onboarding-step",
@@ -1412,7 +2008,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
               <button
                 key={s.num}
                 className={classNames}
-                onClick={() => visitStep(s.num)}
+                onClick={() => visitStep(target)}
                 disabled={!isReachable}
                 title={
                   isDone
@@ -1422,7 +2018,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                       : "未开始（请先完成前面的步骤）"
                 }
               >
-                <span className="onboarding-step-num">{isDone ? "✓" : s.num}</span>
+                <span className="onboarding-step-num">{isDone ? "✓" : railIdx + 1}</span>
                 <span className="onboarding-step-text">
                   <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
                     <b>{s.title}</b>
@@ -1430,7 +2026,13 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                       <span className="onboarding-badge-progress">进行中</span>
                     )}
                   </span>
-                  <em>{s.hint}</em>
+                  <em>
+                    {isBibleEntry
+                      ? gateDone[4]
+                        ? "对齐初始状态补全"
+                        : "先立骨架"
+                      : s.hint}
+                  </em>
                 </span>
               </button>
             );
@@ -1442,40 +2044,36 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
 
         <div className="onboarding-main">
           <div className="onboarding-content">
-            <div className="onboarding-content-head">
-              <h3>{currentStep.heading}</h3>
-              <p>{currentStep.desc}</p>
-            </div>
+            <GateTitleBar
+              icon={currentStep.icon}
+              heading={currentStep.heading}
+              desc={currentStep.desc}
+              document={gateDocument}
+            />
 
             {error && (
-              <div
-                style={{
-                  backgroundColor: "#da363322",
-                  border: "1px solid #f85149",
-                  color: "#ff7b72",
-                  padding: "10px 14px",
-                  borderRadius: "6px",
-                  marginBottom: "16px",
-                }}
+              <Notice
+                tone="bad"
+                key={error}
+                icon="⚠"
+                style={{ marginBottom: 16 }}
+                onDismiss={() => setError(null)}
               >
                 {error}
-              </div>
+              </Notice>
             )}
 
             {/* 终止是作者的选择，不是故障：用中性色，并明确告诉他可以重跑。 */}
             {cancelNotice && !error && (
-              <div
-                style={{
-                  backgroundColor: "var(--warn-soft)",
-                  border: "1px solid var(--warn)",
-                  color: "var(--warn)",
-                  padding: "10px 14px",
-                  borderRadius: "6px",
-                  marginBottom: "16px",
-                }}
+              <Notice
+                tone="warn"
+                key={cancelNotice}
+                icon="⏹"
+                style={{ marginBottom: 16 }}
+                onDismiss={() => setCancelNotice(null)}
               >
-                ⏹ {cancelNotice}
-              </div>
+                {cancelNotice}
+              </Notice>
             )}
 
             {loading && <Spinner label="读取立项进度…" />}
@@ -1490,7 +2088,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                     value={ideaText}
                     onChange={(e) => setIdeaText(e.target.value)}
                     rows={4}
-                    placeholder="描述您的核心主角、生存困境、主要冲突或核心悬念..."
+                    placeholder="用几句话描述你想创作的故事。可以是一句话脑洞、一个特殊设定、一个人物、一种能力、一段关系、一个核心冲突，或者一个你认为特别有吸引力的剧情构想。（不需要提前设计完整世界观，也不需要把所有内容想清楚。AI会在保留原始创意的基础上帮助你完善故事。）"
                   />
                 </div>
 
@@ -1503,11 +2101,35 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                     value={constraints}
                     onChange={(e) => setConstraints(e.target.value)}
                     rows={2}
-                    placeholder="例如：好友最终必须死，不许复活；过程要幽默，不能写成苦大仇深。"
+                    placeholder="例如：节奏要轻松搞笑，主角靠信息差/骚操作化解危机；不能写成苦大仇深或亲人病危倒计时。"
                   />
                   <div className="ob-field-hint">
                     写在这里的内容会被当作硬约束，AI 推断不得覆盖；留空表示未提供。
                   </div>
+                </div>
+
+                <div>
+                  <label className="ob-field-label" style={{ color: "var(--muted)", fontWeight: 400 }}>
+                    叙事基调（可多选）
+                  </label>
+                  <TagPicker
+                    options={TONE_TAG_OPTIONS}
+                    value={toneTags}
+                    onChange={setToneTags}
+                    emptyHint="未选则由 AI 根据创意自行判断——如果你想要轻松搞笑，建议勾上，否则模型很容易自作主张写成沉重悲情。"
+                  />
+                </div>
+
+                <div>
+                  <label className="ob-field-label" style={{ color: "var(--muted)", fontWeight: 400 }}>
+                    明确避雷（可多选）
+                  </label>
+                  <TagPicker
+                    options={AVOID_TAG_OPTIONS}
+                    value={avoidTags}
+                    onChange={setAvoidTags}
+                    emptyHint="未选则按该类商业网文的常规毒点推演。"
+                  />
                 </div>
 
                 <div className="ob-grid-2">
@@ -1521,7 +2143,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                       onChange={(e) => handlePlatformChange(e.target.value)}
                     >
                       <option value="fanqie">
-                        番茄小说（快节奏、前三章极速打脸爽感、高情绪反馈）
+                        番茄小说（快节奏、黄金三章强钩子、脑洞/爽点直给、高情绪反馈）
                       </option>
                       <option value="qidian">
                         起点中文网（深设定、慢热铺陈、世界观沉浸感）
@@ -1759,30 +2381,6 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
             {/* 第 2 步：故事内核 (Story Kernel) */}
             {!loading && gate === 2 && (
               <div style={{ display: "grid", gap: 16 }}>
-                <div
-                  style={{
-                    backgroundColor: "#1c2128",
-                    border: "1px solid #30363d",
-                    borderRadius: 8,
-                    padding: "12px 16px",
-                  }}
-                >
-                  <div
-                    style={{
-                      fontSize: 14,
-                      fontWeight: 600,
-                      color: "#a371f7",
-                      marginBottom: 4,
-                    }}
-                  >
-                    🧬 故事内核 —— 这本书是谁
-                  </div>
-                  <div style={{ fontSize: 12, color: "#8b949e", lineHeight: 1.6 }}>
-                    内核只回答「这是什么故事」，不写设定。世界观是下一步按它长出来的，
-                    契约是后续推出的尺子——两样都不能反过来改身份。
-                  </div>
-                </div>
-
                 {!kernel && (
                   <div style={{ display: "grid", gap: 12, justifyItems: "start" }}>
                     <Empty>还没有故事内核。请点击下方按钮由 AI 基于第 1 步的小说设定推炼故事内核。</Empty>
@@ -1800,42 +2398,36 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                 {kernel && (
                   <div>
                     {kernelProblems.length > 0 && (
-                      <div
-                        style={{
-                          backgroundColor: "#da363322",
-                          border: "1px solid #f85149",
-                          borderRadius: 6,
-                          padding: "8px 12px",
-                          marginBottom: 14,
-                          fontSize: 12,
-                          color: "#ff7b72",
-                        }}
+                      <Notice
+                        tone="bad"
+                        key={kernelProblems.join("；")}
+                        icon="⚠"
+                        style={{ marginBottom: 14, fontSize: 12 }}
                       >
                         {kernelProblems.join("；")}
-                      </div>
+                      </Notice>
                     )}
 
                     <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-                      <DocumentVersionHeader
-                        docType="kernel"
-                        docTitle="🧬 故事内核 (Story Kernel)"
-                        docSubtitle="确定故事核心骨干与创作者硬约束"
-                        pointer={kernelPointer}
-                        envelope={kernelEnvelope}
-                        auditReport={kernelAudit}
-                        isAuditing={isAuditingKernel}
-                        isRegenerating={busy === "kernel"}
-                        onRunAudit={handleAuditKernel}
-                        onFixWarnings={handleFixKernelWarnings}
-                        isFixingWarnings={isFixingKernel}
-                        warningFix={kernelFix}
-                        onDiscardDraft={handleDiscardKernelDraft}
-                        onRegenerate={() => {
-                          if (window.confirm("确定要重新生成故事内核吗？这将由 AI 重新推炼并覆盖当前的所有内核数据。")) {
-                            generateKernel();
-                          }
+                      <div
+                        id="audit-panel-kernel"
+                        style={{
+                          borderRadius: 10,
+                          outline: `2px solid ${auditPulse === "kernel" ? "var(--bad)" : "transparent"}`,
+                          outlineOffset: 3,
+                          transition: "outline-color 0.2s ease",
                         }}
-                      />
+                      >
+                        <DocumentAuditPanel
+                          auditReport={kernelAudit}
+                          onFixWarnings={handleFixKernelWarnings}
+                          onApplySuggestion={applyKernelSuggestion}
+                          applyingPath={applyingSuggestion}
+                          isFixingWarnings={isFixingKernel}
+                          warningFix={kernelFix}
+                          data={kernel}
+                        />
+                      </div>
                       <KernelEditor
                         kernel={kernel}
                         onChange={setKernel}
@@ -1844,44 +2436,6 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                         workingVersion={kernelPointer?.working_version || 1}
                         onRefreshEnvelope={refreshKernelEnvelope}
                       />
-                      <div
-                        style={{
-                          display: "flex",
-                          gap: 12,
-                          alignItems: "center",
-                          flexWrap: "wrap",
-                          padding: "10px 14px",
-                          backgroundColor: "#161b22",
-                          border: "1px solid #30363d",
-                          borderRadius: 6,
-                          marginTop: 4,
-                        }}
-                      >
-                        <button
-                          type="button"
-                          className="ghost"
-                          disabled={saving || busy === "kernel"}
-                          onClick={() => {
-                            if (window.confirm("确定要重新生成故事内核吗？这将由 AI 重新推炼并覆盖当前的所有内核数据。")) {
-                              generateKernel();
-                            }
-                          }}
-                          style={{
-                            fontSize: 12,
-                            color: "#d2a8ff",
-                            border: "1px solid #8957e544",
-                            borderRadius: 4,
-                            padding: "5px 12px",
-                            cursor: busy === "kernel" ? "not-allowed" : "pointer",
-                            fontWeight: 500,
-                          }}
-                        >
-                          {busy === "kernel" ? "正在重新生成内核..." : "🔄 重新生成内核"}
-                        </button>
-                        <span style={{ fontSize: 11, color: "#8b949e", lineHeight: 1.6 }}>
-                          如需重构故事主线、核心矛盾或主角目标，点击将基于第 1 步原始创意与偏好重新推炼全部内核数据并覆盖当前草稿。
-                        </span>
-                      </div>
                     </div>
 
                     {gateDone[2] && (
@@ -1894,53 +2448,96 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
               </div>
             )}
 
-            {/* 第 3 步：世界圣经 + Baseline 契约预览 */}
-            {!loading && gate === 3 && (
+            {/* 故事圣经：骨架（第 3 步）与补全（第 5 步）共用同一个工作区。
+                导航栏只显示一条「故事圣经」，这里按阶段换提示语。 */}
+            {!loading && (gate === 3 || gate === 5) && (
               <div style={{ display: "grid", gap: 16 }}>
-                <div
-                  style={{
-                    backgroundColor: "#1c2128",
-                    border: "1px solid #30363d",
-                    borderRadius: 8,
-                    padding: "12px 16px",
-                  }}
-                >
+                {gate === 3 && (
                   <div
                     style={{
-                      fontSize: 14,
-                      fontWeight: 600,
-                      color: "#3fb950",
-                      marginBottom: 4,
+                      backgroundColor: "#1c2128",
+                      border: "1px solid #30363d",
+                      borderRadius: 8,
+                      padding: "10px 14px",
+                      fontSize: 12,
+                      color: "#8b949e",
+                      lineHeight: 1.6,
                     }}
                   >
-                    🌍 世界圣经 —— 身份长出来的设定
+                    🦴 <strong style={{ color: "#f0f6fc" }}>阶段 1 / 2：骨架</strong>
+                    ：只生成支撑开篇的世界前提、规则边界、关键人物与谜题骨架；外貌、声线、道具外观、揭示路径属于<strong style={{ color: "#c9d1d9" }}>阶段 2</strong>。确认骨架后先去第 4 步定下「初始状态」，再回到这一步补全。
                   </div>
-                  <div style={{ fontSize: 12, color: "#8b949e", lineHeight: 1.6 }}>
-                    每次写入都是新版本；只有确认才推进 bible_version。确认时会顺带编译
-                    Baseline 契约（身份 / 世界 / 规则），结构性条款要等第四步规划完成。
-                  </div>
-                </div>
+                )}
 
-                {!bible && <Empty>还没有圣经草案。</Empty>}
+                {gate === 5 && (
+                  <div
+                    style={{
+                      backgroundColor: "#1c2128",
+                      border: `1px solid ${bibleNeedsExpansion ? "#a371f7" : "#238636"}`,
+                      borderRadius: 8,
+                      padding: "12px 16px",
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      flexWrap: "wrap",
+                      gap: 12,
+                    }}
+                  >
+                    <div style={{ fontSize: 12, color: "#c9d1d9", lineHeight: 1.6 }}>
+                      {bibleNeedsExpansion ? (
+                        <>
+                          🌍 <strong style={{ color: "#d2a8ff" }}>阶段 2 / 2：补全（初始状态已就绪）</strong>
+                          <div style={{ color: "#8b949e" }}>
+                            将基于 Story Kernel 与第 4 步锁定的开局锚点、Genesis 初始状态并发扩写剩余细节，不覆盖你已改过的骨架。
+                          </div>
+                        </>
+                      ) : (
+                        <>
+                          ✅ <strong style={{ color: "#7ee787" }}>故事圣经已补全</strong>
+                          <div style={{ color: "#8b949e" }}>
+                            请审阅下方完整设定，确认无误后点击底部「确认完整圣经，进入创作契约」。
+                          </div>
+                        </>
+                      )}
+                    </div>
+                    {bible && bibleNeedsExpansion && (
+                      <button
+                        className="primary"
+                        onClick={() => retryBibleWaves(pendingBibleWaves)}
+                        disabled={saving}
+                        style={{ padding: "6px 16px", fontSize: 13 }}
+                      >
+                        {busy === "bible-expand"
+                          ? "正在对齐初始状态扩写..."
+                          : pendingBibleWaves.length > 0 && pendingBibleWaves.length < 4
+                            ? `补齐剩余 ${pendingBibleWaves.length} 路扩写`
+                            : "✨ 基于初始状态扩写圣经"}
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {!bible && <Empty>还没有小说圣经草案。</Empty>}
 
                 {bible && (
                   <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-                    <DocumentVersionHeader
-                      docType="bible"
-                      docTitle="🌍 世界圣经 (World Bible)"
-                      docSubtitle="基于已确认内核展开的世界设定、势力、道具与人物关系网络"
-                      pointer={biblePointer}
-                      envelope={bibleEnvelope}
-                      auditReport={bibleAudit}
-                      isAuditing={isAuditingBible}
-                      isRegenerating={busy === "bible"}
-                      onRunAudit={handleAuditBible}
-                      onFixWarnings={handleFixBibleWarnings}
-                      isFixingWarnings={isFixingBible}
-                      warningFix={bibleFix}
-                      onDiscardDraft={handleDiscardBibleDraft}
-                      onRegenerate={generateBible}
-                    />
+                    <div
+                      id="audit-panel-bible"
+                      style={{
+                        borderRadius: 10,
+                        outline: `2px solid ${auditPulse === "bible" ? "var(--bad)" : "transparent"}`,
+                        outlineOffset: 3,
+                        transition: "outline-color 0.2s ease",
+                      }}
+                    >
+                      <DocumentAuditPanel
+                        auditReport={bibleAudit}
+                        onFixWarnings={handleFixBibleWarnings}
+                        isFixingWarnings={isFixingBible}
+                        warningFix={bibleFix}
+                        data={bible}
+                      />
+                    </div>
                     <BibleCard
                       bible={bible}
                       projectId={draftId || undefined}
@@ -1948,23 +2545,71 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                       workingVersion={biblePointer?.working_version || 1}
                       isConfirmedDoc={bibleEnvelope?.lifecycle_status === "confirmed"}
                       onRefreshEnvelope={refreshBibleEnvelope}
+                      phase={biblePhase}
                     />
-                  </div>
-                )}
 
-                {bible && !gateDone[3] && (
-                  <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
-                    <button
-                      className="ghost"
-                      onClick={generateBible}
-                      disabled={saving}
-                      style={{ padding: "4px 12px", fontSize: 12 }}
-                    >
-                      {busy === "bible" ? "重新生成中..." : "重新生成草案（会丢掉当前这份）"}
-                    </button>
-                    <span style={{ fontSize: 11, color: "#6e7681", lineHeight: 1.7 }}>
-                      确认后还会再生成一版新文档；草案可以反复重来，确认版本才是下游的引用对象。
-                    </span>
+                    {(Object.keys(bibleModules).length > 0 || biblePipelineProblems.length > 0) && (
+                      <div
+                        style={{
+                          display: "grid",
+                          gap: 8,
+                          padding: "10px 12px",
+                          border: "1px solid #30363d",
+                          borderRadius: 8,
+                          backgroundColor: "#0d1117",
+                        }}
+                      >
+                        <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+                          <span style={{ fontSize: 12, color: "#8b949e" }}>模块进度</span>
+                          {Object.entries(BIBLE_MODULE_LABEL).map(([key, label]) => {
+                            const state = bibleModules[key] || "pending";
+                            const tone = BIBLE_MODULE_TONE[state] ?? BIBLE_MODULE_TONE.pending;
+                            return (
+                              <span
+                                key={key}
+                                title={`${label}：${tone.label}`}
+                                style={{
+                                  fontSize: 11,
+                                  padding: "1px 7px",
+                                  borderRadius: 999,
+                                  color: tone.color,
+                                  border: `1px solid ${tone.color}55`,
+                                  backgroundColor: `${tone.color}14`,
+                                }}
+                              >
+                                {label} · {tone.label}
+                              </span>
+                            );
+                          })}
+                        </div>
+
+                        {biblePipelineProblems.length > 0 && (
+                          <ul style={{ margin: 0, paddingLeft: 18, fontSize: 11, color: "#d29922" }}>
+                            {biblePipelineProblems.slice(0, 6).map((item, i) => (
+                              <li key={i}>{item}</li>
+                            ))}
+                          </ul>
+                        )}
+
+                        {pendingBibleWaves.length > 0 && (
+                          <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+                            <button
+                              className="ghost"
+                              onClick={() => retryBibleWaves(pendingBibleWaves)}
+                              disabled={saving}
+                              style={{ padding: "4px 12px", fontSize: 12 }}
+                            >
+                              {busy === "bible-expand"
+                                ? "正在补齐..."
+                                : `补齐未完成的 ${pendingBibleWaves.length} 路（不重抽已完成的）`}
+                            </button>
+                            <span style={{ fontSize: 11, color: "#6e7681" }}>
+                              扩写只在骨架基础上补细节，不会改动已定的人物与规则。
+                            </span>
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
@@ -1974,6 +2619,14 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
             {/* 第 4 步：开局锚点（4A） + 初始世界基线（4B） */}
             {!loading && gate === 4 && (
               <div>
+                {genesisStaleReason && (
+                  <Notice tone="warn" key={genesisStaleReason} icon="⚠️">
+                    {genesisStaleReason}
+                    <div style={{ marginTop: 4, opacity: 0.85 }}>
+                      初始状态是照着一份旧的圣经推出来的，下面的锚点与基线需要重新走一遍；确认后它才会重新生效。
+                    </div>
+                  </Notice>
+                )}
                 <StageNav
                   items={[
                     { key: "opening", label: "4A 开局锚点", done: anchorReady },
@@ -2107,8 +2760,8 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
               </div>
             )}
 
-            {/* 第 5 步：创作契约 (Baseline Contract) */}
-            {!loading && gate === 5 && (
+            {/* 第 6 步：创作契约 (Baseline Contract) */}
+            {!loading && gate === 6 && (
               <div style={{ display: "grid", gap: 16 }}>
                 <div
                   style={{
@@ -2164,7 +2817,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                     document={baselineContract}
                     problems={contractProblems}
                     milestones={opening?.story_milestones}
-                    onConfirm={gateDone[5] ? undefined : confirmBaselineContract}
+                    onConfirm={gateDone[6] ? undefined : confirmBaselineContract}
                     busy={busy === "confirm-contract"}
                   />
                 )}
@@ -2180,23 +2833,23 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                       {busy === "compile-contract" ? "重新编译中..." : "重新编译契约"}
                     </button>
                     <span style={{ fontSize: 11, color: "#6e7681", lineHeight: 1.7 }}>
-                      确认后进入第 6 步（叙事架构与细纲规划）。后续规划中若引入新实体，将触发增量 Bible 同步与契约升级。
+                      确认后进入第 7 步（叙事架构与细纲规划）。后续规划中若引入新实体，将触发增量 Bible 同步与契约升级。
                     </span>
                   </div>
                 )}
               </div>
             )}
 
-            {/* 第 6 步：规划与建书 */}
-            {/* 第 6 步：战略架构（6A） → 章节路标（6B） → 建书（6C） */}
-            {!loading && gate === 6 && (
+            {/* 第 7 步：规划与建书 */}
+            {/* 第 7 步：战略架构（7A） → 章节路标（7B） → 建书（7C） */}
+            {!loading && gate === 7 && (
               <div>
                 <StageNav
                   items={[
-                    { key: "architecture", label: "6A 战略架构", done: archConfirmed },
-                    { key: "plan", label: "6B 黄金三章", done: Boolean(plan), locked: !archConfirmed },
-                    { key: "volume", label: "6C 卷结构", done: Boolean(volumePlan), locked: !plan },
-                    { key: "build", label: "6D 建书入库", done: gateDone[6], locked: !plan },
+                    { key: "architecture", label: "7A 战略架构", done: archConfirmed },
+                    { key: "plan", label: "7B 黄金三章", done: Boolean(plan), locked: !archConfirmed },
+                    { key: "volume", label: "7C 卷结构", done: Boolean(volumePlan), locked: !plan },
+                    { key: "build", label: "7D 建书入库", done: gateDone[7], locked: !plan },
                   ]}
                   value={stage6}
                   onChange={setStage6Pick}

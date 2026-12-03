@@ -532,6 +532,84 @@ button.big {
   background: rgba(255, 255, 255, 0.01);
 }
 
+/* 页面级通知条：错误 / 已终止 / 数据缺口 / 成功提示。
+   都带关闭按钮——条幅挂在正文上方，读完就挡视线。 */
+.notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  font-size: 13px;
+  line-height: 1.6;
+  background: var(--panel-2);
+  color: var(--text);
+}
+
+.notice-icon {
+  flex: 0 0 auto;
+  line-height: 1.5;
+}
+
+.notice-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.notice-close {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  margin: -2px -4px -2px 0;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  opacity: 0.55;
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  transition: opacity 0.12s ease, background 0.12s ease;
+}
+
+.notice-close:hover,
+.notice-close:focus-visible {
+  opacity: 1;
+  background: rgba(255, 255, 255, 0.08);
+  outline: none;
+}
+
+.notice-bad {
+  color: var(--bad);
+  border-color: rgba(217, 124, 109, 0.4);
+  background: var(--bad-soft);
+}
+
+.notice-warn {
+  color: var(--warn);
+  border-color: rgba(212, 169, 85, 0.4);
+  background: var(--warn-soft);
+}
+
+.notice-good {
+  color: var(--good);
+  border-color: rgba(116, 191, 156, 0.4);
+  background: var(--good-soft);
+}
+
+.notice-info {
+  color: var(--text);
+  border-color: var(--line);
+  background: var(--panel-2);
+}
+
 .badge {
   display: inline-flex;
   align-items: center;
@@ -3109,17 +3187,97 @@ tbody tr:last-child td {
   color: var(--text);
 }
 
-/* 内容区顶部的步骤标题：完整名字 + 一句说明，与左栏的短标签不重复。 */
+/* 内容区顶部的步骤标题栏：图标 + 标题 + 版本状态 + 文档级动作，第二行才是说明。
+   内核与圣经原来在标题下面另压一张卡片，把同一件事再说一遍，现在并到这一条栏。 */
 .onboarding-content-head {
   margin-bottom: 18px;
   padding-bottom: 14px;
   border-bottom: 1px solid var(--line-soft);
 }
 
-.onboarding-content-head h3 {
+.gate-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  flex-wrap: wrap;
   margin-bottom: 6px;
+}
+
+.gate-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.gate-icon {
+  font-size: 18px;
+  line-height: 1;
+}
+
+.onboarding-content-head h3 {
+  margin: 0;
   font-size: 16px;
   color: var(--text);
+}
+
+/* 窄屏时整组动作换行，不把标题挤成省略号：版本 Badge 和动作都是信息，不能丢。 */
+.gate-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-left: auto;
+}
+
+button.gate-action {
+  border: 1px solid var(--line);
+  background: transparent;
+  border-radius: 4px;
+  padding: 4px 10px;
+  font-size: 12px;
+  white-space: nowrap;
+  transition:
+    border-color 0.16s ease,
+    background 0.16s ease,
+    opacity 0.16s ease;
+}
+
+button.gate-action:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+button.gate-action.is-regenerate {
+  color: #d2a8ff;
+  border-color: #8957e544;
+}
+
+button.gate-action.is-regenerate:hover:not(:disabled) {
+  border-color: #8957e5;
+  background: #8957e514;
+}
+
+button.gate-action.is-discard {
+  color: #ff7b72;
+  border-color: #da363344;
+}
+
+button.gate-action.is-discard:hover:not(:disabled) {
+  border-color: #da3633;
+  background: #da363314;
+}
+
+button.gate-action.is-audit {
+  color: #58a6ff;
+  border-color: var(--line);
+}
+
+button.gate-action.is-audit:hover:not(:disabled) {
+  border-color: #58a6ff;
+  background: #58a6ff14;
 }
 
 .onboarding-content-head p {

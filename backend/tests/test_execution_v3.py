@@ -425,6 +425,9 @@ async def test_finalize_chapter_with_gate_loop(sample_chapter_blueprint):
             {"check_id": "C7_prop", "passed": True},
             {"check_id": "C8_pov", "passed": True},
             {"check_id": "C9_leak", "passed": True},
+            # 清单后来扩到 13 条：漏答会被按 false 记账（C12/C13 也一样）。
+            {"check_id": "C12_ai_smell", "passed": True},
+            {"check_id": "C13_style_quality", "passed": True},
         ],
         "rewrite_brief": {
             "must_add": ["林澈必须当场失去一样东西"],
@@ -442,6 +445,7 @@ async def test_finalize_chapter_with_gate_loop(sample_chapter_blueprint):
         "checks": [{"check_id": cid, "passed": True} for cid in (
             "C1_hook", "C2_agency", "C3_event", "C4_mechanism",
             "C5_voice", "C6_repeat", "C7_prop", "C8_pov", "C9_leak",
+            "C12_ai_smell", "C13_style_quality",
         )],
         "rewrite_brief": {"must_add": [], "must_cut": [], "must_change": []},
     }

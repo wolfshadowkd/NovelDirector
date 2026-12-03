@@ -158,9 +158,11 @@ async def test_kernel_proposal_works_before_the_bible_exists(client, session_fac
     assert "：" not in kernel["story_identity"]["title"] and ":" not in kernel["story_identity"]["title"]
 
     async with session_factory() as session:
+        # v3 之后 Bible 的唯一真相是 `bibles` + 9 张实体表；`world_bibles` 已在
+        # 0037 下线，继续查它会得到「relation does not exist」而不是 0 行。
         bible = (
             await session.execute(
-                text("SELECT count(*) AS c FROM world_bibles WHERE project_id = :pid"),
+                text("SELECT count(*) AS c FROM bibles WHERE project_id = :pid"),
                 {"pid": pid},
             )
         ).mappings().one()
@@ -315,3 +317,57 @@ async def test_complete_reuses_the_step1_protagonist_row(client, session_factory
     # 圣经把人设补上了，一句话定位被真实欲望覆盖
     assert rows[0]["core_desire"] != "能听见钟声里的死亡预告"
     assert str(project["protagonist_id"]) == protagonist_id
+
+
+@pytest.mark.asyncio
+async def test_kernel_draft_saved_only_in_the_envelope_is_not_done(client):
+    """生成后刷新再点「下一步」不能绕过审计。
+
+    模型的提案只写文档信封（`project_document_versions`），不写
+    `projects.kernel`；此时 `current_kernel` 看到的列仍是空的。若把「空列」
+    读成 confirmed，开书页会认为第 2 步已通过，把作者直接放进 Bible 页。
+    """
+    pid = await _draft(client)
+
+    saved = await client.put(
+        f"/api/projects/{pid}/docs/kernel/draft",
+        json={"data": _kernel()},
+    )
+    assert saved.status_code == 200, saved.text
+
+    response = await client.get(f"/api/projects/{pid}/architecture/onboarding")
+    assert response.status_code == 200, response.text
+    body = response.json()
+
+    assert body["steps"]["kernel"]["done"] is False
+    assert body["steps"]["kernel"]["status"] == "draft"
+    assert body["next_step"] == "kernel"
+
+
+@pytest.mark.asyncio
+async def test_new_kernel_draft_after_confirmation_requires_reaudit(client, project):
+    """确认过内核之后再生成草稿，也要重新走审计。
+
+    前端「重新提炼」只重置文档信封里的工作版本，`projects.kernel` 仍是上一版
+    已确认内容。只看列会把新草稿当成已确认，作者刷新后又能直接进下一步。
+    """
+    pid = project["project"]["id"]
+    base = f"/api/projects/{pid}/architecture"
+
+    confirmed = await client.post(
+        f"{base}/onboarding/kernel/confirm", json={"kernel": _kernel()}
+    )
+    assert confirmed.status_code == 200, confirmed.text
+
+    draft = _kernel()
+    draft["story_premise"] = "守夜人发现妹妹其实是被自己留在循环里的。"
+    saved = await client.put(
+        f"/api/projects/{pid}/docs/kernel/draft",
+        json={"data": draft},
+    )
+    assert saved.status_code == 200, saved.text
+
+    state = (await client.get(f"{base}/onboarding")).json()
+    assert state["steps"]["kernel"]["done"] is False
+    assert state["steps"]["kernel"]["status"] == "draft"
+    assert state["next_step"] == "kernel"

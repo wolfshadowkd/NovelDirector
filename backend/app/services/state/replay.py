@@ -441,17 +441,13 @@ async def restore_runtime_state(
     await session.execute(
         text(
             """
-            UPDATE world_bibles
-            SET rules = CAST(:rules AS JSONB),
-                power_system = CAST(:power AS JSONB),
-                plugin_state = CAST(:plugin AS JSONB),
+            UPDATE world_runtime_state
+            SET plugin_state = CAST(:plugin AS JSONB),
                 updated_at = now()
             WHERE project_id = :pid
             """
         ),
         {
-            "rules": _json(world.get("rules") or []),
-            "power": _json(world.get("power_system") or {}),
             "plugin": _json(world.get("plugin_state") or {}),
             "pid": project_id,
         },

@@ -75,10 +75,18 @@ async def test_initial_envelope_and_field_sources(session_factory, sample_projec
 
         assert env.version == 1
         assert env.lifecycle_status == "draft"
-        # 验证 Section I.4 规则：must_preserve / must_avoid 为 user_input，story_premise 不加锁（默认 AI 生成）
-        assert env.field_sources.get("creative_boundaries.must_preserve") == "user_input"
-        assert env.field_sources.get("creative_boundaries.must_avoid") == "user_input"
-        assert "story_premise" not in env.field_sources
+        # 整份文档都是模型写的，就不该有任何字段被标成「用户原文」。
+        # 以前的实现把 must_preserve / must_avoid 无条件标成 user_input，
+        # 于是 AI 自己推演出的禁忌在界面上显示为「用户原文」，还会挡住 AI 修复。
+        assert env.field_sources == {}
+        # 作者事实的保护改由字段语义承担：must_preserve 按定义属于作者。
+        assert doc_service.is_protected_field(
+            "creative_boundaries.must_preserve", env.field_sources
+        )
+        assert not doc_service.is_protected_field(
+            "creative_boundaries.must_avoid", env.field_sources
+        )
+        assert not doc_service.is_protected_field("story_premise", env.field_sources)
 
 
 @pytest.mark.asyncio
@@ -136,6 +144,11 @@ async def test_patch_field_and_version_forking(session_factory, sample_project):
 
 @pytest.mark.asyncio
 async def test_ai_revise_forbids_user_input(session_factory, sample_project):
+    """must_preserve 不允许 AI 重推——靠字段语义，不靠来源标记。
+
+    来源标记只记「谁写的」；这条字段的契约定义就是「作者要保住的事实」，
+    所以哪怕模型生成的这份文档里一个 user_input 标记都没有，也照样拦。
+    """
     async with session_factory() as session:
         kernel_data = {
             "story_premise": "前提",

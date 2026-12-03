@@ -546,7 +546,7 @@ export function Bookshelf({
                 {purging.chapter_count} 章正文 · 约 {purging.word_count.toLocaleString()} 字
               </li>
               <li>当前状态链 v{purging.state_version}，含全部 Delta 与快照</li>
-              <li>场景与拍的规划、角色、世界圣经、伏笔与时间线</li>
+              <li>场景与拍的规划、角色、小说圣经、伏笔与时间线</li>
               <li className="shelf-impact-keep">
                 模型成本账与产品埋点会保留，但不再关联这本书
               </li>

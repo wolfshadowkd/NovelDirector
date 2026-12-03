@@ -2138,7 +2138,11 @@ async def collect_source_versions(
         """
         SELECT p.contract_version,
                p.genesis,
-               (SELECT current_version FROM world_bibles WHERE project_id = p.id) AS bible_version
+               COALESCE(
+                   (SELECT max(version) FROM bibles
+                     WHERE project_id = p.id AND lifecycle_status = 'confirmed')::text,
+                   p.bible_version::text
+               ) AS bible_version
           FROM projects p
          WHERE p.id = :pid
         """,

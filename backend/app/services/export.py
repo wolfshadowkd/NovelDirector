@@ -24,11 +24,37 @@ async def get_project_export_data(session: AsyncSession, project_id: str) -> dic
     if not project:
         raise NotFound("project not found", details={"project_id": project_id})
 
-    bible = await fetch_one(
+    # Bible 内容来自 v3 实体表；`hidden_truth` 是运行时状态，在 world_runtime_state。
+    from app.services import bible_store
+
+    document = await bible_store.load_document(session, project_id)
+    systems = [s for s in (document.get("power_systems") or []) if isinstance(s, dict)]
+    power_system: dict[str, Any] = {}
+    if systems:
+        first = systems[0]
+        power_system = {
+            "name": first.get("name") or "力量体系",
+            "description": first.get("core_mechanic") or "",
+            "levels": [
+                {
+                    "level": tier.get("tier_level"),
+                    "name": tier.get("tier_name") or "",
+                    "feature": "、".join(tier.get("capabilities") or []),
+                }
+                for tier in (first.get("tier_system") or [])
+                if isinstance(tier, dict)
+            ],
+        }
+    runtime = await fetch_one(
         session,
-        "SELECT power_system, hidden_truth FROM world_bibles WHERE project_id = :pid",
+        "SELECT hidden_truth FROM world_runtime_state WHERE project_id = :pid",
         pid=project_id,
     )
+    bible = {
+        "power_system": power_system,
+        "hidden_truth": (runtime or {}).get("hidden_truth"),
+        "document": document,
+    }
 
     characters = await fetch_all(
         session,

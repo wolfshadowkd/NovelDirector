@@ -137,8 +137,25 @@ def test_golden_bad_prose_fails_metrics():
     assert density > 2.5, f"这份稿子的比喻密度应该爆表，实际 {density}"
     ratio = dialogue_ratio(GOLDEN_BAD_PROSE)
     assert ratio < 0.22, f"对白占比应该远低于 0.22，实际 {ratio}"
-    problems = check_metrics(GOLDEN_BAD_PROSE, chapter_type="mixed", event_count=0)
+    # 阈值只认契约：`check_metrics` 不再自带一份硬编码兜底（见 metrics.py 注释）。
+    # 作者没在契约里提风格要求，就没人有权用 22% 这个数拦稿。
+    contract = {
+        "style_and_tone_guard": {
+            "thresholds": {
+                "mixed": {"simile_per_500": 2.5, "dialogue_ratio": 0.22, "min_events": 3}
+            }
+        }
+    }
+    problems = check_metrics(
+        GOLDEN_BAD_PROSE, chapter_type="mixed", event_count=0, contract=contract
+    )
     assert problems, "指标不合格必须被报出来"
+
+
+def test_bad_prose_is_not_judged_without_a_contract():
+    """没有契约就没有风格要求：不判，而不是偷偷套平台默认值。"""
+    assert check_metrics(GOLDEN_BAD_PROSE, chapter_type="mixed", event_count=0) == []
+
 
 
 def test_golden_bad_prose_has_no_clock_in_tail():

@@ -63,6 +63,65 @@ class PovConfig(BaseModel):
         return "third_limited"
 
 
+#: 体量档位 → 给模型看的自然语言。提示词里只写 `long_50w_plus` 等于没写：
+#: 模型看不出这是「50 万字长篇」还是「3 万字短篇」，也就分不出该设计长线引擎
+#: 还是一次性点子。
+STORY_SCALE_LABEL: dict[str, str] = {
+    "short_1_5w": "短篇（1万~5万字，一次性完整故事，不宜留长线钩子）",
+    "short": "短篇（1万~5万字，一次性完整故事，不宜留长线钩子）",
+    "novella_5_15w": "中短篇（5万~15万字，单卷式推进，可留少量续篇空间）",
+    "medium_15_50w": "中长篇（15万~50万字，需要 2~3 个阶段性大目标支撑）",
+    "long_50w_plus": "长篇连载（50万字以上，必须能持续衍生新事件、新地图、新阶层冲突）",
+    "medium": "中长篇（15万~50万字，需要 2~3 个阶段性大目标支撑）",
+    "long": "长篇连载（50万字以上，必须能持续衍生新事件、新地图、新阶层冲突）",
+}
+
+#: 视角模式 → 给模型看的自然语言。
+POV_MODE_LABEL: dict[str, str] = {
+    "first_person": "第一人称（“我”），强代入、内心独白为主",
+    "third_limited": "第三人称有限视角，跟紧主角感官，不写他人内心",
+    "third_multiple": "第三人称多视角，按场景切换视角归属",
+    "third_omniscient": "第三人称全知视角，可写各方状态与宏观局势",
+}
+
+#: 开局切入偏好 → 给模型看的自然语言。
+OPENING_STYLE_LABEL: dict[str, str] = {
+    "auto": "由模型按商业网文黄金三章节奏自行选择最佳切入点",
+    "chronological_from_zero": "顺叙·从零展开，从日常/前置状态稳步进入",
+    "chronological": "顺叙·从零展开，从日常/前置状态稳步进入",
+    "crisis_in_medias_res": "突发危机·半路杀入，开局即直面高压冲突",
+    "in_medias_res": "突发危机·半路杀入，开局即直面高压冲突",
+    "flashback_suspense": "倒叙悬念·预告逆转，结果先行，高悬念钩子",
+    "flashback": "倒叙悬念·预告逆转，结果先行，高悬念钩子",
+}
+
+#: 题材代码 → 中文标签。第一屏存的是 `apocalypse` 这类代码，提示词里要给模型
+#: 看得懂的词；模型再用它写 `primary_genre`，两处术语才不会各说各话。
+GENRE_LABEL: dict[str, str] = {
+    "scifi": "科幻 / 赛博朋克",
+    "apocalypse": "末世危机 / 安全屋囤货",
+    "xianxia": "传统仙侠 / 凡人流",
+    "xuanhuan": "东方玄幻 / 升级逆袭",
+    "modern_city": "都市异能 / 神豪职场",
+    "suspense": "悬疑克苏鲁 / 调查员",
+    "time_loop": "时间循环 / 智斗生死游戏",
+    "infinite_flow": "无限流 / 规则副本",
+    "light_comedy": "轻喜剧 / 反套路爽文",
+    "romance": "言情甜宠 / 情感拉扯",
+    "revenge": "复仇爽文 / 强强打脸",
+    "history": "历史架空 / 权谋争霸",
+    "game": "游戏竞技 / 全息网游",
+    "hot_blooded": "热血冒险 / 群像升级",
+    "slice_of_life": "日常种田 / 温馨经营",
+}
+
+
+def genre_label(genre: str | None) -> str:
+    """题材代码 → 中文；已是中文或未知代码时原样返回。"""
+    text = str(genre or "").strip()
+    return GENRE_LABEL.get(text, text)
+
+
 def normalize_story_scale(scale: str | None) -> str:
     if not scale:
         return "long_50w_plus"

@@ -1,27 +1,41 @@
-"""Story Bible 的一级文档存储。
+"""Story Bible 的读写门面（v3）。
 
-方案要求 Bible 是「世界、实体、人物、物品、能力和规则」的唯一权威，并且每个
-对象独立版本化。此前 Bible 只在建书那一刻以 `world_bible_versions` v1 整份快照
-留存，之后任何修改都不会升版——`contract` 里 `bible.*` 的引用因此永远指向建书
-那一刻。
+历史上 Bible 是三套存储：`world_bible_versions`（建书快照）、`story_bibles`
+（一级文档）与 `project_document_versions[bible]`（信封草稿）。v3 之后只剩
+`bibles` 主表 + 9 张 `bible_*` 实体表，本模块退化成一层**形状适配**：
 
-本模块补的是这条缺失的写路径：
-- 文档写一次 = 新版本，旧版本保留；
-- 确认一次 = `status=confirmed` + `projects.bible_version` 前移；
-- 确认后把依赖它的下游（Contract / Planning / Chapter Spec）标成 stale。
+- 对外仍然返回 `{id, version, status, document}`，下游不必改；
+- `document` 是 `bible_store` 聚合投影出来的旧形状，Contract 的 `bible.*`
+  引用路径继续有效；
+- 版本与确认语义由 `bibles.version` / `lifecycle_status` 承担。
 """
 
 from __future__ import annotations
 
 from typing import Any
 
-from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import NotFound
-from app.db.session import fetch_one
+from app.services import bible_spec, bible_store
 from app.services.arch_v2.authority import STORY_BIBLE
-from app.services.common import json_dumps, transaction
+
+
+def _shape(bible: bible_store.BibleAggregate, status: str | None = None) -> dict[str, Any]:
+    lifecycle = bible.lifecycle_status
+    document = bible.to_legacy_dict()
+    # 阶段跟文档一起带出去：调用方（开书状态、审计、界面）不必各自再读一遍
+    # 九张实体表去判「骨架还是已扩写」。
+    document["phase"] = bible_spec.phase_of_aggregate(bible)
+    return {
+        "id": bible.id,
+        "version": int(bible.version),
+        "status": status or ("confirmed" if lifecycle == "confirmed" else "draft"),
+        "source": bible.source,
+        "confirmed_at": bible.confirmed_at,
+        "phase": document["phase"],
+        "document": document,
+    }
 
 
 async def write_bible_document(
@@ -34,52 +48,31 @@ async def write_bible_document(
     change_reason: str | None = None,
     user_id: str | None = None,
 ) -> dict[str, Any]:
-    """写入一版 Bible 文档，返回 `{version, status, document}`。
+    """写入一版 Bible（新版本，绝不原地覆盖）。
 
-    每次写入都产生新版本，绝不原地覆盖：Bible 的旧版本是 Contract 里
-    `source_refs` 的落点，覆盖它等于让历史约束失去依据。
+    旧版本是 Contract `source_refs` 的落点，覆盖它等于让历史约束失去依据。
     """
     if status not in {"draft", "confirmed"}:
         raise ValueError(f"非法的 Bible 状态：{status}")
 
     if isinstance(document, dict) and document.get("bible_version") == "2.0":
         from app.services.bible import standardize_bible_document
+
         document = standardize_bible_document(document)
 
-    async with transaction(session):
-        version = int(
-            (
-                await fetch_one(
-                    session,
-                    "SELECT COALESCE(MAX(version), 0) AS v FROM story_bibles WHERE project_id = :pid",
-                    pid=project_id,
-                )
-                or {}
-            ).get("v")
-            or 0
-        ) + 1
-        row = await fetch_one(
-            session,
-            """
-            INSERT INTO story_bibles
-                (project_id, version, document, status, change_reason, source, created_by)
-            VALUES (:pid, :version, CAST(:doc AS JSONB), :status, :reason, :source, :uid)
-            RETURNING id, version, status, document
-            """,
-            pid=project_id,
-            version=version,
-            doc=json_dumps(document),
-            status=status,
-            reason=change_reason,
-            source=source,
-            uid=user_id,
-        )
-    return {
-        "id": str(row["id"]),
-        "version": int(row["version"]),
-        "status": row["status"],
-        "document": row["document"],
-    }
+    bible = await bible_store.write_legacy_document(
+        session,
+        project_id,
+        document,
+        source=source,
+        change_reason=change_reason,
+        user_id=user_id,
+    )
+    if status == "confirmed":
+        confirmed = await bible_store.confirm_bible(session, project_id, user_id=user_id)
+        bible = await bible_store.get_bible(session, project_id, confirmed["version"]) or bible
+        await _mark_downstream_stale(session, project_id, bible)
+    return _shape(bible, status=status)
 
 
 async def confirm_bible_document(
@@ -88,75 +81,33 @@ async def confirm_bible_document(
     *,
     user_id: str | None = None,
 ) -> dict[str, Any]:
-    """确认当前草案版本；旧确认版转为 superseded，并触发下游 stale。"""
-    latest = await fetch_one(
-        session,
-        """
-        SELECT id, version, status, document
-        FROM story_bibles WHERE project_id = :pid
-        ORDER BY version DESC LIMIT 1
-        """,
-        pid=project_id,
-    )
-    if not latest:
+    """确认当前工作版本；旧确认版转 superseded，并触发下游 stale。"""
+    working = await bible_store.get_working_bible(session, project_id)
+    if working is None:
         raise NotFound("Bible 尚未生成，无法确认", details={"project_id": project_id})
-    if latest["status"] == "confirmed":
-        return {
-            "id": str(latest["id"]),
-            "version": int(latest["version"]),
-            "status": "confirmed",
-            "document": latest["document"],
-        }
+    if working.lifecycle_status == "confirmed":
+        return _shape(working, status="confirmed")
 
-    async with transaction(session):
-        await session.execute(
-            text(
-                """
-                UPDATE story_bibles
-                SET status = 'superseded'
-                WHERE project_id = :pid AND status = 'confirmed'
-                """
-            ),
-            {"pid": project_id},
-        )
-        await session.execute(
-            text(
-                """
-                UPDATE story_bibles
-                SET status = 'confirmed', confirmed_at = now()
-                WHERE id = :bid
-                """
-            ),
-            {"bid": str(latest["id"])},
-        )
-        await session.execute(
-            text(
-                """
-                UPDATE projects
-                SET bible_version = :version, updated_at = now()
-                WHERE id = :pid
-                """
-            ),
-            {"pid": project_id, "version": int(latest["version"])},
-        )
+    confirmed = await bible_store.confirm_bible(session, project_id, user_id=user_id)
+    bible = await bible_store.get_bible(session, project_id, confirmed["version"]) or working
+    await _mark_downstream_stale(session, project_id, bible)
+    return _shape(bible, status="confirmed")
 
-    # 确认新版本 = 上游变了：把依赖它的下游标 stale。放在事务外，失败不拖垮确认。
+
+async def _mark_downstream_stale(
+    session: AsyncSession, project_id: str, bible: bible_store.BibleAggregate
+) -> None:
+    """确认新版本 = 上游变了：把依赖它的下游标 stale。失败不拖垮确认。"""
     from app.services.arch_v2 import provenance
 
     await provenance.mark_downstream_stale(
         session,
         project_id,
         source_object_type=STORY_BIBLE,
-        source_object_id=str(latest["id"]),
-        source_version=int(latest["version"]),
-        reason=f"Bible 升级到 v{latest['version']}",
+        source_object_id=bible.id,
+        source_version=int(bible.version),
+        reason=f"Bible 升级到 v{bible.version}",
     )
-    return {
-        "id": str(latest["id"]),
-        "version": int(latest["version"]),
-        "status": "confirmed",
-        "document": latest["document"],
-    }
 
 
 async def current_bible(
@@ -166,46 +117,15 @@ async def current_bible(
     confirmed_only: bool = False,
 ) -> dict[str, Any] | None:
     """取当前 Bible 文档；`confirmed_only` 时只认已确认版本。"""
-    where = "AND status = 'confirmed'" if confirmed_only else ""
-    row = await fetch_one(
-        session,
-        f"""
-        SELECT id, version, status, document, source, confirmed_at
-        FROM story_bibles
-        WHERE project_id = :pid {where}
-        ORDER BY version DESC LIMIT 1
-        """,
-        pid=project_id,
-    )
-    if not row:
+    bible = await bible_store.current_bible(session, project_id, confirmed_only=confirmed_only)
+    if bible is None:
         return None
-    return {
-        "id": str(row["id"]),
-        "version": int(row["version"]),
-        "status": row["status"],
-        "source": row["source"],
-        "confirmed_at": row["confirmed_at"],
-        "document": row["document"] or {},
-    }
+    return _shape(bible)
 
 
 async def bible_for_compile(session: AsyncSession, project_id: str) -> dict[str, Any]:
-    """给 Contract 编译器用的 Bible：优先一级文档，退化到建书快照。
-
-    退化路径只为老项目保留；新流程一律写 `story_bibles`。
-    """
-    current = await current_bible(session, project_id)
-    if current:
-        return current["document"]
-    row = await fetch_one(
-        session,
-        """
-        SELECT snapshot FROM world_bible_versions
-        WHERE project_id = :pid ORDER BY version DESC LIMIT 1
-        """,
-        pid=project_id,
-    )
-    return (row or {}).get("snapshot") or {}
+    """给 Contract 编译器用的 Bible（旧形状，确认版优先）。"""
+    return await bible_store.load_document(session, project_id, confirmed_only=True)
 
 
 # ---------------------------------------------------------------------------
@@ -214,11 +134,7 @@ async def bible_for_compile(session: AsyncSession, project_id: str) -> dict[str,
 
 
 def flatten_paths(document: Any, prefix: str = "") -> list[str]:
-    """把文档摊平成 `bible.characters.identity` 这类路径。
-
-    规则与 `contract_constitution` 一致：数组下标不参与路径（下游会漂移），
-    但允许引用到「组」而不是叶子。
-    """
+    """把文档摊平成 `bible.characters.0.baseline_goal` 这类路径。"""
     paths: list[str] = []
 
     def walk(value: Any, path: str) -> None:
@@ -226,27 +142,30 @@ def flatten_paths(document: Any, prefix: str = "") -> list[str]:
             paths.append(path)
         if isinstance(value, dict):
             for key, child in value.items():
-                if path == "bible" and key == "bible_version":
-                    continue
-                walk(child, f"{path}.{key}")
+                walk(child, f"{path}.{key}" if path else str(key))
         elif isinstance(value, list):
-            for child in value:
-                walk(child, path)
+            for index, child in enumerate(value):
+                walk(child, f"{path}.{index}" if path else str(index))
 
-    walk(document, prefix or "bible")
+    walk(document, prefix)
     return sorted(set(paths))
 
 
 def compact(document: Any, *, limit: int = 6000) -> Any:
-    """把 Bible 压到上下文档位内：保留结构，截断长文本。
+    """按体积裁剪（超长时优先丢细节数组，保留骨架）。"""
+    import json
 
-    上下文装配器需要「同一份文档不同预算下给不同粒度」，但绝不能改变事实，
-    所以这里只截断字符串，不删键、不改状态。
-    """
-    if isinstance(document, str):
-        return document if len(document) <= limit else document[:limit] + "…"
-    if isinstance(document, dict):
-        return {key: compact(value, limit=limit) for key, value in document.items()}
-    if isinstance(document, list):
-        return [compact(value, limit=limit) for value in document]
-    return document
+    raw = json.dumps(document, ensure_ascii=False)
+    if len(raw) <= limit:
+        return document
+    if not isinstance(document, dict):
+        return document
+    trimmed: dict[str, Any] = {}
+    for key, value in document.items():
+        if isinstance(value, list):
+            trimmed[key] = value[:3]
+        elif isinstance(value, str) and len(value) > 400:
+            trimmed[key] = value[:400]
+        else:
+            trimmed[key] = value
+    return trimmed

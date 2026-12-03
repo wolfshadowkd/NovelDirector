@@ -1741,3 +1741,268 @@ CREATE TABLE canon_commits (
     committed_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (project_id, idempotency_key)
 );
+
+-- ============================================================================
+-- Bible v3（0037）：主表 + 规格表 + 9 张实体表，以及叙事条款 / 契约文档 /
+-- 运行时世界状态。旧表（world_bibles / world_bible_versions / story_bibles）
+-- 保留到迁移验证完成后再下线。
+-- ============================================================================
+
+CREATE TABLE bibles (
+    id                         UUID NOT NULL PRIMARY KEY,
+    project_id                 UUID NOT NULL,
+    version                    INTEGER NOT NULL DEFAULT 1,
+    lifecycle_status           VARCHAR(20) NOT NULL DEFAULT 'draft',
+    spec_version               VARCHAR(20) NOT NULL DEFAULT '1.0',
+    module_status              JSONB NOT NULL DEFAULT '{}',
+    common_knowledge_baseline  JSONB NOT NULL DEFAULT '[]',
+    open_decisions             JSONB NOT NULL DEFAULT '[]',
+    field_sources              JSONB NOT NULL DEFAULT '{}',
+    dependencies               JSONB NOT NULL DEFAULT '{}',
+    outdated_reason            TEXT,
+    audit_cache                JSONB,
+    source                     VARCHAR(20) NOT NULL DEFAULT 'ai_inferred',
+    change_reason              TEXT,
+    snapshot_json              JSONB,
+    confirmed_at               TIMESTAMPTZ,
+    created_by                 UUID,
+    created_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT fk_bibles_users FOREIGN KEY (created_by) REFERENCES users(id),
+    CONSTRAINT fk_bibles_projects FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
+    UNIQUE (project_id, version)
+);
+
+CREATE TABLE bible_blueprint_specs (
+    spec_version               VARCHAR(20) NOT NULL PRIMARY KEY,
+    modules                    JSONB NOT NULL,
+    is_active                  BOOLEAN NOT NULL DEFAULT false,
+    created_at                 TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE bible_worlds (
+    id                         UUID NOT NULL PRIMARY KEY,
+    bible_id                   UUID NOT NULL,
+    world_id                   VARCHAR(64) NOT NULL,
+    name                       VARCHAR(200) NOT NULL,
+    world_type                 VARCHAR(32) NOT NULL DEFAULT 'other',
+    core_premise               TEXT NOT NULL,
+    era                        JSONB,
+    environment                JSONB,
+    civilization               JSONB,
+    spatial_structure          JSONB,
+    summary                    TEXT,
+    field_sources              JSONB NOT NULL DEFAULT '{}',
+    created_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT fk_bible_worlds_bibles FOREIGN KEY (bible_id) REFERENCES bibles(id) ON DELETE CASCADE,
+    UNIQUE (bible_id, world_id)
+);
+
+CREATE TABLE bible_rules (
+    id                         UUID NOT NULL PRIMARY KEY,
+    bible_id                   UUID NOT NULL,
+    rule_id                    VARCHAR(64) NOT NULL,
+    name                       VARCHAR(200) NOT NULL,
+    domain                     VARCHAR(32) NOT NULL DEFAULT 'other',
+    statement                  TEXT NOT NULL,
+    scope                      VARCHAR(32) NOT NULL DEFAULT 'universal',
+    limitations                JSONB NOT NULL DEFAULT '[]',
+    conditions                 JSONB,
+    effects                    JSONB,
+    exceptions                 JSONB,
+    related_rule_ids           JSONB,
+    field_sources              JSONB NOT NULL DEFAULT '{}',
+    created_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT fk_bible_rules_bibles FOREIGN KEY (bible_id) REFERENCES bibles(id) ON DELETE CASCADE,
+    UNIQUE (bible_id, rule_id)
+);
+
+CREATE TABLE bible_power_systems (
+    id                         UUID NOT NULL PRIMARY KEY,
+    bible_id                   UUID NOT NULL,
+    system_id                  VARCHAR(64) NOT NULL,
+    name                       VARCHAR(200) NOT NULL,
+    category                   VARCHAR(32) NOT NULL DEFAULT 'other',
+    core_mechanic              TEXT NOT NULL,
+    benefits_or_uses           JSONB NOT NULL DEFAULT '[]',
+    limitations_and_costs      JSONB NOT NULL DEFAULT '[]',
+    power_source               TEXT,
+    progression_description    TEXT,
+    tier_system                JSONB,
+    hard_rules                 JSONB,
+    related_rule_ids           JSONB,
+    field_sources              JSONB NOT NULL DEFAULT '{}',
+    created_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT fk_bible_power_systems_bibles FOREIGN KEY (bible_id) REFERENCES bibles(id) ON DELETE CASCADE,
+    UNIQUE (bible_id, system_id)
+);
+
+CREATE TABLE bible_characters (
+    id                         UUID NOT NULL PRIMARY KEY,
+    bible_id                   UUID NOT NULL,
+    character_id               VARCHAR(64) NOT NULL,
+    name                       VARCHAR(200) NOT NULL,
+    role_tier                  VARCHAR(32) NOT NULL DEFAULT 'supporting',
+    narrative_anchor           VARCHAR(32) NOT NULL DEFAULT 'recurring',
+    gender                     VARCHAR(16) NOT NULL DEFAULT '其他',
+    age                        VARCHAR(64) NOT NULL DEFAULT '',
+    public_identity            TEXT NOT NULL DEFAULT '',
+    core_contrast              TEXT NOT NULL DEFAULT '',
+    baseline_goal              TEXT NOT NULL DEFAULT '',
+    narrative_value            TEXT NOT NULL DEFAULT '',
+    appearance                 TEXT,
+    personality                TEXT,
+    background                 JSONB,
+    stable_traits              JSONB,
+    initial_abilities_or_skills JSONB,
+    voice_profile              JSONB,
+    field_sources              JSONB NOT NULL DEFAULT '{}',
+    created_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT fk_bible_characters_bibles FOREIGN KEY (bible_id) REFERENCES bibles(id) ON DELETE CASCADE,
+    UNIQUE (bible_id, character_id)
+);
+
+CREATE TABLE bible_relationships (
+    id                         UUID NOT NULL PRIMARY KEY,
+    bible_id                   UUID NOT NULL,
+    relationship_id            VARCHAR(64) NOT NULL,
+    party_a_id                 VARCHAR(64) NOT NULL,
+    party_b_id                 VARCHAR(64) NOT NULL,
+    relation_label             VARCHAR(200) NOT NULL,
+    emotional_foundation       TEXT,
+    interaction_chemistry      TEXT,
+    field_sources              JSONB NOT NULL DEFAULT '{}',
+    created_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT fk_bible_relationships_bibles FOREIGN KEY (bible_id) REFERENCES bibles(id) ON DELETE CASCADE,
+    UNIQUE (bible_id, relationship_id)
+);
+
+CREATE TABLE bible_factions (
+    id                         UUID NOT NULL PRIMARY KEY,
+    bible_id                   UUID NOT NULL,
+    faction_id                 VARCHAR(64) NOT NULL,
+    name                       VARCHAR(200) NOT NULL,
+    faction_type               VARCHAR(64) NOT NULL DEFAULT '组织',
+    purpose                    TEXT NOT NULL DEFAULT '',
+    narrative_value            TEXT NOT NULL DEFAULT '',
+    base_location_id           VARCHAR(64),
+    doctrine                   TEXT,
+    social_status              TEXT,
+    structure                  JSONB,
+    methods                    JSONB,
+    limitations                JSONB,
+    field_sources              JSONB NOT NULL DEFAULT '{}',
+    created_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT fk_bible_factions_bibles FOREIGN KEY (bible_id) REFERENCES bibles(id) ON DELETE CASCADE,
+    UNIQUE (bible_id, faction_id)
+);
+
+CREATE TABLE bible_locations (
+    id                         UUID NOT NULL PRIMARY KEY,
+    bible_id                   UUID NOT NULL,
+    location_id                VARCHAR(64) NOT NULL,
+    name                       VARCHAR(200) NOT NULL,
+    location_type              VARCHAR(64) NOT NULL DEFAULT '场景',
+    strategic_value            TEXT NOT NULL DEFAULT '',
+    terrain_and_climate        TEXT,
+    sensory_detail             TEXT,
+    stable_features            JSONB,
+    access_conditions          JSONB,
+    connected_location_ids     JSONB,
+    related_rule_ids           JSONB,
+    field_sources              JSONB NOT NULL DEFAULT '{}',
+    created_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT fk_bible_locations_bibles FOREIGN KEY (bible_id) REFERENCES bibles(id) ON DELETE CASCADE,
+    UNIQUE (bible_id, location_id)
+);
+
+CREATE TABLE bible_items (
+    id                         UUID NOT NULL PRIMARY KEY,
+    bible_id                   UUID NOT NULL,
+    item_id                    VARCHAR(64) NOT NULL,
+    name                       VARCHAR(200) NOT NULL,
+    item_type                  VARCHAR(32) NOT NULL DEFAULT 'artifact',
+    inherent_properties        TEXT NOT NULL DEFAULT '',
+    narrative_value            TEXT NOT NULL DEFAULT '',
+    physical_appearance        TEXT,
+    abnormal_detail            TEXT,
+    origin                     TEXT,
+    usage_conditions           JSONB,
+    limitations                JSONB,
+    related_rule_ids           JSONB,
+    field_sources              JSONB NOT NULL DEFAULT '{}',
+    created_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT fk_bible_items_bibles FOREIGN KEY (bible_id) REFERENCES bibles(id) ON DELETE CASCADE,
+    UNIQUE (bible_id, item_id)
+);
+
+CREATE TABLE bible_mysteries (
+    id                         UUID NOT NULL PRIMARY KEY,
+    bible_id                   UUID NOT NULL,
+    mystery_id                 VARCHAR(64) NOT NULL,
+    title                      VARCHAR(200) NOT NULL DEFAULT '',
+    question                   TEXT NOT NULL DEFAULT '',
+    truth_summary              TEXT,
+    reveal_stage               VARCHAR(16) NOT NULL DEFAULT 'mid',
+    decision_deadline_chapter  INTEGER,
+    reveal_plan                JSONB,
+    must_hide_until_reveal     JSONB,
+    field_sources              JSONB NOT NULL DEFAULT '{}',
+    created_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT fk_bible_mysteries_bibles FOREIGN KEY (bible_id) REFERENCES bibles(id) ON DELETE CASCADE,
+    UNIQUE (bible_id, mystery_id)
+);
+
+CREATE TABLE contract_clauses (
+    id                         UUID NOT NULL PRIMARY KEY,
+    project_id                 UUID NOT NULL,
+    contract_version           INTEGER NOT NULL DEFAULT 0,
+    clause_id                  VARCHAR(80) NOT NULL,
+    name                       VARCHAR(200) NOT NULL DEFAULT '',
+    content                    TEXT NOT NULL DEFAULT '',
+    layer                      VARCHAR(20) NOT NULL DEFAULT 'structural',
+    judge                      VARCHAR(40) NOT NULL DEFAULT 'llm',
+    hard                       BOOLEAN NOT NULL DEFAULT true,
+    category                   VARCHAR(40) NOT NULL DEFAULT 'world',
+    scope                      VARCHAR(40) NOT NULL DEFAULT 'global',
+    status                     VARCHAR(20) NOT NULL DEFAULT 'proposed',
+    source                     VARCHAR(20) NOT NULL DEFAULT 'derived',
+    payload                    JSONB NOT NULL DEFAULT '{}',
+    created_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT fk_contract_clauses_projects FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
+    UNIQUE (project_id, contract_version, clause_id)
+);
+
+CREATE TABLE contract_documents (
+    id                         UUID NOT NULL PRIMARY KEY,
+    project_id                 UUID NOT NULL,
+    contract_version           INTEGER NOT NULL DEFAULT 0,
+    document                   JSONB NOT NULL,
+    content_hash               VARCHAR(64) NOT NULL DEFAULT '',
+    seed                       BOOLEAN NOT NULL DEFAULT false,
+    created_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT fk_contract_documents_projects FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
+    UNIQUE (project_id, contract_version)
+);
+
+CREATE TABLE world_runtime_state (
+    project_id                 UUID NOT NULL PRIMARY KEY,
+    plugin_state               JSONB NOT NULL DEFAULT '{}',
+    loop_policy                JSONB DEFAULT '{"enabled": false}',
+    hidden_truth               TEXT,
+    created_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT fk_world_runtime_state_projects FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+);
+

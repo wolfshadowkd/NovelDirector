@@ -20,14 +20,14 @@ def test_platform_creation_defaults():
     fq = project_service.get_platform_creation_defaults("fanqie")
     assert fq["story_scale"] == "long"
     assert fq["word_count_target"] == 500_000
-    assert fq["chapter_word_target"] == 2000
+    assert fq["chapter_word_target"] == 2500
     assert fq["pov_mode"] == "third_limited"
     assert fq["opening_style"] == "auto"
 
     qd = project_service.get_platform_creation_defaults("qidian")
     assert qd["story_scale"] == "long"
     assert qd["word_count_target"] == 800_000
-    assert qd["chapter_word_target"] == 2500
+    assert qd["chapter_word_target"] == 2800
     assert qd["pov_mode"] == "third_limited"
     assert qd["opening_style"] == "auto"
 

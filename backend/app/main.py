@@ -180,6 +180,27 @@ app.include_router(decision_router)
 
 
 
+@app.on_event("startup")
+async def startup_checks() -> None:
+    """启动自检：Bible 骨架规格与 Pydantic 模型不许漂移。
+
+    `validate_spec()` 是纯函数，漂移必须在启动时立刻炸掉——否则要等到作者点
+    「生成 Bible」才在管线里发现字段对不上，那时已经烧了一次模型调用。
+    规格表登记失败（老库还没跑 0037）只告警，不让整个服务起不来。
+    """
+    from app.db.session import SessionLocal
+    from app.services import bible_store
+
+    try:
+        async with SessionLocal() as session:
+            await bible_store.assert_spec_ready(session)
+            await session.commit()
+    except RuntimeError:
+        raise
+    except Exception as exc:  # pragma: no cover - 老库/无库环境
+        logger.warning("bible spec 自检未写入规格表（迁移可能未执行）：%s", exc)
+
+
 @app.get("/health")
 async def health() -> dict:
     from app.db.session import SessionLocal

@@ -153,10 +153,14 @@ def test_prune_bible_drops_mirror_fields():
     }
     pruned = prune_bible_for_prompt(bible)
     ps = pruned["power_systems"][0]
-    assert "core_function" not in ps and "limitations_and_costs" not in ps
+    # core_function 是 core_mechanic 的历史镜像别名；limitations_and_costs 是独立
+    # 的「代价」字段，不再和 hard_rules 互为镜像，必须原样喂给模型。
+    assert "core_function" not in ps
+    assert ps["limitations_and_costs"] == ["不能连续使用"]
     assert "tiers_or_stages" not in ps
     assert ps["core_mechanic"] == "回到十秒前"
     assert "stance_and_goal" not in pruned["factions"][0]
+    # features 是 terrain_and_climate + strategic_value 的旧拼串副本，正本在就删。
     assert "features" not in pruned["locations"][0]
     # 不是镜像的字段必须留着：阵营类型/势力范围是独立信息
     assert pruned["factions"][0]["doctrine"] == "秩序"
@@ -190,8 +194,7 @@ def test_prompt_budget_within_limits():
 
     budgets = {
         "architecture": 4200,
-        "bible": 3400,
-        "blueprint": 3400,
+        "bible_blueprint": 6800,
         "director": 3200,
         "contract": 2600,
         "genesis": 2300,
@@ -250,17 +253,25 @@ def test_architecture_prompt_drops_initialization_manifest():
 
 
 def test_bible_prompt_does_not_repeat_system_rules():
-    """Bible 的 user 提示词只补 System 没说的三条，不再复述字段规则。"""
-    from app.services.bible import build_bible_prompt
+    """Bible 的 user 提示词只补 System 没给的上下文，不再复述字段规则。"""
+    from app.services.bible_pipeline import BibleContext, build_blueprint_prompt
 
-    prompt = build_bible_prompt(kernel={"logline": "x"})
+    ctx = BibleContext(
+        kernel={"logline": "x"},
+        genre_primary="都市",
+        platform_id="qidian",
+        user_supplement="",
+        constraints="",
+    )
+    prompt = build_blueprint_prompt(ctx)
     # 这些在 System Prompt 里已经写过，user 里不该再来一遍
     assert "严格静动态分离" not in prompt
-    assert "必须包含 importance" not in prompt
-    # 这三条是 System 没明说的，必须保留
-    assert "包装层" in prompt
-    assert "此刻受伤" in prompt
-    assert "视觉锚点" in prompt
+    assert "杜绝千人一面" not in prompt
+    assert "只输出一个合法 JSON" not in prompt
+    # user 只补 System 没给的上下文：平台节奏、体量、作者补充、硬约束。
+    assert "首发平台" in prompt
+    assert "全书体量" in prompt
+    assert "补充设定与硬性约束" in prompt
 
 
 @pytest.mark.parametrize("node", ["director", "reviewer"])

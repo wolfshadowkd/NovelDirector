@@ -1172,6 +1172,19 @@ class ModelGateway:
                         reasoning_tokens = estimate_tokens(reasoning_text)
                     content_tokens = max(0, output_tokens - reasoning_tokens)
 
+                    if no_think and reasoning_tokens > 0:
+                        # 请求里明确关了思考，模型还是想了：它的 chat template 不认
+                        # `enable_thinking` / `chat_template_kwargs`。
+                        # 实测（2026-11-29，审计同一道题）：Inkling-Unbound 654 token、
+                        # Qwen3.8-27B 0 token。这条日志必须留——否则"已关闭思考"
+                        # 只是一句自我安慰，作者只看到审计慢了 14 秒却不知道为什么。
+                        logger.info(
+                            "[ModelGateway] %s 已请求 no_think，模型仍产生 %d 思考 token（%s 不认 enable_thinking）",
+                            node,
+                            reasoning_tokens,
+                            model_name,
+                        )
+
                     # 1. 检测是否被最大长度限制截断 (finish_reason 为 length 或 max_tokens)
                     is_length_truncated = finish_reason in ("length", "max_tokens")
                     if is_length_truncated:

@@ -121,7 +121,7 @@ def build_volume_plan_prompt(
     planned_chapters: list[dict[str, Any]] | None = None,
     story_scale: str = "long_50w_plus",
     word_count_target: int = 500000,
-    chapter_word_target: int = 2000,
+    chapter_word_target: int = 2800,
 ) -> tuple[str, str]:
     arcs = _arcs(architecture)
     planned = _planned(planned_chapters)
@@ -364,7 +364,7 @@ async def generate_volume_plan(
     planned_chapters: list[dict[str, Any]] | None = None,
     story_scale: str = "long_50w_plus",
     word_count_target: int = 500000,
-    chapter_word_target: int = 2000,
+    chapter_word_target: int = 2800,
     user_id: str | None = None,
 ) -> VolumePlanDocument:
     """生成卷结构与第一卷章节骨架。失败两次后回退到确定性分组。"""

@@ -241,7 +241,7 @@ async def _project_world(
 ) -> None:
     """world 的字段投影。
 
-    `world_bibles` 没有 `rule_exceptions` 列，规则例外归 `plugin_state` 里的
+    `world_runtime_state` 没有 `rule_exceptions` 列，规则例外归 `plugin_state` 里的
     `rule_exceptions` 数组——它是世界级、无固定形状的状态，正好是 plugin_state
     的语义。文档 §6.7 的 `plugin_state.*` 也走同一列，两者靠键名区分。
     """
@@ -250,7 +250,7 @@ async def _project_world(
         await execute(
             session,
             """
-            UPDATE world_bibles
+            UPDATE world_runtime_state
             SET plugin_state = jsonb_set(
                     plugin_state,
                     '{rule_exceptions}',
@@ -274,7 +274,7 @@ async def _project_world(
         raise HardValidationFailed(f"unsupported world field: {field}")
     await execute(
         session,
-        "UPDATE world_bibles SET plugin_state = plugin_state || CAST(:v AS JSONB), "
+        "UPDATE world_runtime_state SET plugin_state = plugin_state || CAST(:v AS JSONB), "
         "updated_at = now() WHERE project_id = :pid",
         v=_json(payload), pid=project_id,
     )

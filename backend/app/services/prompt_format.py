@@ -307,14 +307,13 @@ def render_title_block(title: str, value: Any, *, drop_fields: Iterable[str] = (
 # Bible 提示词裁剪：剔除**镜像字段**（不是删 schema）
 # ---------------------------------------------------------------------------
 
-#: `contracts.py` 里有一批字段是**互为镜像**的（validator 直接互相赋值）：
-#: `core_mechanic ↔ core_function`、`hard_rules ↔ limitations_and_costs`、
-#: `doctrine ↔ stance_and_goal`、`tier_system ↔ tiers_or_stages`，
-#: 以及 `locations.features`（由 terrain_and_climate + strategic_value 拼出来）。
+#: `contracts.py` 里有一批**历史遗留的镜像字段**（validator 曾经直接互相赋值）：
+#: `core_function ↔ core_mechanic`、`stance_and_goal ↔ doctrine`。
+#: `limitations_and_costs` **不再是** hard_rules 的副本——它是独立的「代价」字段，
+#: 合并两者会让「必须写代价」的闸门失去判断力。
 #:
-#: 这些字段**不能从 schema 删**——它们是老数据与老前端的兼容层。但喂给模型时
-#: 只需要一份：同一句话在同一个对象里出现两次，只会让模型以为这是两个不同的
-#: 设定，然后在 <think> 里核对它们的差异。
+#: 这些历史字段现在在模型里标了 `exclude=True`，落盘时不会出现；这里保留剔除规则，
+#: 是为了兼容**已经写进 DB 的旧文档**与旧前端回传的原始 dict。
 #:
 #: 注意：`faction_type` / `influence_scope` / `location_type` **不是**镜像字段
 #: （阵营类型和势力范围是独立信息），不在此列。
@@ -322,12 +321,10 @@ _MIRROR_RULES: dict[str, tuple[tuple[str, str], ...]] = {
     # 容器字段 -> ((要删的字段, 只有它存在时才删), ...)
     "power_systems": (
         ("core_function", "core_mechanic"),
-        ("limitations_and_costs", "hard_rules"),
         ("tiers_or_stages", "tier_system"),
     ),
     "ability_systems": (
         ("core_function", "core_mechanic"),
-        ("limitations_and_costs", "hard_rules"),
         ("tiers_or_stages", "tier_system"),
     ),
     "factions": (("stance_and_goal", "doctrine"),),

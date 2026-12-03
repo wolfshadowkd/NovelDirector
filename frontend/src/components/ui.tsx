@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useState, type CSSProperties, type ReactNode } from "react";
 
 export function Badge({
   children,
@@ -57,6 +57,62 @@ export function Progress({ value }: { value: number }) {
   return (
     <div className="progress" role="progressbar" aria-valuenow={clamped}>
       <span style={{ width: `${clamped}%` }} />
+    </div>
+  );
+}
+
+export type NoticeTone = "bad" | "warn" | "good" | "info";
+
+/**
+ * 页面级通知条（错误 / 已终止 / 数据缺口 / 成功提示）。
+ *
+ * 一律可关闭：这些条幅挂在正文上方，作者读完就挡视线；尤其是「已终止，
+ * 可以直接重新执行」这种**不是故障**的提示，留着只会让页面看起来像出事了。
+ *
+ * 关闭状态由组件自己记，父级不用为每个条幅多存一个 boolean。要「换了内容就
+ * 重新出现」，给组件一个跟内容绑定的 `key`（例如消息文本）——内容一变就重挂，
+ * 关闭状态自然复位。父级若把来源状态清空（`onDismiss`），同一条消息再来一次
+ * 也能重新弹出。
+ */
+export function Notice({
+  children,
+  tone = "warn",
+  icon,
+  dismissible = true,
+  onDismiss,
+  style,
+}: {
+  children: ReactNode;
+  tone?: NoticeTone;
+  icon?: ReactNode;
+  dismissible?: boolean;
+  onDismiss?: () => void;
+  style?: CSSProperties;
+}) {
+  const [dismissed, setDismissed] = useState(false);
+  if (dismissed) return null;
+  return (
+    <div
+      className={`notice notice-${tone}`}
+      role={tone === "bad" ? "alert" : "status"}
+      style={style}
+    >
+      {icon && <span className="notice-icon">{icon}</span>}
+      <div className="notice-body">{children}</div>
+      {dismissible && (
+        <button
+          type="button"
+          className="notice-close"
+          aria-label="关闭提示"
+          title="关闭"
+          onClick={() => {
+            setDismissed(true);
+            onDismiss?.();
+          }}
+        >
+          ×
+        </button>
+      )}
     </div>
   );
 }

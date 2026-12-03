@@ -26,6 +26,7 @@ from app.services.story_pressure import (
     parse_chapter_pressure,
     validate_chapter_pressure,
 )
+from app.services.platform_rules import platform_writing_preference
 from app.services.prompt_format import render_block, render_inline
 
 logger = logging.getLogger("noveldirector.arc_blueprint")
@@ -165,6 +166,7 @@ def build_arc_blueprint_prompt(
     target_arc_id: str = "arc_01",
     starting_state: Any = None,
     chapter_word_target: int = 2500,
+    platform_id: str | None = None,
 ) -> tuple[str, str]:
     suggested_turns = max(2, min(5, round(chapter_word_target / 800)))
     # 提取 target_arc
@@ -189,7 +191,17 @@ def build_arc_blueprint_prompt(
         }
 
     # 提取上游字段
-    p_fit = (kernel or {}).get("commercial_positioning", {}).get("platform_fit", "番茄/起点双平台")
+    kernel_dict = kernel if isinstance(kernel, dict) else {}
+    # kernel 可能来自快照（含 context.platform_id）或直接传入的 dict（含 platform_id）；
+    # 两种形态都要兼容。
+    platform_id = (
+        platform_id
+        or kernel_dict.get("platform_id")
+        or (kernel_dict.get("context") or {}).get("platform_id")
+        or ""
+    )
+    platform_pref = platform_writing_preference(platform_id)
+    p_fit = (kernel_dict.get("commercial_positioning") or {}).get("platform_fit") or platform_pref or "通用商业网文"
     n_tone = (kernel or {}).get("story_identity", {}).get("narrative_tone", "商业悬疑")
     t_exec = (kernel or {}).get("story_identity", {}).get("tone_execution")
     if not t_exec:
@@ -275,6 +287,7 @@ def build_arc_blueprint_prompt(
 ## 上游核心依据
 - 单章目标字数：约 {chapter_word_target} 字（单章 estimated_turns 建议规划为 {suggested_turns} 回合）
 - 平台与基调：{p_fit} | {n_tone}
+- 平台写作倾向：{platform_pref}
 - 基调落地要求：{t_exec}
 - 机制与道具：{_ctx_line(power_sys)} | {_ctx_line(key_items)}
 - 人物与弧光基准：{_ctx_line(chars)} | {_ctx_line(char_arcs)}
@@ -549,6 +562,7 @@ async def generate_arc_blueprint_v3(
     user_id: str | None = None,
     starting_state: Any = None,
     pressure_canon: PressureCanon | None = None,
+    platform_id: str | None = None,
 ) -> ArcBlueprintV3:
     """生成单元剧情弧与章节路标蓝图 (Arc & Chapter Blueprint v3.0)。
 
@@ -565,6 +579,7 @@ async def generate_arc_blueprint_v3(
         target_arc_id=target_arc_id,
         starting_state=starting_state,
         chapter_word_target=chapter_word_target,
+        platform_id=platform_id,
     )
     if pressure_canon is not None and pressure_canon.antagonists:
         user_prompt = user_prompt + "\n\n" + build_l1_instruction(pressure_canon)

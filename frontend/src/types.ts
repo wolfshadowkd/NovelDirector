@@ -910,6 +910,13 @@ export interface WorldRule {
   scope?: string;
   absolute_limits?: string | null;
   rule?: any;
+  /** v3：规则所属域（physical / social / supernatural …）。 */
+  domain?: string;
+  /** v3 扩写：什么条件下生效、生效后发生什么、已确定的例外、关联规则。 */
+  conditions?: string[];
+  effects?: string[];
+  exceptions?: string[];
+  related_rule_ids?: string[];
 }
 
 export interface WorldSetting {
@@ -919,6 +926,17 @@ export interface WorldSetting {
   macro_environment?: string;
   world_state_premise?: any;
   world_rules?: WorldRule[];
+  /** v3：世界名 / 类型 / 核心前提 / 时代 / 文明 / 空间格局。 */
+  name?: string;
+  world_type?: string;
+  core_premise?: string;
+  era?: { name?: string; description?: string } | null;
+  civilization?: {
+    development_level?: string;
+    social_structure?: string;
+    institutions?: string[];
+  } | null;
+  spatial_structure?: { description?: string; regions?: string[] } | null;
   apocalypse?: {
     cause?: any;
     characteristics?: any[];
@@ -948,6 +966,9 @@ export interface PowerSystem {
   limitations_and_costs?: string[];
   costs?: any[];
   exceptions?: any[];
+  /** v3 扩写：进阶方式与它受哪些世界规则约束。 */
+  progression_description?: string | null;
+  related_rule_ids?: string[];
 }
 
 export interface Faction {
@@ -959,6 +980,17 @@ export interface Faction {
   stance_and_goal?: string;
   social_status?: string;
   influence_scope?: string | null;
+  /** v3：要什么（purpose）与怎么做事（doctrine）是两件事。 */
+  purpose?: string;
+  narrative_value?: string;
+  base_location_id?: string | null;
+  structure?: {
+    description?: string;
+    positions?: string[];
+    internal_conflicts?: string[];
+  } | null;
+  methods?: string[];
+  limitations?: string[];
 }
 
 export interface Location {
@@ -968,6 +1000,12 @@ export interface Location {
   terrain_and_climate?: string;
   strategic_value?: string;
   features?: string;
+  /** v3 扩写：正文里可直接复用的一个感官锚点。 */
+  sensory_detail?: string | null;
+  stable_features?: string[];
+  access_conditions?: string[];
+  connected_location_ids?: string[];
+  related_rule_ids?: string[];
 }
 
 export interface KeyItem {
@@ -979,6 +1017,13 @@ export interface KeyItem {
   description?: string;
   linked_system_id?: string | null;
   origin_lore?: string | null;
+  /** v3：叙事功能、正本来源、使用条件与限制。 */
+  narrative_value?: string;
+  origin?: string | null;
+  abnormal_detail?: string;
+  usage_conditions?: string[];
+  limitations?: string[];
+  related_rule_ids?: string[];
 }
 
 export interface CharacterProfile {
@@ -998,6 +1043,10 @@ export interface CharacterProfile {
   goals?: any[];
   knowledge?: any[];
   baseline_goal?: string;
+  /** v3 骨架字段：性格反差记忆点、叙事功能、过往履历。 */
+  core_contrast?: string;
+  narrative_value?: string;
+  background?: { origin?: string; key_history?: string[] } | null;
 }
 
 export interface RelationshipProfile {
@@ -1023,6 +1072,10 @@ export interface MysteryEntry {
   truth_summary?: string | null;
   reveal_stage?: string;
   reveal_boundary?: any;
+  decision_deadline_chapter?: number | null;
+  /** v3：三层揭示路径（表象 → 机制 → 代价）与揭晓前的禁透清单。 */
+  reveal_plan?: string[];
+  must_hide_until_reveal?: string[];
 }
 
 export interface UnresolvedItem {
@@ -1041,7 +1094,14 @@ export interface BibleKnowledgeBoundaries {
 
 export interface NovelBibleV0 {
   bible_version: "2.0" | "0.1";
-  lifecycle_status?: "draft" | "confirmed";
+  lifecycle_status?: "draft" | "blueprint_ready" | "expanded" | "confirmed";
+  /**
+   * 服务端按内容判定的阶段：`skeleton` 只有骨架字段，`expansion` 已扩写。
+   *
+   * 放在这里而不是前端自己推：审计、投影、失效传播都用这同一个判据，两边各算
+   * 一套迟早会分叉（审计宽松、界面严格，作者看到「已扩写」和一堆空字段并存）。
+   */
+  phase?: "skeleton" | "expansion";
   world: WorldSetting;
   power_systems: PowerSystem[];
   factions: Faction[];
@@ -1058,11 +1118,27 @@ export interface NovelBibleV0 {
   knowledge_boundaries?: BibleKnowledgeBoundaries;
 }
 
+/**
+ * Bible 模块的推进状态。
+ *
+ * `blueprint` 表示只有骨架（Phase 1 的字段），`expanded` 表示细节也补齐了。
+ * 两阶段分开重试就是靠它：作者看到 `failed` / `blueprint` 才知道该点哪一路。
+ */
+export type BibleModuleState =
+  | "pending"
+  | "blueprint"
+  | "expanded"
+  | "not_applicable"
+  | "failed";
+
 export interface BibleProposalResponse {
   bible: NovelBibleV0;
-  lifecycle_status: "draft" | "confirmed";
+  /** v3 是两阶段：骨架成功但扩写没全成时停在 blueprint_ready，不是失败。 */
+  lifecycle_status: "draft" | "blueprint_ready" | "expanded" | "confirmed";
   source?: string;
   problems?: string[];
+  module_status?: Record<string, BibleModuleState>;
+  spec_version?: string;
 }
 
 /** 旧的「设定集」形状：仍用于开书写入，不再是第 3 步的产物。 */
@@ -2556,10 +2632,21 @@ export interface StoryContractV2 {
 }
 
 // ==================== Bible Sync ====================
+/** 角色档位。与后端 `app/schemas/roles.py` 的 `RoleTier` 必须一致。 */
+export type RoleTier =
+  | "protagonist"
+  | "primary_support"
+  | "key_partner"
+  | "antagonist"
+  | "recurring_guest"
+  | "supporting"
+  | "minor"
+  | "other";
+
 export interface NewCharacterItem {
   character_id: string;
   name: string;
-  role_tier: "protagonist" | "key_partner" | "antagonist" | "supporting";
+  role_tier: RoleTier;
   identity: string;
   personality: string;
   speech_style: string;
@@ -2632,7 +2719,7 @@ export type ForeshadowStatus = "unplanted" | "planted" | "reinforced" | "closed"
 export interface CharacterRuntimeState {
   character_id: string;
   name: string;
-  role_tier: "protagonist" | "key_partner" | "antagonist" | "supporting";
+  role_tier: RoleTier;
   status: CharStatus;
   physical_condition: string | null;
   emotional_state: string;
@@ -3365,7 +3452,7 @@ export type FieldControlType = "user_input" | "user_edited";
 export type DocLifecycleStatus = "draft" | "confirmed" | "outdated";
 
 export interface AuditIssue {
-  field_path: string;
+  field_paths: string[];
   issue: string;
   suggested_value?: any;
 }
@@ -3426,6 +3513,10 @@ export interface AuditReport {
   blocking_conflicts: AuditIssue[];
   warnings: AuditIssue[];
   cached?: boolean;
+  /** 审计依据的阶段（只有 Bible 有）。骨架期扩写字段不计入阻断。 */
+  phase?: "skeleton" | "expansion" | null;
+  /** 本次审计对应的内容指纹；与当前内容不一致即视为已过期。 */
+  content_hash?: string | null;
 }
 
 /** 一条被采纳的软警告修改。`cascade` 是被它连带影响、且能证明是同一份数据的字段。 */

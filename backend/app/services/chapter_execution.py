@@ -90,6 +90,13 @@ from app.services.reviewer_v2 import (
     run_reviewer_v3,
 )
 from app.services.runtime_state import init_runtime_state_v2
+from app.services.quality.baseline import BASELINE_VERSION
+from app.services.style_context import (
+    FINAL_REVIEWER_PROMPT_VERSION,
+    NARRATOR_PROMPT_VERSION,
+    STYLE_AUDITOR_PROMPT_VERSION,
+    STYLE_EDITOR_PROMPT_VERSION,
+)
 from app.services.story_pressure import (
     advance_clock,
     load_or_create_canon,
@@ -424,28 +431,22 @@ async def _load_or_init_runtime_state(
     if not project:
         raise NotFound("project not found", details={"project_id": project_id})
 
-    # 加载 Bible
-    bible_row = await fetch_one(
-        session,
-        """
-        SELECT document FROM story_bibles
-        WHERE project_id = :pid
-        ORDER BY version DESC LIMIT 1
-        """,
-        pid=project_id,
-    )
-    bible_doc = bible_row.get("document") if bible_row else {}
+    # 加载 Bible：v3 实体表 -> 旧形状（`load_document` 自带老项目回退）
+    from app.services import bible_store
 
-    # 加载 Contract
-    contract_row = await fetch_one(
-        session,
-        """
-        SELECT contract FROM world_bibles
-        WHERE project_id = :pid
-        """,
-        pid=project_id,
+    bible_doc = await bible_store.load_document(session, project_id) or {}
+
+    # 加载 Contract 文档（`contract_documents`，与条款共用版本号）
+    from app.services import contract_document as contract_document_service
+
+    stored_contract = await contract_document_service.get_contract_document(
+        session, project_id
     )
-    contract_doc = contract_row.get("contract") if contract_row else {}
+    contract_doc = (
+        stored_contract.document.model_dump(mode="json")
+        if hasattr(stored_contract.document, "model_dump")
+        else (stored_contract.document if isinstance(stored_contract.document, dict) else {})
+    ) or {}
 
     genesis_doc = project.get("genesis") or {}
     arch_doc = project.get("narrative_architecture")
@@ -734,6 +735,7 @@ async def get_or_create_execution_context(
         review_result=ctx["review_result"],
         # 闸门快照：前端靠它展示缺项清单与「人工放行」入口
         gate_detail=ctx.get("gate_detail"),
+        writing_context_version=ctx.get("writing_context_version"),
         editor_result=ctx["editor_result"],
         # 作者手动「一键精修」的结果；闸门自动闭环不写它，所以用 .get 兼容旧 ctx。
         refine_result=ctx.get("refine_result"),
@@ -1723,6 +1725,24 @@ def _closing_pressure_text(ctx: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _source_version(ctx: dict[str, Any], key: str) -> int | str:
+    """取某个来源对象的版本号；拿不到就返回空串，不编造数字。
+
+    ctx 里的对象有 pydantic、dict 两种形态，Bible 还是按章快照。这里只认
+    显式的版本字段，认不出来就是"未记录"——比写一个假的 0 更诚实。
+    """
+    source = ctx.get(key)
+    if source is None:
+        return ""
+    for name in ("version", "version_no", "revision", "updated_at"):
+        value = getattr(source, name, None)
+        if value is None and isinstance(source, dict):
+            value = source.get(name)
+        if value not in (None, ""):
+            return value if isinstance(value, (int, str)) else str(value)
+    return ""
+
+
 async def _render_chapter_prose(
     session: AsyncSession,
     ctx: dict[str, Any],
@@ -1923,6 +1943,60 @@ async def _length_plan_for(
     }
 
 
+async def rerender_chapter_prose(
+    session: AsyncSession,
+    project_id: str,
+    chapter_id: str,
+    user_id: str | None = None,
+) -> ChapterExecutionContextView:
+    """重出正文层：丢掉现有正文，用**同一份场景 beat 清单**重新渲染。
+
+    为什么需要它：闸门 409 的文案写着"可重出该层"，`route()` 也算得出 `narrator`，
+    但 API 上只有 `refine` / `override-gate` / `commit-rollover` / `autopilot`。
+    于是 C1_hook、C6_repeat、C11_style 这些"病灶在正文，beat 是好的"的失败，
+    作者唯一能走的路是 override——把这次的质量反馈直接扔掉。
+
+    和 refine 的分工：
+        refine    在现有正文上改（换词、删句、压缩）——beat 不动
+        rerender  丢掉现有正文，从 beat 重新写一遍——立场、结构、镜头都可以变
+
+    和 Director 的分工：它**不**重新调用 Director，beats 原样保留。所以要改剧情
+    走向，仍然走 blueprint / director；这里只重出"怎么写的"。
+    """
+    cache_key = f"{project_id}:{chapter_id}"
+    ctx = _EXECUTION_STATE_CACHE.get(cache_key)
+    if not ctx:
+        await get_or_create_execution_context(session, project_id, chapter_id, user_id=user_id)
+        ctx = _EXECUTION_STATE_CACHE[cache_key]
+
+    if not (ctx.get("scene_summaries") or []):
+        raise Conflict(
+            "本章还没有场景 beat 清单，无法只重出正文：请先完成场景规划（重出 director 层）。"
+        )
+
+    # 保留旧正文：重出可能更差（模型这一次把比喻写得更多），作者要能比。
+    previous = str(ctx.get("full_prose") or "")
+    if previous.strip():
+        ctx.setdefault("prose_history", []).append(previous)
+
+    render_round = int(ctx.get("render_round") or 0) + 1
+    ctx["render_round"] = render_round
+    ctx["prose_rendered"] = False
+
+    logger.info(
+        "重出正文层（第 %s 次）：章节 %s / %s 个场景",
+        render_round,
+        chapter_id,
+        len(ctx["scene_summaries"]),
+    )
+
+    await _render_chapter_prose(session, ctx, user_id=user_id)
+    await _persist_checkpoint(session, project_id, chapter_id, ctx)
+    return await get_or_create_execution_context(
+        session, project_id, chapter_id, user_id=user_id
+    )
+
+
 async def finalize_chapter_quality_gate(
     session: AsyncSession,
     project_id: str,
@@ -1963,6 +2037,15 @@ async def finalize_chapter_quality_gate(
         max_edits=max_edits,
         pressure=blueprint.pressure,
         length_plan=length_plan,
+        # 结构闸门通过后再做风格审计与精修。这扇门开在这里而不是新阶段里，
+        # 是因为它需要的全部东西（正文 / 契约 / Bible / beats）这一行已经齐了。
+        style_pass=True,
+        chapter_type=getattr(blueprint, "chapter_type", "") or "mixed",
+        beats=[
+            beat.model_dump(mode="json") if hasattr(beat, "model_dump") else beat
+            for scene in (ctx.get("scene_summaries") or [])
+            for beat in (scene.get("beats") or [])
+        ],
     )
 
     ctx["full_prose"] = final_text
@@ -1970,6 +2053,25 @@ async def finalize_chapter_quality_gate(
     ctx["current_hanzi"] = count_hanzi(final_text)
     ctx["review_result"] = review_output
     ctx["editor_result"] = editor_result
+
+    # 方案 §十二：记录这次成稿用的是哪版基线 / 契约 / Bible / Director / 提示词。
+    # 只记版本号与来源指针，**不**把风格报告正文塞进 ctx——ctx 会整份喂给下游
+    # prompt，多一个字段就多一次 token 膨胀（旧版 style_samples 就是栽在这）。
+    ctx["writing_context_version"] = {
+        "writing_quality_baseline": BASELINE_VERSION,
+        "contract_source": _source_version(ctx, "contract"),
+        "bible_source": _source_version(ctx, "bible"),
+        "director_source": _source_version(ctx, "blueprint"),
+        "narrator_prompt": NARRATOR_PROMPT_VERSION,
+        "style_auditor_prompt": STYLE_AUDITOR_PROMPT_VERSION,
+        "style_editor_prompt": STYLE_EDITOR_PROMPT_VERSION,
+        "final_reviewer_prompt": FINAL_REVIEWER_PROMPT_VERSION,
+    }
+    # 风格审校与精修的过程记录（方案 §十二）。存在独立键里，不进视图、
+    # 也不进下游 prompt：视图每次轮询都会拉，正文副本会让它翻倍。
+    ctx["style_audit_report"] = ctx.pop("_style_audit_report", None)
+    ctx["style_editor_output"] = ctx.pop("_style_editor_output", None)
+    ctx["final_review_result"] = ctx.pop("_final_review_result", None)
 
     # 冷读者：不给蓝图、不给契约，只读正文。它没有"踩没踩到路标"的先入之见，
     # 所以它能看见 Reviewer 看不见的东西——"这章读完我不想点下一章"。

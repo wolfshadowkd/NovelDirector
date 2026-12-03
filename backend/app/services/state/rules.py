@@ -166,7 +166,7 @@ async def validate_action_contract(
         if raw_type in PROJECT_KEYED_ENTITIES:
             # 单例实体（`world`）按 project_id 定位，压根没有「某一个 id」可引用。
             # 模型写 `{"type":"world","id":"g3"}` 时，那个 id 是它猜的代号；拿它
-            # 去查 world_bibles 必然查不到，于是一个「让世界威胁等级上升」这种
+            # 去查 world_runtime_state 必然查不到，于是一个「让世界威胁等级上升」这种
             # 完全合法的选项会被判成实体不存在。存在性在项目层面判一次就够。
             by_type.setdefault(raw_type, [])
             continue
@@ -412,14 +412,15 @@ async def validate_items(
             elif field == "power_state" and isinstance(raw_value, dict):
                 rewinds = raw_value.get("time_rewind_used")
         if rewinds is not None:
+            # 能力上限是运行时策略（可被作者按项目调整），不属于 Bible 内容；
+            # Bible 里的 `power_system` 只描述机制，不描述「本局允许几次」。
             world = await fetch_one(
                 session,
-                "SELECT power_system FROM world_bibles WHERE project_id = :pid",
+                "SELECT plugin_state FROM world_runtime_state WHERE project_id = :pid",
                 pid=project_id,
             )
-            ceiling = ((world or {}).get("power_system") or {}).get("ceilings", {}).get(
-                "time_rewind", 3
-            )
+            ceilings = ((world or {}).get("plugin_state") or {}).get("power_ceilings") or {}
+            ceiling = int(ceilings.get("time_rewind", 3))
             if int(rewinds) > int(ceiling):
                 violations.append(
                     _violation(

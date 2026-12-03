@@ -20,6 +20,7 @@ import pytest
 from sqlalchemy import text
 
 from app.core.errors import Conflict, NotFound
+from app.db.session import fetch_all, fetch_one
 from app.services.arch_v2 import (
     authority,
     documents,
@@ -96,31 +97,45 @@ def test_conflict_matrix_separates_belief_from_fact():
 async def test_bible_writes_new_version_and_confirms(project, session_factory):
     project_id = project["project"]["id"]
     async with session_factory() as session:
+        # 建项目时已经落了一版确认态基线（演示项目），所以这里从「当前版本 +1」起算。
+        baseline = await documents.current_bible(session, project_id, confirmed_only=True)
+        assert baseline is not None, "建项目必须落一版已确认的 Bible 基线"
+        base_version = baseline["version"]
+
         first = await documents.write_bible_document(
             session, project_id, _bible_document(), change_reason="v0"
         )
         second = await documents.write_bible_document(
             session, project_id, _bible_document(world={"era": "近未来"}), change_reason="v1"
         )
-        assert first["version"] == 1
-        assert second["version"] == 2
+        assert first["version"] == base_version + 1
+        assert second["version"] == base_version + 2
 
         confirmed = await documents.confirm_bible_document(session, project_id)
-        assert confirmed["version"] == 2
+        assert confirmed["version"] == base_version + 2
         assert confirmed["status"] == "confirmed"
 
         current = await documents.current_bible(session, project_id, confirmed_only=True)
-        assert current["version"] == 2
-        assert current["document"]["world"]["era"] == "近未来"
+        assert current["version"] == base_version + 2
+        # v3 投影里 `era` 是 `{name, description}`：老形状的一句人话落进 name。
+        assert current["document"]["world"]["era"]["name"] == "近未来"
 
     row = await _project_row(session_factory, project_id)
-    assert row["bible_version"] == 2
+    assert row["bible_version"] == base_version + 2
 
 
 @pytest.mark.asyncio
 async def test_bible_confirm_rejects_missing_document(project, session_factory):
+    """没有 Bible 行时确认必须 NotFound，而不是悄悄确认一个空版本。
+
+    新建项目会带一版演示基线，所以这里先把它清掉，模拟「老项目还没有 Bible」。
+    """
     project_id = project["project"]["id"]
     async with session_factory() as session:
+        await session.execute(
+            text("DELETE FROM bibles WHERE project_id = :pid"), {"pid": project_id}
+        )
+        await session.commit()
         with pytest.raises(NotFound):
             await documents.confirm_bible_document(session, project_id)
 
@@ -297,7 +312,10 @@ async def test_architecture_api_smoke(client, project):
 
     bible_response = await client.get(f"{base}/bible")
     assert bible_response.status_code == 200
-    assert bible_response.json()["current"] is None
+    # 新建项目自带一版演示基线（source=mvp_bootstrap），所以 current 不是空。
+    current_bible = bible_response.json()["current"]
+    assert current_bible is not None
+    assert current_bible["source"] == "mvp_bootstrap"
 
     unknown_response = await client.get(f"{base}/unknown")
     assert unknown_response.status_code == 200
@@ -331,7 +349,8 @@ async def test_bible_api_write_and_confirm(client, project):
     base = f"/api/projects/{project_id}/architecture"
     created = await client.put(f"{base}/bible", json={"document": _bible_document()})
     assert created.status_code == 200, created.text
-    assert created.json()["version"] == 1
+    # 每次 PUT 都是新版本（基线 v1 已存在），绝不原地覆盖。
+    assert created.json()["version"] >= 2
 
     confirmed = await client.post(f"{base}/bible/confirm")
     assert confirmed.status_code == 200, confirmed.text
@@ -467,7 +486,8 @@ async def test_onboarding_kernel_confirm_advances_gate(client, project):
 
     state = (await client.get(f"{base}/onboarding")).json()
     assert state["steps"]["kernel"]["done"] is True
-    assert state["next_step"] == "bible"
+    # 演示项目建库时就带了已确认的 Bible 基线，所以内核之后直接是 genesis。
+    assert state["next_step"] == "genesis"
 
 
 @pytest.mark.asyncio
@@ -495,7 +515,6 @@ async def test_onboarding_opening_draft_does_not_persist(
     client, project, session_factory
 ):
     """第三步上半只出草案：不写库，换锚点可以重来。"""
-    from app.db.session import fetch_one
     project_id = project["project"]["id"]
     base = f"/api/projects/{project_id}/architecture"
 
@@ -541,7 +560,13 @@ async def test_onboarding_finalize_tolerates_blank_genre(client, session_factory
             session, project_id, user_id=user_id, kernel=_kernel()
         )
         await onboarding.confirm_bible(
-            session, project_id, user_id=user_id, document=_bible_document()
+            session,
+            project_id,
+            user_id=user_id,
+            document=_bible_document(),
+            # 这两条用例验的是建书收尾（genre_primary 外键），用的是刻意精简的
+            # 文档；扩写期字段的硬校验另有专门用例，这里显式跳过。
+            force=True,
         )
         await onboarding.confirm_genesis(session, project_id, genesis=_genesis_document())
 
@@ -576,15 +601,28 @@ async def test_onboarding_finalize_tolerates_blank_genre(client, session_factory
 
     # 契约文档与闸门条款必须来自同一次编译，且建书即确认。
     async with session_factory() as session:
-        stored = (
-            await session.execute(
-                text(
-                    "SELECT contract, rules FROM world_bibles WHERE project_id = :pid"
-                ),
-                {"pid": project_id},
-            )
-        ).mappings().one()
-    contract = stored["contract"]
+        document = await fetch_one(
+            session,
+            """
+            SELECT d.document
+              FROM contract_documents d
+              JOIN projects p ON p.id = d.project_id
+             WHERE d.project_id = :pid AND d.contract_version = p.contract_version
+            """,
+            pid=project_id,
+        )
+        clauses = await fetch_all(
+            session,
+            """
+            SELECT c.clause_id AS id
+              FROM contract_clauses c
+              JOIN projects p ON p.id = c.project_id
+             WHERE c.project_id = :pid AND c.contract_version = p.contract_version
+            """,
+            pid=project_id,
+        )
+    assert document is not None, "建书必须落一份非空契约"
+    contract = document["document"]
     assert contract["rules"], "建书必须落一份非空契约"
     assert all(rule["status"] == "confirmed" for rule in contract["rules"])
     assert all(rule["statement"].strip() for rule in contract["rules"])
@@ -592,7 +630,7 @@ async def test_onboarding_finalize_tolerates_blank_genre(client, session_factory
     # 闸门条款 = 立项时写入的平台不变量 + 这次编译的规则：编译出来的每条
     # 都必须在（文档与条款是同一批规则的两种投影），平台不变量另行保留。
     assert {rule["rule_id"] for rule in contract["rules"]} <= {
-        clause["id"] for clause in stored["rules"]
+        clause["id"] for clause in clauses
     }
 
 
@@ -619,7 +657,13 @@ async def test_onboarding_finalize_handles_dict_genesis_and_architecture(client,
             session, project_id, user_id=user_id, kernel=_kernel()
         )
         await onboarding.confirm_bible(
-            session, project_id, user_id=user_id, document=_bible_document()
+            session,
+            project_id,
+            user_id=user_id,
+            document=_bible_document(),
+            # 这两条用例验的是建书收尾（genre_primary 外键），用的是刻意精简的
+            # 文档；扩写期字段的硬校验另有专门用例，这里显式跳过。
+            force=True,
         )
         await onboarding.confirm_genesis(session, project_id, genesis=_genesis_document())
 
@@ -929,3 +973,52 @@ async def test_contract_compile_rejects_tool_call_artifact_as_rules(
     # 回落时来源必须是 fallback，且要在 problems 里说明。
     assert body["source"] == "fallback"
     assert any("工具调用" in problem or "基线" in problem for problem in body["problems"])
+
+
+# ---------------------------------------------------------------------------
+# 确认 Bible：扩写期字段必须 fail-closed
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_confirm_bible_blocks_until_expansion_fields_are_filled(client, session_factory):
+    """扩写期字段（硬边界 / 揭示保护 / 道具外观 / 人物外貌）确认时必须硬拦。
+
+    骨架闸门刻意跳过它们（那时还没生成），Genesis 也只跑骨架闸门。如果确认
+    完整圣经时再跳过，就没有任何一处 fail-closed 校验：扩写漏了照样确认，
+    正文于是能力无限膨胀、谜底第一段就写出来。
+    """
+    from app.core.errors import HardValidationFailed
+    from app.services.arch_v2 import onboarding
+
+    draft = await client.post(
+        "/api/onboarding/drafts",
+        json={
+            "draft_id": str(uuid.uuid4()),
+            "seed_idea": "一个停在十一点五十九分的钟楼。",
+            "title": "雾港",
+        },
+    )
+    assert draft.status_code == 201, draft.text
+    project_id = draft.json()["id"]
+    user_id = "00000000-0000-0000-0000-000000000001"
+
+    async with session_factory() as session:
+        await onboarding.confirm_kernel(
+            session, project_id, user_id=user_id, kernel=_kernel()
+        )
+        with pytest.raises(HardValidationFailed) as exc:
+            await onboarding.confirm_bible(
+                session, project_id, user_id=user_id, document=_bible_document()
+            )
+        details = exc.value.details or {}
+        assert details.get("gate") == "bible_closure"
+        assert details.get("problems")
+
+        # 作者明确要带着缺口走：force 才放行。
+        result = await onboarding.confirm_bible(
+            session,
+            project_id,
+            user_id=user_id,
+            document=_bible_document(),
+            force=True,
+        )
+        assert result["step"] == "bible"

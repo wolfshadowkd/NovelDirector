@@ -30,11 +30,15 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-__all__ = ["GateReport", "check_bible", "check_bible_report"]
+from app.schemas.roles import MINOR_ROLE_TIERS
+
+__all__ = ["GateReport", "check_bible", "check_bible_blueprint_report", "check_bible_report"]
 
 # 只在"整字段就是占位符"时判缺陷。Bible 里 legitimate 的散文（如人物
 # knowledge_boundary 里写"城市以北仍是未知区域"）不该被误杀，所以用 fullmatch，
 # 并且只扫"必须写实"的键（见 _CONCRETE_KEYS）。
+# 注意 `不详` 不在名单里：对手的年龄写"不详"是叙事设计（刻意不交代），不是缺口；
+# 提示词禁止的是拿它当偷懒占位。要收紧得先能区分这两者。
 _PLACEHOLDER_FULL = re.compile(
     r"^(待定|待补|待补充|待确认|未知|未定|暂无|无|空|TBD|TODO|N/?A|\.{3,}|…+|string|null|none|同上)$",
     re.IGNORECASE,
@@ -45,9 +49,10 @@ _CONCRETE_KEYS = {
     "truth_summary",
     "reveal_plan",
     "strategic_value",
+    "terrain_and_climate",
     "physical_appearance",
+    "abnormal_detail",
     "core_mechanic",
-    "core_function",
     "appearance",
     "gender",
     "age",
@@ -113,17 +118,26 @@ class GateReport:
         return [*self.blocking, *self.advisory]
 
 
+def check_bible_blueprint_report(bible: Any, kernel: Any = None) -> GateReport:
+    """Phase 1 骨架级完整性闸门：用于进入初始状态（Genesis）前的校验。"""
+    return _check_bible_core(bible, kernel, include_expansion=False)
+
+
 def check_bible_report(bible: Any, kernel: Any = None) -> GateReport:
-    """分档版的完整性闸门。"""
+    """分档版的全量完整性闸门（含 Phase 2 扩写字段）。"""
+    return _check_bible_core(bible, kernel, include_expansion=True)
+
+
+def _check_bible_core(
+    bible: Any, kernel: Any = None, *, include_expansion: bool = True
+) -> GateReport:
+    """Bible 完整性核心校验；include_expansion=False 时跳过仅在扩写阶段生成的字段。"""
     b = _as_dict(bible)
     k = _as_dict(kernel)
     errs: list[str] = []
     warn: list[str] = []
 
     # 1) 核心机制必须有力量体系，且必须写清代价与边界
-    # 注意：真实 schema（PowerSystem）里没有 costs/limitations 字段，等价物是
-    # limitations_and_costs / hard_rules，且 normalize_nulls 会让两者互相镜像。
-    # 方案原文按 costs/limitations 写，落地时对齐到真实字段名，否则永远判不过。
     if _needs_power_system(k):
         systems = b.get("power_systems") or []
         if not systems:
@@ -133,10 +147,16 @@ def check_bible_report(bible: Any, kernel: Any = None) -> GateReport:
             name = _text(s.get("name")) or "未命名体系"
             costs = [c for c in (s.get("limitations_and_costs") or []) if _text(c)]
             limits = [c for c in (s.get("hard_rules") or []) if _text(c)]
+            benefits = [c for c in (s.get("benefits_or_uses") or []) if _text(c)]
             if not costs:
-                errs.append(f"力量体系「{name}」缺少 limitations_and_costs（代价），回溯将变成无成本的作弊")
-            if not limits:
+                errs.append(f"力量体系「{name}」缺少 limitations_and_costs（代价），能力会变成无成本的作弊")
+            if include_expansion and not limits:
                 errs.append(f"力量体系「{name}」缺少 hard_rules（边界），能力会无限膨胀")
+            if not benefits:
+                warn.append(
+                    f"力量体系「{name}」缺少 benefits_or_uses（收益/爽点）："
+                    "只有惩罚没有收益，主角没有主动使用它的理由"
+                )
 
     # 2) 谜题：前中期必须有答案；晚期可以留白，但要定死期限
     for mystery in b.get("mystery_registry") or []:
@@ -152,19 +172,15 @@ def check_bible_report(bible: Any, kernel: Any = None) -> GateReport:
                     f"否则伏笔无法回收"
                 )
             elif not isinstance(deadline, int) or deadline <= 0:
-                # 定稿期限不影响 Genesis 实例化，只影响排布；不拦，但要说。
                 warn.append(
                     f"谜题「{mid}」为晚期揭示，可暂不写答案，"
                     f"但必须填 decision_deadline_chapter（建议 ≤ 全书 70% 处）"
                 )
-        elif len([p for p in (m.get("reveal_plan") or []) if _text(p)]) < 2:
-            # 同上：reveal_plan 是"分几层揭开"的节奏表，Genesis 不读它。
-            # 早先在这里 fail-closed，结果是作者的 Bible 明明写完了却被挡在第 6 步，
-            # 提示词还写着"以下字段为空，正文只能现编"——那句话对它并不成立。
+        elif include_expansion and len([p for p in (m.get("reveal_plan") or []) if _text(p)]) < 2:
             warn.append(
                 f"谜题「{mid}」已写 truth_summary，但 reveal_plan 少于 2 层（表象→机制→代价）"
             )
-        if not (m.get("must_hide_until_reveal") or []):
+        if include_expansion and not (m.get("must_hide_until_reveal") or []):
             errs.append(f"谜题「{mid}」缺少 must_hide_until_reveal，Narrator 会直接写出来")
 
     # 3) 地点：开篇必须站得住
@@ -176,25 +192,56 @@ def check_bible_report(bible: Any, kernel: Any = None) -> GateReport:
         if not _text(l.get("strategic_value")):
             errs.append(f"地点「{_text(l.get('name')) or l.get('location_id')}」缺少 strategic_value（为什么必须去）")
 
-    # 4) 核心道具必须有外观，否则正文只能现编
-    for item in b.get("key_items") or []:
-        it = _as_dict(item)
-        if not _text(it.get("physical_appearance")):
-            errs.append(f"核心道具「{_text(it.get('name')) or it.get('item_id')}」缺少 physical_appearance")
+    # 4) 核心道具必须有外观（仅扩写完成后校验）
+    if include_expansion:
+        for item in b.get("key_items") or []:
+            it = _as_dict(item)
+            if not _text(it.get("physical_appearance")):
+                errs.append(f"核心道具「{_text(it.get('name')) or it.get('item_id')}」缺少 physical_appearance")
+            elif not _text(it.get("abnormal_detail")):
+                warn.append(
+                    f"核心道具「{_text(it.get('name')) or it.get('item_id')}」缺少 abnormal_detail"
+                    "（一个独特的异常细节，正文里可用来一眼认出它）"
+                )
 
     # 5) 开篇必须有对手所属势力，否则第 1 章没有"谁在拦"
     if not (b.get("factions") or []):
         errs.append("factions 为空：开篇至少需要 1 个具名对手所属势力")
 
-    # 6) 主要人物必须有性别/年龄/外貌（跨 run 变性就是这么来的）
+    # 6) 所有人物必须有性别/年龄（骨架阶段），扩写后还需外貌
+    char_attrs = ("gender", "age", "appearance") if include_expansion else ("gender", "age")
     for char in b.get("characters") or []:
         c = _as_dict(char)
-        if c.get("role_tier") not in ("protagonist", "primary_support", "key_partner"):
-            continue
         name = _text(c.get("name")) or c.get("character_id")
-        for attr in ("gender", "age", "appearance"):
+        for attr in char_attrs:
             if not _text(c.get(attr)):
                 errs.append(f"人物「{name}」缺少 {attr}")
+
+    # 6c) 所有人物都要求一句话身份，别让它们在正文里变成「凭空冒出的路人」。
+    #     只提醒、不拦：缺了 identity 仍然可以成书，只是作者得在正文里现编。
+    for char in b.get("characters") or []:
+        c = _as_dict(char)
+        if not _text(c.get("public_identity")):
+            name = _text(c.get("name")) or c.get("character_id")
+            warn.append(f"人物「{name}」没有 public_identity（一句话身份），正文里可能需要现编")
+
+    # 6b) 开篇可演性：没有对手就没有冲突，没有普通人就没有世界。
+    # 这里只提醒、不 fail-closed：role_tier 是作者可以改的标注，用它硬拦会把
+    # 一份已经写好的 Bible 挡在第 6 步。生成期的定向重试会把它当作待修项。
+    chars = [_as_dict(c) for c in (b.get("characters") or [])]
+    if chars:
+        if not any(c.get("role_tier") == "antagonist" for c in chars):
+            warn.append(
+                "没有 role_tier='antagonist' 的具名对手：开篇卷至少需要 1 名"
+                "与主角利益直接冲突、可立即出场的角色"
+            )
+        if not any(
+            c.get("role_tier") in (MINOR_ROLE_TIERS - {"other"}) for c in chars
+        ):
+            warn.append(
+                "没有 role_tier='supporting'/'recurring_guest'/'minor' 的普通关联人物："
+                "开篇世界会缺少可互动的生活质感"
+            )
 
     # 7) 占位符兜底：必须写实的字段整格写着"待定/未知"就视为没写
     for path, value in _walk(b):

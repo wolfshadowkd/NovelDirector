@@ -364,7 +364,7 @@ export function StatePanel({ projectId, refreshKey }: { projectId: string; refre
       </div>
 
       <aside className="state-side">
-        <Card title="世界圣经" subtitle={`版本 v${bible.bible.current_version}`}>
+        <Card title="小说圣经" subtitle={`版本 v${bible.bible.current_version}`}>
           <dl className="kv small">
             <dt>力量体系</dt>
             <dd>{String(bible.bible.power_system?.name ?? "—")}</dd>

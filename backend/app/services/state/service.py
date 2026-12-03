@@ -82,8 +82,12 @@ async def _owned_entity(
 ) -> dict[str, Any] | None:
     table, id_column = ENTITY_LOOKUP[entity_type]
     if entity_type == "world":
+        # 运行时状态按 project_id 一行，跨项目裸查 `WHERE project_id = :pid`
+        # 会变成回调不变量，查不到时 `_owned_entity` 会误报「不属于本项目」。
         row = await fetch_one(
-            session, "SELECT * FROM world_bibles WHERE project_id = :pid", pid=project_id
+            session,
+            f"SELECT * FROM {table} WHERE project_id = :pid",
+            pid=project_id,
         )
     else:
         row = await fetch_one(

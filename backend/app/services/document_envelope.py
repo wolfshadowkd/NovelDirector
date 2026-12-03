@@ -29,6 +29,7 @@ from app.schemas.document_envelope import (
     RevisionPreview,
 )
 from app.services.common import json_dumps
+from app.services import bible_audit, bible_spec, bible_store, kernel_audit
 from app.services.model_gateway import model_gateway
 
 logger = logging.getLogger("noveldirector.document_envelope")
@@ -324,6 +325,9 @@ async def get_or_create_pointer(
 async def get_envelope_version(
     session: AsyncSession, project_id: str, doc_type: DocType, version: int
 ) -> DocumentVersionEnvelope | None:
+    # Bible v3：权威存储在 `bibles` + 实体表，信封只是视图。
+    if doc_type == "bible":
+        return await bible_store.envelope_version(session, project_id, version)
     row = await fetch_one(
         session,
         """
@@ -362,10 +366,26 @@ async def get_envelope_version(
     )
 
 
+async def get_working_pointer(
+    session: AsyncSession, project_id: str, doc_type: DocType
+) -> ProjectDocPointer:
+    """读工作指针；bible 先与 `bibles` 的最新版本对齐。
+
+    生成管线直接往 `bibles` 写新版本、不碰指针表。谁要是拿裸指针去读版本，
+    就会读到旧的那一版（骨架），扩写好的字段看起来「没更新」，确认动作也会
+    确认到旧版。这里把对齐收成一个入口，免得每个读点各写一遍、漏一个就复发。
+    """
+    pointer = await get_or_create_pointer(session, project_id, doc_type)
+    if doc_type == "bible":
+        await bible_store.sync_pointer(session, project_id)
+        pointer = await get_or_create_pointer(session, project_id, doc_type)
+    return pointer
+
+
 async def get_working_envelope(
     session: AsyncSession, project_id: str, doc_type: DocType
 ) -> DocumentVersionEnvelope:
-    pointer = await get_or_create_pointer(session, project_id, doc_type)
+    pointer = await get_working_pointer(session, project_id, doc_type)
     envelope = await get_envelope_version(
         session, project_id, doc_type, pointer.working_version
     )
@@ -403,7 +423,7 @@ async def get_working_envelope(
             field_sources=field_sources,
             dependencies={},
         )
-        await save_envelope(session, envelope)
+        await save_envelope(session, envelope, replace=True)
     return envelope
 
 
@@ -470,10 +490,13 @@ def log_document_persist(
 
 
 async def save_envelope(
-    session: AsyncSession, envelope: DocumentVersionEnvelope
+    session: AsyncSession, envelope: DocumentVersionEnvelope, *, replace: bool = False
 ) -> DocumentVersionEnvelope:
     if isinstance(envelope.data, dict) and "lifecycle_status" in envelope.data:
         envelope.data = {k: v for k, v in envelope.data.items() if k != "lifecycle_status"}
+    # Bible v3：写进 `bibles` + 实体表，不再落 `project_document_versions`。
+    if envelope.doc_type == "bible":
+        return await bible_store.save_envelope(session, envelope, replace=replace)
     audit_cache_dict = (
         envelope.audit_cache.model_dump(mode="json")
         if envelope.audit_cache
@@ -525,20 +548,60 @@ async def save_envelope(
 # Initial Tagging Rules (Section I.4)
 # ---------------------------------------------------------------------------
 
+#: 语义上就是「作者事实」的路径：不是靠来源标记推出来的，而是这个字段的契约
+#: 定义——must_preserve 写的就是作者明确要求保住的东西，AI 改它等于改作者的设定。
+#:
+#: 与 `field_sources` 分开，是因为两者回答的是不同问题：
+#: - `field_sources` 记「这条是谁写进来的」，只能由真实动作（作者手动编辑）产生；
+#: - 这里是「这条按定义属于作者」，与谁敲的键盘无关。
+#: 混在一起就会重演这次的 bug：AI 自己推演出的 must_avoid 被标成 user_input，
+#: 界面上写着「用户原文」，实际上作者从没说过这句话。
+SEMANTIC_USER_FACTS: frozenset[str] = frozenset({"creative_boundaries.must_preserve"})
+
+
+def is_protected_field(field_path: str, sources: dict[str, str] | None = None) -> bool:
+    """这个字段能不能被 AI 改写：作者亲手改过，或按定义属于作者。"""
+    if field_path in SEMANTIC_USER_FACTS:
+        return True
+    return (sources or {}).get(field_path) == "user_input"
+
+
+def protected_paths(sources: dict[str, str] | None) -> list[str]:
+    """交给模型的受保护路径清单（含语义保护）。"""
+    out = [path for path, src in (sources or {}).items() if src == "user_input"]
+    for path in SEMANTIC_USER_FACTS:
+        if path not in out:
+            out.append(path)
+    return out
+
+
+def _first_text(*values: Any) -> Any:
+    """取第一个有内容的值（空串 / None / 空列表都跳过）。"""
+    for value in values:
+        if value is None:
+            continue
+        if isinstance(value, str) and not value.strip():
+            continue
+        if isinstance(value, (list, tuple)) and not value:
+            continue
+        return value
+    return None
+
+
 def compute_initial_field_sources(
     doc_type: DocType, data: dict[str, Any], user_supplements: list[str] | None = None
 ) -> dict[str, str]:
-    sources: dict[str, str] = {}
-    if doc_type == "kernel":
-        boundaries = data.get("creative_boundaries") or {}
-        if boundaries.get("must_preserve"):
-            sources["creative_boundaries.must_preserve"] = "user_input"
-        if boundaries.get("must_avoid"):
-            sources["creative_boundaries.must_avoid"] = "user_input"
-    elif doc_type == "bible" and user_supplements:
-        for supp in user_supplements:
-            sources[supp] = "user_input"
-    return sources
+    """文档刚生成时的来源标记。
+
+    整份文档都是模型写的，所以**一条都不标**：把模型写的内容标成 `user_input`
+    是在撒谎，后果是界面上写着「用户原文」、AI 修复时又被自己的假标记挡住。
+
+    旧实现在这里给 Bible 塞了一串「用户补充信息」原文当 key——那不是字段路径，
+    下游 `is_protected_field` 永远匹配不上，只会让 `field_sources` 里多出一堆
+    垃圾。Bible 的逐字段来源改由作者真实编辑动作产生（`FieldPatchRequest`）。
+    """
+    _ = doc_type, data, user_supplements
+    return {}
 
 
 async def initialize_document_envelope(
@@ -564,7 +627,7 @@ async def initialize_document_envelope(
         dependencies=dependencies or {},
         outdated_reason=None,
     )
-    return await save_envelope(session, envelope)
+    return await save_envelope(session, envelope, replace=True)
 
 
 async def reset_working_draft(
@@ -605,7 +668,7 @@ async def reset_working_draft(
         dependencies={},
         audit_cache=None,
     )
-    return await save_envelope(session, envelope)
+    return await save_envelope(session, envelope, replace=True)
 
 
 # ---------------------------------------------------------------------------
@@ -618,10 +681,10 @@ def run_layer1_validation(doc_type: DocType, data: dict[str, Any], is_patch: boo
         # 用户在草稿阶段手动清空字段允许保存；仅在最终审计与确认时校验核心必填
         if not is_patch:
             if not data.get("story_premise"):
-                issues.append(AuditIssue(field_path="story_premise", issue="故事核心前提不能为空"))
+                issues.append(AuditIssue(field_paths=["story_premise"], issue="故事核心前提不能为空"))
             protagonist = data.get("protagonist_core") or {}
             if not protagonist.get("primary_goal"):
-                issues.append(AuditIssue(field_path="protagonist_core.primary_goal", issue="主角贯穿全书的核心行动目标不可为空"))
+                issues.append(AuditIssue(field_paths=["protagonist_core.primary_goal"], issue="主角贯穿全书的核心行动目标不可为空"))
     elif doc_type == "bible":
         chars = data.get("characters") or []
         char_ids = {c.get("character_id") for c in chars if isinstance(c, dict) and c.get("character_id")}
@@ -636,7 +699,7 @@ def run_layer1_validation(doc_type: DocType, data: dict[str, Any], is_patch: boo
                     if cid and cid not in char_ids:
                         issues.append(
                             AuditIssue(
-                                field_path=f"relationships.{r.get('relationship_id', f'rel_{idx}')}",
+                                field_paths=[f"relationships.{r.get('relationship_id', f'rel_{idx}')}"],
                                 issue=f"人物关系引用的角色ID '{cid}' 不存在于角色档案列表中",
                             )
                         )
@@ -734,12 +797,13 @@ PROMPT_A_SYSTEM = """你是商业网络小说系统的设定精修助手（Field
 
 ## 核心原则
 1. 忠实用户意图与字段类型：proposed_value 必须严格落实修改意见、符合原字段数据类型与篇幅，全部使用纯简体中文。
-2. 严守上游权威事实与静动态边界：不得违背原始创意与用户约束，不得在静态档案中剧透开篇后才会发生的剧情事件。
-3. 最小化联动：cascade_suggestions 只列出【确实产生明显矛盾】的关联字段（最多 3 条；无矛盾返回 []）。
-4. 严守保护权限：
-   - 若受影响字段在 user_input_paths 中：只能提示冲突警告，必须设 conflict_only=true 且 proposed_value=null，严禁产出替代文本。
+2. 因果一致：重写必须与文档里**其余未修改的字段**保持因果自洽。用户改了主角身份，就得让 core_payoffs / central_conflict 里对新身份的依赖说得通；不能一边改身份、一边留着旧身份的动机与回报。
+3. 最小化改动：只重写目标字段。其余字段一个都不许顺手重写，确实被这次修改推翻的，只能作为 cascade_suggestions 列出来，由作者逐条勾选。
+4. 严守上游权威事实与静动态边界：不得违背原始创意与用户约束，不得在静态档案中剧透开篇后才会发生的剧情事件。
+5. 严守保护权限：
+   - 若受影响字段在 protected_paths 中：只能提示冲突警告，必须设 conflict_only=true 且 proposed_value=null，严禁产出替代文本。
    - 若受影响字段在 user_edited_paths 中：允许给出建议值，但必须设 is_user_edited=true 提醒用户谨慎勾选。
-5. 只输出合法 JSON 对象，禁止 Markdown 围栏或解释。
+6. 只输出合法 JSON 对象，禁止 Markdown 围栏或解释。
 
 ## 输出字段规范
 {
@@ -770,8 +834,8 @@ async def ai_revise_field(
 
     envelope = await get_working_envelope(session, project_id, doc_type)
 
-    if envelope.field_sources.get(req.field_path) == "user_input":
-        raise Forbidden("该字段属于用户原文事实 (user_input)，严禁 AI 重新生成或改写！")
+    if is_protected_field(req.field_path, envelope.field_sources):
+        raise Forbidden("该字段属于作者原文事实，严禁 AI 重新生成或改写！")
 
     # 查询项目原始创意与约束
     proj_row = await fetch_one(
@@ -787,7 +851,7 @@ async def ai_revise_field(
     )
     user_constraints = setup_state.get("user_constraints", [])
 
-    user_input_paths = [p for p, s in envelope.field_sources.items() if s == "user_input"]
+    user_input_paths = protected_paths(envelope.field_sources)
     user_edited_paths = [p for p, s in envelope.field_sources.items() if s == "user_edited"]
     current_val = get_field_by_path(envelope.data, req.field_path)
 
@@ -941,8 +1005,8 @@ async def apply_revision(
     if current_hash != row["base_content_hash"]:
         raise Conflict("文档在此期间已被修改，请重新获取修订建议")
 
-    # 确认目标字段非 user_input
-    if envelope.field_sources.get(row["target_field_path"]) == "user_input":
+    # 目标字段不能是受保护字段（作者亲手改过，或按定义属于作者）
+    if is_protected_field(row["target_field_path"], envelope.field_sources):
         raise Forbidden("禁止修改原文核心事实字段")
 
     # 确定主字段值
@@ -968,7 +1032,7 @@ async def apply_revision(
     for path in req.accepted_cascade_paths:
         if path not in valid_cascades:
             raise HardValidationFailed(f"级联字段 '{path}' 不在合法建议范围内")
-        if envelope.field_sources.get(path) == "user_input":
+        if is_protected_field(path, envelope.field_sources):
             raise Forbidden(f"级联字段 '{path}' 受保护，不可自动覆写")
 
     # 若当前为 confirmed，fork 新草稿
@@ -1044,10 +1108,10 @@ PROMPT_B_SYSTEM = """你是商业网络小说设定一致性审计专家（Seman
 1. 宁缺毋滥：若文档忠实原文且内部自洽，blocking_conflicts 与 warnings 均返回 []，passed 设为 true。
 2. 尊重用户主权：涉及 user_input_paths 的冲突，suggested_value 必须为 null（引导作者手动决策），优先建议修正非保护字段。
 3. 只输出合法 JSON 对象，纯简体中文，禁止 Markdown 围栏或解释。
-4. 思考收敛硬约束（Thinking Directive）：
-   - 快速比对核心：优先排查核心事实、硬性设定违背或静态偷跑，严禁大段复述输入文档。
-   - 拒绝细枝末节过度思考：若无明显硬冲突，立即收敛并判定 passed: true，严禁在微小语义上无限发散或循环纠结。
-   - 推理思考过程保持精炼短小，完成比对后立即结束思考输出规范 JSON。
+
+（这里刻意不再写"思考收敛指令"：那类段落本身就在提示模型"先想一大堆再收敛"，
+在小参数模型上反而把预算烧在思考里。思考在网关层关——`no_think=True` 下发
+`chat_template_kwargs.enable_thinking=false`；模型不认这个开关时才靠 max_tokens 兜。）
 
 ## 输出字段规范
 {
@@ -1070,6 +1134,38 @@ PROMPT_B_SYSTEM = """你是商业网络小说设定一致性审计专家（Seman
 """
 
 
+def _parse_field_paths(item: dict[str, Any]) -> list[str]:
+    """把 LLM 返回的 field_paths（数组）或旧的 field_path（字符串）收敛成数组。"""
+    paths = item.get("field_paths")
+    if isinstance(paths, list):
+        return [str(p).strip() for p in paths if str(p).strip()]
+    # 兼容旧格式：字符串，可能用「与」「/」等分隔多个路径
+    raw = str(item.get("field_path") or "").strip()
+    if not raw:
+        return []
+    import re
+    return [p.strip() for p in re.split(r"\s*[/／、；;与]\s*", raw) if p.strip()]
+
+
+async def _bible_phase(
+    session: AsyncSession, project_id: str, doc_type: DocType, version: int
+) -> str | None:
+    """Bible 当前处于骨架还是已扩写；其它文档没有阶段之分。
+
+    判据是**内容**（`bible_spec.phase_of_aggregate`），不是 `module_status`：
+    后者在 `save_envelope(replace=True)` 里被无条件写成 `expanded`，信它会把
+    骨架当完整稿审。
+    """
+    if doc_type != "bible":
+        return None
+    aggregate = await bible_store.get_bible(session, project_id, version)
+    return (
+        bible_spec.phase_of_aggregate(aggregate)
+        if aggregate
+        else bible_spec.PHASE_SKELETON
+    )
+
+
 async def audit_document(
     session: AsyncSession, project_id: str, doc_type: DocType
 ) -> AuditReport:
@@ -1083,6 +1179,8 @@ async def audit_document(
             blocking_conflicts=envelope.audit_cache.blocking_conflicts,
             warnings=envelope.audit_cache.warnings,
             cached=True,
+            phase=await _bible_phase(session, project_id, doc_type, envelope.version),
+            content_hash=content_hash,
         )
 
     # Layer 1
@@ -1091,28 +1189,74 @@ async def audit_document(
     warnings: list[AuditIssue] = []
 
     # Layer 2 LLM
+    phase: str | None = None
     proj_row = await fetch_one(
         session,
-        "SELECT seed_idea, setup_state FROM projects WHERE id = :id",
+        "SELECT seed_idea, genre_primary, platform_id, pov_mode, story_scale, "
+        "word_count_target, chapter_word_target, opening_style, setup_state "
+        "FROM projects WHERE id = :id",
         id=project_id,
     )
-    original_idea = proj_row["seed_idea"] if proj_row else ""
-    setup_state = (
-        proj_row["setup_state"]
-        if proj_row and isinstance(proj_row["setup_state"], dict)
-        else {}
-    )
+    proj_row = proj_row or {}
+    original_idea = proj_row.get("seed_idea") or ""
+    setup_state = proj_row.get("setup_state")
+    setup_state = setup_state if isinstance(setup_state, dict) else {}
+    drafts = setup_state.get("drafts") if isinstance(setup_state.get("drafts"), dict) else {}
     user_constraints = setup_state.get("user_constraints", [])
 
-    confirmed_kernel_json = None
-    if doc_type != "kernel":
+    if doc_type == "kernel":
+        # Kernel 有自己的审计口径：二十来行字的文档，病灶是「基调被加重 / 局部改了
+        # 忘了同步 / 机制只有代价」。喂它 Bible 的清单只会让模型把注意力分给不存在的
+        # 字段。控制参数也从项目本身补齐——没有「用户要轻松」这个前提，就无从判断
+        # 「沉重」是不是违背意图。
+        system_prompt = kernel_audit.KERNEL_AUDIT_SYSTEM
+        user_prompt = kernel_audit.build_kernel_audit_user_prompt(
+            raw_idea=original_idea,
+            constraints=_first_text(drafts.get("constraints"), user_constraints),
+            selected_genre=_first_text(drafts.get("genre_primary"), proj_row.get("genre_primary")),
+            tone_tags=drafts.get("tone_tags"),
+            avoid_tags=drafts.get("avoid_tags"),
+            platform_id=_first_text(drafts.get("platform_id"), proj_row.get("platform_id")),
+            volume_tier=_first_text(drafts.get("story_scale"), proj_row.get("story_scale")),
+            target_total_words=drafts.get("word_count_target") or proj_row.get("word_count_target"),
+            target_chapter_words=drafts.get("chapter_word_target") or proj_row.get("chapter_word_target"),
+            pov_mode=_first_text(drafts.get("pov_mode"), proj_row.get("pov_mode")),
+            opening_preference=_first_text(drafts.get("opening_style"), proj_row.get("opening_style")),
+            kernel=envelope.data,
+        )
+    else:
+        confirmed_kernel_json = None
+        confirmed_kernel_dict: dict[str, Any] = {}
         k_ptr = await get_or_create_pointer(session, project_id, "kernel")
         if k_ptr.confirmed_version:
             k_env = await get_envelope_version(session, project_id, "kernel", k_ptr.confirmed_version)
             if k_env:
+                confirmed_kernel_dict = k_env.data if isinstance(k_env.data, dict) else {}
                 confirmed_kernel_json = json_dumps(k_env.data)
 
-    user_prompt = f"""## 上游权威依据
+        if doc_type == "bible":
+            # Bible 用专用审计口径：旧 PROMPT_B_SYSTEM 把 Genesis/Architecture 的
+            # 病灶混在一起，还要求模型看一份对 Bible 并不存在的「受保护字段路径」。
+            #
+            # 阶段必须传进去：骨架期的扩写字段本来就该是空的，不声明阶段，模型
+            # 会把它们全报成 blocking（实测 8~9 条），作者被卡在闸门前。
+            phase = (
+                await _bible_phase(session, project_id, doc_type, envelope.version)
+                or bible_spec.PHASE_SKELETON
+            )
+            system_prompt = bible_audit.build_bible_audit_system(phase)
+            user_prompt = bible_audit.build_bible_audit_user_prompt(
+                raw_idea=original_idea,
+                constraints=_first_text(drafts.get("constraints"), user_constraints),
+                kernel=confirmed_kernel_dict,
+                bible=envelope.data,
+                phase=phase,
+            )
+        else:
+            system_prompt = PROMPT_B_SYSTEM
+            # 非内核文档动辄上千行，展开成多行会把提示词撑爆；只有 Kernel 需要
+            # 「一行都别看漏」的排版（见 kernel_audit.build_kernel_audit_user_prompt）。
+            user_prompt = f"""## 上游权威依据
 - 原始创意：{original_idea}
 - 用户约束：{json_dumps(user_constraints)}
 - 已确认 Kernel：{confirmed_kernel_json or "暂无或当前即为内核"}
@@ -1120,8 +1264,8 @@ async def audit_document(
 ## 当前待审计文档（{doc_type}）
 {json_dumps(envelope.data)}
 
-## 受保护字段路径
-{json_dumps(envelope.field_sources)}
+## 受保护字段路径（作者原文事实，建议值只能为 null）
+{json_dumps(protected_paths(envelope.field_sources))}
 
 请输出语义一致性审计 JSON。"""
 
@@ -1129,11 +1273,16 @@ async def audit_document(
         node="document_audit",
         task_name=f"文档一致性审计 ({doc_type})",
         messages=[
-            {"role": "system", "content": PROMPT_B_SYSTEM},
+            {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ],
         session=session,
         temperature=0.2,
+        # 纯比对判错任务，不需要思维链。网关会下发
+        # `chat_template_kwargs.enable_thinking=false` / `enable_thinking=false` /
+        # `thinking_budget=0`（等价于 SDK 的 extra_body）。
+        # 注意：是否真生效取决于模型的 chat template——Inkling 系不认这个开关，
+        # Qwen3.8 认（实测 0 reasoning token）。
         no_think=True,
         response_format={"type": "json_object"},
     )
@@ -1143,22 +1292,35 @@ async def audit_document(
     except Exception:
         report_dict = {"passed": len(blocking) == 0, "blocking_conflicts": [], "warnings": []}
 
+    llm_blocking: list[AuditIssue] = []
+    llm_warnings: list[AuditIssue] = []
     for b in report_dict.get("blocking_conflicts", []):
-        blocking.append(
+        llm_blocking.append(
             AuditIssue(
-                field_path=b.get("field_path", ""),
+                field_paths=_parse_field_paths(b),
                 issue=b.get("issue", ""),
                 suggested_value=b.get("suggested_value"),
             )
         )
     for w in report_dict.get("warnings", []):
-        warnings.append(
+        llm_warnings.append(
             AuditIssue(
-                field_path=w.get("field_path", ""),
+                field_paths=_parse_field_paths(w),
                 issue=w.get("issue", ""),
                 suggested_value=w.get("suggested_value"),
             )
         )
+
+    if doc_type == "bible" and phase == bible_spec.PHASE_SKELETON:
+        # 提示词说了不算数：模型照样会把空的扩写字段报成 blocking。这里按字段集
+        # 硬性降级——只落在扩写字段上的条目，在骨架期不可能是骨架缺陷。
+        llm_blocking, downgraded = bible_audit.split_expansion_blockers(
+            llm_blocking, phase
+        )
+        llm_warnings.extend(downgraded)
+
+    blocking.extend(llm_blocking)
+    warnings.extend(llm_warnings)
 
     passed = len(blocking) == 0
 
@@ -1176,12 +1338,30 @@ async def audit_document(
         blocking_conflicts=blocking,
         warnings=warnings,
         cached=False,
+        phase=phase,
+        content_hash=content_hash,
     )
 
 
 # ---------------------------------------------------------------------------
 # Confirm & Outdated Propagation
 # ---------------------------------------------------------------------------
+
+async def audit_is_current(
+    session: AsyncSession, project_id: str, doc_type: DocType
+) -> bool:
+    """当前内容是否已经有一份**通过且没过期**的审计。
+
+    「审过」和「现在还是这份内容」是两件事：作者审完之后又改了一个字段，
+    旧的 passed 就作废了。判据是缓存里的内容指纹与当前内容是否一致——这也是
+    `audit_document` 的缓存键，两处必须同一把尺子。
+    """
+    envelope = await get_working_envelope(session, project_id, doc_type)
+    cache = envelope.audit_cache
+    if cache is None or not cache.passed:
+        return False
+    return cache.content_hash == compute_content_hash(envelope.data)
+
 
 async def confirm_document(
     session: AsyncSession,
@@ -1252,19 +1432,22 @@ async def discard_draft(
         raise Conflict("当前没有可放弃的草稿版本")
 
     # 删除未确认的工作版本
-    await session.execute(
-        text(
-            """
-            DELETE FROM project_document_versions
-            WHERE project_id = :project_id AND doc_type = :doc_type AND version = :ver
-            """
-        ),
-        {
-            "project_id": project_id,
-            "doc_type": doc_type,
-            "ver": pointer.working_version,
-        },
-    )
+    if doc_type == "bible":
+        await bible_store.delete_version(session, project_id, pointer.working_version)
+    else:
+        await session.execute(
+            text(
+                """
+                DELETE FROM project_document_versions
+                WHERE project_id = :project_id AND doc_type = :doc_type AND version = :ver
+                """
+            ),
+            {
+                "project_id": project_id,
+                "doc_type": doc_type,
+                "ver": pointer.working_version,
+            },
+        )
 
     # 回退工作指针
     await session.execute(

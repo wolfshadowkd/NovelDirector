@@ -108,8 +108,10 @@ export function TaskPanel() {
     void tick();
 
     // 作者点了长任务按钮：立刻拉一次，并进入快档。
+    // 新任务开始时清掉上一个任务遗留的「已终止」提示, , 它只对被取消的那次调用有意义。
     const off = onTaskStarted(() => {
       if (stopped) return;
+      setNotice(null);
       boostUntilRef.current = Date.now() + BOOST_MS;
       if (timer !== null) window.clearTimeout(timer);
       void tick();

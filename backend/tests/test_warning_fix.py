@@ -98,6 +98,85 @@ WARNINGS = [
 NEW_APPEARANCE = "身材瘦小，齐耳短发，左眉尾有一颗小痣，常年穿洗得发白的灰蓝工装裤。"
 
 
+def _entity(document: dict, list_key: str, entity_id: str) -> dict:
+    """按业务 id 取实体。
+
+    存储换成实体表之后，读回来的文档是**规范化投影**：列表按业务 id 排序
+    （`char_antagonist_01` 排在最前），所以断言不能按下标，只能按 id。
+    """
+    for item in document.get(list_key) or []:
+        if entity_id in item.values():
+            return item
+    raise AssertionError(f"{list_key} 里没有 {entity_id}：{[list(i.values())[0] for i in document.get(list_key) or []]}")
+
+
+def _subset_equal(expected, actual) -> bool:
+    """`expected` 里写到的每个字段，在 `actual` 里都必须一字不差。
+
+    投影会补上 v3 字段（`tier_system` 多了 capabilities / cost_or_limits），
+    所以只能按「输入里出现过的键」比，不能整块相等。
+    """
+    if isinstance(expected, dict):
+        if not isinstance(actual, dict):
+            return False
+        return all(
+            key in actual and _subset_equal(value, actual[key])
+            for key, value in expected.items()
+        )
+    if isinstance(expected, list):
+        if not isinstance(actual, list) or len(expected) != len(actual):
+            return False
+        return all(_subset_equal(e, a) for e, a in zip(expected, actual))
+    return expected == actual
+
+
+def _assert_only_fields_unchanged(after: dict, before: dict, *, ignore: set[str] = frozenset()) -> None:
+    """`before` 里出现过的每个字段，在 `after` 里必须一字不差。
+
+    整份文档逐字相等已经不成立（投影会补上 v3 字段、并按 id 排序），但
+    「没被清单点到的字段一个都没变」仍然必须可验——比较范围收在**输入里
+    出现过的字段**上，多出来的 v3 字段不参与。
+    """
+    list_keys = (
+        "characters",
+        "factions",
+        "power_systems",
+        "locations",
+        "key_items",
+        "mystery_registry",
+        "relationships",
+    )
+    for key in list_keys:
+        expected_items = before.get(key) or []
+        if not expected_items:
+            continue
+        for expected in expected_items:
+            entity_id = next(
+                (value for k, value in expected.items() if k.endswith("_id") or k == "id"),
+                None,
+            )
+            actual = _entity(after, key, str(entity_id))
+            for field, value in expected.items():
+                if f"{key}.{entity_id}.{field}" in ignore:
+                    continue
+                assert _subset_equal(value, actual.get(field)), (
+                    f"{key}/{entity_id}/{field} 被改动了：{actual.get(field)!r}"
+                )
+
+    for field, value in (before.get("world") or {}).items():
+        if f"world.{field}" in ignore:
+            continue
+        assert _subset_equal(value, (after.get("world") or {}).get(field)), (
+            f"world.{field} 被改动了"
+        )
+
+    for key, value in before.items():
+        if key in list_keys or key == "world":
+            continue
+        assert _subset_equal(value, after.get(key)), f"{key} 被改动了"
+
+
+
 def _audit_reply(prompt: str) -> str:
     """只在文档里还留着病灶时报告警告——用来模拟「修好之后复审通过」。"""
     warnings = []
@@ -217,7 +296,10 @@ async def test_fix_applies_warning_and_syncs_the_tier_mirror(
         assert envelope.data["power_systems"][0]["tier_system"][3]["tier_name"] == NEW_TIER_NAME
         # 镜像字段由引擎自动同步，不是靠模型记得
         assert envelope.data["power_systems"][0]["tiers_or_stages"][3] == NEW_TIER_NAME
-        assert envelope.data["characters"][1]["appearance"] == NEW_APPEARANCE
+        assert (
+            _entity(envelope.data, "characters", "char_recurring_01")["appearance"]
+            == NEW_APPEARANCE
+        )
 
         assert len(result.applied) == 3
         kinds = {(e.field_path, e.kind, e.auto) for e in result.applied}
@@ -257,8 +339,10 @@ async def test_fix_leaves_everything_else_byte_identical(
 
     before = _bible()
     after = envelope.data
-    before["characters"][1]["appearance"] = NEW_APPEARANCE
-    assert after == before
+    _assert_only_fields_unchanged(
+        after, before, ignore={"characters.char_recurring_01.appearance"}
+    )
+    assert _entity(after, "characters", "char_recurring_01")["appearance"] == NEW_APPEARANCE
 
 
 # ---------------------------------------------------------------------------
@@ -327,7 +411,8 @@ async def test_fix_refuses_user_input_fields(session_factory, bible_project, mon
 
     assert result.applied == []
     assert envelope.data["power_systems"][0]["tier_system"][3]["tier_name"] == TIER_NAME
-    assert any("user_input" in s.reason for s in result.skipped)
+    # 文案里不再出现 `user_input` 这个内部术语：作者看到的是「属于作者原文事实」。
+    assert any("作者原文事实" in s.reason for s in result.skipped)
 
 
 # ---------------------------------------------------------------------------
@@ -369,8 +454,8 @@ async def test_cross_entity_cascade_is_reported_not_applied(
 
     # 反派身份原样保留
     assert (
-        envelope.data["characters"][2]["public_identity"]
-        == _bible()["characters"][2]["public_identity"]
+        _entity(envelope.data, "characters", "char_antagonist_01")["public_identity"]
+        == _entity(_bible(), "characters", "char_antagonist_01")["public_identity"]
     )
     assert any("跨实体" in s.reason for s in result.skipped)
     # 但旧名仍在别处出现这件事必须被说出来
@@ -383,7 +468,7 @@ def test_cascade_cannot_rewrite_other_text():
     data = _bible()
     data["power_systems"][0]["tier_system"][3]["description"] = f"成为{TIER_NAME}，掌握穿越真相。"
     warning = fix_service.AuditIssue(
-        field_path="power_systems.sys_01.tier_system[3].tier_name", issue="重名"
+        field_paths=["power_systems.sys_01.tier_system[3].tier_name"], issue="重名"
     )
     _new_data, applied, skipped, _ = fix_service._apply_edits(        data,
         "bible",
@@ -417,7 +502,7 @@ def test_cascade_token_substitution_is_accepted():
     data = _bible()
     data["power_systems"][0]["tier_system"][3]["description"] = f"成为{TIER_NAME}，掌握穿越真相。"
     warning = fix_service.AuditIssue(
-        field_path="power_systems.sys_01.tier_system[3].tier_name", issue="重名"
+        field_paths=["power_systems.sys_01.tier_system[3].tier_name"], issue="重名"
     )
     new_data, applied, skipped, _ = fix_service._apply_edits(
         data,
@@ -465,7 +550,7 @@ async def test_fix_keeps_document_when_nothing_can_be_applied(
         await session.commit()
 
     assert result.applied == []
-    assert envelope.data == _bible()
+    _assert_only_fields_unchanged(envelope.data, _bible())
     assert envelope.version == 1, "没有任何改动就不该 fork 新版本"
     assert "保持原样" in result.note
 
@@ -543,7 +628,10 @@ async def test_endpoint_returns_pointer_envelope_and_fix(
     assert body["pointer"]["working_version"] == 1
     assert body["envelope"]["data"]["power_systems"][0]["tier_system"][3]["tier_name"] == NEW_TIER_NAME
     assert len(body["fix"]["applied"]) == 2
-    assert body["fix"]["audit"]["warnings"] == []
+    # 这一轮只改了层级名，外貌那条警告本来就还在：复审应当「少一条」而不是「全清」。
+    assert [
+        warning["field_paths"][0] for warning in body["fix"]["audit"]["warnings"]
+    ] == ["characters.char_recurring_01.appearance"]
 
 
 # ---------------------------------------------------------------------------
@@ -571,10 +659,10 @@ def test_two_paths_joined_by_slash_become_two_targets():
     """审计偶尔把两处问题拼成一条路径，整条定位不到，拆开后两处都有效。"""
     data = _bible()
     warning = fix_service.AuditIssue(
-        field_path=(
-            "characters.char_protagonist.appearance / "
-            "characters.char_recurring_01.appearance"
-        ),
+        field_paths=[
+            "characters.char_protagonist.appearance",
+            "characters.char_recurring_01.appearance",
+        ],
         issue="两人外貌完全相同",
     )
     assert fix_service._target_paths(data, warning) == [
@@ -590,7 +678,7 @@ def test_coarse_array_warning_is_narrowed_to_the_named_element():
     """
     data = _bible()
     warning = fix_service.AuditIssue(
-        field_path="power_systems.sys_01.tier_system",
+        field_paths=["power_systems.sys_01.tier_system"],
         issue=f"第四层级命名为「{TIER_NAME}」，与反派墨渊的身份重名",
     )
     assert fix_service._target_paths(data, warning) == [
@@ -601,7 +689,7 @@ def test_coarse_array_warning_is_narrowed_to_the_named_element():
 def test_shape_guard_blocks_key_removal():
     data = _bible()
     warning = fix_service.AuditIssue(
-        field_path="power_systems.sys_01.tier_system",
+        field_paths=["power_systems.sys_01.tier_system"],
         issue="四层写得有点乱",
     )
     rewritten = [
@@ -634,7 +722,7 @@ def test_tier_system_array_fix_rebuilds_the_stage_mirror():
     """改整条 tier_system 时，tiers_or_stages 必须跟着重建，否则两处对不上。"""
     data = _bible()
     warning = fix_service.AuditIssue(
-        field_path="power_systems.sys_01.tier_system",
+        field_paths=["power_systems.sys_01.tier_system"],
         issue="四层名字需要统一",
     )
     new_tiers = [

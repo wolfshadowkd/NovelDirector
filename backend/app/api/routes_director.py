@@ -467,6 +467,28 @@ async def override_chapter_gate(
     )
 
 
+@router.post("/chapters/{chapter_id}/execution/rerender")
+async def rerender_chapter_prose(
+    project_id: str,
+    chapter_id: str,
+    session: SessionDep,
+    user: UserDep,
+) -> ChapterExecutionContextView:
+    """重出正文层（route=narrator）：保留场景 beat 清单，丢掉现有正文重写一遍。
+
+    闸门 409 的文案一直写着"可重出该层"，`route()` 也一直算得出 `narrator`，
+    但 API 上没有这个出口——于是 C1_hook / C6_repeat / C11_style 这类"beat 是好的、
+    正文没写好"的失败，作者只能选「人工放行」，把质量反馈直接扔掉。
+
+    与 `refine` 的区别：refine 在现有正文上改；这个是从 beat 重新写。
+    与 `finalize-gate` 的区别：那个不接受旧正文，直接判；这个先重写再判。
+    """
+    await project_service.get_project(session, project_id, str(user["id"]))
+    return await chapter_execution_service.rerender_chapter_prose(
+        session, project_id, chapter_id, user_id=str(user["id"])
+    )
+
+
 @router.post("/chapters/{chapter_id}/execution/commit-rollover")
 async def commit_chapter_state_and_rollover(
     project_id: str,

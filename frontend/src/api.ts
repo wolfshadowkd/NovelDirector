@@ -685,10 +685,34 @@ export const api = {
       kernel?: Record<string, unknown> | null;
       user_confirmed_decisions?: string[];
       additional_user_settings?: string;
+      blueprint_only?: boolean;
     } = {},
   ) =>
     request<import("./types").BibleProposalResponse>(
       `/api/onboarding/bible?project_id=${projectId}`,
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+
+  /**
+   * 只补扩写：在已有骨架上跑指定波次。
+   *
+   * 与 `proposeBible` 分开是刻意的：那个会新建一版（骨架 + 扩写）。某一路偶发
+   * 格式错就整份重抽，等于把已经扩写好的模块再赌一次，所以重试走这个。
+   * `waves` 空 = 全部；可选 `wave1` / `wave2a` / `wave2b` / `wave2c`。
+   */
+  expandBible: (
+    projectId: string,
+    payload: {
+      waves?: string[];
+      kernel?: Record<string, unknown> | null;
+      genesis?: Record<string, unknown> | null;
+      opening_conditions?: Record<string, unknown> | null;
+      user_confirmed_decisions?: string[];
+      additional_user_settings?: string;
+    } = {},
+  ) =>
+    request<import("./types").BibleProposalResponse>(
+      `/api/onboarding/bible/expand?project_id=${projectId}`,
       { method: "POST", body: JSON.stringify(payload) },
     ),
 
@@ -920,19 +944,30 @@ export const api = {
   /**
    * 让模型生成 Story Kernel（Stage 1 方案）。不落库，作者改完再 saveKernel。
    *
-   * 原始创意直接进内核，中间不再有独立的「创意解析」节点。三个入参就是方案
-   * USER PROMPT 的三个占位符。缺省时服务端从项目本身补：
-   * `original_idea` ← `seed_idea`，`user_preferences` ← 题材/平台，
-   * `user_constraints` ← 创作约束。
+   * 入参就是 USER PROMPT 的全部占位符。缺省时服务端按
+   * `setup_state.drafts` → `projects` 的列 → 平台默认值依次回退，
+   * 所以第一屏没改过的项也可以不传。
    */
   proposeKernel: (
     projectId: string,
     payload: {
+      raw_idea?: string;
+      /** 兼容旧调用方：等价于 raw_idea。 */
       original_idea?: string;
+      seed_idea?: string;
+      constraints?: string;
+      selected_genre?: string;
+      tone_tags?: string[];
+      avoid_tags?: string[];
+      platform_id?: string;
+      volume_tier?: string;
+      target_total_words?: number;
+      target_chapter_words?: number;
+      pov_mode?: string;
+      opening_preference?: string;
+      /** 兼容旧调用方：题材 / 平台曾塞在这里。 */
       user_preferences?: unknown;
       user_constraints?: string;
-      /** 兼容旧调用方：等价于 original_idea。 */
-      seed_idea?: string;
     } = {},
   ) =>
     request<import("./types").KernelProposal>(
@@ -1288,12 +1323,17 @@ export const api = {
     projectId: string,
     document: Record<string, unknown>,
     changeReason?: string,
+    /**
+     * 明知有缺口仍要确认。默认 fail-closed：扩写期字段（硬边界 / 揭示保护 /
+     * 道具外观 / 人物外貌）没补齐会返回 422 `bible_closure`。
+     */
+    force = false,
   ) =>
     request<Record<string, unknown>>(
       `/api/projects/${projectId}/architecture/onboarding/bible/confirm`,
       {
         method: "POST",
-        body: JSON.stringify({ document, change_reason: changeReason }),
+        body: JSON.stringify({ document, change_reason: changeReason, force }),
       },
     ),
 

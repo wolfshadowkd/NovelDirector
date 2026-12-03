@@ -4,7 +4,7 @@
 判定器键，闸门靠它拦人。契约文档（Contract v0）是另一件事：它描述「这本书必须
 遵守什么」，带 `source_refs` 与 `validation.method`，大多数规则机器判不了。
 
-两者共存于 `world_bibles` 同一行、共用 `projects.contract_version`：
+两者各占一张表（`contract_documents` / `contract_clauses`），共用 `projects.contract_version`：
 改规则两边一起改，确认时一起升版，谁也离不开谁，但谁也不冒充谁。
 """
 
@@ -53,33 +53,87 @@ async def write_contract_document(
     project_id: str,
     document: dict[str, Any] | ContractDocument,
 ) -> dict[str, Any]:
-    """把契约文档写进圣经行。**调用方负责事务边界**。
+    """把契约文档写进 `contract_documents`。**调用方负责事务边界**。
 
     不自己开事务：建书时它要和内核、条款、章节、Genesis 在同一个事务里落，
     嵌套 `transaction()` 会提前 COMMIT 出半截状态。
 
     版本号也由调用方管：契约文档与条款共用 `projects.contract_version`，
-    升版发生在 `contract_service.insert_contract(status=confirmed)` 里。
-    这里再 +1 就会出现「条款第 1 版、文档第 2 版」这种对不上的记录。
+    升版发生在 `contract_service.confirm_contract()` 里。这里再 +1 就会出现
+    「条款第 1 版、文档第 2 版」这种对不上的记录。
     """
+    from sqlalchemy import text
+
     model = document if isinstance(document, ContractDocument) else validate_document(document)[0]
     payload = model.model_dump(mode="json")
-    row = await fetch_one(
-        session,
-        """
-        UPDATE world_bibles
-           SET contract = CAST(:doc AS JSONB), updated_at = now()
-         WHERE project_id = :pid
-        RETURNING id
-        """,
-        doc=json.dumps(payload, ensure_ascii=False),
-        pid=project_id,
+    version_row = await fetch_one(
+        session, "SELECT contract_version FROM projects WHERE id = :pid", pid=project_id
     )
-    if not row:
-        raise NotFound(
-            "world bible not found; the contract document is written when the book is built",
-            details={"project_id": project_id},
-        )
+    if version_row is None:
+        raise NotFound("project not found", details={"project_id": project_id})
+    version = int(version_row.get("contract_version") or 0)
+    await session.execute(
+        text(
+            """
+            INSERT INTO contract_documents
+                (project_id, contract_version, document, content_hash, updated_at)
+            VALUES
+                (:pid, :ver, CAST(:doc AS jsonb), :hash, now())
+            ON CONFLICT (project_id, contract_version) DO UPDATE
+               SET document = EXCLUDED.document,
+                   content_hash = EXCLUDED.content_hash,
+                   updated_at = now()
+            """
+        ),
+        {
+            "pid": project_id,
+            "ver": version,
+            "doc": json.dumps(payload, ensure_ascii=False),
+            "hash": document_hash(payload),
+        },
+    )
+    return {"document": payload, "hash": document_hash(payload)}
+
+
+async def write_raw_contract_document(
+    session: AsyncSession,
+    project_id: str,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    """写入未通过 `ContractDocument` 校验的历史形状（StoryContractV2）。
+
+    不丢原文：老版本契约（`contract_version: "2.0"` / `timeline_guards` 形状）
+    仍然要给作者看、给下游读，只是校验器不认识它。存进同一张表，读侧按形状分支。
+    """
+    from sqlalchemy import text
+
+    version_row = await fetch_one(
+        session, "SELECT contract_version FROM projects WHERE id = :pid", pid=project_id
+    )
+    if version_row is None:
+        raise NotFound("project not found", details={"project_id": project_id})
+    version = int(version_row.get("contract_version") or 0)
+    await session.execute(
+        text(
+            """
+            INSERT INTO contract_documents
+                (project_id, contract_version, document, content_hash, seed, updated_at)
+            VALUES
+                (:pid, :ver, CAST(:doc AS jsonb), :hash, TRUE, now())
+            ON CONFLICT (project_id, contract_version) DO UPDATE
+               SET document = EXCLUDED.document,
+                   content_hash = EXCLUDED.content_hash,
+                   seed = TRUE,
+                   updated_at = now()
+            """
+        ),
+        {
+            "pid": project_id,
+            "ver": version,
+            "doc": json.dumps(payload, ensure_ascii=False),
+            "hash": document_hash(payload),
+        },
+    )
     return {"document": payload, "hash": document_hash(payload)}
 
 
@@ -90,15 +144,16 @@ async def get_contract_document(
 
     `document=None` 有两种意思，调用方要能分清：
     - 立项期（还没建书）：契约在草稿里，库里本来就没有；
-    - 老项目：建书时还没有这一列，`contract` 是 NULL。
+    - 老项目：建书时还没有这张表，读不到。
     `version` 能帮忙区分：0 表示从没确认过契约。
     """
     row = await fetch_one(
         session,
         """
-        SELECT w.contract AS document, p.contract_version AS version
+        SELECT d.document AS document, p.contract_version AS version
           FROM projects p
-          LEFT JOIN world_bibles w ON w.project_id = p.id
+          LEFT JOIN contract_documents d
+            ON d.project_id = p.id AND d.contract_version = p.contract_version
          WHERE p.id = :pid
         """,
         pid=project_id,

@@ -37,7 +37,20 @@ CHAPTER = (
 MERGED = "指甲缝里全是灰。……指甲缝里又嵌进了灰"
 FABRICATED = "指甲缝里全是灰。……他掏出一把冲锋枪"
 
-PASSING = ("C1_hook", "C2_agency", "C3_event", "C4_mechanism", "C5_voice", "C7_prop", "C8_pov", "C9_leak")
+#: 模型要答的 9 条 + C12/C13。漏答会被评审器补成「未通过 + 无证据」，
+#: 于是每条都变成一次补问，用例就测不到它真正想测的东西了。
+PASSING = (
+    "C1_hook",
+    "C2_agency",
+    "C3_event",
+    "C4_mechanism",
+    "C5_voice",
+    "C7_prop",
+    "C8_pov",
+    "C9_leak",
+    "C12_ai_smell",
+    "C13_style_quality",
+)
 
 
 def _review_payload(c6_evidence: str, *, c6_passed: bool = False) -> dict:

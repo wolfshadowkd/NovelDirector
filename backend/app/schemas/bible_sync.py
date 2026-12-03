@@ -9,17 +9,22 @@ from __future__ import annotations
 from typing import Literal, Optional
 from pydantic import BaseModel, Field
 
+from app.schemas.contracts import VoiceProfile
+from app.schemas.roles import RoleTier
+
 
 class NewCharacterItem(BaseModel):
     character_id: str
     name: str
-    role_tier: Literal["protagonist", "key_partner", "antagonist", "supporting"] = "supporting"
+    role_tier: RoleTier = "supporting"
     gender: Optional[str] = ""
     age: Optional[str] = ""
     appearance: Optional[str] = ""
     identity: str
     personality: str
     speech_style: str
+    #: 人物级语言特征。次要人物留 None，避免给 Narrator 塞无意义上下文。
+    voice_profile: Optional[VoiceProfile] = None
     stable_traits: list[str] = Field(min_length=1, max_length=5)
     baseline_goal: str
 
@@ -35,7 +40,9 @@ class NewFactionItem(BaseModel):
     faction_id: str
     name: str
     faction_type: str
-    stance_and_goal: str
+    #: 核心宗旨、利益诉求或行事准则。（stance_and_goal 已删：它是 doctrine 的镜像别名）
+    doctrine: str
+    social_status: str = ""
     influence_scope: Optional[str] = None
 
 
@@ -43,7 +50,7 @@ class NewLocationItem(BaseModel):
     location_id: str
     name: str
     location_type: str
-    features: str
+    strategic_value: str = ""
 
 
 class NewKeyItem(BaseModel):

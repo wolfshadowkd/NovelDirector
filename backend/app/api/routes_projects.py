@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import logging
 from typing import Any
 
@@ -53,10 +52,34 @@ from app.services import opening_conditions as opening_service
 from app.services import planning as planning_service
 from app.services import projects as project_service
 from app.services import runtime as runtime_service
-from app.services.quality import GateReport, check_bible_report
+from app.services.quality import GateReport, check_bible_blueprint_report, check_bible_report
 from app.services.state.service import commit_delta
 
 router = APIRouter(prefix="/api", tags=["projects"])
+
+
+async def _resolve_bible_lifecycle(
+    session: AsyncSession, project_id: str, bible: Any
+) -> str | None:
+    """这份 Bible 处在哪一阶段：骨架（blueprint_ready）还是完整（expanded/confirmed）。
+
+    不能只看 payload。客户端传来的是一份 `NovelBibleV2`，它**没有**
+    `lifecycle_status` 字段；草稿写入还会显式把这个键剥掉
+    （`reset_working_draft`），所以 payload 里永远是 None。于是骨架文档被当成
+    完整圣经校验，Genesis 被 hard_rules / must_hide_until_reveal /
+    physical_appearance 这些**扩写期字段**挡在第 4 步——而这些字段 Genesis
+    根本不消费。
+
+    以库里工作版本为准；库里没有（测试/手工传文档）才回落到 payload。
+    """
+    if isinstance(bible, dict):
+        raw = bible.get("lifecycle_status")
+        if raw:
+            return str(raw)
+    from app.services import bible_store
+
+    aggregate = await bible_store.get_working_bible(session, project_id)
+    return aggregate.lifecycle_status if aggregate is not None else None
 
 
 def _looks_like_bible(value: Any) -> bool:
@@ -633,8 +656,8 @@ async def generate_genesis_draft(
     if payload.bible:
         bible = payload.bible
     else:
-        stored_bible = await project_service.get_bible(session, project_id)
-        bible = (stored_bible or {}).get("confirmed") or (stored_bible or {}).get("bible") or stored_bible
+        stored = await project_service.get_bible(session, project_id)
+        bible = (stored or {}).get("bible") or stored
 
     # v4.0 fail-closed：Bible 没闭合就不许进 Genesis。
     # Genesis 是 L0 基准，它按 Bible 的事实表推初始状态；Bible 里 location/faction/
@@ -646,11 +669,18 @@ async def generate_genesis_draft(
     # Bible 卡死在这里；改成 advisory，照常随结果返回。
     bible_warnings: list[str] = []
     if settings.bible_gate_enforce and not payload.force:
-        report = (
-            check_bible_report(bible, kernel)
-            if _looks_like_bible(bible)
-            else GateReport()
-        )
+        if _looks_like_bible(bible):
+            # 阶段判定以库里工作版本为准，见 `_resolve_bible_lifecycle`：
+            # payload 里的 `NovelBibleV2` 天生没有这个字段。
+            lifecycle = await _resolve_bible_lifecycle(session, project_id, bible)
+            # 新流程：仅骨架阶段 (blueprint_ready) 使用骨架级闭环校验；
+            # 已扩写/已确认或内联完整圣经走全量校验。
+            if lifecycle == "blueprint_ready":
+                report = check_bible_blueprint_report(bible, kernel)
+            else:
+                report = check_bible_report(bible, kernel)
+        else:
+            report = GateReport()
         bible_warnings = report.advisory
         if report.blocking:
             raise HardValidationFailed(
@@ -746,35 +776,26 @@ async def _resolve_architecture_inputs(
 ) -> tuple[dict | None, dict | None, dict | None, dict | None, dict | None]:
     """把五份输入凑齐：payload 优先，缺的从库里取。
 
-    Bible 没有独立文档列（建书时才拆进 `world_bibles`），所以只能从 payload
-    拿；拿不到就拼一份最小的（世界规则 + 力量体系 + 隐藏真相），至少让模型
-    知道这是什么世界。人物校验在没有 Bible 时会退化成「只认 Opening
-    Conditions 的 character_id」——不会凭空报「无效人物」。
+    Bible 从 v3 实体表投影成旧形状（`bible_store.load_document`），拿不到就
+    留空——人物校验在没有 Bible 时会退化成「只认 Opening Conditions 的
+    character_id」，不会凭空报「无效人物」。
     """
     if not kernel:
         current = await kernel_service.current_kernel(session, project_id)
         kernel = current["confirmed"] or current["kernel"]
 
     if not contract:
-        wb_row = await fetch_one(
-            session,
-            "SELECT contract FROM world_bibles WHERE project_id = :pid",
-            pid=project_id,
-        )
-        if wb_row and wb_row.get("contract"):
-            contract = wb_row["contract"]
-        else:
-            try:
-                stored_contract = await contract_document_service.get_contract_document(
-                    session, project_id
-                )
-                contract = (
-                    stored_contract.document.model_dump(mode="json")
-                    if hasattr(stored_contract.document, "model_dump")
-                    else (stored_contract.document if isinstance(stored_contract.document, dict) else None)
-                )
-            except Exception:
-                contract = None
+        try:
+            stored_contract = await contract_document_service.get_contract_document(
+                session, project_id
+            )
+            contract = (
+                stored_contract.document.model_dump(mode="json")
+                if hasattr(stored_contract.document, "model_dump")
+                else (stored_contract.document if isinstance(stored_contract.document, dict) else None)
+            )
+        except Exception:
+            contract = None
 
     if not opening:
         stored_opening = await opening_service.get_opening_conditions(session, project_id)
@@ -788,21 +809,12 @@ async def _resolve_architecture_inputs(
         genesis = await genesis_service.get_genesis(session, project_id)
 
     if not bible:
-        row = await fetch_one(
-            session,
-            """
-            SELECT rules, power_system, factions, hidden_truth
-              FROM world_bibles WHERE project_id = :pid
-            """,
-            pid=project_id,
-        )
-        if row:
-            bible = {
-                "world_rules": row["rules"] or [],
-                "power_system": row["power_system"] or {},
-                "factions": row["factions"] or [],
-                "hidden_truth": row["hidden_truth"] or "",
-            }
+        # v3 存储 -> 旧形状；老项目没有 v3 行时 store 自带回退。
+        from app.services import bible_store
+
+        document = await bible_store.load_document(session, project_id)
+        if document:
+            bible = document
     return kernel, bible, contract, opening, genesis
 
 
@@ -994,7 +1006,8 @@ async def compile_baseline_contract_v2(
 
     bible = payload.bible
     if not bible:
-        bible = await project_service.get_bible(session, project_id)
+        stored = await project_service.get_bible(session, project_id)
+        bible = (stored or {}).get("bible") or stored
 
     genesis = payload.genesis
     if not genesis:
@@ -1028,16 +1041,8 @@ async def compile_baseline_contract_v2(
 
     c_dump = contract.model_dump(mode="json")
     try:
-        from sqlalchemy import text
-        await session.execute(
-            text(
-                """
-                UPDATE world_bibles
-                SET contract = CAST(:doc AS JSONB), updated_at = now()
-                WHERE project_id = :pid
-                """
-            ),
-            {"doc": json.dumps(c_dump, ensure_ascii=False), "pid": project_id},
+        await contract_document_service.write_raw_contract_document(
+            session, project_id, c_dump
         )
     except Exception as exc:
         logger.warning("Failed to auto-persist baseline contract: %s", exc)
@@ -1066,7 +1071,8 @@ async def sync_bible_patch(
 
     bible = payload.bible
     if not bible:
-        bible = await project_service.get_bible(session, project_id)
+        stored = await project_service.get_bible(session, project_id)
+        bible = (stored or {}).get("bible") or stored
 
     patch = await bible_sync_service.generate_bible_sync_patch(
         session=session,
@@ -1123,16 +1129,8 @@ async def upgrade_structural_contract_v2(
 
     s_dump = structural.model_dump(mode="json")
     try:
-        from sqlalchemy import text
-        await session.execute(
-            text(
-                """
-                UPDATE world_bibles
-                SET contract = CAST(:doc AS JSONB), updated_at = now()
-                WHERE project_id = :pid
-                """
-            ),
-            {"doc": json.dumps(s_dump, ensure_ascii=False), "pid": project_id},
+        await contract_document_service.write_raw_contract_document(
+            session, project_id, s_dump
         )
     except Exception as exc:
         logger.warning("Failed to auto-persist structural contract: %s", exc)

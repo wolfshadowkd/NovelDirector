@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { api } from "../api";
 import type { BeatTake, PlanBeat, PlanScene } from "../types";
-import { Badge, Empty, Spinner } from "./ui";
+import { Badge, Empty, Notice, Spinner } from "./ui";
 
 interface BeatStudioProps {
   projectId: string;
@@ -362,34 +362,26 @@ export const BeatStudio: React.FC<BeatStudioProps> = ({
             </div>
 
             {error && (
-              <div
-                style={{
-                  backgroundColor: "#da363322",
-                  border: "1px solid #f85149",
-                  color: "#ff7b72",
-                  padding: "8px 12px",
-                  borderRadius: "6px",
-                  fontSize: "12px",
-                  marginBottom: "10px",
-                }}
+              <Notice
+                tone="bad"
+                key={error}
+                icon="⚠"
+                style={{ marginBottom: 10, fontSize: 12 }}
+                onDismiss={() => setError(null)}
               >
                 {error}
-              </div>
+              </Notice>
             )}
             {notice && (
-              <div
-                style={{
-                  backgroundColor: "#23863622",
-                  border: "1px solid #2ea043",
-                  color: "#7ee787",
-                  padding: "8px 12px",
-                  borderRadius: "6px",
-                  fontSize: "12px",
-                  marginBottom: "10px",
-                }}
+              <Notice
+                tone="good"
+                key={notice}
+                icon="✓"
+                style={{ marginBottom: 10, fontSize: 12 }}
+                onDismiss={() => setNotice(null)}
               >
                 {notice}
-              </div>
+              </Notice>
             )}
 
             {/* Reroll Configuration Bar */}

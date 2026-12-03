@@ -11,7 +11,7 @@
 - 只有 `confirmed` 的规则参与闸门；模型产物默认 `proposed`。
 
 存储（设计文档 §6.2）：
-- 契约 = 平台规则包（`platform_profiles`，只读）+ 本书规则条目（`world_bibles.rules`）。
+- 契约 = 平台规则包（`platform_profiles`，只读）+ 本书规则条目（`contract_clauses`）。
   规则**只有一份内容**，就在圣经里。
 - 版本号 `projects.contract_version` 只回答「第几版确认过」，0 表示尚未确认。
 - 每次确认在 `project_snapshots(kind='contract')` 写一份**引用式**快照：
@@ -40,6 +40,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import HardValidationFailed, NotFound, VersionConflict
 from app.db.session import fetch_all, fetch_one
+from app.services import contract_store
 from app.services.common import json_dumps, transaction
 from app.services.contract_matcher import mentions
 
@@ -430,7 +431,7 @@ def _eval_view(rule: dict[str, Any]) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# 读写：world_bibles.rules + project_snapshots(kind='contract')
+# 读写：contract_clauses + project_snapshots(kind='contract')
 # ---------------------------------------------------------------------------
 _PROJECT_SQL = """
     SELECT id, contract_version, platform_id, archived_at
@@ -452,40 +453,8 @@ async def _lock_project(session: AsyncSession, project_id: str) -> dict[str, Any
     return row
 
 
-async def _bible(session: AsyncSession, project_id: str, *, create: bool = False) -> dict[str, Any]:
-    row = await fetch_one(
-        session,
-        "SELECT id, rules, current_version FROM world_bibles WHERE project_id = :pid",
-        pid=project_id,
-    )
-    if row or not create:
-        return row
-    # 老项目可能没有圣经行；`fk_bible_current_version` 是延迟外键，提交前必须
-    # 有对应的版本行，所以两行一起补。
-    await session.execute(
-        text("INSERT INTO world_bibles (project_id, current_version) VALUES (:pid, 1)"),
-        {"pid": project_id},
-    )
-    await session.execute(
-        text(
-            """
-            INSERT INTO world_bible_versions
-                (project_id, version, snapshot, change_reason)
-            VALUES (:pid, 1, '{}'::jsonb, '写契约时补建圣经')
-            """
-        ),
-        {"pid": project_id},
-    )
-    return await fetch_one(
-        session,
-        "SELECT id, rules, current_version FROM world_bibles WHERE project_id = :pid",
-        pid=project_id,
-    )
-
-
 async def _rules(session: AsyncSession, project_id: str) -> list[dict[str, Any]]:
-    bible = await _bible(session, project_id)
-    raw = (bible or {}).get("rules") or []
+    raw = await contract_store.read_clauses(session, project_id)
     return [_coerce_rule(item, index) for index, item in enumerate(raw)]
 
 
@@ -496,14 +465,7 @@ async def _write_rules(
     *,
     user_id: str | None = None,
 ) -> None:
-    await _bible(session, project_id, create=True)
-    await session.execute(
-        text(
-            "UPDATE world_bibles SET rules = CAST(:rules AS JSONB), updated_at = now() "
-            "WHERE project_id = :pid"
-        ),
-        {"pid": project_id, "rules": json_dumps(rules)},
-    )
+    await contract_store.write_clauses(session, project_id, rules)
 
 
 def _merge_rules(
@@ -899,10 +861,10 @@ async def insert_contract(
 
     existing = await _rules(session, project_id)
     merged = _merge_rules(existing, incoming, mode=mode)
-    await _write_rules(session, project_id, merged, user_id=user_id)
 
     version = int(project["contract_version"] or 0)
     if confirmed:
+        # 确认路径先升版再落条款：先在旧版本号写一遍等于留下一份没人读的孤儿行。
         version = await _commit_version(
             session,
             project_id,
@@ -911,6 +873,11 @@ async def insert_contract(
             user_id=user_id,
             change_reason=change_reason or "契约确认",
         )
+        # 条款按版本号存：`contract_version` 已经前移，规则必须落在**新版本号**
+        # 下，否则确认完立刻读不到任何条款（闸门读到空契约 = 什么都不拦）。
+        await _write_rules(session, project_id, merged, user_id=user_id)
+    else:
+        await _write_rules(session, project_id, merged, user_id=user_id)
 
     snapshot = await _snapshot_at(session, project_id, version) if version else None
     return {
@@ -989,7 +956,6 @@ async def confirm_contract(
             )
 
         rules = _confirmed_rules(rules)
-        await _write_rules(session, project_id, rules, user_id=user_id)
         new_version = await _commit_version(
             session,
             project_id,
@@ -998,6 +964,9 @@ async def confirm_contract(
             user_id=user_id,
             change_reason="作者确认",
         )
+        # 条款要落在**新版本号**下：`contract_version` 已经前移，写旧版本号等于
+        # 确认完立刻读不到任何规则。
+        await _write_rules(session, project_id, rules, user_id=user_id)
         snapshot = await _snapshot_at(session, project_id, new_version)
 
     return {

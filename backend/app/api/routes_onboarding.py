@@ -6,6 +6,7 @@ from fastapi import APIRouter
 
 from app.api.deps import SessionDep, UserDep
 from app.schemas.contracts import (
+    BibleExpandRequest,
     BibleGenerateRequest,
     BibleProposalResponse,
     LegacyOnboardingBibleResponse,
@@ -51,13 +52,67 @@ async def generate_bible_v0(
         kernel=kernel,
         user_confirmed_decisions="\n".join(payload.user_confirmed_decisions),
         additional_user_settings=payload.additional_user_settings,
+        project_id=project_id,
         user_id=user.get("id"),
+        blueprint_only=payload.blueprint_only,
     )
+    # 生成管线直接写 `bibles` + 9 张实体表；路由负责提交（会话不会自动 commit）。
+    await session.commit()
     return BibleProposalResponse(
         bible=result["bible"],
         lifecycle_status=result.get("lifecycle_status", "draft"),
         source=result.get("source", "model"),
         problems=result.get("problems", []),
+        module_status=result.get("module_status") or {},
+        spec_version=result.get("spec_version") or "1.0",
+    )
+
+
+@router.post("/bible/expand", response_model=BibleProposalResponse)
+async def expand_bible(
+    project_id: str,
+    payload: BibleExpandRequest,
+    session: SessionDep,
+    user: UserDep,
+) -> BibleProposalResponse:
+    """只补扩写：在已有骨架上跑 Wave 1 / 2A / 2B / 2C 的任意子集。
+
+    与 `/bible` 分开是刻意的：`/bible` 会新建一版（骨架 + 扩写），而重试不该
+    动骨架——某一路偶发格式错就把整份重抽一遍，等于把已扩写好的模块再赌一次。
+    """
+    await project_service.get_project(session, project_id, str(user["id"]))
+    if payload.kernel:
+        kernel = payload.kernel
+    else:
+        current = await kernel_service.current_kernel(session, project_id)
+        kernel = current["confirmed"] or current["kernel"]
+
+    from app.services.bible_pipeline import build_context, expand_bible as expand
+
+    supplement = "\n".join(
+        part.strip()
+        for part in (*payload.user_confirmed_decisions, payload.additional_user_settings)
+        if part and part.strip()
+    )
+    ctx = await build_context(
+        session,
+        project_id,
+        kernel=kernel or {},
+        user_supplement=supplement,
+        genesis=payload.genesis,
+        opening_conditions=payload.opening_conditions,
+    )
+    aggregate, result = await expand(
+        session, project_id, ctx, waves=payload.waves, user_id=user.get("id")
+    )
+    await session.commit()
+    return BibleProposalResponse(
+        bible=bible_service.normalize_bible(aggregate.to_legacy_dict()),
+        lifecycle_status=result.get("lifecycle_status", aggregate.lifecycle_status),
+        source="model",
+        problems=result.get("problems", []),
+        module_status=dict(aggregate.module_status),
+        spec_version=aggregate.spec_version,
     )
 
 

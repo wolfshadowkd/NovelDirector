@@ -59,7 +59,7 @@ export function CreateProject({
             <span className="eyebrow">NEW STORY</span>
             <h2>建立一个可推演的故事</h2>
             <p className="muted small">
-              MVP 会同时生成世界圣经、角色、主线、伏笔、第一章场景与四个 Beat，并将状态版本置为 0。
+              MVP 会同时生成小说圣经、角色、主线、伏笔、第一章场景与四个 Beat，并将状态版本置为 0。
             </p>
           </div>
           <button className="icon-btn" onClick={onClose} aria-label="关闭">

@@ -123,8 +123,8 @@ class DirectorContext:
     handles: dict[str, str] = field(default_factory=dict)
     #: (entity_type, 短代号) -> UUID。光有 `handles` 是不够的：`g3` 是 goal 的
     #: 代号，模型把它写进 `{"type":"world","id":"g3"}` 时，只看全局表会换出一个
-    #: **goal** 的 UUID，硬过滤随后拿它去查 world_bibles 必然查不到，一个本来
-    #: 合法的选项就这样被判死。
+    #: **goal** 的 UUID，硬过滤随后拿它去 `whitelist` 里按 world 类型查必然查
+    #: 不到，一个本来合法的选项就这样被判死。
     handles_by_type: dict[tuple[str, str], str] = field(default_factory=dict)
     #: (entity_type, 标签) -> UUID，只登记标签在该类型内唯一的那些。
     labels: dict[tuple[str, str], str] = field(default_factory=dict)
@@ -557,9 +557,9 @@ def field_block() -> str:
         + _field_hint()
         + "\n【枚举字段只能取这些值】"
         + enum_value_hint()
-        # `world` 是项目级单例（`world_bibles` 按 project_id 定位），白名单里
-        # 根本没有它的 id。不说清楚，模型会随手编一个（实测写了 `g3`，那其实
-        # 是目标代号），硬过滤拿它去查 world_bibles 必然查不到。
+        # `world` 是项目级单例（v3 里落在 `bible_worlds`，每版 Bible 一行），
+        # 白名单里根本没有它的 id。不说清楚，模型会随手编一个（实测写了 `g3`，
+        # 那其实是目标代号），硬过滤拿它去 `whitelist` 里查必然查不到。
         + "\n【单例实体】world 没有 id：items 里写 entity_type=world 时 entity_id "
         '留空即可；target_entities 里写 {"type":"world"} 就行，不要编代号。\n'
         +         "\n【只能新增、不需要 entity_id 的】timeline.add_event（新事件）、"

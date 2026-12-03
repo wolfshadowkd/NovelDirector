@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Any
+from typing import Any, TypeVar
 
 from pydantic import BaseModel, ValidationError
 from sqlalchemy import text
@@ -16,6 +16,7 @@ from app.schemas.contracts import (
     OnboardingPlanResponse,
 )
 from app.services import architecture as architecture_service
+from app.services import bible_store
 from app.services import contract as contract_service
 from app.services import contract_document as contract_document_service
 from app.services import craft, length
@@ -25,7 +26,13 @@ from app.services import opening_conditions as opening_conditions_service
 from app.services import projects as project_service
 from app.services import runtime as runtime_service
 from app.services.character_roles import normalize_character_role
-from app.services.common import clip_text, json_dumps, transaction
+from app.services.platform_rules import platform_writing_preference
+from app.services.common import (
+    ambient_transaction,
+    clip_text,
+    json_dumps,
+    transaction,
+)
 from app.services.model_gateway import GatewayResponse, model_gateway
 
 logger = logging.getLogger("noveldirector.onboarding")
@@ -67,7 +74,10 @@ def _model_output_error(
     )
 
 
-def _validated[ModelT: BaseModel](
+ModelT = TypeVar("ModelT", bound=BaseModel)
+
+
+def _validated(
     model: type[ModelT], data: Any, *, label: str
 ) -> ModelT:
     """把模型返回的 dict 收进契约模型；形状不对时给 422，而不是 500。
@@ -472,11 +482,13 @@ async def generate_world_bible(
             + "\n".join(lines)
             + "\n"
         )
+    platform_pref = platform_writing_preference(platform_id)
     prompt = f"""请为网络小说《{title}》构建世界观设定集（World Bible）和核心人物档案：
 
 基本信息：
 - 题材：{genre_primary}
 - 平台：{platform_id}
+- 平台写作倾向（硬性偏好）：{platform_pref}
 - 创意核心：{seed_idea}
 - 金手指：{json_dumps(golden_finger) if golden_finger else '自定'}
 - 主角预设名：{protagonist_name or '主角'}
@@ -864,16 +876,24 @@ def _opening_block(opening: dict[str, Any] | None) -> str:
             return []
         return [text for text in (_value(item) for item in items) if text]
 
-    anchor = opening.get("opening_anchor") or {}
-    position = _value(anchor.get("relative_position"))
+    # 锚点有两种落库形态：扁平（`opening_anchor.relative_position`）和提案
+    # （`anchor_options[].is_recommended`）。只读前者，提案形态的库会让整段
+    # 开局约束被当成「没有时间锚点」直接丢掉，规划师于是自己挑一个起点。
+    from app.services.opening_conditions import resolve_anchor
+
+    resolved = resolve_anchor(opening)
+    position = resolved.get("label") or ""
     if not position:
         # 没有时间锚点的开局条件对规划毫无用处：三章从哪一刻开始写都没定。
         return ""
 
-    lines = [f"- 时间起点：{position}"]
-    description = _value(anchor.get("description"))
+    # 标签本身常带冒号（「危机爆发：…」），括起来才不会读成两层冒号。
+    lines = [f"- 时间起点：「{position}」"]
+    description = resolved.get("preview") or ""
     if description:
         lines.append(f"- 起点说明：{description}")
+    if resolved.get("occurred"):
+        lines.append("- 起点之前已发生：" + "；".join(resolved["occurred"]))
 
     world = _values(opening.get("world_conditions"))
     if world:
@@ -926,7 +946,7 @@ def _opening_block(opening: dict[str, Any] | None) -> str:
     if threats:
         lines.append("- 开局已存在的威胁：" + "；".join(threats))
 
-    pending: list[str] = []
+    pending: list[str] = list(resolved.get("excluded") or [])
     for item in opening.get("excluded_events") or []:
         if isinstance(item, dict):
             text = str(item.get("event") or "").strip()
@@ -1296,13 +1316,14 @@ async def generate_story_plan(
                 kernel_data = None
             if not contract_data:
                 try:
-                    from app.db.session import fetch_one
-                    c_row = await fetch_one(
-                        session,
-                        "SELECT contract FROM world_bibles WHERE project_id = :pid",
-                        pid=project_id,
+                    stored = await contract_document_service.get_contract_document(
+                        session, project_id
                     )
-                    contract_data = c_row.get("contract") if c_row else None
+                    contract_data = (
+                        stored.document.model_dump(mode="json")
+                        if hasattr(stored.document, "model_dump")
+                        else (stored.document if isinstance(stored.document, dict) else None)
+                    )
                 except Exception:
                     contract_data = None
 
@@ -1333,6 +1354,7 @@ async def generate_story_plan(
             contract=contract_data or {},
             architecture=architecture,
             target_arc_id="arc_01",
+            platform_id=platform_id,
             # 作者在第 1 步填的单章字数（或平台默认值）必须进蓝图：它是渲染提示词、
             # 每回合预算、字数硬校验的唯一来源。
             chapter_word_target=await _resolve_chapter_word_target(
@@ -1415,10 +1437,12 @@ async def generate_story_plan(
         indent=2,
     )
 
+    platform_pref = platform_writing_preference(platform_id)
     prompt = f"""为小说《{title}》生成第一卷大纲规划及黄金前三章（Chapter 1-3）详细细纲：
 {_intent_block(intent)}{_opening_block(opening_conditions)}{_genesis_block(genesis)}{_architecture_block(architecture)}
 题材：{genre_primary}
 平台：{platform_id}
+平台写作倾向（硬性偏好）：{platform_pref}
 主角：{p_name}
 世界观力量体系：{world_bible.get('power_system', {}).get('name', '升级体系')}
 隐藏秘密：{world_bible.get('hidden_truth', '')}
@@ -1687,16 +1711,8 @@ async def complete_onboarding(
             {"pid": project_id},
         )
 
-        # 2. World bible (兼容旧顶层字段与 NovelBibleV2 嵌套字段)
+        # 2. 世界：Bible 内容写 v3 实体表，运行时状态写 world_runtime_state
         world_data = payload.world_bible or {}
-        nested_world = world_data.get("world") if isinstance(world_data.get("world"), dict) else {}
-        resolved_rules = world_data.get("world_rules") or nested_world.get("world_rules") or []
-        resolved_power = world_data.get("power_system") or (
-            {"systems": world_data.get("power_systems")}
-            if world_data.get("power_systems")
-            else {}
-        )
-        resolved_geo = world_data.get("geography") or world_data.get("locations") or []
         resolved_truth = world_data.get("hidden_truth")
         if not resolved_truth and isinstance(world_data.get("mystery_registry"), list):
             mysteries = [
@@ -1707,53 +1723,38 @@ async def complete_onboarding(
             resolved_truth = "；".join([m for m in mysteries if m][:3])
         resolved_truth = resolved_truth or "世界的深层秘密"
 
+        # 运行时状态（plugin_state / loop_policy / hidden_truth）进 world_runtime_state：
+        # 它们不是 Bible 内容，却被十几个运行时模块直接读写。
         await session.execute(
             text(
                 """
-                INSERT INTO world_bibles
-                    (project_id, current_version, rules, power_system, geography, factions,
-                     plugin_state, loop_policy, hidden_truth)
+                INSERT INTO world_runtime_state
+                    (project_id, plugin_state, loop_policy, hidden_truth)
                 VALUES
-                    (:pid, 1, CAST(:rules AS JSONB), CAST(:power AS JSONB),
-                     CAST(:geography AS JSONB), CAST(:factions AS JSONB),
-                     '{}'::jsonb, '{"enabled": false}'::jsonb, :truth)
-                -- 四道门流程里内核/契约确认时已经补建过这一行（写契约需要它），
-                -- 建书是「用最终的 Bible 覆盖」，不是「第一次创建」。裸 INSERT
-                -- 会以 world_bibles_project_id_key 直接打回整次建书。
+                    (:pid, '{}'::jsonb, '{"enabled": false}'::jsonb, :truth)
                 ON CONFLICT (project_id) DO UPDATE
-                   SET rules = EXCLUDED.rules,
-                       power_system = EXCLUDED.power_system,
-                       geography = EXCLUDED.geography,
-                       factions = EXCLUDED.factions,
-                       hidden_truth = EXCLUDED.hidden_truth,
+                   SET hidden_truth = EXCLUDED.hidden_truth,
                        updated_at = now()
                 """
             ),
-            {
-                "pid": project_id,
-                "rules": json_dumps(resolved_rules),
-                "power": json_dumps(resolved_power),
-                "geography": json_dumps(resolved_geo),
-                "factions": json_dumps(payload.factions or world_data.get("factions") or []),
-                "truth": resolved_truth,
-            },
+            {"pid": project_id, "truth": resolved_truth},
         )
-        await session.execute(
-            text(
-                """
-                INSERT INTO world_bible_versions
-                    (project_id, version, snapshot, change_reason, created_by)
-                VALUES (:pid, 1, CAST(:snapshot AS JSONB), 'Onboarding Wizard setup', :uid)
-                -- 同上：写契约时可能已补建过 v1（快照是空的），建书用真实
-                -- Bible 覆盖它，而不是撞 UNIQUE (project_id, version)。
-                ON CONFLICT (project_id, version) DO UPDATE
-                   SET snapshot = EXCLUDED.snapshot,
-                       change_reason = EXCLUDED.change_reason,
-                       created_by = EXCLUDED.created_by
-                """
-            ),
-            {"pid": project_id, "snapshot": json_dumps(world_data), "uid": user_id},
-        )
+
+        # Bible 内容：整份写入 v3 实体表并直接确认（建书 = 作者已确认这一版）。
+        # `ambient_transaction` 让 store 内部的 `transaction()` 不提前 COMMIT，
+        # 否则建书会在 Bible 与章节之间留下半截状态。
+        if world_data:
+            async with ambient_transaction(session):
+                written = await bible_store.write_legacy_document(
+                    session,
+                    project_id,
+                    world_data,
+                    source="onboarding",
+                    change_reason="Onboarding Wizard setup",
+                    user_id=user_id,
+                )
+                await bible_store.confirm_bible(session, project_id, user_id=user_id)
+                _ = written
 
         # 3. Characters
         char_id_map: dict[str, str] = {}
@@ -2177,18 +2178,9 @@ async def complete_onboarding(
                 contract_payload.get("contract_version") == "2.0"
                 or "timeline_guards" in contract_payload
             ):
-                await session.execute(
-                    text(
-                        """
-                        UPDATE world_bibles
-                        SET contract = CAST(:doc AS JSONB), updated_at = now()
-                        WHERE project_id = :pid
-                        """
-                    ),
-                    {
-                        "doc": json_dumps(contract_payload),
-                        "pid": project_id,
-                    },
+                # v2 形状无法用 `ContractDocument` 校验，原样存进契约文档表。
+                await contract_document_service.write_raw_contract_document(
+                    session, project_id, contract_payload
                 )
             else:
                 try:
@@ -2213,18 +2205,8 @@ async def complete_onboarding(
                     raise
                 except Exception as exc:
                     logger.warning("Falling back to raw json for contract payload: %s", exc)
-                    await session.execute(
-                        text(
-                            """
-                            UPDATE world_bibles
-                            SET contract = CAST(:doc AS JSONB), updated_at = now()
-                            WHERE project_id = :pid
-                            """
-                        ),
-                        {
-                            "doc": json_dumps(contract_payload),
-                            "pid": project_id,
-                        },
+                    await contract_document_service.write_raw_contract_document(
+                        session, project_id, contract_payload
                     )
 
         # 8e. OpeningConditions（开局条件，Stage 5）：故事正式开始那一刻的初始条件。

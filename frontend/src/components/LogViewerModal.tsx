@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { api } from "../api";
 import type { LLMLogEntry, SystemLogEntry } from "../types";
-import { Badge, errorText, Spinner } from "./ui";
+import { Badge, errorText, Notice, Spinner } from "./ui";
 
 interface Props {
   open: boolean;
@@ -737,18 +737,15 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                 }}
               >
                 {cancelNotice && (
-                  <div
-                    style={{
-                      padding: "8px 14px",
-                      fontSize: 12,
-                      lineHeight: 1.5,
-                      color: "#c9a96b",
-                      backgroundColor: "rgba(201,169,107,0.08)",
-                      borderBottom: "1px solid #30363d",
-                    }}
+                  <Notice
+                    tone="warn"
+                    key={cancelNotice}
+                    icon="⏹"
+                    style={{ margin: 10, fontSize: 12 }}
+                    onDismiss={() => setCancelNotice("")}
                   >
                     {cancelNotice}
-                  </div>
+                  </Notice>
                 )}
                 {llmLogs.length === 0 ? (
                   <div style={{ padding: 20, textAlign: "center", color: "#8b949e" }}>

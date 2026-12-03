@@ -23,12 +23,14 @@ from app.schemas.contract_v2 import StoryContractV2
 from app.schemas.execution_v3 import (
     DirectorOptionV3,
     SceneBeat,
+    SceneStyleDirectives,
     TurnRenderResponse,
     TurnSceneSummary,
 )
 from app.schemas.runtime_state import RuntimeStateV2
 from app.services.common import count_words
 from app.services.model_gateway import GatewayResponse, model_gateway
+from app.services.style_context import build_style_context, render_context_block
 
 logger = logging.getLogger("noveldirector.narrator_v3")
 
@@ -44,35 +46,70 @@ SCENE_SUMMARY_SYSTEM_PROMPT = """你是商业网文的场景结构设计师。
 4. 只写本回合**新发生**的事。凡在【本章已经演过的内容】里出现过的动作、道具、台词，
    一律不许再出现，也不许换个说法重演。
 5. `prop` 只填本 beat 真正被使用或改变的道具。同一个道具在全章只能被"得到"一次。
-6. 输出 JSON，不要任何解释。
+6. **相邻两个 beat 不能是同一个状态位移换了说法。**"他确认情感被吞掉了"和"他确认情感
+   还在"如果是同一拍的两种措辞，只留一个；如果是真的两件事，必须写清中间多出了什么
+   （谁出现、谁说了什么、代价落在谁身上）。这条不满足，下游正文会逐字重复两遍。
+7. `dialogue` 必须是人物会**当真说出口**的话，用引号括起来。心里话、旁白、舞台指示
+   （如"（他意识到规则必须执行）"）一律不放这里，放 `subtext`。这一拍没人说话就留空——
+   宁可空着，也不要填一句概括。台词是正文里最便宜的事件，一句假台词会让整拍白写。
+8. 输出 JSON，不要任何解释。
 
 ## 输出格式
 {"summary": "300~500 字场景摘要",
- "beats": [{"action": "陈屿做了什么", "dialogue": "关键台词或潜台词（没有就留空）",
+ "beats": [{"action": "陈屿做了什么",
+            "dialogue": "“人物当真的会说出口的话”（没有说话就留空）",
+            "subtext": "这句台词底下真正在表达什么（没有就留空）",
             "prop": "涉及的道具（没有就留空）", "weight": 2}],
- "end_state": "本回合结束时：谁在哪、手上还有什么、还剩多久"}
-weight 取 1~3，表示这个 beat 的叙事重要性（3 = 本章高潮，1 = 过场）。"""
+ "end_state": "本回合结束时：谁在哪、手上还有什么、还剩多久",
+ "scene_style_directives": {
+   "narrative_focus": ["本场要突出的一两件事"],
+   "dialogue_emphasis": "本场对白的局部要求（没有就留空）",
+   "description_emphasis": "本场描写的局部要求（没有就留空）",
+   "emotional_intensity": "low | medium | high | 空字符串",
+   "humor_level": "low | medium | high | 空字符串"
+ }}
+weight 取 1~3，表示这个 beat 的叙事重要性（3 = 本章高潮，1 = 过场）。
+
+## 场景风格指令的边界
+scene_style_directives 只描述**本场**的局部表达侧重，没有特殊要求时全部留空。
+它不得修改项目级文风护栏，不得改变上面 beats 里的事件，也不得给人物加新的说话习惯。"""
 
 NARRATOR_SYSTEM_PROMPT = """你是商业网文共创系统的核心执笔节点（Narrator）。
 
-## 写作铁律
+## 一、职责
 1. 场景化戏剧渲染：严格按照【本回合行动蓝图】展开完整场景（兼顾动作交锋、对话机锋、环境交互与心理细节），通过人物互动化学反应和潜台词推进剧情，严禁写成干瘪的大纲流水账。
 2. 绝对禁止使用内部代号（如 C1、C2、char_xxx），必须使用人物真实姓名；严禁把【剧透保密区】里的内容提前写出。
-3. 严守人物语言指纹与文风护栏：
-   - 不同角色说话节奏、用词癖好必须鲜明区分，严禁千人一面。
-   - **人物性别、年龄、外貌以【人物档案】括号内标注为准，全文不得改变**：男角色不得用"她"，女角色不得用"他"；档案没写性别时，用姓名与身份回避代词，不要靠猜。
-   - 严格落实【文风规则】，坚决规避【禁用套话与高频词黑名单】，禁止使用空洞的抽象词（如禁止反复出现“冷硬如铁”“目光如刀”“死死压回眼底”）敷衍情绪描写。
-4. 视角与字数控制：
-   - 严格锁定【主视角(POV)】人物感官与认知边界，严禁上帝视角跳切。
-   - 本回合字数精准控制在 {{word_min}} ~ {{word_max}} 字之间。
-5. 流畅承接但严禁复读：
+3. 流畅承接但严禁复读：
    - 若存在【上一回合末状态】，直接从下一秒的新动作或新反应起笔，严禁重复或改写上一回合末尾的台词与句子。
    - 若存在【本章已经演过的内容】，其中每一件事都已经发生过了：**不许重演、不许换个说法重演、不许让角色"又"做一遍**。本回合必须推进到新的事上。
    - 已经用过的比喻与动作细节不得再用（哪怕换了主语）。
-6. 思考与推演收敛硬约束（Thinking Directive）：
+
+## 二、风格执行
+1. 严守人物语言指纹与文风护栏：不同角色说话节奏、用词癖好必须鲜明区分，严禁千人一面。
+2. **人物性别、年龄、外貌以【人物档案】括号内标注为准，全文不得改变**：男角色不得用"她"，女角色不得用"他"；档案没写性别时，用姓名与身份回避代词，不要靠猜。
+3. 严格落实【文风规则】，坚决规避【禁用套话与高频词黑名单】，禁止使用空洞的抽象词（如禁止反复出现“冷硬如铁”“目光如刀”“死死压回眼底”）敷衍情绪描写。
+4. 严格锁定【主视角(POV)】人物感官与认知边界，严禁上帝视角跳切。
+5. 本回合字数精准控制在 {{word_min}} ~ {{word_max}} 字之间。
+
+## 三、写作质量控制
+必须遵守系统提供的 Writing Quality Baseline。写作时遵循以下要求：
+1. 依据蓝图中的实际事件叙事，不通过大量心理解释、修辞和情绪总结填补事件内容不足。
+2. 优先通过人物行动、对白、具体细节和必要的心理描写呈现情绪。
+3. 避免连续通过不同表达方式重复说明同一情绪或事实。
+4. 描写必须符合当前场景，不为表现文采而刻意堆叠修辞。
+5. 人物对白应符合人物的身份、性格、关系和交流目的。
+6. 允许人物停顿、打断、回避、误解和不完整表达。
+7. 不要求每个段落都具有文学性，不要求每句话都推动剧情。
+8. 根据场景功能自然调整句子、段落和叙事节奏。
+9. 不得为了追求自然感而机械地添加停顿、动作、眼神或语气词。
+10. 不得为了满足目标字数重复表达已有信息。
+这些规则不是绝对的表达禁令：当某种表达具有明确的剧情价值、人物塑造价值或艺术目的时可以保留。必须优先服从当前项目的 StyleAndToneGuard 和人物 VoiceProfile，不得改变已确认的 Canon、人物事实、事件与因果关系。
+
+## 四、输出
+1. 思考与推演收敛硬约束（Thinking Directive）：
    - 聚焦镜头气口与对话潜台词：思考过程仅用于梳理本回合首尾动作衔接、人物潜台词与防 OOC 语气校准，严禁脑内大段复述大纲背景或上一回合正文。
    - 杜绝微观碎碎念纠结：镜头走向与情绪张力定案后立即落笔撰写，严禁反复犹豫推翻；思考过程保持短小精炼，快速收敛结束思考（输出 </think>）并直接全力输出纯小说正文。
-7. 只输出纯小说正文，禁止输出标题、章节号、小标题、字数统计或任何元评论。"""
+2. 只输出纯小说正文，禁止输出标题、章节号、小标题、字数统计或任何元评论。"""
 
 
 #: 停用词：这些片段出现两次也不构成"复读"，拉黑它们只会让提示词变噪音。
@@ -92,6 +129,13 @@ _CLICHE_STOPWORDS = (
 
 #: 跨回合累计上限。只增不减的黑名单迟早把正常词汇也拉黑。
 _MAX_BANNED_CLICHES = 12
+
+#: 单回合 beat 上限。
+#:
+#: 第 1 章成稿是 15 拍 / 2163 字 = 133 字/拍：一拍只够写一句动作加一句解释，
+#: 于是每一拍都被迫注水，相邻两拍还会因为"没料可写"而互相复述（日志里 74 字逐字
+#: 重复就是这么来的）。6~8 拍 / 2500 字 ≈ 300 字/拍，才够一次交锋或一次情绪转折。
+_MAX_BEATS_PER_TURN = 8
 
 
 def _extract_recent_cliches(text: str) -> list[str]:
@@ -274,9 +318,14 @@ async def render_turn_scene_v3(
     # 5. 防复读与文风护栏
     ed_ctx = runtime_state.editorial_context if isinstance(runtime_state, RuntimeStateV2) else (runtime_state or {}).get("editorial_context", {})
     banned_reps = getattr(ed_ctx, "banned_repetitions_next_beat", []) if hasattr(ed_ctx, "banned_repetitions_next_beat") else ed_ctx.get("banned_repetitions_next_beat", [])
-    style_guard = c_dict.get("style_and_tone_guard", {}) or {}
-    tone_rules = style_guard.get("tone_rules", [])
-    banned_jargon = style_guard.get("banned_jargon_or_cliches", [])
+    style_block = render_context_block(
+        build_style_context(
+            task_type="narrator",
+            contract=contract,
+            bible=bible,
+            scenes=None,
+        )
+    )
 
     secrecy_guards = c_dict.get("secrecy_guards", []) or []
     secrecy_summary = [f"- {sg.get('mystery_id')}: 严禁透露 {sg.get('must_hide_items')}" for sg in secrecy_guards]
@@ -341,9 +390,10 @@ async def render_turn_scene_v3(
 ## 出场人物档案与防 OOC 护栏（必须严格贴合各自声线）
 {chr(10).join(hydrated_profiles)}
 
-## 文风护栏与禁词红线
-- 文风落地要求：{'; '.join(tone_rules)}
-- 禁用词与老套动作（题材黑名单）：{', '.join(banned_jargon)}
+## 写作风格上下文（四层，优先级从高到低：Canon > 场景 > 人物 > 项目 > 基线）
+{style_block or '（无额外风格配置，按默认写作质量基线执行）'}
+
+## 本章禁用词
 - 本章近期高频已用词（【本回合绝对禁止再次出现】）：{', '.join(banned_reps) if banned_reps else '无'}
 - 绝密禁透（Forbidden Reveals）：{chr(10).join(secrecy_summary) if secrecy_summary else '无'}
 
@@ -430,15 +480,110 @@ CHAPTER_RENDER_SYSTEM_PROMPT = """你是商业网文的执笔者。你要把一�
 ## 铁律
 1. **一次写完，只写一次**：清单里的每一件事只发生一次。特别注意道具与动作的连续性——
    第 2 个 beat 捡到的手表，第 5 个 beat 绝不许再捡一次；已经破掉的衣服不许复原。
-2. **严格按 beat 顺序推进**：每个 beat 写成一个或几个自然段，字数落在给定区间内。
+2. **按 beat 顺序推进，字数按冲突分配**：强冲突的拍写足配额；过场的拍可以短于
+   配额，省下的字留给本章高潮。**不许为了凑总数把弱拍写成一段散文**——配额是
+   上限，不是必须填满的空格。
 3. 只写**正在发生的**（showing），禁止概述（telling）。"他很害怕"要改成身体反应，
    "两人关系紧张"要改成一句具体的对白。
 4. 各 beat 之间必须用因果、动作或空间关系缝合，整章要读成一篇连贯的小说，
    不是 6 段彼此独立的小作文。
-5. 严禁使用内部代号（C1、char_xxx），严禁提前写出【剧透保密区】的内容。
-6. 输出 JSON，不要任何解释：
+5. **对话要当真写，不要转述。** 清单里标了 `dialogue` 的拍，正文里必须出现这层意思的
+   引号台词；台词要像这个人当场会说的话（可以打断、可以说一半、可以答非所问），
+   不要写成解释设定或总结情绪。没标台词的拍，也可以有对白，但必须是两个人在**互相
+   回应**，不是轮流向读者说明。
+6. **清单是骨架，不是要复述的表格。** `action` 只说明这一拍发生了什么，不要把它
+   原样翻译成一句旁白，更不要把 `prop` 或 `end_state` 的原文抄进正文。每一拍该用
+   多少字写，取决于这一拍有多少可见的冲突；冲突少的拍一笔带过，冲突多的拍写
+   动作、停顿、眼神和对方的下一次反应。
+7. 严禁使用内部代号（C1、char_xxx），严禁提前写出【剧透保密区】的内容。
+
+## 写作质量控制
+必须遵守系统提供的 Writing Quality Baseline。写作时遵循以下要求：
+1. 依据清单里的实际事件叙事，不通过大量心理解释、修辞和情绪总结填补事件内容不足。
+2. 优先通过人物行动、对白、具体细节和必要的心理描写呈现情绪。
+3. 避免连续通过不同表达方式重复说明同一情绪或事实。
+4. 描写必须符合当前场景，不为表现文采而刻意堆叠修辞。
+5. 人物对白应符合人物的身份、性格、关系和交流目的。
+6. 允许人物停顿、打断、回避、误解和不完整表达。
+7. 不要求每个段落都具有文学性，不要求每句话都推动剧情。
+8. 根据场景功能自然调整句子、段落和叙事节奏。
+9. 不得为了追求自然感而机械地添加停顿、动作、眼神或语气词。
+10. 不得为了满足目标字数重复表达已有信息。
+这些规则不是绝对的表达禁令：当某种表达具有明确的剧情价值、人物塑造价值或艺术目的时可以保留。必须优先服从当前项目的 StyleAndToneGuard 和人物 VoiceProfile，不得改变已确认的 Canon、人物事实、Beat 事件和因果关系。
+
+## 输出
+输出 JSON，不要任何解释：
 {"beats": [{"beat_no": 1, "text": "这一拍的正文（不要带编号）"}]}
 """
+
+
+#: 渲染后"抄表格"检测。正文里出现一段与 beat 清单几乎逐字相同的长句，通常不是
+#: 巧合，而是模型把 `action` 当成要复述的原文。第 1 章的章末就是这样：`end_state`
+#: 里两个短句被原样翻进正文，变成"身份牌被压缩的名字刻字仍在/威胁未解除"。
+_TABLE_COPY_MIN_LEN = 14
+_TABLE_COPY_MAX_REPORTS = 3
+
+
+def _table_fragments(scenes: list[dict[str, Any]]) -> list[tuple[str, str]]:
+    """把 beat 清单压成若干"不该被原样抄进正文"的片段。
+
+    只收非台词字段：`dialogue` 本来就该出现在正文里（那是台词），抄它不算抄。
+    """
+    fragments: list[tuple[str, str]] = []
+    for scene in scenes:
+        if scene.get("end_state"):
+            fragments.append(("end_state", str(scene["end_state"])))
+        for beat in scene.get("beats") or []:
+            if not isinstance(beat, dict):
+                continue
+            for key in ("action", "prop"):
+                value = str(beat.get(key) or "").strip()
+                if len(value) >= 6:
+                    fragments.append((key, value))
+    return fragments
+
+
+#: 比对"抄表格"前剥掉的标点：模型抄的时候会顺手改一个标点，内容没变。
+_COPY_IGNORED = "，。、；：？！…—·“”‘’「」『』（）《》〈〉【】,.!?;:\"'()[]<>-—–~ \t\r\n\u3000"
+
+
+def _strip_for_copy(value: str) -> str:
+    return (value or "").translate({ord(ch): None for ch in _COPY_IGNORED})
+
+
+def detect_table_copy(prose: str, scenes: list[dict[str, Any]]) -> list[dict[str, str]]:
+    """找出正文里实际写出来的"抄表格"。
+
+    返回 `[{source, fragment}]`。`source=end_state` 说明把"处境"写成了总结句，
+    `source=action` 说明把"发生了什么"当旁白念了一遍。这两类都不是事件本身，
+    只是对事件的描述。
+
+    为什么是"整格原文的连续 14 字出现在正文里"而不是覆盖率：覆盖率会把正常
+    写法误判成抄。某个 beat 若是"他推开总闸，灯全灭了"，正文照写这 12 个字完全
+    是好句子（动作 + 结果，都是看得见的）。真该判的是 beat 清单里那种压缩过的
+    陈述句被整段搬走：第 1 章章末的 end_state 是"身份牌被压缩，名字刻字仍在，
+    威胁未解除"，它被原样翻进正文，那不是写出来的，是念出来的。
+
+    正常改写的句子不会连续 14 字与之逐字相同；连续相同的句子一定没有被"写"过。
+    """
+    hits: list[dict[str, str]] = []
+    compact = _strip_for_copy(prose)
+    if len(compact) < _TABLE_COPY_MIN_LEN:
+        return hits
+
+    for source, fragment in _table_fragments(scenes):
+        current = _strip_for_copy(fragment)
+        if len(current) < _TABLE_COPY_MIN_LEN:
+            continue
+        matched = any(
+            current[offset : offset + _TABLE_COPY_MIN_LEN] in compact
+            for offset in range(len(current) - _TABLE_COPY_MIN_LEN + 1)
+        )
+        if matched:
+            hits.append({"source": source, "fragment": fragment})
+            if len(hits) >= _TABLE_COPY_MAX_REPORTS:
+                break
+    return hits
 
 
 def _plan_beat_budgets(scenes: list[dict[str, Any]], target_total: int) -> list[dict[str, Any]]:
@@ -571,9 +716,18 @@ async def summarize_turn_scene_v3(
     beats: list[SceneBeat] = []
     summary = ""
     end_state = ""
+    directives = SceneStyleDirectives()
     if isinstance(raw, dict):
         summary = str(raw.get("summary") or "").strip()
         end_state = str(raw.get("end_state") or "").strip()
+        raw_directives = raw.get("scene_style_directives")
+        if isinstance(raw_directives, dict):
+            try:
+                directives = SceneStyleDirectives.model_validate(raw_directives)
+            except Exception as exc:  # noqa: BLE001
+                # 场景风格指令是可选增强：解析失败不能拖垮整章摘要。
+                logger.warning("场景风格指令解析失败，按空处理: %s", exc)
+                directives = SceneStyleDirectives()
         for index, item in enumerate(raw.get("beats") or [], start=1):
             if not isinstance(item, dict):
                 continue
@@ -583,12 +737,21 @@ async def summarize_turn_scene_v3(
                         beat_no=index,
                         action=str(item.get("action") or ""),
                         dialogue=str(item.get("dialogue") or ""),
+                        subtext=str(item.get("subtext") or ""),
                         prop=str(item.get("prop") or ""),
                         weight=item.get("weight", 1),
                     )
                 )
             except Exception:  # noqa: BLE001
                 continue
+        if len(beats) > _MAX_BEATS_PER_TURN:
+            logger.warning(
+                "场景摘要给出 %s 拍，超出上限 %s，只保留前 %s 拍",
+                len(beats),
+                _MAX_BEATS_PER_TURN,
+                _MAX_BEATS_PER_TURN,
+            )
+            beats = beats[:_MAX_BEATS_PER_TURN]
 
     if not summary:
         # 摘要都拿不到时，用选定方案的"必须产生的结果"兜底：宁可粗，不可空。
@@ -602,6 +765,7 @@ async def summarize_turn_scene_v3(
         summary=summary,
         beats=beats,
         end_state=end_state,
+        scene_style_directives=directives,
     )
 
 
@@ -635,7 +799,16 @@ async def render_chapter_from_scenes(
         return "", []
 
     c_dict = contract.model_dump() if isinstance(contract, StoryContractV2) else (contract or {})
-    style_guard = c_dict.get("style_and_tone_guard", {}) or {}
+    # 四层风格一次组装：整章渲染是真正出稿的节点，项目级 / 人物级 / 场景级
+    # 风格必须同时在场。缺任何一层，都会退化成"只有两个字段的文风护栏"。
+    style_block = render_context_block(
+        build_style_context(
+            task_type="narrator",
+            contract=contract,
+            bible=bible,
+            scenes=scene_dicts,
+        )
+    )
     secrecy = [
         f"- {sg.get('mystery_id')}: 严禁透露 {sg.get('must_hide_items')}"
         for sg in (c_dict.get("secrecy_guards") or [])
@@ -712,10 +885,11 @@ async def render_chapter_from_scenes(
 ## 人物声线（性别不得写错）
 {roster or '- （未提供）'}
 
-## 文风与红线
-- 文风：{'; '.join(style_guard.get('tone_rules', [])) or '自然'}
-- 禁用套话：{', '.join(style_guard.get('banned_jargon_or_cliches', [])) or '无'}
-- 绝密禁透：{chr(10).join(secrecy) if secrecy else '无'}
+## 写作风格上下文（四层，优先级从高到低：Canon > 场景 > 人物 > 项目 > 基线）
+{style_block or '（无额外风格配置，按默认写作质量基线执行）'}
+
+## 绝密禁透
+{chr(10).join(secrecy) if secrecy else '无'}
 
 请按 beat 顺序一次写出整章正文："""
 
@@ -774,4 +948,14 @@ async def render_chapter_from_scenes(
 
     if prose and "\ufffd" in prose:
         prose = prose.replace("\ufffd", "")
+
+    # 抄表格检测：只报告，不改稿。这一层的问题在 beat 契约与渲染提示词，
+    # 自动删掉那句会把事件一起删掉（"威胁未解除"被删，读者就不知道威胁还在）。
+    if prose and scene_dicts:
+        for hit in detect_table_copy(prose, scene_dicts):
+            logger.warning(
+                "整章渲染把 %s 字段原样搬进了正文（%r），检查该 beat 的写法与提示词的“清单是骨架”一节",
+                hit["source"],
+                hit["fragment"][:40],
+            )
     return prose, plan

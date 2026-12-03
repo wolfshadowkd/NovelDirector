@@ -12,8 +12,8 @@
    - Structural v1：加入 Planning，与 Planning 同页确认。
 
 产物同时写两份：
-- `world_bibles.contract`：作者读得懂的文档（带 source_refs）；
-- `world_bibles.rules`：闸门读得懂的条款（带 judge / params）。
+- `contract_documents`：作者读得懂的文档（带 source_refs）；
+- `contract_clauses`：闸门读得懂的条款（带 judge / params）。
 两份共用一个版本号，一起升、一起确认。
 """
 
@@ -92,7 +92,11 @@ def _kernel_paths(kernel: dict[str, Any]) -> set[str]:
 
 
 def _bible_paths(bible: dict[str, Any]) -> set[str]:
-    return set(documents.flatten_paths(bible, prefix="bible"))
+    # 用 `bible_store.flatten_paths`：它按字段名摊平（不含数组下标），
+    # 与 `_normalize_ref` 剥掉下标后的形状一致，否则引用永远匹配不上。
+    from app.services import bible_store
+
+    return set(bible_store.flatten_paths(bible))
 
 
 def _normalize_ref(ref: Any) -> str | None:
@@ -340,7 +344,7 @@ def normalize_contract(
 # 编译期的规则是「闸门读得懂」的形状（`rule_name` / `judge` / `params` /
 # `enforceable`），契约文档是「作者读得懂」的形状（`statement` / `scope: str` /
 # `category` / `validation.criterion`）。两者是同一批规则的两种投影，不能混用：
-# 前端 `ContractCard` 与 `world_bibles.contract` 只认后者，而闸门只认前者。
+# 前端 `ContractCard` 与 `contract_documents` 只认后者，而闸门只认前者。
 #
 # 混用的代价不是报错而是**静默丢内容**：`contract_document.validate_document`
 # 走的是文档规整器，遇到 `rule_description` 只会把 `statement` 写成空串，
@@ -483,10 +487,10 @@ def _effective_severity(rule_type: str, declared: str, enforceable: bool) -> str
 
 
 def as_contract_document(document: dict[str, Any]) -> dict[str, Any]:
-    """把编译期文档投影成 `ContractDocument`（前端与 `world_bibles.contract`）。
+    """把编译期文档投影成 `ContractDocument`（前端与 `contract_documents`）。
 
     投影是**有损**的：`judge` / `params` / `enforceable` 不进文档，它们属于
-    `world_bibles.rules` 的条款。调用方要条款就继续用 `runtime_clauses()`。
+    `contract_clauses` 的条款。调用方要条款就继续用 `runtime_clauses()`。
     """
     rules: list[dict[str, Any]] = []
     for rule in document.get("rules") or []:

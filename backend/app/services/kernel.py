@@ -35,7 +35,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-from typing import Any
+from typing import Any, Sequence
 
 from pydantic import ValidationError
 from sqlalchemy import text
@@ -43,11 +43,18 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import HardValidationFailed, NotFound, VersionConflict
 from app.db.session import fetch_all, fetch_one
+from app.schemas.creative_config import (
+    OPENING_STYLE_LABEL,
+    POV_MODE_LABEL,
+    STORY_SCALE_LABEL,
+    genre_label,
+    normalize_story_scale,
+)
 from app.schemas.kernel import StoryKernel, StoryKernelV1_0
 from app.services import contract as contract_service
 from app.services.common import json_dumps, transaction
 from app.services.model_gateway import GatewayResponse, model_gateway
-from app.services.prompt_format import render_block
+from app.services.platform_rules import platform_name, platform_pacing_guide
 
 logger = logging.getLogger("noveldirector.kernel")
 
@@ -129,6 +136,9 @@ FIELD_PATHS: dict[str, tuple[str, ...]] = {
 TEXT_LIMIT = 300
 #: 题材/风格这类短标签上限。
 LABEL_LIMIT = 20
+#: 叙事机制不是标签，而是一句「结构怎么运转」的描述：20 字装不下，
+#: 会被截成「双线交替叙事，现实线与回忆线…」这种读不出规则的样子。
+MECHANISM_LIMIT = 60
 #: 标签条数上限。
 MAX_LABELS = 8
 #: open_questions 最多几条。
@@ -497,7 +507,9 @@ def normalize_kernel(
             identity_raw.get("secondary_genres"), limit=MAX_LABELS, chars=LABEL_LIMIT
         ),
         "narrative_mechanisms": _strings(
-            identity_raw.get("narrative_mechanisms"), limit=MAX_LABELS, chars=LABEL_LIMIT
+            identity_raw.get("narrative_mechanisms"),
+            limit=MAX_LABELS,
+            chars=MECHANISM_LIMIT,
         ),
         "narrative_tone": _strings(
             identity_raw.get("narrative_tone"), limit=MAX_LABELS, chars=LABEL_LIMIT
@@ -601,136 +613,198 @@ def validate_confirmed(kernel: dict[str, Any]) -> list[dict[str, str]]:
 # ---------------------------------------------------------------------------
 # 提示词：方案原文（System Prompt / User Prompt 模板）
 # ---------------------------------------------------------------------------
-KERNEL_SYSTEM_PROMPT = """你是专业的商业网文故事架构师，负责根据用户提供的原始创意、创作偏好和约束，提炼作品稳定的故事核心（Story Kernel）。
+#: Kernel 的 System Prompt。
+#:
+#: 两条硬规矩，都是被日志里的真实输出逼出来的：
+#:
+#: 1. **不写任何具体题材示例。** 旧版里写着「末世/时间回溯/黑色幽默/《我在末世
+#:    拯救死党》」，模型就把这些当模板套到无关创意上——作者的创意是校园轻喜剧，
+#:    出来的主角仍在拯救死党、仍在承担「沉重代价」。示例越具体，锚定越强。
+#: 2. **每个字段只说一遍。** 同一层意思在「生成原则」和「输出格式」里各写一次，
+#:    模型会把两处措辞拼成一句既不是原则也不是格式的废话，字段之间还会互相复读。
+KERNEL_SYSTEM_PROMPT = """你是专业的商业网络小说故事架构师，负责根据用户的创意、创作边界与平台体量要求，提炼稳定且具商业吸引力的故事核心（Story Kernel）。
 
-Story Kernel 为后续世界设定、人物设计、叙事架构和正文创作提供源头依据。本阶段不生成市场分析、目标读者画像、详细世界观、完整人物档案、分章大纲或正文。
+Story Kernel 为后续设定集、叙事架构与正文创作提供源头依据。本阶段只提炼故事内核，不生成世界观百科、次要人物表、分章大纲或正文片段。
 
-## 生成原则
-1. 忠实内核，自由叙述（Kernel Fidelity, Narrative Freedom）：
-   - 【必须忠实的内核】人物关系与情感羁绊、核心机制的规则与代价、结局方向、作者明示的风格要求。这些是不可更改的事实，必须逐条拆分记录在 creative_boundaries.must_preserve 中，不得合并省略或弱化。
-   - 【允许并鼓励重构的部分】叙述顺序、场景选择、对手与组织的具体形态、地点与道具的细节、次要人物的增删。网文的第一原则是"先给结果，再给原因"：如果按原文顺序推进会让核心机制（金手指/回溯/系统/重生）拖到三章之后才首次显形，你就必须把该机制的结果前置到开篇，把"为什么"留给后续章节回答。事实不变，顺序改变。
-   - 【判据】若原文顺序会导致核心机制无法在前三章显形，请在 creative_boundaries.must_preserve 中显式登记"机制必须前置显形"这条作者意图，并把机制本身的规则与代价写进 narrative_engine。
-2. 全字段深度推演（无空值原则）：
-   - 本阶段要求所有字段均有高质量内容，绝不输出 null、空字符串或空数组。充分发挥专业商业网文架构师的推演与架构能力，根据输入进行严密、自洽的补全推演。
-   - 小说标题（story_identity.title）：若用户未在原始创意中指定书名，必须自动推演生成一个极具商业网文吸引力、契合题材亮点的书名。注意：书名中绝不要包含冒号（严禁使用诸如《末世：xxx》或《xxx：yyy》等带冒号的拼接命名，必须是自然流畅的现代商业网文书名，例如《我在末世拯救死党》、《末日时间回溯者》等）。若用户明确提供了书名，则忠实采用用户书名。
-   - 题材分类与叙事机制：必须明确 primary_genre；推演给出 1~3 个融合题材标签（secondary_genres，如 ["时间循环", "末日生存"]）；推演给出 1~2 个特殊叙事机制（narrative_mechanisms，如 ["时间回溯", "死亡因果循环"]）；提炼 1~3 个风格基调（narrative_tone，如 ["幽默悬疑", "黑色幽默"]）。全部必须有内容，不得为空。
-   - 主角核心设计（protagonist_core）：
-     - role：主角在故事起点的基本身份定位（开局定位，不写中后期成长身份），不得为空；
-     - primary_goal：主角贯穿全书主线的核心行动目标，不得为空；
-     - core_motivation：主角行动的深层心理动力与情感羁绊（基于处境进行深度推演），不得为空；
-     - stakes：失败、放弃或回溯失效的核心沉重代价，不得为空。
-   - 核心动力与悬念：深入提炼贯穿全书的核心对抗双方与矛盾焦点（central_conflict），以及牵引读者一路追更的终极悬念问句（dramatic_question），不得为空。
-   - 叙事引擎（narrative_engine）：必须完整推演 core_mechanism（产生剧情的基础机制）、progression_mechanism（推进信息/关系/局势发展的机制）、escalation_mechanism（风险/阻力/代价升级的机制），不得为空。
-   - 读者承诺（reader_promise）：必须完整推演 core_experience（读者主导阅读爽点/体感）与 emotional_experience（阅读情绪曲线与情感反差张力体验），不得为空。
-   - 核心戏剧回报（core_payoffs）：根据故事规模推演 2~4 项关键的戏剧回报模式（包含 payoff_id, payoff, category, reader_expectation, completion_criteria），不得为空。
-   - 收束与结局方向：
-     - resolution_direction：核心矛盾解决方向与破局路径推演，不得为空；
-     - ending_direction：全书结局走向与终局情感落点推演，不得为空。
-   - 创作边界（creative_boundaries）：
-     - must_preserve：记录用户原始创意中的核心事实、关键动作与指定基调（至少1条），不得为空；
-     - must_avoid：若用户未指定禁令，请根据该题材类型推演 1~3 条行业公认的雷区与毒点（如 ["避免配角强行降智衬托", "避免回溯代价被随意稀释"]），不得为空。
-   - 关键未知问题（open_questions）：推演 1~3 个对后续世界观深化或架构展开有重要影响的未决探讨点（如设定层面的未知谜团、规则漏洞或潜在代价），不得为空。
-3. 零占位符硬约束：
-   - 严禁在任何字段输出 "未知"、"未定"、"待补充"、"暂无"、"..."、"string"、"null"、"none" 等无意义占位符。必须输出具体有实质信息的推演内容。
-4. 思考与推演收敛硬约束（Thinking Discipline）：
-   - 聚焦核心因果逻辑：思考过程紧扣核心矛盾、因果逻辑与边界红线，进行深度要点推演，严禁逐条复述输入原文或字段说明。
-   - 内部思考控制在 2000~3500 字以内：快速敲定故事内核与推演逻辑闭环即可。
-   - 严禁在思考过程中提前起草完整 JSON 草稿或伪代码；想清关键决策后立刻结束思考，直接输出最终合法 JSON。
+## 核心设计原则
+1. 忠实意图与基调守恒：
+   - 严格忠实用户给出的核心设定、人物关系、基调标签与硬性约束，记录在 creative_boundaries.must_preserve 中，不得擅自篡改、弱化或违背。
+   - 若用户指定了轻松、幽默、爽快等基调，严禁擅自引入沉重悲情、绝症倒计时、长期压抑或强迫性心理阴影来替代正常行动动机；若用户未指定暗黑或沉重基调，不得凭空强加。
+2. 商业网文节奏与正反馈引擎：
+   - 叙事前置原则：必须确保核心机制（主角的核心能力、特殊处境或关键信息优势）在开篇前三章内即可显形并产生戏剧作用；若原始创意顺序偏慢热，须将机制结果前置，把原因留待后续揭晓。
+   - 爽感闭环：narrative_engine.core_mechanism 必须同时包含【核心收益】（主角能借此看穿什么、破局什么、获得何种爽点）与【代价或限制】（为何不能无限滥用），严禁设计成只有纯惩罚、毫无主动破局能力的负反馈机制。
+   - 长线扩展性：引擎必须匹配目标全书体量，能够持续衍生新事件、新地图或新阶层冲突，避免一次性耗尽矛盾。
+3. 严禁字段复读与空洞套话：
+   - 每个字段必须承担独立的信息增量：story_premise 写"起点+机制+困局"；central_conflict 写"具体的对抗双方与争夺焦点"；narrative_engine 写"运转、推进、升级的动态逻辑"。严禁把同一句话改换语序复制到多个字段。
+   - core_payoffs 须覆盖 2~4 个互不重叠的回报维度（例如：能力破局、情绪反差、关系兑现、主线收束），各自的验收标准必须具体可判定。
+   - 严禁出现"在 A 中感受 B，在 B 中感受 A"之类的对称车轱辘话，严禁输出"未知/未定/待补充/暂无/..."等占位符。
+4. 书名与特殊字段规范：
+   - story_identity.title：若用户未指定书名，须拟定一个具有商业网文辨识度、能体现核心卖点或反差感的书名；严禁直接使用宽泛的题材大类词作为书名，严禁使用"主题：副标题"这种带冒号的拼接命名。
+   - story_identity.narrative_mechanisms：仅当故事明确依赖特殊叙事结构（如多线交织、非线性叙事、循环结构等）时填写 1~2 项；每条不超过 60 字，写清「结构怎么运转 + 它对叙事的作用」，不要只丢一个名词；若为常规线性叙事，必须输出空数组 []，严禁为了填满而硬造机制。
+   - creative_boundaries.must_avoid：结合用户避雷项与该类网文常见的节奏、人设或战力失衡雷区，给出 1~3 条具体可执行的禁忌。
+5. 思考与输出收敛：
+   - 内部思考紧扣核心矛盾、爽点闭环与体量匹配，采用精炼要点推演，控制在 1500~2500 字以内，严禁在思考过程中复述指令或起草完整 JSON 草稿。
+   - 思考结束后直接输出合法 JSON 对象（首字符为 {，末字符为 }），不使用 Markdown 代码块，不附带任何解释。除 JSON 键名、枚举值及必要的英文标识外，全部使用简体中文。
 
-## 输出格式
-只输出一个合法的 JSON 对象，不使用 Markdown 代码块（禁止 ```json 标记），不输出任何额外解释。纯中文输出（JSON 键名和枚举值除外）。所有字段均须完整推演填写，不可为 null 或空。
-
+## 输出 JSON Schema
 {
   "kernel_version": "1.0",
   "story_identity": {
-    "title": "吸引人的商业网文书名（绝不带冒号），如用户已指定则忠实采用",
-    "primary_genre": "主题材分类，如 科幻/悬疑/末世危机",
-    "secondary_genres": ["融合题材标签1", "融合题材标签2"],
-    "narrative_mechanisms": ["特殊叙事机制，如 时间回溯/因果律循环"],
-    "narrative_tone": ["叙事基调与风格标签，如 幽默悬疑/黑色幽默"]
+    "title": "string（具有商业辨识度且不带冒号的网文书名）",
+    "primary_genre": "string（单一主题材大类）",
+    "secondary_genres": ["string（1~3个细分子题材或风味标签）"],
+    "narrative_mechanisms": ["string（仅在存在特殊叙事结构时填写1~2项，每条不超过60字，否则填 []）"],
+    "narrative_tone": ["string（1~3个精准的叙事基调，严格贴合用户要求）"]
   },
-  "story_premise": "一句话核心前提（起因+核心机制+核心困局），忠实内核事实",
+  "story_premise": "string（一句话浓缩：主角开局处境 + 核心机制 + 面临的主要困局）",
   "protagonist_core": {
-    "role": "主角在故事起点的基本身份定位（开局定位，不写中后期成长身份）",
-    "primary_goal": "主角贯穿全书主线的核心行动目标",
-    "core_motivation": "主角行动的深层动力与情感羁绊（深度推演，不为空）",
-    "stakes": "失去/失败的核心代价"
+    "role": "string（主角在故事起点的初始身份与处境，不含中后期成长身份）",
+    "primary_goal": "string（贯穿全书主线的具体行动目标）",
+    "core_motivation": "string（驱动主角行动的真实心理诉求与破局性格特点，体现所要求的基调反差）",
+    "stakes": "string（若行动失败或机制失控，主角直接面临的具体损失，须与基调匹配）"
   },
-  "central_conflict": "核心对抗力量与矛盾焦点",
-  "dramatic_question": "全书核心悬念问句（牵引读者追更的终极问题）",
+  "central_conflict": "string（核心对抗双方、争夺焦点与主要阻力来源，不复述前提）",
+  "dramatic_question": "string（牵引读者持续追更的终极核心悬念问句）",
   "narrative_engine": {
-    "core_mechanism": "故事依靠什么核心机制持续产生新事件和冲突",
-    "progression_mechanism": "随着故事发展，哪些信息、关系或局势发生变化使故事取得新进展",
-    "escalation_mechanism": "随着故事发展，阻力、风险或代价如何升级使故事不陷入重复"
+    "core_mechanism": "string（核心机制如何运作：明确写清【主角获得的破局收益/爽点】与【对应成本/限制】）",
+    "progression_mechanism": "string（随着剧情推进，主角通过何种途径解锁新信息、提升优势或改变局势）",
+    "escalation_mechanism": "string（随着剧情推进，外部阻力、冲突规模或使用风险如何阶梯式升级）"
   },
   "reader_promise": {
-    "core_experience": "读者追更获得的主导阅读体感与爽点",
-    "emotional_experience": "阅读情绪曲线与情感基调体验（深度推演，不为空）"
+    "core_experience": "string（读者追更时每章/每阶段能稳定获得的阅读爽点）",
+    "emotional_experience": "string（整本书的情绪节奏曲线与风格体感，用具体体验描述，禁止套话）"
   },
   "core_payoffs": [
     {
       "payoff_id": "p1",
-      "payoff": "必须兑现的戏剧回报模式，推演2~4项",
+      "payoff": "string（互不重叠的戏剧回报模式，2~4项）",
       "category": "plot | mystery | character | emotional | genre",
-      "reader_expectation": "前置调动的读者期待",
-      "completion_criteria": ["验收标准1", "验收标准2"]
+      "reader_expectation": "string（前期如何调动读者期待）",
+      "completion_criteria": ["string（可检查的兑现标准）"]
     }
   ],
-  "resolution_direction": "核心矛盾的解决方向与破局路径（深度推演，不为空）",
-  "ending_direction": "全书结局走向与情感落点（深度推演，不为空）",
+  "resolution_direction": "string（核心矛盾的破局路径与解决方向）",
+  "ending_direction": "string（全书终局走向与明确的情感/结果落点，避免模棱两可的「或A或B」）",
   "creative_boundaries": {
-    "must_preserve": ["用户明确提出的核心设定、关键事实与风格要求，至少1项"],
-    "must_avoid": ["用户明确禁止的元素，或推演该题材下应避免的雷区与毒点，至少1项"]
+    "must_preserve": ["string（必须严格保留的用户创意事实、核心机制与基调要求，至少1项）"],
+    "must_avoid": ["string（用户明确禁止的内容，以及此类网文必须规避的毒点与失衡风险，1~3项）"]
   },
   "open_questions": [
     {
       "question_id": "q1",
-      "question": "影响后续世界观深化或架构展开的未决探讨点",
+      "question": "string（留待后续世界观或架构阶段细化的关键未决问题，1~3项）",
       "importance": "high | medium | low",
-      "reason": "为何此时不宜直接拍死，留待哪个阶段具体细化",
-      "related_fields": ["涉及的字段名，如 protagonist_core.core_motivation"]
+      "reason": "string（为何当前保留悬念，留待哪个阶段展开）",
+      "related_fields": ["string（关联的 Kernel 字段路径）"]
     }
   ]
 }
 """
 
-KERNEL_USER_PROMPT = """## 原始创意
-<idea>
-{original_idea}
-</idea>
+KERNEL_USER_PROMPT = """请根据以下创作输入与控制参数，提炼并输出 Story Kernel JSON。
 
-## 创作偏好
-<preferences>
-{user_preferences}
-</preferences>
+## 故事创意与核心脑洞
+{raw_idea}
 
-## 创作约束
-<constraints>
-{user_constraints}
-</constraints>
+## 创作硬约束
+{constraints}
 
-请根据上述内容，提炼并输出 Story Kernel JSON。
+## 题材、基调与避雷偏好
+- 核心题材：{selected_genre}
+- 叙事基调标签：{tone_tags}
+- 明确避雷事项：{avoid_tags}
+
+## 投放平台与长篇规格控制
+- 首发平台：{platform_name}
+- 平台节奏与读者习惯要求：{platform_pacing_guide}
+- 全书体量规划：{scale_line}
+- 叙事视角：{pov_mode}
+- 开局切入偏好：{opening_preference}
 """
+
+#: 可选占位符的缺省文案。空着不写会让模型以为「这一项作者放弃了」，
+#: 而缺省文案是「由你判断」的明确授权——两者对输出的影响完全不同。
+DEFAULT_CONSTRAINTS = "无额外手动约束"
+DEFAULT_GENRE = "由模型根据故事创意自行提炼"
+DEFAULT_TONE = "由模型根据故事创意自行提炼"
+DEFAULT_AVOID = "无额外快捷避雷项，请按该类商业网文常规毒点推演"
+DEFAULT_SCALE = "未指定（请按创意的天然容量判断是长篇连载还是短篇）"
+DEFAULT_POV = "未指定（按题材与平台惯例选择，默认第三人称有限视角）"
+DEFAULT_OPENING = "由模型按商业网文黄金三章节奏自行选择最佳切入点"
+
+
+def as_text(value: Any) -> str:
+    """把「可能是字符串、也可能是列表」的输入收敛成一行文本。
+
+    第一屏的约束既有 `drafts.constraints`（字符串），也有历史数据里的
+    `setup_state.user_constraints`（列表）；直接 `.strip()` 会在列表上炸掉。
+    """
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, (list, tuple)):
+        return "；".join(str(item).strip() for item in value if str(item).strip())
+    return str(value).strip()
+
+
+def join_tags(tags: Sequence[str] | None, default: str) -> str:
+    """把标签列表拼成一行；空列表给缺省文案。"""
+    items = [str(tag).strip() for tag in (tags or []) if str(tag).strip()]
+    return "、".join(items) if items else default
+
+
+def wan_words(words: int | None) -> str:
+    """字数 → 万字表述（整数不带小数点）。"""
+    if not words or words <= 0:
+        return ""
+    value = words / 10000
+    return f"{value:g}"
 
 
 def build_user_prompt(
     *,
-    original_idea: str,
-    user_preferences: str,
-    user_constraints: str,
+    raw_idea: str,
+    constraints: str | None = None,
+    selected_genre: str | None = None,
+    tone_tags: Sequence[str] | None = None,
+    avoid_tags: Sequence[str] | None = None,
+    platform_id: str | None = None,
+    volume_tier: str | None = None,
+    target_total_words: int | None = None,
+    target_chapter_words: int | None = None,
+    pov_mode: str | None = None,
+    opening_preference: str | None = None,
 ) -> str:
-    """按 USER PROMPT 模板拼提示词。空值写成「（未提供）」，不留空小节。"""
+    """按 USER PROMPT 模板拼提示词。
 
-    def body(value: str, placeholder: str = "（未提供）") -> str:
-        text = (value or "").strip()
-        return text or placeholder
-
-    return KERNEL_USER_PROMPT.format(
-        original_idea=body(original_idea),
-        user_preferences=body(user_preferences),
-        user_constraints=body(user_constraints),
+    第一屏填的每一项都要真的进提示词。以前只传了平台代号，作者选了「第一人称
+    短篇 3 万字」而模型一无所知，于是按长篇连载的规模设计引擎——参数在界面上
+    是硬约束，在提示词里却不存在，等于没填。
+    """
+    total_wan = wan_words(target_total_words)
+    chapter_words = f"{int(target_chapter_words)}" if target_chapter_words else ""
+    scale = normalize_story_scale(volume_tier) if volume_tier else ""
+    volume_label = STORY_SCALE_LABEL.get(scale, str(volume_tier or DEFAULT_SCALE))
+    scale_parts = [f"预计总字数约 {total_wan} 万字"] if total_wan else []
+    if chapter_words:
+        scale_parts.append(f"单章建议约 {chapter_words} 字")
+    scale_line = (
+        f"{volume_label}；{'，'.join(scale_parts)}" if scale_parts else volume_label
     )
 
+    return KERNEL_USER_PROMPT.format(
+        raw_idea=as_text(raw_idea) or "（未提供）",
+        constraints=as_text(constraints) or DEFAULT_CONSTRAINTS,
+        selected_genre=genre_label(selected_genre) or DEFAULT_GENRE,
+        tone_tags=join_tags(tone_tags, DEFAULT_TONE),
+        avoid_tags=join_tags(avoid_tags, DEFAULT_AVOID),
+        platform_name=platform_name(platform_id),
+        platform_pacing_guide=platform_pacing_guide(platform_id),
+        scale_line=scale_line,
+        pov_mode=POV_MODE_LABEL.get(str(pov_mode or ""), DEFAULT_POV),
+        opening_preference=OPENING_STYLE_LABEL.get(str(opening_preference or ""), DEFAULT_OPENING),
+    )
 
 # ---------------------------------------------------------------------------
 # 派生：内核 → 契约条款（纯函数）
@@ -1007,15 +1081,6 @@ def is_filled(kernel: dict[str, Any]) -> bool:
 # ---------------------------------------------------------------------------
 # 生成：按方案调模型（不写库）
 # ---------------------------------------------------------------------------
-def _ctx_block(value: Any) -> str:
-    """紧凑 DSL（不再是缩进 JSON）；空值给「未提供」。"""
-    if not value:
-        return "（未提供）"
-    if isinstance(value, str):
-        return value.strip() or "（未提供）"
-    return render_block(value)
-
-
 def _looks_like_kernel(item: Any) -> bool:
     """这个对象是不是一份 Kernel 文档（允许被数组包一层）。"""
     return isinstance(item, dict) and any(
@@ -1060,23 +1125,41 @@ async def _commit_usage(session: AsyncSession | None) -> None:
 
 async def propose_kernel(
     *,
-    original_idea: str,
-    user_preferences: str | None = None,
-    user_constraints: str | None = None,
+    raw_idea: str,
+    constraints: str | None = None,
+    selected_genre: str | None = None,
+    tone_tags: Sequence[str] | None = None,
+    avoid_tags: Sequence[str] | None = None,
+    platform_id: str | None = None,
+    volume_tier: str | None = None,
+    target_total_words: int | None = None,
+    target_chapter_words: int | None = None,
+    pov_mode: str | None = None,
+    opening_preference: str | None = None,
     session: AsyncSession | None = None,
     user_id: str | None = None,
 ) -> dict[str, Any]:
     """按方案生成 Story Kernel；返回 `{kernel, source, problems}`。
 
-    三个入参就是 USER PROMPT 的三个占位符：原始创意、用户创作偏好、
-    用户创作约束。函数**不写库**——提议只是预览，落库在保存或确认时发生。
+    入参就是 USER PROMPT 的全部占位符：创意、约束、题材、基调、避雷、平台、
+    体量、字数、视角、开局偏好。函数**不写库**——提议只是预览，落库在保存或
+    确认时发生。
 
     这里不读圣经：文档 §4.1 把定内核排在建圣经之前，世界观是按内核生成的。
     """
+    scale = normalize_story_scale(volume_tier) if volume_tier else None
     prompt = build_user_prompt(
-        original_idea=original_idea,
-        user_preferences=_ctx_block(user_preferences),
-        user_constraints=_ctx_block(user_constraints),
+        raw_idea=raw_idea,
+        constraints=constraints,
+        selected_genre=selected_genre,
+        tone_tags=tone_tags,
+        avoid_tags=avoid_tags,
+        platform_id=platform_id,
+        volume_tier=scale,
+        target_total_words=target_total_words,
+        target_chapter_words=target_chapter_words,
+        pov_mode=pov_mode,
+        opening_preference=opening_preference,
     )
     system_message = {"role": "system", "content": KERNEL_SYSTEM_PROMPT}
 
@@ -1090,10 +1173,12 @@ async def propose_kernel(
                 session=session,
                 user_id=user_id,
                 prompt_template="onboarding_kernel",
-                prompt_version="v5",
-                # 结构化定义要的是稳定判断：温度压低，预算放宽到能写满
-                # 结构、机制、回报与待决事项。
-                temperature=0.3,
+                prompt_version="v6",
+                # 0.65 而不是 0.3：这个节点要的是「有商业辨识度的书名与爽点设计」，
+                # 不是「稳定的分类判断」。0.3 下用户只给一句脑洞时，模型会退回
+                # 最保守的套路，书名直接叫题材词。schema_validator 兜住格式，
+                # 温度可以放开一些去换创意。
+                temperature=0.65,
                 max_tokens=16384,
                 response_format={"type": "json_object"},
                 schema_validator=StoryKernel,
@@ -1128,8 +1213,8 @@ async def propose_kernel(
                 # 模板只用输入里已有的信息，不替作者编设定。
                 template, problems = normalize_kernel(
                     fallback_kernel(
-                        original_idea=original_idea,
-                        user_constraints=user_constraints,
+                        original_idea=raw_idea,
+                        user_constraints=constraints,
                     )
                 )
                 return {
@@ -1310,11 +1395,28 @@ def _snapshot_body(kernel: dict[str, Any], row: dict[str, Any], *, source: str) 
 
 
 def _content(kernel: dict[str, Any]) -> dict[str, Any]:
-    """比较用的内容视图：规整后去掉文档级状态与快照元数据。"""
+    """比较用的内容视图：规整后去掉文档级状态与快照元数据。
+
+    `protagonist_id` 来自 `projects` 列，不是 Kernel 文档的一部分：快照读回时
+    会补上它，而列里的内核没有这个键。若参与比较，每次确认后都会被判成
+    「有草稿」，开书页于是把已确认的内核又当草稿要求重走审计。
+    """
     normalized, _ = normalize_kernel(kernel or {})
-    for key in ("lifecycle_status", "version", "source", "context", "change_reason", "created_at"):
+    for key in (
+        "lifecycle_status",
+        "version",
+        "source",
+        "context",
+        "change_reason",
+        "created_at",
+        "protagonist_id",
+    ):
         normalized.pop(key, None)
-    return normalized
+    # 快照按 `blank_kernel()` 的键落库（`_snapshot_body`），模型多给的顶层字段
+    # （如 `commercial_positioning`）不在快照里。比较时也只比这些键，
+    # 否则「确认过的内核」会永远被判成有草稿。
+    blank = blank_kernel()
+    return {key: value for key, value in normalized.items() if key in blank}
 
 
 def _same(left: dict[str, Any], right: dict[str, Any]) -> bool:
@@ -1399,7 +1501,9 @@ async def current_kernel(session: AsyncSession, project_id: str) -> dict[str, An
     - `kernel` 是 `projects.kernel` 里的内容（作者可能刚改过、还没确认）；
     - `version` 是**已确认**的版本号，0 表示从没确认过；
     - `confirmed` 是第 `version` 版快照（没有则 None）；
-    - `has_draft` 为真表示列里的内容与那一版不一致。
+    - `has_draft` 为真表示列里的内容与那一版不一致；
+    - 从没确认过（`version == 0`）时 `lifecycle_status` 恒为 `draft`：空列不能
+      被读成「已确认」，否则开书页会跳过第 2 步的审计。
     """
     row = await fetch_one(session, _PROJECT_SQL, pid=project_id)
     if not row:
@@ -1410,7 +1514,10 @@ async def current_kernel(session: AsyncSession, project_id: str) -> dict[str, An
     has_draft = is_filled(kernel) and (
         confirmed is None or not _same(kernel, confirmed)
     )
-    kernel["lifecycle_status"] = STATUS_DRAFT if has_draft else STATUS_CONFIRMED
+    # 「从没确认过」不等于「已确认」：空列不能因为 `has_draft=False` 就被读成
+    # confirmed，否则开书页会认为第一步已通过，跳过审计直接进下一步。
+    confirmed_ok = confirmed is not None and is_filled(kernel) and not has_draft
+    kernel["lifecycle_status"] = STATUS_CONFIRMED if confirmed_ok else STATUS_DRAFT
     return {
         "kernel": kernel,
         "version": version,

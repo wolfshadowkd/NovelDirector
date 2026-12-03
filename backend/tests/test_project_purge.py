@@ -39,7 +39,8 @@ _CHILD_TABLES = (
     "goals",
     "director_sessions",
     "render_jobs",
-    "world_bibles",
+    "world_runtime_state",
+    "bibles",
 )
 
 #: `_PURGE_COUNTS` 实际统计的那几项——也就是界面上会报给作者的「代价清单」。

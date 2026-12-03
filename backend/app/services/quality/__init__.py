@@ -10,7 +10,17 @@
 设计原则：**能确定性验证的，绝不交给模型自评。** 模型只负责定位，代码负责判定。
 """
 
-from app.services.quality.bible_gate import GateReport, check_bible, check_bible_report
+from app.services.quality.baseline import (
+    BASELINE_RULE_IDS,
+    BASELINE_VERSION,
+    WRITING_QUALITY_BASELINE,
+)
+from app.services.quality.bible_gate import (
+    GateReport,
+    check_bible,
+    check_bible_blueprint_report,
+    check_bible_report,
+)
 from app.services.quality.gate import (
     CHECKLIST,
     HARD_CHECKS,
@@ -31,12 +41,16 @@ from app.services.quality.metrics import (
 from app.services.quality.opening_gate import check_guard_compat, check_opening_contract
 
 __all__ = [
+    "BASELINE_RULE_IDS",
+    "BASELINE_VERSION",
     "CHECKLIST",
     "HARD_CHECKS",
     "ROUTE",
+    "WRITING_QUALITY_BASELINE",
     "GateReport",
     "build_checklist_prompt",
     "check_bible",
+    "check_bible_blueprint_report",
     "check_bible_report",
     "check_guard_compat",
     "check_opening_contract",

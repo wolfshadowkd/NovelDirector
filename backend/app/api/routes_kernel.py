@@ -11,6 +11,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from fastapi import APIRouter
 
 from app.api.deps import SessionDep, UserDep
@@ -49,6 +51,31 @@ async def get_kernel(project_id: str, session: SessionDep, user: UserDep) -> dic
     }
 
 
+def _first(*values: Any) -> Any:
+    """取第一个「有内容」的值：空串、None、空列表都算没有。"""
+    for value in values:
+        if value is None:
+            continue
+        if isinstance(value, str) and not value.strip():
+            continue
+        if isinstance(value, (list, tuple)) and not value:
+            continue
+        return value
+    return None
+
+
+def _tags(*values: Any) -> list[str]:
+    """标签类字段：合并去重，保留首次出现的顺序。"""
+    out: list[str] = []
+    for value in values:
+        items = value if isinstance(value, (list, tuple)) else [value]
+        for item in items:
+            text = str(item or "").strip()
+            if text and text not in out:
+                out.append(text)
+    return out
+
+
 @router.post("/kernel/propose")
 async def propose_kernel(
     project_id: str,
@@ -56,33 +83,47 @@ async def propose_kernel(
     session: SessionDep,
     user: UserDep,
 ) -> dict:
+    """生成内核提案（不落库）。
+
+    第一屏填的每一项都在这里被读出来，缺哪项就退回项目的列或平台默认值。
+    以前只取了 `platform_id`，作者选的「第一人称 / 3 万字短篇」根本没进提示词，
+    模型于是按长篇连载设计引擎——界面上是硬约束，提示词里却不存在。
+    """
     await _owned(session, project_id, user)
     project = await fetch_one(
         session,
-        "SELECT title, seed_idea, genre_primary, platform_id, setup_state "
+        "SELECT title, seed_idea, genre_primary, platform_id, pov_mode, story_scale, "
+        "word_count_target, chapter_word_target, opening_style, setup_state "
         "FROM projects WHERE id = :pid",
         pid=project_id,
     )
-    setup = (project or {}).get("setup_state") or {}
-    drafts = setup.get("drafts") if isinstance(setup, dict) else {}
+    project = project or {}
+    setup = project.get("setup_state") or {}
+    drafts = (setup.get("drafts") if isinstance(setup, dict) else None) or {}
     drafts = drafts if isinstance(drafts, dict) else {}
-    preferences = payload.user_preferences
-    if preferences is None:
-        preferences = {
-            "genre_primary": (project or {}).get("genre_primary"),
-            "platform_id": (project or {}).get("platform_id"),
-        }
-    constraints = payload.user_constraints
-    if constraints is None:
-        constraints = drafts.get("constraints") or ""
+    # 旧调用方把题材/平台塞在 user_preferences 里；新调用方给显式字段。
+    prefs = payload.user_preferences if isinstance(payload.user_preferences, dict) else {}
 
     result = await kernel_service.propose_kernel(
-        original_idea=payload.original_idea
-        or payload.seed_idea
-        or (project or {}).get("seed_idea")
-        or "",
-        user_preferences=preferences,
-        user_constraints=constraints,
+        raw_idea=_first(payload.raw_idea, payload.original_idea, payload.seed_idea, project.get("seed_idea")) or "",
+        constraints=_first(payload.constraints, payload.user_constraints, drafts.get("constraints"), setup.get("constraints")) or "",
+        selected_genre=_first(
+            payload.selected_genre, prefs.get("genre_primary"), drafts.get("genre_primary"), project.get("genre_primary")
+        ),
+        tone_tags=_tags(payload.tone_tags, drafts.get("tone_tags")),
+        avoid_tags=_tags(payload.avoid_tags, drafts.get("avoid_tags")),
+        platform_id=_first(payload.platform_id, prefs.get("platform_id"), drafts.get("platform_id"), project.get("platform_id")),
+        volume_tier=_first(payload.volume_tier, drafts.get("story_scale"), project.get("story_scale")),
+        target_total_words=_first(
+            payload.target_total_words, drafts.get("word_count_target"), project.get("word_count_target")
+        ),
+        target_chapter_words=_first(
+            payload.target_chapter_words, drafts.get("chapter_word_target"), project.get("chapter_word_target")
+        ),
+        pov_mode=_first(payload.pov_mode, drafts.get("pov_mode"), project.get("pov_mode")),
+        opening_preference=_first(
+            payload.opening_preference, drafts.get("opening_style"), project.get("opening_style")
+        ),
         session=session,
         user_id=str(user["id"]),
     )

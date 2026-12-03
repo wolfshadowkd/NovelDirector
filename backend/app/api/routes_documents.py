@@ -35,10 +35,14 @@ async def get_document_envelope(
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     await project_service.get_project(session, project_id, str(user["id"]))
-    pointer = await doc_service.get_or_create_pointer(session, project_id, doc_type)
+    # 必须先对齐指针：bible 的新版本由生成管线直接写进 `bibles`，指针可能还停在
+    # 旧版本上。读裸指针会拿到骨架，前端「扩写完成但页面没更新」就是这么来的。
+    pointer = await doc_service.get_working_pointer(session, project_id, doc_type)
     envelope = await doc_service.get_envelope_version(
         session, project_id, doc_type, pointer.working_version
     )
+    # 对齐本身是写操作，GET 也要提交，否则旧项目的错位指针永远修不回来。
+    await session.commit()
     return {
         "pointer": pointer.model_dump(),
         "envelope": envelope.model_dump() if envelope else None,
