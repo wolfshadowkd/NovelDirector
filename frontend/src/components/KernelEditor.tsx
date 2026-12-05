@@ -1,6 +1,7 @@
 import React from "react";
 import type { KernelOpenQuestion, KernelPayoff, KernelPendingDecision, StoryKernel } from "../types";
 import { EditableFieldCard } from "./EditableFieldCard";
+import { Badge } from "./ui";
 
 /**
  * Story Kernel 的编辑表单（定稿版）。
@@ -11,10 +12,10 @@ import { EditableFieldCard } from "./EditableFieldCard";
 
 const INPUT: React.CSSProperties = {
   width: "100%",
-  background: "#0d1117",
-  border: "1px solid #30363d",
+  background: "var(--bg)",
+  border: "1px solid var(--line)",
   borderRadius: 6,
-  color: "#f0f6fc",
+  color: "var(--text)",
   fontSize: 13,
   lineHeight: 1.6,
   padding: "6px 10px",
@@ -23,22 +24,22 @@ const INPUT: React.CSSProperties = {
   resize: "vertical",
 };
 
-const LABEL: React.CSSProperties = { fontSize: 12, color: "#8b949e", fontWeight: 500 };
-const HINT: React.CSSProperties = { fontSize: 11, color: "#6e7681", marginTop: 3, lineHeight: 1.4 };
+const LABEL: React.CSSProperties = { fontSize: 12, color: "var(--muted)", fontWeight: 500 };
+const HINT: React.CSSProperties = { fontSize: 11, color: "var(--muted)", marginTop: 3, lineHeight: 1.4 };
 const SECTION: React.CSSProperties = {
   fontSize: 13,
-  color: "#a371f7",
+  color: "var(--text)",
   fontWeight: 600,
   marginBottom: 12,
   display: "flex",
   alignItems: "center",
-  justifyContent: "space-between",
-  borderBottom: "1px solid #21262d",
+  gap: 8,
+  borderBottom: "1px solid var(--line-soft)",
   paddingBottom: 6,
 };
 const CARD: React.CSSProperties = {
-  backgroundColor: "#12171f",
-  border: "1px solid #30363d",
+  backgroundColor: "var(--panel)",
+  border: "1px solid var(--line)",
   borderRadius: 8,
   padding: "14px 16px",
   marginBottom: 14,
@@ -49,8 +50,8 @@ const ROW: React.CSSProperties = { display: "flex", gap: 6, alignItems: "center"
 const REMOVE_BUTTON: React.CSSProperties = {
   padding: "3px 6px",
   fontSize: 11,
-  color: "#f85149",
-  border: "1px solid #f8514933",
+  color: "var(--bad)",
+  border: "1px solid rgba(217, 124, 109, 0.200)",
   borderRadius: 4,
   background: "transparent",
   cursor: "pointer",
@@ -281,8 +282,8 @@ const ListEditor: React.FC<{
       style={{
         padding: "3px 8px",
         fontSize: 11,
-        color: "#58a6ff",
-        border: "1px dashed #58a6ff44",
+        color: "var(--accent)",
+        border: "1px dashed rgba(201, 169, 107, 0.267)",
         borderRadius: 4,
         marginTop: 6,
         cursor: "pointer",
@@ -413,7 +414,8 @@ export const KernelEditor: React.FC<{
       <div style={CARD}>
         <div style={SECTION}>
           <span>🏷️ 作品身份与题材调性</span>
-          <span style={{ fontSize: 11, color: "#8b949e", fontWeight: "normal" }}>
+          <Badge tone="accent">✎ 可编辑</Badge>
+          <span style={{ fontSize: 11, color: "var(--muted)", fontWeight: "normal", marginLeft: "auto" }}>
             书名、核心题材、复合元素与风格基调
           </span>
         </div>
@@ -487,6 +489,7 @@ export const KernelEditor: React.FC<{
                 workingVersion={workingVersion}
                 onUpdated={onRefreshEnvelope}
                 style={{ marginBottom: 0, height: "100%" }}
+                onCancel={(original) => setIdentity("secondary_genres", original)}
                 customEditor={
                   <ListEditor
                     items={kernel.story_identity.secondary_genres}
@@ -506,6 +509,7 @@ export const KernelEditor: React.FC<{
                 workingVersion={workingVersion}
                 onUpdated={onRefreshEnvelope}
                 style={{ marginBottom: 0, height: "100%" }}
+                onCancel={(original) => setIdentity("narrative_mechanisms", original)}
                 customEditor={
                   <ListEditor
                     items={kernel.story_identity.narrative_mechanisms ?? []}
@@ -526,6 +530,7 @@ export const KernelEditor: React.FC<{
                 workingVersion={workingVersion}
                 onUpdated={onRefreshEnvelope}
                 style={{ marginBottom: 0, height: "100%" }}
+                onCancel={(original) => setIdentity("narrative_tone", original)}
                 customEditor={
                   <ListEditor
                     items={kernel.story_identity.narrative_tone}
@@ -565,7 +570,8 @@ export const KernelEditor: React.FC<{
       <div style={CARD}>
         <div style={SECTION}>
           <span>🎯 故事核心前提与悬念动力</span>
-          <span style={{ fontSize: 11, color: "#8b949e", fontWeight: "normal" }}>
+          <Badge tone="accent">✎ 可编辑</Badge>
+          <span style={{ fontSize: 11, color: "var(--muted)", fontWeight: "normal", marginLeft: "auto" }}>
             一句话核心设定、全书对抗焦点与终极悬念
           </span>
         </div>
@@ -665,7 +671,8 @@ export const KernelEditor: React.FC<{
       <div style={CARD}>
         <div style={SECTION}>
           <span>👤 主角核心设定档案</span>
-          <span style={{ fontSize: 11, color: "#8b949e", fontWeight: "normal" }}>
+          <Badge tone="accent">✎ 可编辑</Badge>
+          <span style={{ fontSize: 11, color: "var(--muted)", fontWeight: "normal", marginLeft: "auto" }}>
             开局定位、主线行动目标、深层动机与失败代价
           </span>
         </div>
@@ -763,7 +770,8 @@ export const KernelEditor: React.FC<{
       <div style={CARD}>
         <div style={SECTION}>
           <span>⚙️ 叙事运转引擎</span>
-          <span style={{ fontSize: 11, color: "#8b949e", fontWeight: "normal" }}>
+          <Badge tone="accent">✎ 可编辑</Badge>
+          <span style={{ fontSize: 11, color: "var(--muted)", fontWeight: "normal", marginLeft: "auto" }}>
             基础规则运作、推进驱动与危机升级三支柱
           </span>
         </div>
@@ -857,7 +865,8 @@ export const KernelEditor: React.FC<{
       <div style={CARD}>
         <div style={SECTION}>
           <span>✨ 读者承诺与情绪体验</span>
-          <span style={{ fontSize: 11, color: "#8b949e", fontWeight: "normal" }}>
+          <Badge tone="accent">✎ 可编辑</Badge>
+          <span style={{ fontSize: 11, color: "var(--muted)", fontWeight: "normal", marginLeft: "auto" }}>
             核心体感爽点与情绪曲线张力
           </span>
         </div>
@@ -927,7 +936,8 @@ export const KernelEditor: React.FC<{
       <div style={CARD}>
         <div style={SECTION}>
           <span>🎁 核心戏剧回报模式清单</span>
-          <span style={{ fontSize: 11, color: "#8b949e", fontWeight: "normal" }}>
+          <Badge tone="accent">✎ 可编辑</Badge>
+          <span style={{ fontSize: 11, color: "var(--muted)", fontWeight: "normal", marginLeft: "auto" }}>
             2~4 项阶段性爽点、揭秘与高光验收标准
           </span>
         </div>
@@ -947,7 +957,7 @@ export const KernelEditor: React.FC<{
             renderView={
               <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                 {kernel.core_payoffs.length === 0 && (
-                  <div style={{ fontSize: 12, color: "#6e7681", fontStyle: "italic", padding: "6px 8px" }}>
+                  <div style={{ fontSize: 12, color: "var(--muted)", fontStyle: "italic", padding: "6px 8px" }}>
                     （暂无戏剧回报条目，点击进入编辑添加）
                   </div>
                 )}
@@ -955,10 +965,10 @@ export const KernelEditor: React.FC<{
                   <div
                     key={`view-payoff-${index}`}
                     style={{
-                      border: "1px solid #21262d",
+                      border: "1px solid var(--line-soft)",
                       borderRadius: 6,
                       padding: "8px 12px",
-                      backgroundColor: "#0d111766",
+                      backgroundColor: "rgba(14, 15, 17, 0.400)",
                       display: "grid",
                       gridTemplateColumns: "1fr 1fr",
                       gap: 12,
@@ -966,38 +976,38 @@ export const KernelEditor: React.FC<{
                   >
                     <div>
                       <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 4 }}>
-                        <span style={{ fontSize: 12, fontWeight: 600, color: "#a371f7" }}>
+                        <span style={{ fontSize: 12, fontWeight: 600, color: "var(--accent)" }}>
                           回报 {item.payoff_id || `p${index + 1}`}
                         </span>
-                        <span style={{ fontSize: 10, color: "#8b949e", backgroundColor: "#21262d", padding: "1px 6px", borderRadius: 3 }}>
+                        <span style={{ fontSize: 10, color: "var(--muted)", backgroundColor: "var(--panel-2)", padding: "1px 6px", borderRadius: 3 }}>
                           {item.category}
                         </span>
                       </div>
-                      <div style={{ fontSize: 13, color: "#f0f6fc", lineHeight: 1.5 }}>
+                      <div style={{ fontSize: 13, color: "var(--text)", lineHeight: 1.5 }}>
                         {item.payoff || "（未填写具体回报模式）"}
                       </div>
                       {item.reader_expectation && (
-                        <div style={{ fontSize: 11, color: "#8b949e", marginTop: 4 }}>
+                        <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 4 }}>
                           🎯 读者期待：{item.reader_expectation}
                         </div>
                       )}
                     </div>
                     <div>
-                      <div style={{ fontSize: 11, color: "#8b949e", marginBottom: 4 }}>验收标准：</div>
+                      <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 4 }}>验收标准：</div>
                       <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
                         {(item.completion_criteria ?? []).length === 0 ? (
-                          <span style={{ fontSize: 11, color: "#6e7681" }}>（无）</span>
+                          <span style={{ fontSize: 11, color: "var(--muted)" }}>（无）</span>
                         ) : (
                           (item.completion_criteria ?? []).map((c, cIdx) => (
                             <span
                               key={cIdx}
                               style={{
-                                backgroundColor: "#21262d",
-                                border: "1px solid #30363d",
+                                backgroundColor: "var(--panel-2)",
+                                border: "1px solid var(--line)",
                                 borderRadius: 4,
                                 padding: "1px 6px",
                                 fontSize: 11,
-                                color: "#c9d1d9",
+                                color: "var(--text)",
                               }}
                             >
                               ✓ {c}
@@ -1010,17 +1020,18 @@ export const KernelEditor: React.FC<{
                 ))}
               </div>
             }
+            onCancel={(original) => set("core_payoffs", original)}
             customEditor={
               <div>
                 {kernel.core_payoffs.map((item, index) => (
                   <div
                     key={`payoff-${index}`}
                     style={{
-                      border: "1px solid #21262d",
+                      border: "1px solid var(--line-soft)",
                       borderRadius: 6,
                       padding: "10px 14px",
                       marginBottom: 10,
-                      backgroundColor: "#0d1117",
+                      backgroundColor: "var(--bg)",
                     }}
                   >
                     <div
@@ -1029,22 +1040,22 @@ export const KernelEditor: React.FC<{
                         justifyContent: "space-between",
                         alignItems: "center",
                         marginBottom: 8,
-                        borderBottom: "1px solid #21262d",
+                        borderBottom: "1px solid var(--line-soft)",
                         paddingBottom: 4,
                       }}
                     >
                       <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                        <span style={{ fontSize: 12, fontWeight: 600, color: "#a371f7" }}>
+                        <span style={{ fontSize: 12, fontWeight: 600, color: "var(--accent)" }}>
                           回报 {item.payoff_id || `p${index + 1}`}
                         </span>
-                        <span style={{ fontSize: 11, color: "#8b949e" }}>
+                        <span style={{ fontSize: 11, color: "var(--muted)" }}>
                           [{item.category}]
                         </span>
                       </div>
                       <button
                         type="button"
                         className="ghost"
-                        style={{ padding: "2px 8px", fontSize: 11, color: "#f85149" }}
+                        style={{ padding: "2px 8px", fontSize: 11, color: "var(--bad)" }}
                         onClick={() =>
                           onChange({
                             ...kernel,
@@ -1106,8 +1117,8 @@ export const KernelEditor: React.FC<{
                   style={{
                     padding: "4px 12px",
                     fontSize: 12,
-                    color: "#58a6ff",
-                    border: "1px dashed #58a6ff44",
+                    color: "var(--accent)",
+                    border: "1px dashed rgba(201, 169, 107, 0.267)",
                     borderRadius: 4,
                   }}
                   onClick={() =>
@@ -1137,11 +1148,11 @@ export const KernelEditor: React.FC<{
               <div
                 key={`payoff-${index}`}
                 style={{
-                  border: "1px solid #21262d",
+                  border: "1px solid var(--line-soft)",
                   borderRadius: 6,
                   padding: "10px 14px",
                   marginBottom: 10,
-                  backgroundColor: "#0d1117",
+                  backgroundColor: "var(--bg)",
                 }}
               >
                 <div
@@ -1150,22 +1161,22 @@ export const KernelEditor: React.FC<{
                     justifyContent: "space-between",
                     alignItems: "center",
                     marginBottom: 8,
-                    borderBottom: "1px solid #21262d",
+                    borderBottom: "1px solid var(--line-soft)",
                     paddingBottom: 4,
                   }}
                 >
                   <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                    <span style={{ fontSize: 12, fontWeight: 600, color: "#a371f7" }}>
+                    <span style={{ fontSize: 12, fontWeight: 600, color: "var(--accent)" }}>
                       回报 {item.payoff_id || `p${index + 1}`}
                     </span>
-                    <span style={{ fontSize: 11, color: "#8b949e" }}>
+                    <span style={{ fontSize: 11, color: "var(--muted)" }}>
                       [{item.category}]
                     </span>
                   </div>
                   <button
                     type="button"
                     className="ghost"
-                    style={{ padding: "2px 8px", fontSize: 11, color: "#f85149" }}
+                    style={{ padding: "2px 8px", fontSize: 11, color: "var(--bad)" }}
                     onClick={() =>
                       onChange({
                         ...kernel,
@@ -1227,8 +1238,8 @@ export const KernelEditor: React.FC<{
               style={{
                 padding: "4px 12px",
                 fontSize: 12,
-                color: "#58a6ff",
-                border: "1px dashed #58a6ff44",
+                color: "var(--accent)",
+                border: "1px dashed rgba(201, 169, 107, 0.267)",
                 borderRadius: 4,
               }}
               onClick={() =>
@@ -1257,7 +1268,8 @@ export const KernelEditor: React.FC<{
       <div style={CARD}>
         <div style={SECTION}>
           <span>🏁 矛盾破局与终局走向</span>
-          <span style={{ fontSize: 11, color: "#8b949e", fontWeight: "normal" }}>
+          <Badge tone="accent">✎ 可编辑</Badge>
+          <span style={{ fontSize: 11, color: "var(--muted)", fontWeight: "normal", marginLeft: "auto" }}>
             全书核心矛盾破局路径与结局情感落点
           </span>
         </div>
@@ -1328,7 +1340,8 @@ export const KernelEditor: React.FC<{
       <div style={CARD}>
         <div style={SECTION}>
           <span>🛡️ 创作边界与硬护栏</span>
-          <span style={{ fontSize: 11, color: "#8b949e", fontWeight: "normal" }}>
+          <Badge tone="accent">✎ 可编辑</Badge>
+          <span style={{ fontSize: 11, color: "var(--muted)", fontWeight: "normal", marginLeft: "auto" }}>
             不可篡改的核心事实（左）与严格禁止的创作雷区（右）
           </span>
         </div>
@@ -1348,6 +1361,7 @@ export const KernelEditor: React.FC<{
                 hint="忠实于用户原始事实与指令，AI 绝不篡改"
                 onUpdated={onRefreshEnvelope}
                 style={{ marginBottom: 0, height: "100%" }}
+                onCancel={(original) => setBoundaries("must_preserve", original)}
                 customEditor={
                   <ListEditor
                     items={kernel.creative_boundaries.must_preserve}
@@ -1367,6 +1381,7 @@ export const KernelEditor: React.FC<{
                 hint="作者明确禁止的雷区与避坑毒点"
                 onUpdated={onRefreshEnvelope}
                 style={{ marginBottom: 0, height: "100%" }}
+                onCancel={(original) => setBoundaries("must_avoid", original)}
                 customEditor={
                   <ListEditor
                     items={kernel.creative_boundaries.must_avoid}
@@ -1398,7 +1413,8 @@ export const KernelEditor: React.FC<{
       <div style={CARD}>
         <div style={SECTION}>
           <span>❓ 关键未知问题 (Open Questions)</span>
-          <span style={{ fontSize: 11, color: "#8b949e", fontWeight: "normal" }}>
+          <Badge tone="accent">✎ 可编辑</Badge>
+          <span style={{ fontSize: 11, color: "var(--muted)", fontWeight: "normal", marginLeft: "auto" }}>
             影响后续世界观与架构的关键留白事项
           </span>
         </div>
@@ -1418,39 +1434,39 @@ export const KernelEditor: React.FC<{
             renderView={
               <div>
                 {(kernel.open_questions ?? []).length === 0 && (
-                  <div style={{ fontSize: 12, color: "#6e7681", fontStyle: "italic", padding: "6px 8px" }}>
+                  <div style={{ fontSize: 12, color: "var(--muted)", fontStyle: "italic", padding: "6px 8px" }}>
                     （暂无关键未知问题，全书核心要素均已确立）
                   </div>
                 )}
                 <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(340px, 1fr))", gap: 10 }}>
                   {(kernel.open_questions ?? []).map((item, index) => {
                     const badgeColor =
-                      item.importance === "high" ? "#f85149" : item.importance === "medium" ? "#d29922" : "#8b949e";
+                      item.importance === "high" ? "var(--bad)" : item.importance === "medium" ? "var(--warn)" : "var(--muted)";
                     const badgeText =
                       item.importance === "high" ? "🔴 核心" : item.importance === "medium" ? "🟡 中等" : "⚪ 次要";
                     return (
                       <div
                         key={`view-q-${index}`}
                         style={{
-                          border: "1px solid #21262d",
+                          border: "1px solid var(--line-soft)",
                           borderRadius: 6,
                           padding: "8px 12px",
-                          backgroundColor: "#0d111766",
+                          backgroundColor: "rgba(14, 15, 17, 0.400)",
                         }}
                       >
                         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
-                          <span style={{ fontSize: 12, fontWeight: 600, color: "#58a6ff" }}>
+                          <span style={{ fontSize: 12, fontWeight: 600, color: "var(--accent)" }}>
                             问题 {item.question_id || `q${index + 1}`}
                           </span>
                           <span style={{ fontSize: 10, color: badgeColor, border: `1px solid ${badgeColor}44`, padding: "1px 6px", borderRadius: 3 }}>
                             {badgeText}
                           </span>
                         </div>
-                        <div style={{ fontSize: 13, color: "#f0f6fc", lineHeight: 1.5, marginBottom: 4 }}>
+                        <div style={{ fontSize: 13, color: "var(--text)", lineHeight: 1.5, marginBottom: 4 }}>
                           {item.question || "（未填写具体问题）"}
                         </div>
                         {item.reason && (
-                          <div style={{ fontSize: 11, color: "#8b949e", marginBottom: 4 }}>
+                          <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 4 }}>
                             留白原因：{item.reason}
                           </div>
                         )}
@@ -1460,12 +1476,12 @@ export const KernelEditor: React.FC<{
                               <span
                                 key={rfIdx}
                                 style={{
-                                  backgroundColor: "#161b22",
-                                  border: "1px solid #30363d",
+                                  backgroundColor: "var(--panel)",
+                                  border: "1px solid var(--line)",
                                   borderRadius: 3,
                                   padding: "1px 6px",
                                   fontSize: 10,
-                                  color: "#7ee787",
+                                  color: "var(--good)",
                                   fontFamily: "monospace",
                                 }}
                               >
@@ -1480,10 +1496,11 @@ export const KernelEditor: React.FC<{
                 </div>
               </div>
             }
+            onCancel={(original) => set("open_questions", original)}
             customEditor={
               <div>
                 {(kernel.open_questions ?? []).length === 0 && (
-                  <div style={{ fontSize: 12, color: "#6e7681", marginBottom: 8, fontStyle: "italic" }}>
+                  <div style={{ fontSize: 12, color: "var(--muted)", marginBottom: 8, fontStyle: "italic" }}>
                     （暂无关键未知问题，全书核心要素均已确立）
                   </div>
                 )}
@@ -1492,10 +1509,10 @@ export const KernelEditor: React.FC<{
                     <div
                       key={`question-${index}`}
                       style={{
-                        border: "1px solid #21262d",
+                        border: "1px solid var(--line-soft)",
                         borderRadius: 6,
                         padding: "10px 12px",
-                        backgroundColor: "#0d1117",
+                        backgroundColor: "var(--bg)",
                       }}
                     >
                       <div
@@ -1504,11 +1521,11 @@ export const KernelEditor: React.FC<{
                           justifyContent: "space-between",
                           alignItems: "center",
                           marginBottom: 8,
-                          borderBottom: "1px solid #21262d",
+                          borderBottom: "1px solid var(--line-soft)",
                           paddingBottom: 4,
                         }}
                       >
-                        <span style={{ fontSize: 12, fontWeight: 600, color: "#58a6ff" }}>
+                        <span style={{ fontSize: 12, fontWeight: 600, color: "var(--accent)" }}>
                           问题 {item.question_id || `q${index + 1}`}
                         </span>
                         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
@@ -1528,7 +1545,7 @@ export const KernelEditor: React.FC<{
                           <button
                             type="button"
                             className="ghost"
-                            style={{ padding: "2px 6px", fontSize: 11, color: "#f85149" }}
+                            style={{ padding: "2px 6px", fontSize: 11, color: "var(--bad)" }}
                             onClick={() =>
                               onChange({
                                 ...kernel,
@@ -1567,8 +1584,8 @@ export const KernelEditor: React.FC<{
                   style={{
                     padding: "4px 12px",
                     fontSize: 12,
-                    color: "#58a6ff",
-                    border: "1px dashed #58a6ff44",
+                    color: "var(--accent)",
+                    border: "1px dashed rgba(201, 169, 107, 0.267)",
                     borderRadius: 4,
                     marginTop: 10,
                   }}
@@ -1596,7 +1613,7 @@ export const KernelEditor: React.FC<{
         ) : (
           <div>
             {(kernel.open_questions ?? []).length === 0 && (
-              <div style={{ fontSize: 12, color: "#6e7681", marginBottom: 8, fontStyle: "italic" }}>
+              <div style={{ fontSize: 12, color: "var(--muted)", marginBottom: 8, fontStyle: "italic" }}>
                 （暂无关键未知问题，全书核心要素均已确立）
               </div>
             )}
@@ -1605,10 +1622,10 @@ export const KernelEditor: React.FC<{
                 <div
                   key={`question-${index}`}
                   style={{
-                    border: "1px solid #21262d",
+                    border: "1px solid var(--line-soft)",
                     borderRadius: 6,
                     padding: "10px 12px",
-                    backgroundColor: "#0d1117",
+                    backgroundColor: "var(--bg)",
                   }}
                 >
                   <div
@@ -1617,11 +1634,11 @@ export const KernelEditor: React.FC<{
                       justifyContent: "space-between",
                       alignItems: "center",
                       marginBottom: 8,
-                      borderBottom: "1px solid #21262d",
+                      borderBottom: "1px solid var(--line-soft)",
                       paddingBottom: 4,
                     }}
                   >
-                    <span style={{ fontSize: 12, fontWeight: 600, color: "#58a6ff" }}>
+                    <span style={{ fontSize: 12, fontWeight: 600, color: "var(--accent)" }}>
                       问题 {item.question_id || `q${index + 1}`}
                     </span>
                     <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
@@ -1641,7 +1658,7 @@ export const KernelEditor: React.FC<{
                       <button
                         type="button"
                         className="ghost"
-                        style={{ padding: "2px 6px", fontSize: 11, color: "#f85149" }}
+                        style={{ padding: "2px 6px", fontSize: 11, color: "var(--bad)" }}
                         onClick={() =>
                           onChange({
                             ...kernel,
@@ -1680,8 +1697,8 @@ export const KernelEditor: React.FC<{
               style={{
                 padding: "4px 12px",
                 fontSize: 12,
-                color: "#58a6ff",
-                border: "1px dashed #58a6ff44",
+                color: "var(--accent)",
+                border: "1px dashed rgba(201, 169, 107, 0.267)",
                 borderRadius: 4,
                 marginTop: 10,
               }}
@@ -1707,7 +1724,7 @@ export const KernelEditor: React.FC<{
         )}
       </div>
 
-      <div style={{ fontSize: 11, color: "#6e7681", textAlign: "center", marginTop: 4 }}>
+      <div style={{ fontSize: 11, color: "var(--muted)", textAlign: "center", marginTop: 4 }}>
         Story Kernel 作为全书最底层的核心源头，为后续世界设定、人物关系、叙事架构和正文创作提供唯一不变的硬依据。
       </div>
     </div>

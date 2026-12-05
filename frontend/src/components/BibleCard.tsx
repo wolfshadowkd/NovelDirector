@@ -1,8 +1,19 @@
 import React, { useState } from "react";
 import type { NovelBibleV0, RoleTier } from "../types";
-import { Badge } from "./ui";
+import {
+  Badge,
+  BODY_TEXT as BODY,
+  FieldRow as ReadOnlyField,
+  MUTED_TEXT as MUTED,
+  PANEL_STYLE,
+  ITEM_STYLE,
+  SectionHead,
+} from "./ui";
 import { EditableFieldCard } from "./EditableFieldCard";
 
+/** 共享版式基元：故事圣经是全站第一个换过来的页面，其余页面复用同一套。 */
+const PANEL = PANEL_STYLE;
+const ITEM = ITEM_STYLE;
 type BibleTabId = "world" | "characters" | "power" | "factions" | "mysteries";
 
 /**
@@ -26,49 +37,6 @@ function roleTierMeta(tier?: string | null) {
   return (tier && ROLE_TIER_META[tier as RoleTier]) || UNKNOWN_TIER;
 }
 
-const CARD: React.CSSProperties = {
-  backgroundColor: "#12171f",
-  border: "1px solid #30363d",
-  borderRadius: 8,
-  padding: "14px 16px",
-  marginBottom: 14,
-};
-
-const SECTION: React.CSSProperties = {
-  fontSize: 13,
-  color: "#a371f7",
-  fontWeight: 600,
-  marginBottom: 12,
-  display: "flex",
-  alignItems: "center",
-  justifyContent: "space-between",
-  borderBottom: "1px solid #21262d",
-  paddingBottom: 6,
-};
-
-const ITEM_CARD: React.CSSProperties = {
-  backgroundColor: "#161b22",
-  border: "1px solid #21262d",
-  borderRadius: 6,
-  padding: "12px 14px",
-  boxSizing: "border-box",
-  display: "flex",
-  flexDirection: "column",
-};
-
-const MUTED: React.CSSProperties = {
-  color: "#8b949e",
-  fontSize: 12,
-  lineHeight: 1.5,
-};
-
-const BODY: React.CSSProperties = {
-  color: "#c9d1d9",
-  fontSize: 13,
-  lineHeight: 1.6,
-  whiteSpace: "pre-wrap",
-};
-
 function text(val: any): string {
   if (val === null || val === undefined) return "";
   if (typeof val === "string") return val;
@@ -77,44 +45,181 @@ function text(val: any): string {
   return String(val);
 }
 
-const FieldRow: React.FC<{ label: string; value?: any; style?: React.CSSProperties }> = ({ label, value, style }) => {
-  const content = text(value);
-  if (!content) return null;
-  return (
-    <div style={{ marginBottom: 6, ...style }}>
-      <span style={{ fontSize: 12, color: "#8b949e", fontWeight: 500 }}>{label}：</span>
-      <span style={BODY}>{content}</span>
-    </div>
-  );
+/* ------------------------------------------------------------------ 枚举中文名
+   v3 的枚举字段落库是英文标识（`fictional` / `supernatural` / `late`）。
+   直接摆到界面上等于让作者读 schema。这里只做「看得懂」这一件事，
+   值本身是只读的——枚举字段不给自由文本编辑，写错一个字母就会被读库时的
+   `_coerce_enums` 静默兜底成第一档，作者以为自己改成功了。 */
+
+const WORLD_TYPE_LABEL: Record<string, string> = {
+  realistic: "现实",
+  fictional: "虚构",
+  alternate_history: "架空历史",
+  multiverse: "多重宇宙",
+  other: "其他",
 };
 
+const RULE_DOMAIN_LABEL: Record<string, string> = {
+  physical: "物理",
+  social: "社会",
+  biological: "生物",
+  supernatural: "超自然",
+  technological: "科技",
+  economic: "经济",
+  other: "其他",
+};
+
+const RULE_SCOPE_LABEL: Record<string, string> = {
+  universal: "全域",
+  regional: "区域",
+  faction_specific: "势力专属",
+};
+
+const POWER_CATEGORY_LABEL: Record<string, string> = {
+  supernatural: "超自然",
+  tech: "科技",
+  cultivation: "修真",
+  martial: "武学",
+  none: "无",
+  power_progression: "力量进阶",
+  special_ability: "特殊能力",
+  goldfinger_system: "金手指系统",
+  social_hierarchy: "社会层级",
+  other: "其他",
+};
+
+const ITEM_TYPE_LABEL: Record<string, string> = {
+  weapon: "武器",
+  tool: "工具",
+  relic: "遗物",
+  artifact: "人造奇物",
+  ordinary: "普通物",
+  goldfinger_carrier: "金手指载体",
+  key_artifact: "关键奇物",
+  clue_item: "线索物证",
+  resource: "资源",
+  other: "其他",
+};
+
+const REVEAL_STAGE_LABEL: Record<string, string> = {
+  early: "早期",
+  mid: "中期",
+  late: "后期",
+  climax: "高潮",
+  finale: "结局",
+};
+
+const ANCHOR_LABEL: Record<string, string> = {
+  core: "核心",
+  recurring: "反复出场",
+  background: "背景",
+};
+
+const IMPORTANCE_LABEL: Record<string, string> = {
+  high: "核心",
+  medium: "次要",
+  low: "次要",
+};
+
+const enumLabel = (map: Record<string, string>, value?: string | null): string =>
+  (value && map[value]) || text(value);
+
 /**
- * 骨架阶段还没生成的字段，折叠成一行说明。
+ * 骨架阶段还没生成的字段，合并成**每个分区一行**说明。
  *
- * 这些字段属于**扩写期**（见后端 `bible_spec.py` 的 `expansion_fields`），
- * 骨架阶段渲染出来只会是一排「（空）」——作者看到的是「坏了」，而不是
- * 「还没轮到」。列出来比藏起来好：知道第 5 步会补什么，才敢往下走。
+ * 原来每张人物卡、每条关系、每个体系各挂一个虚线框，一屏能出现十几个——
+ * 信息量只有一句「第 5 步会补」，却把真正的设定挤得很散。
+ * 现在这一行会把**所有**待补字段逐个点名，避免「折叠」变成「看不见」。
  */
-const DeferredNote: React.FC<{ items: string[]; style?: React.CSSProperties }> = ({
+const DeferredLine: React.FC<{ items: string[]; style?: React.CSSProperties }> = ({
   items,
   style,
 }) => (
   <div
     style={{
       fontSize: 11,
-      color: "#8b949e",
+      color: "var(--muted)",
       lineHeight: 1.6,
-      padding: "5px 8px",
-      backgroundColor: "#0d111766",
-      border: "1px dashed #30363d",
-      borderRadius: 4,
+      padding: "4px 8px",
+      borderLeft: "2px solid var(--line)",
+      marginTop: 6,
       ...style,
     }}
   >
-    ⏳ 待扩写：{items.join(" / ")}
-    <span style={{ color: "#6e7681" }}>　（确认初始状态后自动补齐）</span>
+    ⏳ 待第 5 步补全：{items.join(" · ")}
   </div>
 );
+
+/**
+ * 子结构块。`voice_profile` / `background` / `civilization` / `structure` 这些
+ * 嵌套对象如果不分组，二十来行字段会摊成一坨，看不出哪几行是同一个概念的。
+ */
+const SubBlock: React.FC<{
+  icon?: string;
+  title: string;
+  hint?: string;
+  children: React.ReactNode;
+}> = ({ icon, title, hint, children }) => (
+  <div style={{ marginTop: 10, paddingTop: 8, borderTop: "1px dashed var(--line-soft)" }}>
+    <div
+      style={{
+        display: "flex",
+        alignItems: "baseline",
+        gap: 6,
+        flexWrap: "wrap",
+        marginBottom: 2,
+      }}
+    >
+      <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-soft)" }}>
+        {icon ? `${icon} ` : ""}
+        {title}
+      </span>
+      {hint && <span style={{ fontSize: 11, color: "var(--muted)" }}>{hint}</span>}
+    </div>
+    {children}
+  </div>
+);
+
+/**
+ * 标识与交叉引用。
+ *
+ * `character_id` / `base_location_id` / `related_rule_ids` 这类字段作者不该天天看，
+ * 但「页面上到底有没有」是另一回事——它们决定了改一条规则之后谁会跟着失效。
+ * 压成一行等宽小字放卡片底部：看得见、不抢视线、也不用给它们留编辑入口。
+ */
+const RefLine: React.FC<{ items: Array<[string, any]> }> = ({ items }) => {
+  const shown = items.filter(([, value]) => {
+    if (value === null || value === undefined) return false;
+    if (Array.isArray(value)) return value.length > 0;
+    return text(value).trim() !== "";
+  });
+  if (shown.length === 0) return null;
+  return (
+    <div
+      style={{
+        marginTop: 8,
+        paddingTop: 6,
+        borderTop: "1px solid var(--line-soft)",
+        display: "flex",
+        flexWrap: "wrap",
+        gap: "2px 12px",
+        fontSize: 10.5,
+        color: "var(--muted)",
+        fontFamily: "var(--mono)",
+        lineHeight: 1.6,
+      }}
+    >
+      {shown.map(([label, value]) => (
+        <span key={label}>
+          <span style={{ opacity: 0.7 }}>{label}</span>
+          <span style={{ marginLeft: 4, color: "var(--text-soft)" }}>
+            {Array.isArray(value) ? value.map(text).join(" / ") : text(value)}
+          </span>
+        </span>
+      ))}
+    </div>
+  );
+};
 
 export const BibleCard: React.FC<{
   bible: NovelBibleV0;
@@ -128,6 +233,8 @@ export const BibleCard: React.FC<{
    * 默认 `full`：字段一律照常渲染（回看、终审、其他调用方行为不变）。
    */
   phase?: "skeleton" | "full";
+  /** 模块扩写进度等状态条，挂在概览卡内部，避免另起一块挤在正文下方。 */
+  statusExtra?: React.ReactNode;
 }> = ({
   bible,
   projectId,
@@ -136,9 +243,11 @@ export const BibleCard: React.FC<{
   isConfirmedDoc,
   onRefreshEnvelope,
   phase = "full",
+  statusExtra,
 }) => {
   const b = bible || {};
   const skeleton = phase === "skeleton";
+  const full = !skeleton;
   const isConfirmed = isConfirmedDoc ?? (b.lifecycle_status === "confirmed");
   const world = b.world || {};
   const worldRules = world.world_rules || b.world_rules || [];
@@ -151,6 +260,11 @@ export const BibleCard: React.FC<{
   const mysteries = b.mystery_registry || [];
   const commonKnowledge = b.common_knowledge_baseline || [];
   const unresolved = b.unresolved_items || [];
+
+  /** 规则在旧形状里可能挂在 `world.world_rules`，也可能挂在顶层。 */
+  const rulesBase = world.world_rules ? "world.world_rules" : "world_rules";
+  /** `era` 兼容老数据的一句字符串，取不到对象就当没有。 */
+  const era = world.era && typeof world.era === "object" ? world.era : null;
 
   // 建立角色 ID -> 名字映射
   const charMap: Record<string, string> = {};
@@ -171,7 +285,15 @@ export const BibleCard: React.FC<{
   const [activeTab, setActiveTab] = useState<BibleTabId>("world");
   const [viewMode, setViewMode] = useState<"tabs" | "all">("tabs");
 
-  const hasWorldBase = Boolean(world.background || world.setting || world.macro_environment || world.world_state_premise);
+  const hasWorldBase = Boolean(
+    world.name ||
+      world.core_premise ||
+      world.background ||
+      world.setting ||
+      world.summary ||
+      world.macro_environment ||
+      world.world_state_premise,
+  );
   const hasMysteryLeak = mysteries.some((m) => Boolean(m.truth_summary));
   const highUnresolvedCount = unresolved.filter((u) => u.importance === "high").length;
 
@@ -231,7 +353,10 @@ export const BibleCard: React.FC<{
       id: "mysteries",
       icon: "🔮",
       label: "谜题与基线",
-      countLabel: unresolved.length > 0 ? `${mysteries.length}谜·${unresolved.length}未决` : `${mysteries.length}谜·${commonKnowledge.length}常`,
+      countLabel:
+        unresolved.length > 0
+          ? `${mysteries.length}谜·${unresolved.length}未决`
+          : `${mysteries.length}谜·${commonKnowledge.length}常`,
       hasAlert: hasMysteryLeak || highUnresolvedCount > 0 || unresolved.length > 0,
       alertTone: hasMysteryLeak ? "danger" : "warn",
     },
@@ -239,15 +364,56 @@ export const BibleCard: React.FC<{
 
   const showTab = (id: BibleTabId) => viewMode === "all" || activeTab === id;
 
+  const canEdit = Boolean(projectId);
+
+  /** 一个字段：能编辑时是可点击修改的紧凑行，不能编辑时是同样版式的只读行。 */
+  const showField = (
+    fieldPath: string,
+    label: string,
+    value: any,
+    opts: {
+      multiline?: boolean;
+      rows?: number;
+      span?: boolean;
+      /** 只展示不给编辑入口（枚举、派生字段）。 */
+      readOnly?: boolean;
+    } = {},
+  ) => {
+    const style = opts.span ? { gridColumn: "1 / -1" as const } : undefined;
+    if (!canEdit || opts.readOnly) {
+      return <ReadOnlyField key={fieldPath} label={label} value={value} style={style} />;
+    }
+    return (
+      <EditableFieldCard
+        key={fieldPath}
+        projectId={projectId}
+        docType="bible"
+        fieldPath={fieldPath}
+        label={label}
+        value={value}
+        sourceType={fieldSources[fieldPath]}
+        isConfirmedDoc={isConfirmed}
+        workingVersion={workingVersion}
+        multiline={opts.multiline}
+        rows={opts.rows}
+        onUpdated={onRefreshEnvelope}
+        variant="inline"
+        style={style}
+      />
+    );
+  };
+
+  const grid = (children: React.ReactNode, columns = "1fr 1fr") => (
+    <div style={{ display: "grid", gridTemplateColumns: columns, gap: 2 }}>{children}</div>
+  );
+
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-      {/* 顶部精简总览 + 视图切换 + Tab 导航栏 */}
+    <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+      {/* 概览：阶段 / 规模 / 视图切换 / 分区导航 / 模块进度 */}
       <div
         style={{
-          backgroundColor: "#12171f",
-          border: "1px solid #30363d",
-          borderRadius: 8,
-          padding: "10px 14px",
+          ...PANEL,
+          padding: "12px 14px",
           display: "flex",
           flexDirection: "column",
           gap: 10,
@@ -262,58 +428,53 @@ export const BibleCard: React.FC<{
             gap: 8,
           }}
         >
-          <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", fontSize: 12, color: "#8b949e" }}>
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 8,
+              flexWrap: "wrap",
+              fontSize: 12,
+              color: "var(--muted)",
+            }}
+          >
             {/* 骨架阶段按「模块完整度」算必然偏低（常识基线、关系网这些本来就是扩写才写），
                 摆一个 4/10 只会让人以为坏了。这里换成阶段说明。 */}
             {skeleton ? (
-              <span style={{ color: "#d2a8ff" }}>🦴 骨架阶段 · 细节待第 5 步补全</span>
+              <span style={{ color: "var(--accent)" }}>🦴 骨架阶段 · 细节待第 5 步补全</span>
             ) : (
               <span>
-                模块完整度 <strong style={{ color: "#f0f6fc" }}>{filledModules}/10</strong>
+                模块完整度 <strong style={{ color: "var(--text)" }}>{filledModules}/10</strong>
               </span>
             )}
-            <span>·</span>
+            <span style={{ color: "var(--line)" }}>|</span>
             <span>{characters.length} 位人物</span>
-            <span>·</span>
             <span>{worldRules.length} 条法则</span>
             {unresolved.length > 0 && (
-              <>
-                <span>·</span>
-                <span style={{ color: highUnresolvedCount > 0 ? "#d29922" : "#8b949e" }}>
-                  {unresolved.length} 条未决设定
-                </span>
-              </>
+              <span style={{ color: highUnresolvedCount > 0 ? "var(--warn)" : "var(--muted)" }}>
+                {unresolved.length} 条未决设定
+              </span>
             )}
             {hasMysteryLeak && (
-              <>
-                <span>·</span>
-                <span style={{ color: "#f85149", fontWeight: 600 }}>存在谜底泄露风险</span>
-              </>
+              <span style={{ color: "var(--bad)", fontWeight: 600 }}>存在谜底泄露风险</span>
             )}
           </div>
 
           <button
             type="button"
+            className="ghost"
             onClick={() => setViewMode((m) => (m === "tabs" ? "all" : "tabs"))}
-            style={{
-              backgroundColor: viewMode === "all" ? "#a371f722" : "#161b22",
-              border: `1px solid ${viewMode === "all" ? "#a371f7" : "#30363d"}`,
-              color: viewMode === "all" ? "#d2a8ff" : "#8b949e",
-              borderRadius: 6,
-              padding: "4px 10px",
-              fontSize: 12,
-              cursor: "pointer",
-            }}
+            style={{ fontSize: 12, padding: "3px 10px" }}
           >
             {viewMode === "tabs" ? "📜 平铺全文" : "📑 分页视图"}
           </button>
         </div>
 
         {viewMode === "tabs" && (
-          <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
             {tabs.map((tab) => {
               const isActive = activeTab === tab.id;
-              const dotColor = tab.alertTone === "danger" ? "#f85149" : "#d29922";
+              const dotColor = tab.alertTone === "danger" ? "var(--bad)" : "var(--warn)";
               return (
                 <button
                   key={tab.id}
@@ -323,42 +484,35 @@ export const BibleCard: React.FC<{
                     display: "inline-flex",
                     alignItems: "center",
                     gap: 6,
-                    padding: "6px 12px",
+                    padding: "5px 10px",
                     borderRadius: 6,
-                    border: `1px solid ${isActive ? "#a371f7" : "#30363d"}`,
-                    backgroundColor: isActive ? "#a371f720" : "#161b22",
-                    color: isActive ? "#f0f6fc" : tab.muted ? "#6e7681" : "#c9d1d9",
+                    border: `1px solid ${isActive ? "rgba(201, 169, 107, 0.5)" : "var(--line-soft)"}`,
+                    backgroundColor: isActive ? "var(--accent-soft)" : "transparent",
+                    color: tab.muted && !isActive ? "var(--muted)" : "var(--text)",
                     fontSize: 13,
-                    fontWeight: isActive ? 600 : 500,
+                    fontWeight: isActive ? 600 : 400,
                     cursor: "pointer",
                     position: "relative",
-                    transition: "all 0.15s ease",
+                    opacity: tab.muted && !isActive ? 0.55 : 1,
+                    transition: "background 0.15s ease, border-color 0.15s ease",
                   }}
                 >
                   <span>{tab.icon}</span>
                   <span>{tab.label}</span>
-                  <span
-                    style={{
-                      fontSize: 11,
-                      padding: "1px 6px",
-                      borderRadius: 10,
-                      backgroundColor: isActive ? "#a371f733" : "#21262d",
-                      color: isActive ? "#d2a8ff" : "#8b949e",
-                      fontWeight: 500,
-                    }}
-                  >
+                  <span style={{ fontSize: 11, color: "var(--muted)", fontFamily: "var(--mono)" }}>
                     {tab.countLabel}
                   </span>
                   {tab.hasAlert && (
                     <span
-                      title={tab.alertTone === "danger" ? "存在需处理的警告" : "存在待完善或未决事项"}
+                      title={
+                        tab.alertTone === "danger" ? "存在需处理的警告" : "存在待完善或未决事项"
+                      }
                       style={{
-                        width: 7,
-                        height: 7,
+                        width: 6,
+                        height: 6,
                         borderRadius: "50%",
                         backgroundColor: dotColor,
                         display: "inline-block",
-                        marginLeft: 2,
                       }}
                     />
                   )}
@@ -367,782 +521,1279 @@ export const BibleCard: React.FC<{
             })}
           </div>
         )}
+
+        {statusExtra}
       </div>
 
-      {/* Tab 1: 🌍 世界与法则（世界基础 + 物理法则 + 核心地标） */}
+      {/* Tab 1: 🌍 世界与法则 */}
       {showTab("world") && (
         <>
-          {/* 1. 世界基础与宏观环境 */}
-      <div style={CARD}>
-        <div style={SECTION}>
-          <span>🌍 世界基础与宏观环境</span>
-          <span style={{ fontSize: 11, color: "#8b949e", fontWeight: "normal" }}>
-            {skeleton ? "世界前提与核心法则" : "时代背景、科技等级与宏观局势"}
-          </span>
-        </div>
-
-        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
-          {projectId ? (
-            <>
-              <EditableFieldCard
-                projectId={projectId}
-                docType="bible"
-                fieldPath="world.background"
-                label="世界背景设定"
-                value={world.background || world.setting || ""}
-                sourceType={fieldSources["world.background"]}
-                isConfirmedDoc={isConfirmed}
-                workingVersion={workingVersion}
-                multiline
-                rows={3}
-                onUpdated={onRefreshEnvelope}
-                style={{ marginBottom: 0, height: "100%" }}
-              />
-              {skeleton ? (
-                <DeferredNote items={["时代与科技等级"]} style={{ height: "100%", boxSizing: "border-box", display: "flex", alignItems: "center" }} />
-              ) : (
-                <EditableFieldCard
-                  projectId={projectId}
-                  docType="bible"
-                  fieldPath="world.era_and_tech_level"
-                  label="时代与科技等级"
-                  value={world.era_and_tech_level ?? ""}
-                  sourceType={fieldSources["world.era_and_tech_level"]}
-                  isConfirmedDoc={isConfirmed}
-                  workingVersion={workingVersion}
-                  multiline
-                  rows={3}
-                  onUpdated={onRefreshEnvelope}
-                  style={{ marginBottom: 0, height: "100%" }}
-                />
+          <div style={PANEL}>
+            <SectionHead
+              icon="🌍"
+              title="世界基础与宏观环境"
+              hint={skeleton ? "世界前提与核心法则" : "时代背景、文明形态与空间格局"}
+              editable
+            />
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 2 }}>
+              {showField("world.name", "世界名称", world.name ?? "")}
+              {showField("world.world_type", "世界类型", enumLabel(WORLD_TYPE_LABEL, world.world_type), {
+                readOnly: true,
+              })}
+              {showField("world.core_premise", "核心前提", world.core_premise ?? "", {
+                multiline: true,
+                rows: 3,
+                span: true,
+              })}
+              {showField(
+                "world.background",
+                "世界背景（历史成因）",
+                world.background ?? "",
+                { multiline: true, rows: 4, span: true },
               )}
-            </>
-          ) : (
-            <>
-              <div style={ITEM_CARD}>
-                <div style={{ fontWeight: 600, fontSize: 12, color: "#8b949e", marginBottom: 4 }}>世界背景设定</div>
-                <div style={BODY}>{world.background || world.setting || "（未设定）"}</div>
-              </div>
-              {skeleton ? (
-                <DeferredNote items={["时代与科技等级"]} style={{ height: "100%", boxSizing: "border-box", display: "flex", alignItems: "center" }} />
-              ) : (
-                <div style={ITEM_CARD}>
-                  <div style={{ fontWeight: 600, fontSize: 12, color: "#8b949e", marginBottom: 4 }}>时代与科技等级</div>
-                  <div style={BODY}>{world.era_and_tech_level || "（未设定）"}</div>
+              {showField(
+                "world.setting",
+                "当前世界表象（地理与社会）",
+                world.setting ?? "",
+                { multiline: true, rows: 4, span: true },
+              )}
+              {showField(
+                "world.summary",
+                "一句话推介",
+                world.summary ?? "",
+                { multiline: true, rows: 2, span: true },
+              )}
+              {full && showField("world.era.name", "时代名称", era?.name ?? "")}
+              {full &&
+                showField(
+                  "world.era.description",
+                  "时代与科技等级",
+                  era?.description || world.era_and_tech_level || "",
+                  { multiline: true, rows: 3 },
+                )}
+              {full &&
+                showField(
+                  "world.environment.description",
+                  "宏观环境与社会局势",
+                  world.environment?.description || world.macro_environment || "",
+                  { multiline: true, rows: 3, span: true },
+                )}
+              {full &&
+                showField(
+                  "world.environment.key_features",
+                  "环境关键特征",
+                  world.environment?.key_features ?? [],
+                  { multiline: true, rows: 3, span: true },
+                )}
+              {full && (
+                <SubBlock icon="🏛️" title="文明形态">
+                  {grid(
+                    <>
+                      {showField(
+                        "world.civilization.development_level",
+                        "文明发展程度",
+                        world.civilization?.development_level ?? "",
+                        { multiline: true, rows: 2 },
+                      )}
+                      {showField(
+                        "world.civilization.social_structure",
+                        "社会结构",
+                        world.civilization?.social_structure ?? "",
+                        { multiline: true, rows: 2 },
+                      )}
+                      {showField(
+                        "world.civilization.institutions",
+                        "制度与机构",
+                        world.civilization?.institutions ?? [],
+                        { multiline: true, rows: 3, span: true },
+                      )}
+                    </>,
+                  )}
+                </SubBlock>
+              )}
+              {full && (
+                <SubBlock icon="🗺️" title="空间格局">
+                  {grid(
+                    <>
+                      {showField(
+                        "world.spatial_structure.description",
+                        "空间格局描述",
+                        world.spatial_structure?.description ?? "",
+                        { multiline: true, rows: 2 },
+                      )}
+                      {showField(
+                        "world.spatial_structure.regions",
+                        "地理分区",
+                        world.spatial_structure?.regions ?? [],
+                        { multiline: true, rows: 2 },
+                      )}
+                    </>,
+                  )}
+                </SubBlock>
+              )}
+              {full && (
+                <div style={{ padding: "5px 8px", minWidth: 0, gridColumn: "1 / -1" }}>
+                  <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 2 }}>
+                    危机成因与生存环境
+                  </div>
+                  {world.apocalypse?.cause || world.apocalypse?.survival_environment ? (
+                    <>
+                      {world.apocalypse?.cause && (
+                        <ReadOnlyField
+                          label="末世成因"
+                          value={world.apocalypse.cause}
+                          lock
+                          style={{ padding: 0 }}
+                        />
+                      )}
+                      {world.apocalypse?.survival_environment && (
+                        <ReadOnlyField
+                          label="生存环境"
+                          value={world.apocalypse.survival_environment}
+                          lock
+                          style={{ padding: 0 }}
+                        />
+                      )}
+                    </>
+                  ) : (
+                    <div style={{ ...MUTED, fontStyle: "italic" }}>常规世界观，无宏观毁灭性危机</div>
+                  )}
                 </div>
               )}
-            </>
-          )}
-        </div>
-
-        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12, marginTop: 12 }}>
-          {skeleton ? (
-            <DeferredNote items={["宏观环境与社会局势"]} style={{ height: "100%", boxSizing: "border-box", display: "flex", alignItems: "center" }} />
-          ) : projectId ? (
-            <EditableFieldCard
-              projectId={projectId}
-              docType="bible"
-              fieldPath="world.macro_environment"
-              label="宏观环境与社会局势"
-              value={world.macro_environment || world.world_state_premise || ""}
-              sourceType={fieldSources["world.macro_environment"]}
-              isConfirmedDoc={isConfirmed}
-              workingVersion={workingVersion}
-              multiline
-              rows={3}
-              onUpdated={onRefreshEnvelope}
-              style={{ marginBottom: 0, height: "100%" }}
-            />
-          ) : (
-            <div style={ITEM_CARD}>
-              <div style={{ fontWeight: 600, fontSize: 12, color: "#8b949e", marginBottom: 4 }}>宏观环境与社会局势</div>
-              <div style={BODY}>{world.macro_environment || world.world_state_premise || "（未设定）"}</div>
             </div>
-          )}
+            {skeleton && (
+              <DeferredLine
+                items={[
+                  "时代与科技等级",
+                  "宏观环境与社会局势",
+                  "环境关键特征",
+                  "文明形态（发展程度 / 社会结构 / 制度与机构）",
+                  "空间格局（描述 / 地理分区）",
+                ]}
+              />
+            )}
+            <RefLine
+              items={[
+                ["world_id", world.world_id],
+              ]}
+            />
+          </div>
 
-          <div style={ITEM_CARD}>
-            <div style={{ fontWeight: 600, fontSize: 12, color: "#8b949e", marginBottom: 4 }}>危机成因与生存环境</div>
-            {world.apocalypse?.cause || world.apocalypse?.survival_environment ? (
-              <>
-                {world.apocalypse?.cause && <FieldRow label="末世成因" value={world.apocalypse.cause} />}
-                {world.apocalypse?.survival_environment && (
-                  <FieldRow label="生存环境" value={world.apocalypse.survival_environment} />
-                )}
-              </>
+          <div style={PANEL}>
+            <SectionHead
+              icon="📏"
+              title="客观世界物理与运转法则"
+              count={worldRules.length}
+              hint="不可篡改的底层法则、生效条件与硬性约束"
+              editable
+            />
+            {skeleton && (
+              <DeferredLine
+                items={["生效条件", "生效后发生什么", "已确定的例外", "关联规则"]}
+                style={{ marginTop: 0, marginBottom: 8 }}
+              />
+            )}
+            {worldRules.length === 0 ? (
+              <div style={{ ...MUTED, fontStyle: "italic" }}>暂无独立规则记录</div>
             ) : (
-              <div style={{ ...MUTED, fontStyle: "italic" }}>常规世界观，无宏观毁灭性危机</div>
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "repeat(auto-fit, minmax(340px, 1fr))",
+                  gap: 10,
+                }}
+              >
+                {worldRules.map((rule, idx) => {
+                  const rid = text(rule.rule_id) || `rule_${idx + 1}`;
+                  const base = `${rulesBase}.${rid}`;
+                  return (
+                    <div key={rule.rule_id || `rule-${idx}`} style={ITEM}>
+                      <div
+                        style={{
+                          display: "flex",
+                          justifyContent: "space-between",
+                          alignItems: "center",
+                          gap: 8,
+                          flexWrap: "wrap",
+                          marginBottom: 4,
+                          paddingBottom: 6,
+                          borderBottom: "1px solid var(--line-soft)",
+                        }}
+                      >
+                        <span style={{ fontWeight: 600, color: "var(--text)", fontSize: 13 }}>
+                          {text(rule.name) || `规则 ${idx + 1}`}
+                        </span>
+                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                          {rule.domain && (
+                            <Badge tone="neutral">{enumLabel(RULE_DOMAIN_LABEL, rule.domain)}</Badge>
+                          )}
+                          {rule.scope && (
+                            <Badge tone="accent">
+                              范围: {enumLabel(RULE_SCOPE_LABEL, rule.scope)}
+                            </Badge>
+                          )}
+                        </div>
+                      </div>
+                      {showField(
+                        `${base}.description`,
+                        "规则陈述",
+                        text(rule.description) || text(rule.rule),
+                        { multiline: true, rows: 3, span: true },
+                      )}
+                      {full &&
+                        showField(`${base}.conditions`, "生效条件", rule.conditions ?? [], {
+                          multiline: true,
+                          rows: 2,
+                          span: true,
+                        })}
+                      {full &&
+                        showField(`${base}.effects`, "生效后发生什么", rule.effects ?? [], {
+                          multiline: true,
+                          rows: 2,
+                          span: true,
+                        })}
+                      {full &&
+                        showField(`${base}.exceptions`, "已确定的例外", rule.exceptions ?? [], {
+                          multiline: true,
+                          rows: 2,
+                          span: true,
+                        })}
+                      {rule.absolute_limits && (
+                        <div
+                          style={{
+                            marginTop: 6,
+                            padding: "4px 8px",
+                            backgroundColor: "var(--bad-soft)",
+                            borderLeft: "2px solid var(--bad)",
+                            borderRadius: 4,
+                          }}
+                        >
+                          {showField(
+                            `${base}.absolute_limits`,
+                            "硬约束（绝对做不到）",
+                            text(rule.absolute_limits),
+                            { multiline: true, rows: 3, span: true },
+                          )}
+                        </div>
+                      )}
+                      <RefLine
+                        items={[
+                          ["rule_id", rule.rule_id],
+                          ["related_rule_ids", rule.related_rule_ids],
+                        ]}
+                      />
+                    </div>
+                  );
+                })}
+              </div>
             )}
           </div>
-        </div>
-      </div>
 
-      {/* 2. 客观世界规则 (World Rules - Responsive 2-Col Grid) */}
-      <div style={CARD}>
-        <div style={SECTION}>
-          <span>📏 客观世界物理与运转法则 ({worldRules.length})</span>
-          <span style={{ fontSize: 11, color: "#8b949e", fontWeight: "normal" }}>
-            不可篡改的底层法则、作用范围与硬性约束
-          </span>
-        </div>
-
-        {worldRules.length === 0 ? (
-          <div style={{ ...MUTED, fontStyle: "italic", padding: "6px 8px" }}>暂无独立规则记录</div>
-        ) : (
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))", gap: 12 }}>
-            {worldRules.map((rule, idx) => (
-              <div key={rule.rule_id || `rule-${idx}`} style={ITEM_CARD}>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
-                  <span style={{ fontWeight: 600, color: "#58a6ff", fontSize: 13 }}>
-                    {text(rule.name) || `规则 ${idx + 1}`}
-                  </span>
-                  {rule.scope && <Badge tone="neutral">范围: {text(rule.scope)}</Badge>}
-                </div>
-                <div style={{ ...BODY, flex: 1 }}>{text(rule.description) || text(rule.rule)}</div>
-                {rule.absolute_limits && (
-                  <div
-                    style={{
-                      marginTop: 8,
-                      padding: "4px 8px",
-                      backgroundColor: "#f8514915",
-                      border: "1px solid #f8514933",
-                      borderRadius: 4,
-                      fontSize: 12,
-                    }}
-                  >
-                    <span style={{ color: "#f85149", fontWeight: 600 }}>硬约束：</span>
-                    <span style={{ color: "#ff7b72" }}>{text(rule.absolute_limits)}</span>
-                  </div>
-                )}
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
-
-          {/* 3. 核心地标 (Locations - Responsive Grid) */}
-          <div style={CARD}>
-            <div style={SECTION}>
-              <span>🗺️ 核心地标 ({locations.length})</span>
-              <span style={{ fontSize: 11, color: "#8b949e", fontWeight: "normal" }}>地形气候与战略舞台</span>
-            </div>
+          <div style={PANEL}>
+            <SectionHead
+              icon="🗺️"
+              title="核心地标"
+              count={locations.length}
+              hint="地形气候、感官锚点与战略舞台"
+              editable
+            />
+            {skeleton && (
+              <DeferredLine
+                items={["地形气候", "感官锚点", "稳定特征", "通行条件"]}
+                style={{ marginTop: 0, marginBottom: 8 }}
+              />
+            )}
             {locations.length === 0 ? (
-              <div style={{ ...MUTED, fontStyle: "italic", padding: "6px 8px" }}>暂无重要地标</div>
+              <div style={{ ...MUTED, fontStyle: "italic" }}>暂无重要地标</div>
             ) : (
-              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))", gap: 12 }}>
-                {locations.map((loc, idx) => (
-                  <div key={loc.location_id || `loc-${idx}`} style={ITEM_CARD}>
-                    <div style={{ fontWeight: 600, color: "#79c0ff", marginBottom: 4 }}>{loc.name}</div>
-                    <FieldRow label="地形气候" value={loc.terrain_and_climate} />
-                    <FieldRow label="感官锚点" value={loc.sensory_detail} />
-                    <FieldRow label="稳定特征" value={loc.stable_features} />
-                    <FieldRow label="通行条件" value={loc.access_conditions} />
-                    <FieldRow label="战略价值" value={loc.strategic_value} />
-                  </div>
-                ))}
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "repeat(auto-fit, minmax(300px, 1fr))",
+                  gap: 10,
+                }}
+              >
+                {locations.map((loc, idx) => {
+                  const lid = text(loc.location_id) || `loc_${idx + 1}`;
+                  const base = `locations.${lid}`;
+                  return (
+                    <div key={loc.location_id || `loc-${idx}`} style={ITEM}>
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 8,
+                          flexWrap: "wrap",
+                          marginBottom: 4,
+                          paddingBottom: 6,
+                          borderBottom: "1px solid var(--line-soft)",
+                        }}
+                      >
+                        <span style={{ fontWeight: 600, color: "var(--text)", fontSize: 13 }}>
+                          {loc.name}
+                        </span>
+                        {loc.location_type && <Badge tone="neutral">{loc.location_type}</Badge>}
+                      </div>
+                      {showField(`${base}.location_type`, "地标类型", loc.location_type ?? "")}
+                      {/* `features` 在 v3 里恒为空（正本是 `stable_features`），
+                          老项目迁移过来的数据可能只有它，非空时才补一行。 */}
+                      {loc.features && (
+                        <ReadOnlyField label="地标特征（旧字段）" value={loc.features} lock />
+                      )}
+                      {showField(`${base}.strategic_value`, "战略价值", loc.strategic_value ?? "")}
+                      {full &&
+                        showField(
+                          `${base}.terrain_and_climate`,
+                          "地形气候",
+                          loc.terrain_and_climate ?? "",
+                          { multiline: true, rows: 2, span: true },
+                        )}
+                      {full &&
+                        showField(`${base}.sensory_detail`, "感官锚点", loc.sensory_detail ?? "", {
+                          multiline: true,
+                          rows: 2,
+                          span: true,
+                        })}
+                      {full &&
+                        showField(`${base}.stable_features`, "稳定特征", loc.stable_features ?? [], {
+                          multiline: true,
+                          rows: 2,
+                          span: true,
+                        })}
+                      {full &&
+                        showField(
+                          `${base}.access_conditions`,
+                          "通行条件",
+                          loc.access_conditions ?? [],
+                          { multiline: true, rows: 2, span: true },
+                        )}
+                      <RefLine
+                        items={[
+                          ["location_id", loc.location_id],
+                          ["connected_location_ids", loc.connected_location_ids],
+                          ["related_rule_ids", loc.related_rule_ids],
+                        ]}
+                      />
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>
         </>
       )}
 
-      {/* Tab 3: ⚡ 力量与物品（力量体系 + 关键物品） */}
-      {showTab("power") && (
+      {/* Tab 2: 👤 人物与关系 */}
+      {showTab("characters") && (
         <>
-          {/* 3. 能力与力量体系 (Power Systems) */}
-      <div style={CARD}>
-        <div style={SECTION}>
-          <span>⚡ 力量体系与超凡机制 ({powerSystems.length})</span>
-          <span style={{ fontSize: 11, color: "#8b949e", fontWeight: "normal" }}>
-            核心运转逻辑、阶层划分与代价法则
-          </span>
-        </div>
-
-        {powerSystems.length === 0 ? (
-          <div style={{ ...MUTED, fontStyle: "italic", padding: "6px 8px" }}>
-            非超凡/无修炼体系题材，能力体系留空
-          </div>
-        ) : (
-          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-            {powerSystems.map((ps, idx) => (
-              <div key={ps.system_id || `ps-${idx}`} style={ITEM_CARD}>
-                <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 8, borderBottom: "1px solid #21262d", paddingBottom: 6 }}>
-                  <span style={{ fontWeight: 600, color: "#d2a8ff", fontSize: 14 }}>
-                    {text(ps.name) || `体系 ${idx + 1}`}
-                  </span>
-                  {ps.category && <Badge tone="accent">{ps.category}</Badge>}
-                </div>
-
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
-                  <div>
-                    <div style={{ fontWeight: 600, fontSize: 12, color: "#8b949e", marginBottom: 4 }}>核心运作机制</div>
-                    <div style={BODY}>{ps.core_mechanic || ps.core_function || "（未设定）"}</div>
-                  </div>
-
-                  <div>
-                    <div style={{ fontWeight: 600, fontSize: 12, color: "#8b949e", marginBottom: 4 }}>绝对法则与施展代价</div>
-                    {/* 代价（limitations_and_costs）是骨架字段，边界（hard_rules）是扩写字段。
-                        两者混在一栏时，骨架阶段会只显示「无特殊施展代价」——把已经写好的
-                        代价藏了起来，反而像是没写。 */}
-                    {ps.limitations_and_costs && ps.limitations_and_costs.length > 0 && (
-                      <>
-                        <div style={{ fontSize: 11, color: "#8b949e", marginBottom: 2 }}>代价与限制</div>
-                        <ul style={{ margin: "0 0 6px 16px", padding: 0, ...BODY }}>
-                          {ps.limitations_and_costs.map((cost: string, cIdx: number) => (
-                            <li key={`lc-${cIdx}`}>{cost}</li>
-                          ))}
-                        </ul>
-                      </>
-                    )}
-                    {skeleton ? (
-                      <DeferredNote items={["硬边界"]} style={{ marginTop: 4 }} />
-                    ) : ps.hard_rules && ps.hard_rules.length > 0 ? (
-                      <>
-                        <div style={{ fontSize: 11, color: "#8b949e", marginBottom: 2 }}>绝对边界</div>
-                        <ul style={{ margin: "0 0 0 16px", padding: 0, ...BODY }}>
-                          {ps.hard_rules.map((rule, rIdx) => (
-                            <li key={`hr-${rIdx}`}>{rule}</li>
-                          ))}
-                        </ul>
-                      </>
-                    ) : (
-                      <div style={{ ...MUTED, fontStyle: "italic" }}>无额外硬边界</div>
-                    )}
-                  </div>
-                </div>
-
-                {ps.tier_system && ps.tier_system.length > 0 && (
-                  <div style={{ marginTop: 12 }}>
-                    <div style={{ fontWeight: 600, fontSize: 12, color: "#8b949e", marginBottom: 6 }}>阶层与境界划分</div>
-                    <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 8 }}>
-                      {ps.tier_system.map((tier, tIdx) => (
-                        <div
-                          key={`tier-${tIdx}`}
+          <div style={PANEL}>
+            <SectionHead
+              icon="👤"
+              title="核心人物档案"
+              count={characters.length}
+              hint={skeleton ? "身份、目标与记忆点" : "身份、性格特质与声线指纹"}
+              editable
+            />
+            {skeleton && (
+              <DeferredLine
+                items={[
+                  "外貌特征",
+                  "初始技能",
+                  "性格特质",
+                  "稳定特质",
+                  "过往经历（出身 / 关键履历）",
+                  "声线指纹（口吻 / 句式 / 用词 / 情绪 / 对话习惯 / 口头禅 / 区分度）",
+                ]}
+                style={{ marginTop: 0, marginBottom: 8 }}
+              />
+            )}
+            {characters.length === 0 ? (
+              <div style={{ ...MUTED, fontStyle: "italic" }}>尚未建立角色档案</div>
+            ) : (
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "repeat(auto-fit, minmax(400px, 1fr))",
+                  gap: 12,
+                }}
+              >
+                {characters.map((c, idx) => {
+                  const cid = text(c.character_id || `char-${idx + 1}`);
+                  const base = `characters.${cid}`;
+                  const voice = c.voice_profile || null;
+                  const bg = c.background || null;
+                  return (
+                    <div key={c.character_id || `char-${idx}`} style={ITEM}>
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 8,
+                          flexWrap: "wrap",
+                          paddingBottom: 8,
+                          borderBottom: "1px solid var(--line-soft)",
+                        }}
+                      >
+                        {/* 名字曾经被挤成一列竖排的单字：加 nowrap 之后换行由 flex-wrap 决定。 */}
+                        <span
                           style={{
-                            backgroundColor: "#0d1117",
-                            border: "1px solid #30363d",
-                            borderRadius: 6,
-                            padding: "8px 10px",
+                            fontWeight: 600,
+                            fontSize: 15,
+                            color: "var(--text)",
+                            whiteSpace: "nowrap",
                           }}
                         >
-                          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
-                            <span style={{ fontWeight: 600, color: "#d2a8ff", fontSize: 12 }}>{tier.tier_name}</span>
-                            {tier.cost_or_limits && (
-                              <span style={{ fontSize: 11, color: "#f85149" }}>限制: {tier.cost_or_limits}</span>
+                          {c.name}
+                        </span>
+                        <Badge tone={roleTierMeta(c.role_tier).tone}>
+                          {roleTierMeta(c.role_tier).label}
+                        </Badge>
+                        {c.gender && <Badge tone="neutral">{c.gender}</Badge>}
+                        {c.age && <Badge tone="neutral">{c.age}</Badge>}
+                        {c.narrative_anchor && (
+                          <Badge tone="neutral">
+                            锚点: {enumLabel(ANCHOR_LABEL, c.narrative_anchor)}
+                          </Badge>
+                        )}
+                      </div>
+
+                      <div style={{ marginTop: 6 }}>
+                        {grid(
+                          <>
+                            {showField(`${base}.gender`, "性别", c.gender ?? "")}
+                            {showField(`${base}.age`, "年龄", c.age ?? "")}
+                            {showField(
+                              `${base}.public_identity`,
+                              "社会身份",
+                              c.public_identity || c.identity || "",
                             )}
-                          </div>
-                          <div style={{ fontSize: 12, color: "#8b949e", lineHeight: 1.4 }}>{tier.description}</div>
-                        </div>
-                      ))}
+                            {showField(
+                              `${base}.baseline_goal`,
+                              "初始核心目标",
+                              c.baseline_goal ?? "",
+                            )}
+                            {showField(
+                              `${base}.core_contrast`,
+                              "性格反差 / 记忆点",
+                              c.core_contrast ?? "",
+                              { span: true },
+                            )}
+                            {showField(`${base}.narrative_value`, "叙事功能", c.narrative_value ?? "", {
+                              span: true,
+                            })}
+                            {full &&
+                              showField(
+                                `${base}.appearance`,
+                                "外貌特征与视觉锚点",
+                                c.appearance ?? "",
+                                { multiline: true, rows: 3, span: true },
+                              )}
+                            {full &&
+                              showField(`${base}.personality`, "性格特质", c.personality ?? "", {
+                                multiline: true,
+                                rows: 3,
+                                span: true,
+                              })}
+                            {full &&
+                              showField(
+                                `${base}.initial_abilities_or_skills`,
+                                "初始技能与专长",
+                                c.initial_abilities_or_skills ?? [],
+                                { multiline: true, rows: 3, span: true },
+                              )}
+                            {full &&
+                              showField(`${base}.stable_traits`, "稳定特质", c.stable_traits ?? [], {
+                                multiline: true,
+                                rows: 3,
+                                span: true,
+                              })}
+                          </>,
+                        )}
+                      </div>
+
+                      {full && (
+                        <SubBlock icon="📜" title="过往经历">
+                          {grid(
+                            <>
+                              {showField(
+                                `${base}.background.origin`,
+                                "出身与来历",
+                                bg?.origin ?? "",
+                                { multiline: true, rows: 2, span: true },
+                              )}
+                              {showField(
+                                `${base}.background.key_history`,
+                                "关键履历",
+                                bg?.key_history ?? [],
+                                { multiline: true, rows: 3, span: true },
+                              )}
+                            </>,
+                          )}
+                        </SubBlock>
+                      )}
+
+                      {full && (
+                        <SubBlock icon="🗣️" title="声线指纹" hint="决定这个角色「说话像不像自己」">
+                          {grid(
+                            <>
+                              {showField(
+                                `${base}.voice_profile.speech_style`,
+                                "语言口吻",
+                                voice?.speech_style ?? c.speech_style ?? "",
+                              )}
+                              {showField(
+                                `${base}.voice_profile.sentence_pattern`,
+                                "句式习惯",
+                                voice?.sentence_pattern ?? "",
+                              )}
+                              {showField(
+                                `${base}.voice_profile.vocabulary`,
+                                "用词范围",
+                                voice?.vocabulary ?? "",
+                              )}
+                              {showField(
+                                `${base}.voice_profile.emotional_expression`,
+                                "情绪表达",
+                                voice?.emotional_expression ?? "",
+                              )}
+                              {showField(
+                                `${base}.voice_profile.catchphrase`,
+                                "口头禅",
+                                voice?.catchphrase ?? "",
+                              )}
+                              {showField(
+                                `${base}.voice_profile.dialogue_habits`,
+                                "对话习惯",
+                                voice?.dialogue_habits ?? [],
+                                { multiline: true, rows: 2, span: true },
+                              )}
+                              {showField(
+                                `${base}.voice_profile.voice_distinction`,
+                                "与其他角色的区分度",
+                                voice?.voice_distinction ?? "",
+                                { multiline: true, rows: 3, span: true },
+                              )}
+                            </>,
+                          )}
+                        </SubBlock>
+                      )}
+
+                      <RefLine
+                        items={[
+                          ["character_id", c.character_id],
+                          ["narrative_anchor", c.narrative_anchor],
+                        ]}
+                      />
                     </div>
-                  </div>
-                )}
+                  );
+                })}
               </div>
-            ))}
+            )}
           </div>
-        )}
-      </div>
 
-      {/* 4. 关键物理物品 (Key Items - Responsive Grid) */}
-      <div style={CARD}>
-        <div style={SECTION}>
-          <span>📦 关键物品与遗物清单 ({keyItems.length})</span>
-          <span style={{ fontSize: 11, color: "#8b949e", fontWeight: "normal" }}>
-            关键线索物证、特殊道具与机制载体
-          </span>
-        </div>
+          <div style={PANEL}>
+            <SectionHead
+              icon="🔗"
+              title="人物关系网络"
+              count={relationships.length}
+              hint="双向互动动力、情感羁绊与化学反应"
+              editable
+            />
+            {skeleton && (
+              <DeferredLine
+                items={["情感基石", "相处化学反应"]}
+                style={{ marginTop: 0, marginBottom: 8 }}
+              />
+            )}
+            {relationships.length === 0 ? (
+              <div style={{ ...MUTED, fontStyle: "italic" }}>暂无明确关系</div>
+            ) : (
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "repeat(auto-fit, minmax(340px, 1fr))",
+                  gap: 10,
+                }}
+              >
+                {relationships.map((rel, idx) => {
+                  const namesFromIds =
+                    Array.isArray(rel.character_ids) && rel.character_ids.length > 0
+                      ? rel.character_ids.map((id) => getCharName(id)).filter(Boolean)
+                      : [getCharName(rel.party_a_id), getCharName(rel.party_b_id)].filter(Boolean);
+                  const partyNames =
+                    namesFromIds.length > 0 ? namesFromIds.join(" ⇄ ") : "未知人物";
+                  const rid = rel.relationship_id || `rel_${idx + 1}`;
+                  const base = `relationships.${rid}`;
 
-        {keyItems.length === 0 ? (
-          <div style={{ ...MUTED, fontStyle: "italic", padding: "6px 8px" }}>暂无关键物品建档</div>
-        ) : (
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))", gap: 12 }}>
-            {keyItems.map((item, idx) => (
-              <div key={item.item_id || `item-${idx}`} style={ITEM_CARD}>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
-                  <span style={{ fontWeight: 600, color: "#ffa657", fontSize: 13 }}>
-                    {item.name}
-                  </span>
-                  {item.item_type && <Badge tone="warn">{item.item_type}</Badge>}
-                </div>
-                <FieldRow label="外观特质" value={item.physical_appearance} />
-                <FieldRow label="异常细节" value={item.abnormal_detail} />
-                <FieldRow label="固有属性" value={item.inherent_properties} />
-                <FieldRow label="叙事功能" value={item.narrative_value} />
-                <FieldRow label="来源" value={item.origin} />
-                <FieldRow label="使用条件" value={item.usage_conditions} />
-                <FieldRow label="限制与代价" value={item.limitations} />
-                {item.linked_system_id && (
-                  <div style={{ ...MUTED, marginTop: 4 }}>关联机制: {item.linked_system_id}</div>
-                )}
+                  return (
+                    <div key={`rel-${idx}`} style={ITEM}>
+                      <div
+                        style={{
+                          display: "flex",
+                          justifyContent: "space-between",
+                          alignItems: "center",
+                          gap: 8,
+                          marginBottom: 4,
+                          paddingBottom: 6,
+                          borderBottom: "1px solid var(--line-soft)",
+                        }}
+                      >
+                        <span style={{ fontWeight: 600, color: "var(--text)", fontSize: 13 }}>
+                          {partyNames}
+                        </span>
+                        {rel.relation_label && <Badge tone="accent">{rel.relation_label}</Badge>}
+                      </div>
+                      {showField(
+                        `${base}.relation_label`,
+                        "关系称谓",
+                        text(rel.relation_label || rel.relationship || "盟友"),
+                      )}
+                      {full &&
+                        showField(
+                          `${base}.emotional_foundation`,
+                          "情感基石",
+                          rel.emotional_foundation || rel.emotional_basis || "",
+                          { multiline: true, rows: 2 },
+                        )}
+                      {full &&
+                        showField(
+                          `${base}.interaction_chemistry`,
+                          "相处化学反应",
+                          rel.interaction_chemistry ?? "",
+                          { multiline: true, rows: 2 },
+                        )}
+                      <RefLine
+                        items={[
+                          ["relationship_id", rel.relationship_id],
+                          ["party_a_id", rel.party_a_id],
+                          ["party_b_id", rel.party_b_id],
+                        ]}
+                      />
+                    </div>
+                  );
+                })}
               </div>
-            ))}
+            )}
           </div>
-        )}
-      </div>
+        </>
+      )}
+
+      {/* Tab 3: ⚡ 力量与物品 */}
+      {showTab("power") && (
+        <>
+          <div style={PANEL}>
+            <SectionHead
+              icon="⚡"
+              title="力量体系与超凡机制"
+              count={powerSystems.length}
+              hint="核心运转逻辑、可获得优势、代价边界与阶层划分"
+              editable
+            />
+            {skeleton && (
+              <DeferredLine
+                items={["绝对边界", "力量来源", "进阶方式", "阶层划分"]}
+                style={{ marginTop: 0, marginBottom: 8 }}
+              />
+            )}
+            {powerSystems.length === 0 ? (
+              <div style={{ ...MUTED, fontStyle: "italic" }}>
+                非超凡/无修炼体系题材，能力体系留空
+              </div>
+            ) : (
+              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                {powerSystems.map((ps, idx) => {
+                  const sid = text(ps.system_id) || `ps_${idx + 1}`;
+                  const base = `power_systems.${sid}`;
+                  const costList: string[] = ps.limitations_and_costs ?? [];
+                  const extraHardRules: string[] = (ps.hard_rules ?? []).filter(
+                    (rule: string) => !costList.includes(rule),
+                  );
+                  return (
+                    <div key={ps.system_id || `ps-${idx}`} style={ITEM}>
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 8,
+                          flexWrap: "wrap",
+                          marginBottom: 6,
+                          paddingBottom: 6,
+                          borderBottom: "1px solid var(--line-soft)",
+                        }}
+                      >
+                        <span style={{ fontWeight: 600, color: "var(--text)", fontSize: 14 }}>
+                          {text(ps.name) || `体系 ${idx + 1}`}
+                        </span>
+                        {ps.category && (
+                          <Badge tone="accent">
+                            {enumLabel(POWER_CATEGORY_LABEL, ps.category)}
+                          </Badge>
+                        )}
+                      </div>
+
+                      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 2 }}>
+                        {showField(
+                          `${base}.core_mechanic`,
+                          "核心运作机制",
+                          ps.core_mechanic || ps.core_function || "",
+                          { multiline: true, rows: 3, span: true },
+                        )}
+                        {showField(
+                          `${base}.benefits_or_uses`,
+                          "可获得优势 / 爽点抓手",
+                          ps.benefits_or_uses ?? [],
+                          { multiline: true, rows: 3, span: true },
+                        )}
+                        {full &&
+                          showField(
+                            `${base}.activation_and_rules`,
+                            "力量来源 / 激活条件",
+                            ps.activation_and_rules ?? "",
+                            { multiline: true, rows: 2, span: true },
+                          )}
+                        {full &&
+                          showField(
+                            `${base}.progression_description`,
+                            "进阶方式",
+                            ps.progression_description ?? "",
+                            { multiline: true, rows: 2, span: true },
+                          )}
+                        {showField(
+                          `${base}.limitations_and_costs`,
+                          "代价与限制",
+                          costList,
+                          { multiline: true, rows: 3, span: true },
+                        )}
+                        {full &&
+                          showField(`${base}.hard_rules`, "绝对边界（永远做不到）", extraHardRules, {
+                            multiline: true,
+                            rows: 3,
+                            span: true,
+                          })}
+                      </div>
+
+                      {full && ps.tier_system && ps.tier_system.length > 0 && (
+                        <SubBlock icon="🪜" title="阶层与境界划分">
+                          <div
+                            style={{
+                              display: "grid",
+                              gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))",
+                              gap: 8,
+                            }}
+                          >
+                            {ps.tier_system.map((tier, tIdx) => {
+                              const tbase = `${base}.tier_system[${tIdx}]`;
+                              return (
+                                <div
+                                  key={`tier-${tIdx}`}
+                                  style={{
+                                    backgroundColor: "var(--panel-2)",
+                                    border: "1px solid var(--line-soft)",
+                                    borderRadius: 6,
+                                    padding: "8px 10px",
+                                  }}
+                                >
+                                  <div
+                                    style={{
+                                      display: "flex",
+                                      alignItems: "baseline",
+                                      flexWrap: "wrap",
+                                      gap: 6,
+                                      marginBottom: 2,
+                                    }}
+                                  >
+                                    <span
+                                      style={{
+                                        fontSize: 10.5,
+                                        color: "var(--muted)",
+                                        fontFamily: "var(--mono)",
+                                      }}
+                                    >
+                                      L{tier.tier_level ?? tIdx + 1}
+                                    </span>
+                                    <span
+                                      style={{
+                                        fontWeight: 600,
+                                        color: "var(--text)",
+                                        fontSize: 12,
+                                        whiteSpace: "nowrap",
+                                      }}
+                                    >
+                                      {tier.tier_name}
+                                    </span>
+                                  </div>
+                                  {showField(
+                                    `${tbase}.requirements`,
+                                    "晋级要求",
+                                    tier.requirements ?? [],
+                                    { multiline: true, rows: 2, span: true },
+                                  )}
+                                  {showField(
+                                    `${tbase}.capabilities`,
+                                    "该层能力",
+                                    tier.capabilities ?? [],
+                                    { multiline: true, rows: 2, span: true },
+                                  )}
+                                  {showField(
+                                    `${tbase}.cost_or_limits`,
+                                    "该层限制",
+                                    tier.cost_or_limits ?? "",
+                                    { multiline: true, rows: 2, span: true },
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </SubBlock>
+                      )}
+
+                      <RefLine
+                        items={[
+                          ["system_id", ps.system_id],
+                          ["tiers_or_stages", ps.tiers_or_stages],
+                          ["related_rule_ids", ps.related_rule_ids],
+                        ]}
+                      />
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          <div style={PANEL}>
+            <SectionHead
+              icon="📦"
+              title="关键物品与遗物"
+              count={keyItems.length}
+              hint="关键线索物证、特殊道具与机制载体"
+              editable
+            />
+            {skeleton && (
+              <DeferredLine
+                items={["外观特质", "异常细节", "来历与传说", "使用条件", "限制与代价"]}
+                style={{ marginTop: 0, marginBottom: 8 }}
+              />
+            )}
+            {keyItems.length === 0 ? (
+              <div style={{ ...MUTED, fontStyle: "italic" }}>暂无关键物品建档</div>
+            ) : (
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "repeat(auto-fit, minmax(300px, 1fr))",
+                  gap: 10,
+                }}
+              >
+                {keyItems.map((item, idx) => {
+                  const iid = text(item.item_id) || `item_${idx + 1}`;
+                  const base = `key_items.${iid}`;
+                  return (
+                    <div key={item.item_id || `item-${idx}`} style={ITEM}>
+                      <div
+                        style={{
+                          display: "flex",
+                          justifyContent: "space-between",
+                          alignItems: "center",
+                          gap: 8,
+                          flexWrap: "wrap",
+                          marginBottom: 4,
+                          paddingBottom: 6,
+                          borderBottom: "1px solid var(--line-soft)",
+                        }}
+                      >
+                        <span style={{ fontWeight: 600, color: "var(--text)", fontSize: 13 }}>
+                          {item.name}
+                        </span>
+                        {item.item_type && (
+                          <Badge tone="warn">{enumLabel(ITEM_TYPE_LABEL, item.item_type)}</Badge>
+                        )}
+                      </div>
+                      {showField(`${base}.item_type`, "物品类型", item.item_type ?? "")}
+                      {full &&
+                        showField(
+                          `${base}.physical_appearance`,
+                          "外观特质",
+                          item.physical_appearance,
+                        )}
+                      {full &&
+                        showField(`${base}.abnormal_detail`, "异常细节", item.abnormal_detail)}
+                      {showField(`${base}.inherent_properties`, "固有属性", item.inherent_properties)}
+                      {showField(`${base}.narrative_value`, "叙事功能", item.narrative_value)}
+                      {full &&
+                        showField(
+                          `${base}.origin`,
+                          "来历与传说",
+                          item.origin ?? item.origin_lore ?? "",
+                          { multiline: true, rows: 2, span: true },
+                        )}
+                      {full &&
+                        showField(
+                          `${base}.usage_conditions`,
+                          "使用条件",
+                          item.usage_conditions ?? [],
+                          { multiline: true, rows: 2, span: true },
+                        )}
+                      {full &&
+                        showField(`${base}.limitations`, "限制与代价", item.limitations ?? [], {
+                          multiline: true,
+                          rows: 2,
+                          span: true,
+                        })}
+                      <RefLine
+                        items={[
+                          ["item_id", item.item_id],
+                          ["linked_system_id", item.linked_system_id],
+                          ["related_rule_ids", item.related_rule_ids],
+                        ]}
+                      />
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         </>
       )}
 
       {/* Tab 4: 🏰 核心势力 */}
       {showTab("factions") && (
-        <div style={CARD}>
-          <div style={SECTION}>
-            <span>🏰 核心势力 ({factions.length})</span>
-            <span style={{ fontSize: 11, color: "#8b949e", fontWeight: "normal" }}>阵营宗旨与地缘格局</span>
-          </div>
+        <div style={PANEL}>
+          <SectionHead
+            icon="🏰"
+            title="核心势力"
+            count={factions.length}
+            hint="阵营宗旨、社会地位与组织结构"
+            editable
+          />
+          {skeleton && (
+            <DeferredLine
+              items={[
+                "社会地位",
+                "宗旨与行事准则",
+                "影响力范围",
+                "常用手段",
+                "组织短板",
+                "组织结构（描述 / 职位 / 内部矛盾）",
+              ]}
+              style={{ marginTop: 0, marginBottom: 8 }}
+            />
+          )}
           {factions.length === 0 ? (
-            <div style={{ ...MUTED, fontStyle: "italic", padding: "6px 8px" }}>开篇无外部势力</div>
+            <div style={{ ...MUTED, fontStyle: "italic" }}>开篇无外部势力</div>
           ) : (
-            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(300px, 1fr))", gap: 12 }}>
-              {factions.map((f, idx) => (
-                <div key={f.faction_id || `fac-${idx}`} style={ITEM_CARD}>
-                  <div style={{ fontWeight: 600, color: "#7ee787", marginBottom: 4 }}>{f.name}</div>
-                  <FieldRow label="性质" value={f.nature} />
-                  <FieldRow label="核心诉求" value={f.purpose} />
-                  <FieldRow label="宗旨" value={f.doctrine} />
-                  <FieldRow label="叙事功能" value={f.narrative_value} />
-                  <FieldRow label="常用手段" value={f.methods} />
-                  <FieldRow label="组织短板" value={f.limitations} />
-                </div>
-              ))}
+            <div
+              style={{
+                display: "grid",
+                gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))",
+                gap: 10,
+              }}
+            >
+              {factions.map((f, idx) => {
+                const fid = text(f.faction_id) || `fac_${idx + 1}`;
+                const base = `factions.${fid}`;
+                const structure = f.structure || null;
+                return (
+                  <div key={f.faction_id || `fac-${idx}`} style={ITEM}>
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 8,
+                        flexWrap: "wrap",
+                        marginBottom: 4,
+                        paddingBottom: 6,
+                        borderBottom: "1px solid var(--line-soft)",
+                      }}
+                    >
+                      <span style={{ fontWeight: 600, color: "var(--text)", fontSize: 13 }}>
+                        {f.name}
+                      </span>
+                      {f.faction_type && <Badge tone="neutral">{f.faction_type}</Badge>}
+                    </div>
+                    {showField(`${base}.faction_type`, "势力类型", f.faction_type ?? "")}
+                    {/* `nature` 是旧形状字段，投影时等于 `doctrine or purpose`。
+                        只在 doctrine 没填、它确实带着独立信息时才单独列一行，
+                        否则就是同一段话摆两次。 */}
+                    {f.nature && f.nature !== (f.doctrine ?? "") && (
+                      <ReadOnlyField label="势力性质（旧字段）" value={f.nature} lock />
+                    )}
+                    {full &&
+                      showField(`${base}.social_status`, "社会地位", f.social_status ?? "")}
+                    {showField(`${base}.purpose`, "核心诉求", f.purpose ?? "", {
+                      multiline: true,
+                      rows: 2,
+                      span: true,
+                    })}
+                    {full &&
+                      showField(`${base}.doctrine`, "宗旨与行事准则", f.doctrine ?? "", {
+                        multiline: true,
+                        rows: 2,
+                        span: true,
+                      })}
+                    {showField(`${base}.narrative_value`, "叙事功能", f.narrative_value ?? "", {
+                      span: true,
+                    })}
+                    {full &&
+                      showField(`${base}.influence_scope`, "影响力范围", f.influence_scope ?? "", {
+                        span: true,
+                      })}
+                    {full &&
+                      showField(`${base}.methods`, "常用手段", f.methods ?? [], {
+                        multiline: true,
+                        rows: 2,
+                        span: true,
+                      })}
+                    {full &&
+                      showField(`${base}.limitations`, "组织短板", f.limitations ?? [], {
+                        multiline: true,
+                        rows: 2,
+                        span: true,
+                      })}
+                    {full && (
+                      <SubBlock icon="🏛️" title="组织结构">
+                        {grid(
+                          <>
+                            {showField(
+                              `${base}.structure.description`,
+                              "结构描述",
+                              structure?.description ?? "",
+                              { multiline: true, rows: 2, span: true },
+                            )}
+                            {showField(
+                              `${base}.structure.positions`,
+                              "职位与层级",
+                              structure?.positions ?? [],
+                              { multiline: true, rows: 2, span: true },
+                            )}
+                            {showField(
+                              `${base}.structure.internal_conflicts`,
+                              "内部矛盾",
+                              structure?.internal_conflicts ?? [],
+                              { multiline: true, rows: 2, span: true },
+                            )}
+                          </>,
+                        )}
+                      </SubBlock>
+                    )}
+                    <RefLine
+                      items={[
+                        ["faction_id", f.faction_id],
+                        ["base_location_id", f.base_location_id],
+                      ]}
+                    />
+                  </div>
+                );
+              })}
             </div>
           )}
         </div>
       )}
 
-      {/* Tab 2: 👤 人物与关系（核心人物档案 + 人物关系网络） */}
-      {showTab("characters") && (
-        <>
-          {/* 6. 核心人物档案 (Character Profiles - Responsive Grid) */}
-      <div style={CARD}>
-        <div style={SECTION}>
-          <span>👤 核心人物档案 ({characters.length})</span>
-          <span style={{ fontSize: 11, color: "#8b949e", fontWeight: "normal" }}>
-            开篇关键出场人物身份、性格特质与口吻风格
-          </span>
-        </div>
-
-        {characters.length === 0 ? (
-          <div style={{ ...MUTED, fontStyle: "italic", padding: "6px 8px" }}>尚未建立角色档案</div>
-        ) : (
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(360px, 1fr))", gap: 14 }}>
-            {characters.map((c, idx) => (
-              <div key={c.character_id || `char-${idx}`} style={{ ...ITEM_CARD, padding: "14px 16px" }}>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10, borderBottom: "1px solid #21262d", paddingBottom: 6 }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                    <span style={{ fontWeight: 600, fontSize: 15, color: "#f0f6fc" }}>
-                      {c.name}
-                    </span>
-                    <Badge tone={roleTierMeta(c.role_tier).tone}>
-                      {roleTierMeta(c.role_tier).label}
-                    </Badge>
-                    {c.gender && (
-                      <span style={{ fontSize: 11, color: "#8b949e", backgroundColor: "#21262d", padding: "1px 6px", borderRadius: 4 }}>
-                        {c.gender}
-                      </span>
-                    )}
-                    {c.age && (
-                      <span style={{ fontSize: 11, color: "#8b949e", backgroundColor: "#21262d", padding: "1px 6px", borderRadius: 4 }}>
-                        {c.age}
-                      </span>
-                    )}
-                  </div>
-                  {c.stable_traits && c.stable_traits.length > 0 && (
-                    <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
-                      {c.stable_traits.map((trait, tIdx) => (
-                        <span
-                          key={`trait-${tIdx}`}
-                          style={{
-                            fontSize: 11,
-                            backgroundColor: "#21262d",
-                            border: "1px solid #30363d",
-                            borderRadius: 4,
-                            padding: "1px 6px",
-                            color: "#c9d1d9",
-                          }}
-                        >
-                          {text(trait)}
-                        </span>
-                      ))}
-                    </div>
-                  )}
-                </div>
-
-                {projectId ? (
-                  <>
-                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginBottom: 10 }}>
-                      <EditableFieldCard
-                        projectId={projectId}
-                        docType="bible"
-                        fieldPath={`characters.${c.character_id}.gender`}
-                        label="性别"
-                        value={c.gender ?? ""}
-                        sourceType={fieldSources[`characters.${c.character_id}.gender`]}
-                        isConfirmedDoc={isConfirmed}
-                        workingVersion={workingVersion}
-                        onUpdated={onRefreshEnvelope}
-                        style={{ marginBottom: 0 }}
-                      />
-                      <EditableFieldCard
-                        projectId={projectId}
-                        docType="bible"
-                        fieldPath={`characters.${c.character_id}.age`}
-                        label="年龄"
-                        value={c.age ?? ""}
-                        sourceType={fieldSources[`characters.${c.character_id}.age`]}
-                        isConfirmedDoc={isConfirmed}
-                        workingVersion={workingVersion}
-                        onUpdated={onRefreshEnvelope}
-                        style={{ marginBottom: 0 }}
-                      />
-                    </div>
-
-                    <EditableFieldCard
-                      projectId={projectId}
-                      docType="bible"
-                      fieldPath={`characters.${c.character_id}.core_contrast`}
-                      label="性格反差 / 记忆点"
-                      value={c.core_contrast ?? ""}
-                      sourceType={fieldSources[`characters.${c.character_id}.core_contrast`]}
-                      isConfirmedDoc={isConfirmed}
-                      workingVersion={workingVersion}
-                      onUpdated={onRefreshEnvelope}
-                      style={{ marginBottom: 10 }}
-                    />
-
-                    <EditableFieldCard
-                      projectId={projectId}
-                      docType="bible"
-                      fieldPath={`characters.${c.character_id}.narrative_value`}
-                      label="叙事功能"
-                      value={c.narrative_value ?? ""}
-                      sourceType={fieldSources[`characters.${c.character_id}.narrative_value`]}
-                      isConfirmedDoc={isConfirmed}
-                      workingVersion={workingVersion}
-                      onUpdated={onRefreshEnvelope}
-                      style={{ marginBottom: 10 }}
-                    />
-
-                    {!skeleton && (
-                      <EditableFieldCard
-                        projectId={projectId}
-                        docType="bible"
-                        fieldPath={`characters.${c.character_id}.appearance`}
-                        label="外貌特征与视觉锚点"
-                        value={c.appearance ?? ""}
-                        sourceType={fieldSources[`characters.${c.character_id}.appearance`]}
-                        isConfirmedDoc={isConfirmed}
-                        workingVersion={workingVersion}
-                        multiline
-                        rows={2}
-                        onUpdated={onRefreshEnvelope}
-                        style={{ marginBottom: 10 }}
-                      />
-                    )}
-
-                    <EditableFieldCard
-                      projectId={projectId}
-                      docType="bible"
-                      fieldPath={`characters.${c.character_id}.public_identity`}
-                      label="社会身份"
-                      value={c.public_identity || c.identity || ""}
-                      sourceType={fieldSources[`characters.${c.character_id}.public_identity`]}
-                      isConfirmedDoc={isConfirmed}
-                      workingVersion={workingVersion}
-                      onUpdated={onRefreshEnvelope}
-                      style={{ marginBottom: 10 }}
-                    />
-
-                    <EditableFieldCard
-                      projectId={projectId}
-                      docType="bible"
-                      fieldPath={`characters.${c.character_id}.baseline_goal`}
-                      label="初始核心目标"
-                      value={c.baseline_goal ?? ""}
-                      sourceType={fieldSources[`characters.${c.character_id}.baseline_goal`]}
-                      isConfirmedDoc={isConfirmed}
-                      workingVersion={workingVersion}
-                      onUpdated={onRefreshEnvelope}
-                      style={{ marginBottom: 10 }}
-                    />
-
-                    {!skeleton && (
-                      <EditableFieldCard
-                        projectId={projectId}
-                        docType="bible"
-                        fieldPath={`characters.${c.character_id}.initial_abilities_or_skills`}
-                        label="初始技能与专长"
-                        value={
-                          Array.isArray(c.initial_abilities_or_skills)
-                            ? c.initial_abilities_or_skills.join("、")
-                            : (c.initial_abilities_or_skills ?? "")
-                        }
-                        sourceType={fieldSources[`characters.${c.character_id}.initial_abilities_or_skills`]}
-                        isConfirmedDoc={isConfirmed}
-                        workingVersion={workingVersion}
-                        onUpdated={onRefreshEnvelope}
-                        style={{ marginBottom: 10 }}
-                      />
-                    )}
-
-                    {skeleton ? (
-                      <DeferredNote
-                        items={["外貌特征", "初始技能", "性格特质", "语言口吻"]}
-                        style={{ marginBottom: 0 }}
-                      />
-                    ) : (
-                      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
-                        <EditableFieldCard
-                          projectId={projectId}
-                          docType="bible"
-                          fieldPath={`characters.${c.character_id}.personality`}
-                          label="性格特质"
-                          value={c.personality ?? ""}
-                          sourceType={fieldSources[`characters.${c.character_id}.personality`]}
-                          isConfirmedDoc={isConfirmed}
-                          workingVersion={workingVersion}
-                          multiline
-                          rows={2}
-                          onUpdated={onRefreshEnvelope}
-                          style={{ marginBottom: 0, height: "100%" }}
-                        />
-                        <EditableFieldCard
-                          projectId={projectId}
-                          docType="bible"
-                          fieldPath={`characters.${c.character_id}.speech_style`}
-                          label="语言口吻"
-                          value={c.speech_style ?? ""}
-                          sourceType={fieldSources[`characters.${c.character_id}.speech_style`]}
-                          isConfirmedDoc={isConfirmed}
-                          workingVersion={workingVersion}
-                          onUpdated={onRefreshEnvelope}
-                          style={{ marginBottom: 0, height: "100%" }}
-                        />
-                      </div>
-                    )}
-                  </>
-                ) : (
-                  <>
-                    <div style={{ display: "flex", gap: 16, marginBottom: 4 }}>
-                      {c.gender && <FieldRow label="性别" value={c.gender} style={{ marginTop: 0 }} />}
-                      {c.age && <FieldRow label="年龄" value={c.age} style={{ marginTop: 0 }} />}
-                    </div>
-                    {c.appearance && <FieldRow label="外貌与视觉锚点" value={c.appearance} />}
-                    <FieldRow label="社会身份" value={c.public_identity || c.identity} />
-                    <FieldRow label="初始目标" value={c.baseline_goal} />
-                    <FieldRow
-                      label="初始专长"
-                      value={
-                        Array.isArray(c.initial_abilities_or_skills)
-                          ? c.initial_abilities_or_skills.join("、")
-                          : c.initial_abilities_or_skills
-                      }
-                    />
-                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginTop: 4 }}>
-                      <FieldRow label="性格特质" value={c.personality} />
-                      <FieldRow label="语言口吻" value={c.speech_style} />
-                    </div>
-                  </>
-                )}
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
-
-      {/* 7. 人物关系网络 (Relationships - Responsive Grid) */}
-      <div style={CARD}>
-        <div style={SECTION}>
-          <span>🔗 人物关系网络 ({relationships.length})</span>
-          <span style={{ fontSize: 11, color: "#8b949e", fontWeight: "normal" }}>
-            双向互动动力、情感羁绊与化学反应
-          </span>
-        </div>
-
-        {relationships.length === 0 ? (
-          <div style={{ ...MUTED, fontStyle: "italic", padding: "6px 8px" }}>暂无明确关系</div>
-        ) : (
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(340px, 1fr))", gap: 12 }}>
-            {relationships.map((rel, idx) => {
-              const namesFromIds =
-                Array.isArray(rel.character_ids) && rel.character_ids.length > 0
-                  ? rel.character_ids.map((id) => getCharName(id)).filter(Boolean)
-                  : [getCharName(rel.party_a_id), getCharName(rel.party_b_id)].filter(Boolean);
-              const partyNames = namesFromIds.length > 0 ? namesFromIds.join(" ⇄ ") : "未知人物";
-
-              return (
-                <div key={`rel-${idx}`} style={ITEM_CARD}>
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8, borderBottom: "1px solid #21262d", paddingBottom: 4 }}>
-                    <span style={{ fontWeight: 600, color: "#58a6ff", fontSize: 13 }}>
-                      {partyNames}
-                    </span>
-                    <Badge tone="accent">
-                      {text(rel.relation_label || rel.relationship || "盟友")}
-                    </Badge>
-                  </div>
-
-                  {skeleton ? (
-                    <DeferredNote items={["情感基石", "相处化学反应"]} />
-                  ) : projectId ? (
-                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
-                      <EditableFieldCard
-                        projectId={projectId}
-                        docType="bible"
-                        fieldPath={`relationships.${rel.relationship_id || `rel_${idx + 1}`}.emotional_foundation`}
-                        label="情感基石"
-                        value={rel.emotional_foundation || rel.emotional_basis || ""}
-                        sourceType={fieldSources[`relationships.${rel.relationship_id || `rel_${idx + 1}`}.emotional_foundation`]}
-                        isConfirmedDoc={isConfirmed}
-                        workingVersion={workingVersion}
-                        onUpdated={onRefreshEnvelope}
-                        style={{ marginBottom: 0, height: "100%" }}
-                      />
-                      <EditableFieldCard
-                        projectId={projectId}
-                        docType="bible"
-                        fieldPath={`relationships.${rel.relationship_id || `rel_${idx + 1}`}.interaction_chemistry`}
-                        label="相处化学反应"
-                        value={rel.interaction_chemistry ?? ""}
-                        sourceType={fieldSources[`relationships.${rel.relationship_id || `rel_${idx + 1}`}.interaction_chemistry`]}
-                        isConfirmedDoc={isConfirmed}
-                        workingVersion={workingVersion}
-                        onUpdated={onRefreshEnvelope}
-                        style={{ marginBottom: 0, height: "100%" }}
-                      />
-                    </div>
-                  ) : (
-                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
-                      <FieldRow label="情感基石" value={rel.emotional_foundation || rel.emotional_basis} />
-                      <FieldRow label="相处化学反应" value={rel.interaction_chemistry} />
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </div>
-        </>
-      )}
-
-      {/* Tab 5: 🔮 谜题与基线（核心谜题 + 常识基线 + 未决设定） */}
+      {/* Tab 5: 🔮 谜题与基线 */}
       {showTab("mysteries") && (
         <>
-          {/* 8. 核心谜题与真相保护 (Mysteries - Responsive Grid) */}
-      <div style={CARD}>
-        <div style={SECTION}>
-          <span>🕵️ 核心谜题与真相保护 ({mysteries.length})</span>
-          <span style={{ fontSize: 11, color: "#8b949e", fontWeight: "normal" }}>
-            牵引剧情探索的核心秘密与阶段性真相揭露
-          </span>
-        </div>
-
-        {mysteries.length === 0 ? (
-          <div style={{ ...MUTED, fontStyle: "italic", padding: "6px 8px" }}>暂无悬疑谜题</div>
-        ) : (
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))", gap: 12 }}>
-            {mysteries.map((m, idx) => (
-              <div key={m.mystery_id || `mys-${idx}`} style={ITEM_CARD}>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
-                  <span style={{ fontWeight: 600, color: "#f0f6fc", fontSize: 13 }}>
-                    {m.title || `谜题 ${idx + 1}`}
-                  </span>
-                  <div style={{ display: "flex", gap: 6 }}>
-                    <Badge tone="warn">阶段: {m.reveal_stage || "mid"}</Badge>
-                    {m.truth_summary ? (
-                      <Badge tone="bad">已泄露谜底</Badge>
-                    ) : (
-                      <Badge tone="good">真相保护中</Badge>
-                    )}
-                  </div>
-                </div>
-                <FieldRow label="疑问简述" value={m.question} />
-                {m.truth_summary && (
-                  <FieldRow label="谜底摘要" value={m.truth_summary} style={{ marginTop: 4 }} />
-                )}
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
-
-      {/* 9 & 10. 常识基线与未决事项 (2 Columns) */}
-      {(viewMode === "tabs" || commonKnowledge.length > 0 || unresolved.length > 0) && (
-        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 14 }}>
-          {/* 常识基线 */}
-          <div style={CARD}>
-            <div style={SECTION}>
-              <span>📖 故事开局常识基线 ({commonKnowledge.length})</span>
-              <span style={{ fontSize: 11, color: "#8b949e", fontWeight: "normal" }}>开局即已知的事实</span>
-            </div>
-            {commonKnowledge.length === 0 ? (
-              <div style={{ ...MUTED, fontStyle: "italic", padding: "6px 8px" }}>暂无开局常识</div>
-            ) : (
-              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                {commonKnowledge.map((k, idx) => (
-                  <div
-                    key={`ck-${idx}`}
-                    style={{
-                      backgroundColor: "#161b22",
-                      border: "1px solid #21262d",
-                      borderRadius: 4,
-                      padding: "6px 10px",
-                      fontSize: 12,
-                      color: "#c9d1d9",
-                      lineHeight: 1.5,
-                    }}
-                  >
-                    • {text(k)}
-                  </div>
-                ))}
-              </div>
+          <div style={PANEL}>
+            <SectionHead
+              icon="🕵️"
+              title="核心谜题与真相保护"
+              count={mysteries.length}
+              hint="牵引剧情探索的核心秘密、揭示路径与禁透清单"
+              editable
+            />
+            {skeleton && (
+              <DeferredLine
+                items={["揭示路径", "揭晓前禁透清单"]}
+                style={{ marginTop: 0, marginBottom: 8 }}
+              />
             )}
-          </div>
-
-          {/* 未决事项 */}
-          <div style={CARD}>
-            <div style={SECTION}>
-              <span>📌 未决设定与后续扩写 ({unresolved.length})</span>
-              <span style={{ fontSize: 11, color: "#8b949e", fontWeight: "normal" }}>预留待明确的设定条目</span>
-            </div>
-            {unresolved.length === 0 ? (
-              <div style={{ ...MUTED, fontStyle: "italic", padding: "6px 8px" }}>全部设定均已确立</div>
+            {mysteries.length === 0 ? (
+              <div style={{ ...MUTED, fontStyle: "italic" }}>暂无悬疑谜题</div>
             ) : (
-              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                {unresolved.map((item, idx) => (
-                  <div
-                    key={`unres-${idx}`}
-                    style={{
-                      backgroundColor: "#161b22",
-                      border: "1px solid #21262d",
-                      borderRadius: 4,
-                      padding: "6px 10px",
-                      fontSize: 12,
-                      color: "#c9d1d9",
-                      lineHeight: 1.5,
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: 2,
-                    }}
-                  >
-                    <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                      <Badge tone={item.importance === "high" ? "warn" : "neutral"}>
-                        {item.importance === "high" ? "核心" : "次要"}
-                      </Badge>
-                      <strong style={{ color: "#f0f6fc" }}>
-                        [{item.domain || "world"}] {item.item || item.field}
-                      </strong>
-                    </div>
-                    {item.reason && (
-                      <div style={{ color: "#8b949e", fontSize: 11, paddingLeft: 2 }}>
-                        原因: {item.reason}
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "repeat(auto-fit, minmax(340px, 1fr))",
+                  gap: 10,
+                }}
+              >
+                {mysteries.map((m, idx) => {
+                  const mid = text(m.mystery_id) || `mys_${idx + 1}`;
+                  const base = `mystery_registry.${mid}`;
+                  return (
+                    <div key={m.mystery_id || `mys-${idx}`} style={ITEM}>
+                      <div
+                        style={{
+                          display: "flex",
+                          justifyContent: "space-between",
+                          alignItems: "center",
+                          gap: 8,
+                          flexWrap: "wrap",
+                          marginBottom: 4,
+                          paddingBottom: 6,
+                          borderBottom: "1px solid var(--line-soft)",
+                        }}
+                      >
+                        <span style={{ fontWeight: 600, color: "var(--text)", fontSize: 13 }}>
+                          {m.title || `谜题 ${idx + 1}`}
+                        </span>
+                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                          <Badge tone="neutral">
+                            阶段: {enumLabel(REVEAL_STAGE_LABEL, m.reveal_stage || "mid")}
+                          </Badge>
+                          {m.truth_summary ? (
+                            <Badge tone="bad">已泄露谜底</Badge>
+                          ) : (
+                            <Badge tone="good">真相保护中</Badge>
+                          )}
+                        </div>
                       </div>
-                    )}
-                  </div>
-                ))}
+                      {showField(`${base}.title`, "谜题标题", m.title ?? "")}
+                      {showField(
+                        `${base}.decision_deadline_chapter`,
+                        "必须定稿的章节",
+                        m.decision_deadline_chapter ?? "",
+                      )}
+                      {showField(`${base}.question`, "疑问简述", text(m.question), {
+                        multiline: true,
+                        rows: 2,
+                        span: true,
+                      })}
+                      {showField(`${base}.truth_summary`, "谜底摘要", m.truth_summary ?? "", {
+                        multiline: true,
+                        rows: 2,
+                        span: true,
+                      })}
+                      {full &&
+                        showField(`${base}.reveal_plan`, "揭示路径（表象 → 机制 → 代价）", m.reveal_plan ?? [], {
+                          multiline: true,
+                          rows: 4,
+                          span: true,
+                        })}
+                      {full &&
+                        showField(
+                          `${base}.must_hide_until_reveal`,
+                          "揭晓前禁透清单",
+                          m.must_hide_until_reveal ?? [],
+                          { multiline: true, rows: 3, span: true },
+                        )}
+                      <RefLine items={[["mystery_id", m.mystery_id]]} />
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>
-        </div>
-      )}
+
+          <div
+            style={{
+              display: "grid",
+              gridTemplateColumns: skeleton ? "1fr" : "1fr 1fr",
+              gap: 12,
+            }}
+          >
+            {full && (
+              <div style={PANEL}>
+                <SectionHead
+                  icon="📖"
+                  title="开局常识基线"
+                  count={commonKnowledge.length}
+                  hint="开局即已知的事实，一行一条"
+                  editable
+                />
+                {commonKnowledge.length === 0 ? (
+                  <div style={{ ...MUTED, fontStyle: "italic" }}>暂无开局常识</div>
+                ) : (
+                  <ul style={{ margin: 0, paddingLeft: 18, ...BODY, fontSize: 12 }}>
+                    {commonKnowledge.map((k, idx) => (
+                      <li key={`ck-${idx}`} style={{ marginBottom: 4 }}>
+                        {text(k)}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                <div style={{ marginTop: 4 }}>
+                  {showField("common_knowledge_baseline", "整条基线（一行一条）", commonKnowledge, {
+                    multiline: true,
+                    rows: Math.min(Math.max(commonKnowledge.length + 1, 4), 10),
+                    span: true,
+                  })}
+                </div>
+              </div>
+            )}
+
+            <div style={PANEL}>
+              <SectionHead
+                icon="📌"
+                title="未决设定与后续扩写"
+                count={unresolved.length}
+                hint="预留待明确的设定条目"
+                editable
+              />
+              {unresolved.length === 0 ? (
+                <div style={{ ...MUTED, fontStyle: "italic" }}>全部设定均已确立</div>
+              ) : (
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  {unresolved.map((item, idx) => (
+                    <div
+                      key={`unres-${idx}`}
+                      style={{
+                        backgroundColor: "var(--bg)",
+                        border: "1px solid var(--line-soft)",
+                        borderRadius: 6,
+                        padding: "6px 10px",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 2,
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 6,
+                          flexWrap: "wrap",
+                          paddingBottom: 4,
+                          borderBottom: "1px solid var(--line-soft)",
+                        }}
+                      >
+                        <Badge tone={item.importance === "high" ? "warn" : "neutral"}>
+                          {enumLabel(IMPORTANCE_LABEL, item.importance)}
+                        </Badge>
+                        <span style={{ fontSize: 11, color: "var(--muted)" }}>
+                          [{item.domain || "world"}]
+                        </span>
+                      </div>
+                      {showField(
+                        `unresolved_items[${idx}].item`,
+                        "待定问题",
+                        item.item || item.field,
+                        { multiline: true, rows: 2, span: true },
+                      )}
+                      {showField(
+                        `unresolved_items[${idx}].reason`,
+                        "为什么先挂着",
+                        item.reason ?? "",
+                        { multiline: true, rows: 2, span: true },
+                      )}
+                      {showField(
+                        `unresolved_items[${idx}].impact`,
+                        "卡住什么",
+                        item.impact ?? "",
+                        { multiline: true, rows: 2, span: true },
+                      )}
+                      <RefLine
+                        items={[
+                          ["decision_id", item.decision_id],
+                          ["related_entity_ids", item.related_entity_ids],
+                        ]}
+                      />
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
         </>
       )}
     </div>

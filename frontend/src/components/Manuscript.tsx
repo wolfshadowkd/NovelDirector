@@ -875,10 +875,10 @@ export function Manuscript({
                   style={{
                     width: "100%",
                     padding: "16px",
-                    backgroundColor: "#0d1117",
-                    border: "1px solid #30363d",
+                    backgroundColor: "var(--bg)",
+                    border: "1px solid var(--line)",
                     borderRadius: "6px",
-                    color: "#c9d1d9",
+                    color: "var(--text)",
                     fontFamily: "monospace",
                     fontSize: "14px",
                     lineHeight: 1.7,
@@ -1145,7 +1145,7 @@ export function Manuscript({
                             <div
                               style={{
                                 background: "rgba(255, 255, 255, 0.02)",
-                                border: `1px solid ${check.present ? "rgba(46, 204, 113, 0.3)" : "rgba(231, 76, 60, 0.3)"}`,
+                                border: `1px solid ${check.present ? "rgba(116, 191, 156, 0.3)" : "rgba(217, 124, 109, 0.3)"}`,
                                 borderRadius: "6px",
                                 padding: "10px",
                               }}
@@ -1190,9 +1190,9 @@ export function Manuscript({
                               gap: "4px",
                               fontSize: "11px",
                               padding: "3px 8px",
-                              background: ok ? "rgba(46, 204, 113, 0.08)" : "rgba(231, 76, 60, 0.08)",
+                              background: ok ? "rgba(116, 191, 156, 0.08)" : "rgba(217, 124, 109, 0.08)",
                               borderRadius: "4px",
-                              border: `1px solid ${ok ? "rgba(46, 204, 113, 0.25)" : "rgba(231, 76, 60, 0.25)"}`,
+                              border: `1px solid ${ok ? "rgba(116, 191, 156, 0.25)" : "rgba(217, 124, 109, 0.25)"}`,
                             }}
                           >
                             <span>{ok ? "✅" : "❌"}</span>
@@ -1208,9 +1208,9 @@ export function Manuscript({
                         style={{
                           textAlign: "center",
                           padding: "16px 8px",
-                          background: "rgba(46, 204, 113, 0.03)",
+                          background: "rgba(116, 191, 156, 0.03)",
                           borderRadius: "6px",
-                          border: "1px dashed rgba(46, 204, 113, 0.2)",
+                          border: "1px dashed rgba(116, 191, 156, 0.2)",
                         }}
                       >
                         <span className="small" style={{ color: "var(--good)" }}>

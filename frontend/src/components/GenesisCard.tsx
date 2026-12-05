@@ -5,24 +5,14 @@ import type {
   GenesisV2,
   ManifestEntry,
 } from "../types";
-import { Badge } from "./ui";
+import { Badge, PANEL_STYLE, ITEM_STYLE } from "./ui";
 
-const CARD: React.CSSProperties = {
-  backgroundColor: "#0d1117",
-  border: "1px solid #30363d",
-  borderRadius: 8,
-  padding: "16px",
-};
+const CARD: React.CSSProperties = PANEL_STYLE;
 
-const SUB_CARD: React.CSSProperties = {
-  backgroundColor: "#161b22",
-  border: "1px solid #21262d",
-  borderRadius: 6,
-  padding: "12px",
-};
+const SUB_CARD: React.CSSProperties = ITEM_STYLE;
 
-const MUTED: React.CSSProperties = { color: "#8b949e", fontSize: 12, lineHeight: 1.6 };
-const BODY: React.CSSProperties = { color: "#c9d1d9", fontSize: 13, lineHeight: 1.6 };
+const MUTED: React.CSSProperties = { color: "var(--muted)", fontSize: 12, lineHeight: 1.6 };
+const BODY: React.CSSProperties = { color: "var(--text)", fontSize: 13, lineHeight: 1.6 };
 
 export function isGenesisDocument(value: unknown): value is GenesisDocument {
   if (!value || typeof value !== "object") return false;
@@ -87,7 +77,7 @@ export const GenesisCard: React.FC<{
       <div
         style={{
           ...CARD,
-          borderColor: isConfirmed ? "#3fb950" : "#d29922",
+          borderColor: isConfirmed ? "var(--good)" : "var(--warn)",
           display: "flex",
           justifyContent: "space-between",
           alignItems: "center",
@@ -97,16 +87,19 @@ export const GenesisCard: React.FC<{
       >
         <div>
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-            <span style={{ fontSize: 16, fontWeight: 700, color: "#f0f6fc" }}>
+            <span style={{ fontSize: 16, fontWeight: 700, color: "var(--text)" }}>
               🌍 初始世界基线（Genesis v{document.genesis_version}）
             </span>
             <Badge tone={isConfirmed ? "good" : "warn"}>
               {isConfirmed ? "✓ 已冻结基线" : "草案待确认"}
             </Badge>
+            {/* 基线是推导结果，不是可编辑文档：这里没有任何字段能改，
+                要动就回第 4 步重新生成。 */}
+            <Badge tone="neutral">🔒 只读</Badge>
           </div>
           {v2Doc.opening_anchor_label && (
             <div style={{ ...MUTED, marginTop: 4 }}>
-              开局时刻边界：<span style={{ color: "#58a6ff" }}>{v2Doc.opening_anchor_label}</span>
+              开局时刻边界：<span style={{ color: "var(--accent)" }}>{v2Doc.opening_anchor_label}</span>
             </div>
           )}
         </div>
@@ -129,11 +122,11 @@ export const GenesisCard: React.FC<{
             <div
               style={{
                 ...SUB_CARD,
-                borderColor: "#f85149",
-                backgroundColor: "rgba(248, 81, 73, 0.08)",
+                borderColor: "var(--bad)",
+                backgroundColor: "rgba(217, 124, 109, 0.08)",
               }}
             >
-              <div style={{ color: "#f85149", fontWeight: 600, marginBottom: 6 }}>
+              <div style={{ color: "var(--bad)", fontWeight: 600, marginBottom: 6 }}>
                 初始状态有 {blockers.length} 处需要处理
               </div>
               <ul style={{ margin: 0, paddingLeft: 20, ...BODY }}>
@@ -150,11 +143,11 @@ export const GenesisCard: React.FC<{
             <div
               style={{
                 ...SUB_CARD,
-                borderColor: "#d29922",
+                borderColor: "var(--warn)",
                 backgroundColor: "rgba(210, 153, 34, 0.08)",
               }}
             >
-              <div style={{ color: "#d29922", fontWeight: 600, marginBottom: 6 }}>
+              <div style={{ color: "var(--warn)", fontWeight: 600, marginBottom: 6 }}>
                 来自 Novel Bible 的 {advisories.length} 条提示（不影响本步）
               </div>
               <ul style={{ margin: 0, paddingLeft: 20, ...MUTED }}>
@@ -172,24 +165,24 @@ export const GenesisCard: React.FC<{
           {/* 1. 开局场景与宏观世界条件 */}
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))", gap: 16 }}>
             <div style={CARD}>
-              <div style={{ fontSize: 14, fontWeight: 600, color: "#58a6ff", marginBottom: 8 }}>
+              <div style={{ fontSize: 14, fontWeight: 600, color: "var(--accent)", marginBottom: 8 }}>
                 📍 开局落脚场景（Starting Location）
               </div>
               <div style={SUB_CARD}>
                 <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 4 }}>
-                  <span style={{ color: "#f0f6fc", fontWeight: 600 }}>{state.starting_location.name}</span>
-                  <span style={{ fontFamily: "monospace", fontSize: 11, color: "#6e7681" }}>
+                  <span style={{ color: "var(--text)", fontWeight: 600 }}>{state.starting_location.name}</span>
+                  <span style={{ fontFamily: "monospace", fontSize: 11, color: "var(--muted)" }}>
                     ({state.starting_location.location_id})
                   </span>
                 </div>
-                <div style={{ ...BODY, color: "#8b949e" }}>
+                <div style={{ ...BODY, color: "var(--muted)" }}>
                   {state.starting_location.environment}
                 </div>
               </div>
             </div>
 
             <div style={CARD}>
-              <div style={{ fontSize: 14, fontWeight: 600, color: "#58a6ff", marginBottom: 8 }}>
+              <div style={{ fontSize: 14, fontWeight: 600, color: "var(--accent)", marginBottom: 8 }}>
                 🌐 t=0 客观世界条件（World Conditions）
               </div>
               <div style={{ display: "grid", gap: 6 }}>
@@ -204,7 +197,7 @@ export const GenesisCard: React.FC<{
 
           {/* 2. 核心人物 t=0 状态 */}
           <div style={CARD}>
-            <div style={{ fontSize: 14, fontWeight: 600, color: "#58a6ff", marginBottom: 12 }}>
+            <div style={{ fontSize: 14, fontWeight: 600, color: "var(--accent)", marginBottom: 12 }}>
               👥 核心人物开局瞬间状态（Character States）
             </div>
             <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(300px, 1fr))", gap: 12 }}>
@@ -214,10 +207,10 @@ export const GenesisCard: React.FC<{
                   <div key={cs.character_id} style={SUB_CARD}>
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
                       <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                        <span style={{ color: "#f0f6fc", fontWeight: 600, fontSize: 14 }}>
+                        <span style={{ color: "var(--text)", fontWeight: 600, fontSize: 14 }}>
                           {name}
                         </span>
-                        <span style={{ fontFamily: "monospace", fontSize: 11, color: "#8b949e" }}>
+                        <span style={{ fontFamily: "monospace", fontSize: 11, color: "var(--muted)" }}>
                           ({cs.character_id})
                         </span>
                       </div>
@@ -227,16 +220,16 @@ export const GenesisCard: React.FC<{
                     </div>
                     <div style={{ display: "grid", gap: 4, fontSize: 12 }}>
                       <div>
-                        <span style={{ color: "#8b949e" }}>身体状态: </span>
-                        <span style={{ color: "#c9d1d9" }}>{cs.physical_condition || "正常"}</span>
+                        <span style={{ color: "var(--muted)" }}>身体状态: </span>
+                        <span style={{ color: "var(--text)" }}>{cs.physical_condition || "正常"}</span>
                       </div>
                       <div>
-                        <span style={{ color: "#8b949e" }}>即时情绪: </span>
-                        <span style={{ color: "#c9d1d9" }}>{cs.emotional_state || "平静"}</span>
+                        <span style={{ color: "var(--muted)" }}>即时情绪: </span>
+                        <span style={{ color: "var(--text)" }}>{cs.emotional_state || "平静"}</span>
                       </div>
                       <div>
-                        <span style={{ color: "#8b949e" }}>眼前目标: </span>
-                        <span style={{ color: "#e3b341" }}>{cs.immediate_goal || "暂无"}</span>
+                        <span style={{ color: "var(--muted)" }}>眼前目标: </span>
+                        <span style={{ color: "var(--warn)" }}>{cs.immediate_goal || "暂无"}</span>
                       </div>
                     </div>
                   </div>
@@ -248,7 +241,7 @@ export const GenesisCard: React.FC<{
           {/* 3. 初始人物关系与即时压力 */}
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))", gap: 16 }}>
             <div style={CARD}>
-              <div style={{ fontSize: 14, fontWeight: 600, color: "#58a6ff", marginBottom: 8 }}>
+              <div style={{ fontSize: 14, fontWeight: 600, color: "var(--accent)", marginBottom: 8 }}>
                 🤝 已确立的人物关系（Relationships）
               </div>
               {state.relationship_states.length === 0 ? (
@@ -257,9 +250,9 @@ export const GenesisCard: React.FC<{
                 <div style={{ display: "grid", gap: 8 }}>
                   {state.relationship_states.map((r, i) => (
                     <div key={i} style={SUB_CARD}>
-                      <div style={{ color: "#58a6ff", fontSize: 13, fontWeight: 600, marginBottom: 4, display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                      <div style={{ color: "var(--accent)", fontSize: 13, fontWeight: 600, marginBottom: 4, display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                         <span>{r.character_ids.map((id) => getCharName(id)).join(" ↔ ")}</span>
-                        <span style={{ fontFamily: "monospace", fontSize: 11, color: "#8b949e", fontWeight: 400 }}>
+                        <span style={{ fontFamily: "monospace", fontSize: 11, color: "var(--muted)", fontWeight: 400 }}>
                           ({r.character_ids.join(" ↔ ")})
                         </span>
                       </div>
@@ -271,12 +264,12 @@ export const GenesisCard: React.FC<{
             </div>
 
             <div style={CARD}>
-              <div style={{ fontSize: 14, fontWeight: 600, color: "#f85149", marginBottom: 8 }}>
+              <div style={{ fontSize: 14, fontWeight: 600, color: "var(--bad)", marginBottom: 8 }}>
                 ⚠️ 开局即时压力与威胁（Active Pressures）
               </div>
               <div style={{ display: "grid", gap: 6 }}>
                 {state.active_pressures.map((p, i) => (
-                  <div key={i} style={{ ...SUB_CARD, borderColor: "#da363344", backgroundColor: "#da363311", color: "#ff7b72" }}>
+                  <div key={i} style={{ ...SUB_CARD, borderColor: "rgba(217, 124, 109, 0.27)", backgroundColor: "rgba(217, 124, 109, 0.07)", color: "var(--bad)" }}>
                     🔥 {p}
                   </div>
                 ))}
@@ -288,7 +281,7 @@ export const GenesisCard: React.FC<{
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))", gap: 16 }}>
             <div style={CARD}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
-                <span style={{ fontSize: 14, fontWeight: 600, color: "#58a6ff" }}>
+                <span style={{ fontSize: 14, fontWeight: 600, color: "var(--accent)" }}>
                   🎒 初始物资清单（Inventory）
                 </span>
                 {state.empty_inventory_confirmed && (
@@ -304,22 +297,22 @@ export const GenesisCard: React.FC<{
                   {state.inventory_states.map((inv, i) => (
                     <div key={i} style={{ ...SUB_CARD, display: "flex", justifyContent: "space-between" }}>
                       <div>
-                        <span style={{ fontWeight: 600, color: "#f0f6fc" }}>{inv.item_name}</span>
+                        <span style={{ fontWeight: 600, color: "var(--text)" }}>{inv.item_name}</span>
                         {inv.item_id && (
-                          <span style={{ fontFamily: "monospace", fontSize: 11, color: "#58a6ff", marginLeft: 6 }}>
+                          <span style={{ fontFamily: "monospace", fontSize: 11, color: "var(--accent)", marginLeft: 6 }}>
                             [{inv.item_id}]
                           </span>
                         )}
                         <div style={{ ...MUTED, fontSize: 11, marginTop: 2 }}>
-                          持有者: <span style={{ color: "#c9d1d9", fontWeight: 500 }}>{getCharName(inv.owner_character_id)}</span>
+                          持有者: <span style={{ color: "var(--text)", fontWeight: 500 }}>{getCharName(inv.owner_character_id)}</span>
                           {inv.owner_character_id && (
-                            <span style={{ fontFamily: "monospace", fontSize: 10, color: "#8b949e", marginLeft: 4 }}>
+                            <span style={{ fontFamily: "monospace", fontSize: 10, color: "var(--muted)", marginLeft: 4 }}>
                               ({inv.owner_character_id})
                             </span>
                           )}
                         </div>
                       </div>
-                      <span style={{ color: "#8b949e", fontSize: 12 }}>{inv.state_note}</span>
+                      <span style={{ color: "var(--muted)", fontSize: 12 }}>{inv.state_note}</span>
                     </div>
                   ))}
                 </div>
@@ -327,7 +320,7 @@ export const GenesisCard: React.FC<{
             </div>
 
             <div style={CARD}>
-              <div style={{ fontSize: 14, fontWeight: 600, color: "#58a6ff", marginBottom: 8 }}>
+              <div style={{ fontSize: 14, fontWeight: 600, color: "var(--accent)", marginBottom: 8 }}>
                 🧠 t=0 角色认知事实（Knowledge States）
               </div>
               {state.knowledge_states.length === 0 ? (
@@ -336,12 +329,12 @@ export const GenesisCard: React.FC<{
                 <div style={{ display: "grid", gap: 8 }}>
                   {state.knowledge_states.map((k) => (
                     <div key={k.character_id} style={SUB_CARD}>
-                      <div style={{ color: "#58a6ff", fontSize: 13, fontWeight: 600, marginBottom: 6, display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                      <div style={{ color: "var(--accent)", fontSize: 13, fontWeight: 600, marginBottom: 6, display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                         <span>角色: {getCharName(k.character_id)}</span>
-                        <span style={{ fontFamily: "monospace", fontSize: 11, color: "#8b949e", fontWeight: 400 }}>
+                        <span style={{ fontFamily: "monospace", fontSize: 11, color: "var(--muted)", fontWeight: 400 }}>
                           ({k.character_id})
                         </span>
-                        <span style={{ fontSize: 12, color: "#8b949e", fontWeight: 400 }}>已知事实</span>
+                        <span style={{ fontSize: 12, color: "var(--muted)", fontWeight: 400 }}>已知事实</span>
                       </div>
                       <ul style={{ margin: "0 0 0 16px", padding: 0 }}>
                         {k.known_facts.map((fact, fi) => (
@@ -357,14 +350,14 @@ export const GenesisCard: React.FC<{
 
           {/* 5. 确定性计算的 Manifest 域初始化清单 */}
           <div style={CARD}>
-            <div style={{ fontSize: 14, fontWeight: 600, color: "#58a6ff", marginBottom: 8 }}>
+            <div style={{ fontSize: 14, fontWeight: 600, color: "var(--accent)", marginBottom: 8 }}>
               📋 确定性状态域初始化清单（Initialization Manifest）
             </div>
             <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(240px, 1fr))", gap: 8 }}>
               {manifest.map((m) => (
                 <div key={m.domain} style={{ ...SUB_CARD, padding: "8px 12px" }}>
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
-                    <span style={{ fontFamily: "monospace", fontSize: 12, color: "#f0f6fc" }}>{m.domain}</span>
+                    <span style={{ fontFamily: "monospace", fontSize: 12, color: "var(--text)" }}>{m.domain}</span>
                     <Badge tone={m.status === "initialized" ? "good" : m.status === "initialized_empty" ? "warn" : "neutral"}>
                       {m.status === "initialized" ? "已初始化" : m.status === "initialized_empty" ? "确认为空" : "未初始化"}
                     </Badge>

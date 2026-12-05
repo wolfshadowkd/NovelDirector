@@ -29,7 +29,7 @@ from app.schemas.document_envelope import (
     RevisionPreview,
 )
 from app.services.common import json_dumps
-from app.services import bible_audit, bible_spec, bible_store, kernel_audit
+from app.services import bible_audit, bible_spec, bible_store, genesis as genesis_service, kernel_audit
 from app.services.model_gateway import model_gateway
 
 logger = logging.getLogger("noveldirector.document_envelope")
@@ -64,6 +64,21 @@ def compute_content_hash(data: Any) -> str:
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
 
+def compute_audit_hash(
+    doc_type: DocType, data: Any, genesis: dict[str, Any] | None = None
+) -> str:
+    """审计缓存的指纹。
+
+    Bible 扩写期的审计会把已确认的 Genesis 发给模型做一致性对照，所以 Genesis
+    也是审计输入的一部分：作者重推了初始状态、圣经原文没动，旧结论同样过期。
+    骨架期 Genesis 还没生成（它按骨架推导），传 None 即可，指纹只由圣经内容决定。
+    其它文档没有这个上游。
+    """
+    if doc_type == "bible" and genesis is not None:
+        return compute_content_hash({"document": data, "genesis": genesis})
+    return compute_content_hash(data)
+
+
 def get_field_by_path(data: Any, path: str) -> Any:
     """按点号或语义 ID 获取字段值。支持 `tier_system[3]` 这类下标。"""
     if not path:
@@ -84,7 +99,11 @@ def set_field_by_path(data: Any, path: str, new_value: Any) -> Tuple[Any, bool]:
     curr = data
     for part in parts[:-1]:
         nxt = _descend(curr, part)
-        if nxt is _MISSING:
+        # 中间层是 `null` 与「键不存在」一样算没有落脚点：v3 的子结构
+        # （`voice_profile` / `background` / `civilization` / `structure`…）在骨架期
+        # 就是 null，作者点开子字段编辑时得先补一个空对象出来。不补的话整次
+        # 保存会直接判「无法定位路径」，界面上就是点了没反应。
+        if nxt is _MISSING or nxt is None:
             # 缺失的字典键按老行为补出来；带下标的路径补不出来，直接失败。
             key, sel = _parse_part(part)
             if isinstance(curr, dict) and sel is None:
@@ -1106,8 +1125,12 @@ PROMPT_B_SYSTEM = """你是商业网络小说设定一致性审计专家（Seman
 
 ## 核心原则
 1. 宁缺毋滥：若文档忠实原文且内部自洽，blocking_conflicts 与 warnings 均返回 []，passed 设为 true。
-2. 尊重用户主权：涉及 user_input_paths 的冲突，suggested_value 必须为 null（引导作者手动决策），优先建议修正非保护字段。
-3. 只输出合法 JSON 对象，纯简体中文，禁止 Markdown 围栏或解释。
+2. 尊重用户主权：涉及 user_input_paths 的冲突，`suggested_fix` 只描述「往哪个方向改」，不得把作者原文事实直接替换成另一个版本；优先建议修正非保护字段。
+3. `suggested_fix` 是**针对这条问题的具体修改方案**，不是可回填字段的值：
+   - 写清改哪一处、保留什么、换成什么方向（如「保留主角的圆框眼镜，把配角改成短发与左眉疤」）；
+   - 一条问题牵连多个字段时，就在同一段里分别说明，不要硬凑一个单字段的值；
+   - 无法给出具体方案时填 null，不要写空话。
+4. 只输出合法 JSON 对象，纯简体中文，禁止 Markdown 围栏或解释。
 
 （这里刻意不再写"思考收敛指令"：那类段落本身就在提示模型"先想一大堆再收敛"，
 在小参数模型上反而把预算烧在思考里。思考在网关层关——`no_think=True` 下发
@@ -1120,14 +1143,14 @@ PROMPT_B_SYSTEM = """你是商业网络小说设定一致性审计专家（Seman
     {
       "field_path": "问题字段路径（使用语义ID）",
       "issue": "一句话说明违背了哪条原始事实或内部逻辑",
-      "suggested_value": "建议修正值；若涉及 user_input 或需作者决策则为 null"
+      "suggested_fix": "针对这条问题的具体修改方案（自然语言，可涉及多个字段）；无明确方案时填 null"
     }
   ],
   "warnings": [
     {
       "field_path": "问题字段路径（使用语义ID）",
       "issue": "一句话说明轻微瑕疵",
-      "suggested_value": "建议修正值或 null"
+      "suggested_fix": "同上：针对这条问题的具体修改方向；无明确方案时填 null"
     }
   ]
 }
@@ -1166,11 +1189,63 @@ async def _bible_phase(
     )
 
 
+def report_from_cache(
+    envelope: DocumentVersionEnvelope,
+    genesis: dict[str, Any] | None = None,
+) -> AuditReport | None:
+    """把仍与当前内容一致的审计缓存还原成报告；过期或无缓存返回 None。
+
+    页面刷新时前端不能重新跑一次 LLM 审计（一次要几十秒），但审计结论本来就已经
+    落在 `audit_cache` 里。内容指纹变了就说明这份结论已经过期，此时宁可清空面板，
+    也不能把旧结论当成当前状态展示。
+
+    Bible 扩写期的指纹还包含 Genesis（见 `compute_audit_hash`）：调用方必须把当前
+    已确认的 Genesis 传进来，否则会被判成过期、页面上的审计面板凭空消失。骨架期
+    不传，指纹与审计输入保持一致。
+    """
+    cache = envelope.audit_cache
+    if cache is None:
+        return None
+    participates = (
+        envelope.doc_type == "bible" and cache.phase == bible_spec.PHASE_EXPANSION
+    )
+    content_hash = compute_audit_hash(
+        envelope.doc_type, envelope.data, genesis if participates else None
+    )
+    if cache.content_hash != content_hash:
+        return None
+    return AuditReport(
+        passed=cache.passed,
+        blocking_conflicts=cache.blocking_conflicts,
+        warnings=cache.warnings,
+        cached=True,
+        phase=cache.phase,
+        content_hash=content_hash,
+    )
+
+
 async def audit_document(
     session: AsyncSession, project_id: str, doc_type: DocType
 ) -> AuditReport:
     envelope = await get_working_envelope(session, project_id, doc_type)
-    content_hash = compute_content_hash(envelope.data)
+    # 阶段先定：它同时决定骨架投影、审计口径，以及 Genesis 是否属于本次输入。
+    phase: str | None = None
+    if doc_type == "bible":
+        phase = (
+            await _bible_phase(session, project_id, doc_type, envelope.version)
+            or bible_spec.PHASE_SKELETON
+        )
+    # Genesis 只在扩写期参与审计：骨架期它还没生成（Genesis 按骨架推导），拿旧的
+    # Genesis 对照会把「骨架已改、Genesis 待重推」误报成骨架本身的冲突，作者反而
+    # 无法先确认骨架。扩写期 Genesis 已冻结，扩写不得与它矛盾。
+    genesis_document = (
+        await genesis_service.get_genesis(session, project_id)
+        if doc_type == "bible" and phase == bible_spec.PHASE_EXPANSION
+        else None
+    )
+    # 缓存指纹必须覆盖本次真正的审计输入，否则 Genesis 重推后圣经原文没动，
+    # 旧的「通过」会被当成当前结论。
+    content_hash = compute_audit_hash(doc_type, envelope.data, genesis_document)
 
     # 缓存命中 0ms
     if envelope.audit_cache and envelope.audit_cache.content_hash == content_hash:
@@ -1179,7 +1254,7 @@ async def audit_document(
             blocking_conflicts=envelope.audit_cache.blocking_conflicts,
             warnings=envelope.audit_cache.warnings,
             cached=True,
-            phase=await _bible_phase(session, project_id, doc_type, envelope.version),
+            phase=envelope.audit_cache.phase or phase,
             content_hash=content_hash,
         )
 
@@ -1189,7 +1264,6 @@ async def audit_document(
     warnings: list[AuditIssue] = []
 
     # Layer 2 LLM
-    phase: str | None = None
     proj_row = await fetch_one(
         session,
         "SELECT seed_idea, genre_primary, platform_id, pov_mode, story_scale, "
@@ -1238,18 +1312,27 @@ async def audit_document(
             # Bible 用专用审计口径：旧 PROMPT_B_SYSTEM 把 Genesis/Architecture 的
             # 病灶混在一起，还要求模型看一份对 Bible 并不存在的「受保护字段路径」。
             #
-            # 阶段必须传进去：骨架期的扩写字段本来就该是空的，不声明阶段，模型
-            # 会把它们全报成 blocking（实测 8~9 条），作者被卡在闸门前。
-            phase = (
-                await _bible_phase(session, project_id, doc_type, envelope.version)
-                or bible_spec.PHASE_SKELETON
-            )
+            # 阶段已在函数入口定好：骨架期的扩写字段本来就该是空的，不声明阶段，
+            # 模型会把它们全报成 blocking（实测 8~9 条），作者被卡在闸门前。
             system_prompt = bible_audit.build_bible_audit_system(phase)
+            # 审计只该看到这一阶段真实存在的数据。骨架期把整份旧形状文档塞给
+            # 模型时，里面会带上几十个尚未生成的空扩写字段（还有以前从
+            # core_premise 镜像出来的副本），模型就会对着空字段编问题。
+            # `skeleton_only` 与 Genesis 共用同一张骨架白名单，输入 = 生成要求。
+            bible_payload = (
+                bible_spec.skeleton_only(envelope.data)
+                if phase == bible_spec.PHASE_SKELETON
+                else envelope.data
+            )
+            # Genesis 是开篇那一刻的 L0 事实：骨架期它还没生成（第 4 步按骨架推导），
+            # 扩写期它已冻结，扩写不得与它矛盾。入口处已按阶段取好（缓存指纹也依赖
+            # 它），这里直接复用，避免同一次审计查两遍。
             user_prompt = bible_audit.build_bible_audit_user_prompt(
                 raw_idea=original_idea,
                 constraints=_first_text(drafts.get("constraints"), user_constraints),
                 kernel=confirmed_kernel_dict,
-                bible=envelope.data,
+                genesis=genesis_document,
+                bible=bible_payload,
                 phase=phase,
             )
         else:
@@ -1264,7 +1347,7 @@ async def audit_document(
 ## 当前待审计文档（{doc_type}）
 {json_dumps(envelope.data)}
 
-## 受保护字段路径（作者原文事实，建议值只能为 null）
+## 受保护字段路径（作者原文事实：只描述修改方向，不要替作者改定稿）
 {json_dumps(protected_paths(envelope.field_sources))}
 
 请输出语义一致性审计 JSON。"""
@@ -1299,7 +1382,7 @@ async def audit_document(
             AuditIssue(
                 field_paths=_parse_field_paths(b),
                 issue=b.get("issue", ""),
-                suggested_value=b.get("suggested_value"),
+                suggested_fix=b.get("suggested_fix"),
             )
         )
     for w in report_dict.get("warnings", []):
@@ -1307,7 +1390,7 @@ async def audit_document(
             AuditIssue(
                 field_paths=_parse_field_paths(w),
                 issue=w.get("issue", ""),
-                suggested_value=w.get("suggested_value"),
+                suggested_fix=w.get("suggested_fix"),
             )
         )
 
@@ -1329,6 +1412,7 @@ async def audit_document(
         passed=passed,
         blocking_conflicts=blocking,
         warnings=warnings,
+        phase=phase,
     )
     envelope.audit_cache = cache_record
     await save_envelope(session, envelope)
@@ -1360,7 +1444,13 @@ async def audit_is_current(
     cache = envelope.audit_cache
     if cache is None or not cache.passed:
         return False
-    return cache.content_hash == compute_content_hash(envelope.data)
+    participates = doc_type == "bible" and cache.phase == bible_spec.PHASE_EXPANSION
+    genesis_document = (
+        await genesis_service.get_genesis(session, project_id) if participates else None
+    )
+    return cache.content_hash == compute_audit_hash(
+        doc_type, envelope.data, genesis_document
+    )
 
 
 async def confirm_document(

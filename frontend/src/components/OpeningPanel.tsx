@@ -87,7 +87,7 @@ export function OpeningPanel({
           <>
             <div
               className="muted small"
-              style={{ lineHeight: 1.7, marginBottom: 12, color: "#3fb950" }}
+              style={{ lineHeight: 1.7, marginBottom: 12, color: "var(--good)" }}
             >
               Genesis 已按「{view.anchor}」冻结：下面是那一刻已成立的条件，
               以及当时**尚未发生**的事（它们之后仍然可以正常发生）。

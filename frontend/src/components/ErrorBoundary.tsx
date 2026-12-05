@@ -48,19 +48,19 @@ export class ErrorBoundary extends React.Component<Props, State> {
         style={{
           margin: 16,
           padding: "12px 14px",
-          border: "1px solid #f8514955",
-          borderLeft: "3px solid #f85149",
+          border: "1px solid rgba(217, 124, 109, 0.333)",
+          borderLeft: "3px solid var(--bad)",
           borderRadius: 8,
-          backgroundColor: "#0d1117",
-          color: "#c9d1d9",
+          backgroundColor: "var(--bg)",
+          color: "var(--text)",
           fontSize: 13,
           lineHeight: 1.7,
         }}
       >
-        <div style={{ fontWeight: 600, color: "#f85149", marginBottom: 6 }}>
+        <div style={{ fontWeight: 600, color: "var(--bad)", marginBottom: 6 }}>
           {this.props.label ?? "页面"}渲染失败
         </div>
-        <div style={{ color: "#8b949e", fontSize: 12, marginBottom: 8 }}>
+        <div style={{ color: "var(--muted)", fontSize: 12, marginBottom: 8 }}>
           后端请求可能是成功的，崩的是把数据画到页面这一步。错误原文：
         </div>
         <pre
@@ -68,7 +68,7 @@ export class ErrorBoundary extends React.Component<Props, State> {
             margin: 0,
             padding: "8px 10px",
             borderRadius: 6,
-            backgroundColor: "#161b22",
+            backgroundColor: "var(--panel)",
             color: "#ffa198",
             fontSize: 11,
             whiteSpace: "pre-wrap",
@@ -83,10 +83,10 @@ export class ErrorBoundary extends React.Component<Props, State> {
             marginTop: 10,
             padding: "4px 12px",
             fontSize: 12,
-            border: "1px solid #30363d",
+            border: "1px solid var(--line)",
             borderRadius: 6,
-            backgroundColor: "#21262d",
-            color: "#c9d1d9",
+            backgroundColor: "var(--panel-2)",
+            color: "var(--text)",
             cursor: "pointer",
           }}
         >

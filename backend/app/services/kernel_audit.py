@@ -76,7 +76,10 @@ KERNEL_AUDIT_SYSTEM = """你是商业网络小说故事核心（Story Kernel）�
 0. 字段路径必须精确到具体子项：数组元素用下标定位（如 core_payoffs[1]、open_questions[0]、story_identity.narrative_mechanisms[0]，不是 core_payoffs）；嵌套对象用点号（如 protagonist_core.stakes）。不要只写一层模块名。
 1. 实事求是，宁缺毋滥：若文档忠实用户意图、内部自洽且无上述硬伤，blocking_conflicts 与 warnings 均返回 []，passed 设为 true。
 2. 凡是 blocking_conflicts 非空，passed 必须为 false。
-3. 每条问题都必须给出明确、可直接替换或执行的 suggested_value（若涉及宏观方向需作者自行拍板，再填 null 并说明可选方向）。
+3. `suggested_fix` 是**针对这条问题的具体修改方案**，不是「改成什么值」：
+   - 写清「保留哪一处、把哪一处往哪个方向改」（如「保留主角身份，把 story_premise 里的旧身份同步掉」）；
+   - 一条问题牵连多个字段时，就在同一段里分别说明，不要硬凑一个单字段的替换值；
+   - 涉及宏观方向需作者自行拍板、或该字段属于用户原文事实时，只描述方向，不要替作者写定稿；确实没有方案就填 null。
 4. 只输出合法 JSON 对象（首字符为 {，末字符为 }），纯简体中文输出（JSON 键名和字段路径除外），禁止 Markdown 代码块或任何额外解释。
 
 ## 输出 JSON Schema
@@ -86,14 +89,14 @@ KERNEL_AUDIT_SYSTEM = """你是商业网络小说故事核心（Story Kernel）�
     {
       "field_paths": ["string（精确到问题字段路径，如 protagonist_core.stakes、core_payoffs[0]；数组元素必须用下标定位，多个字段用数组）"],
       "issue": "string（一句话指明违背了哪条用户约束或与哪个字段矛盾）",
-      "suggested_value": "string | null（建议的修正内容或可执行修改方案）"
+      "suggested_fix": "string | null（针对这条问题的具体修改方案，可自然语言、可涉及多个字段；无明确方案填 null）"
     }
   ],
   "warnings": [
     {
       "field_paths": ["string（精确到问题字段路径，数组元素必须用下标定位，如 core_payoffs[1]）"],
       "issue": "string（一句话说明冗余、重叠或可优化点）",
-      "suggested_value": "string | null（建议的优化方向或改写值）"
+      "suggested_fix": "string | null（同上：针对这条问题的具体修改方向，不是要写回字段的值）"
     }
   ]
 }

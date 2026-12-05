@@ -72,8 +72,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({ isOpen, onClose, proje
     >
       <div
         style={{
-          backgroundColor: "#161b22",
-          border: "1px solid #30363d",
+          backgroundColor: "var(--panel)",
+          border: "1px solid var(--line)",
           borderRadius: "12px",
           width: "880px",
           maxWidth: "96vw",
@@ -81,23 +81,23 @@ export const ExportModal: React.FC<ExportModalProps> = ({ isOpen, onClose, proje
           display: "flex",
           flexDirection: "column",
           boxShadow: "0 20px 50px rgba(0, 0, 0, 0.6)",
-          color: "#c9d1d9",
+          color: "var(--text)",
         }}
       >
         {/* Header */}
         <div
           style={{
             padding: "16px 20px",
-            borderBottom: "1px solid #30363d",
+            borderBottom: "1px solid var(--line)",
             display: "flex",
             justifyContent: "space-between",
             alignItems: "center",
-            background: "linear-gradient(90deg, #161b22, #1c2128)",
+            background: "linear-gradient(90deg, var(--panel), var(--panel-2))",
           }}
         >
           <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
             <span style={{ fontSize: "20px" }}>📥</span>
-            <h2 style={{ margin: 0, fontSize: "17px", color: "#f0f6fc", fontWeight: 600 }}>
+            <h2 style={{ margin: 0, fontSize: "17px", color: "var(--text)", fontWeight: 600 }}>
               全书格式化排版与导出交付 (Novel Export)
             </h2>
             <Badge tone="good">网文出版排版规范</Badge>
@@ -107,7 +107,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({ isOpen, onClose, proje
             style={{
               background: "none",
               border: "none",
-              color: "#8b949e",
+              color: "var(--muted)",
               fontSize: "20px",
               cursor: "pointer",
             }}
@@ -118,7 +118,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({ isOpen, onClose, proje
 
         {/* Content */}
         <div style={{ padding: "20px", overflowY: "auto", flex: 1, fontSize: "13px" }}>
-          {loading && <div style={{ textAlign: "center", padding: "40px", color: "#8b949e" }}>正在排版并生成小说文本...</div>}
+          {loading && <div style={{ textAlign: "center", padding: "40px", color: "var(--muted)" }}>正在排版并生成小说文本...</div>}
 
           {error && (
             <Notice
@@ -140,34 +140,34 @@ export const ExportModal: React.FC<ExportModalProps> = ({ isOpen, onClose, proje
                   display: "flex",
                   justifyContent: "space-between",
                   alignItems: "center",
-                  backgroundColor: "#0d1117",
+                  backgroundColor: "var(--bg)",
                   padding: "12px 18px",
                   borderRadius: "8px",
-                  border: "1px solid #30363d",
+                  border: "1px solid var(--line)",
                   marginBottom: "16px",
                 }}
               >
                 <div>
-                  <div style={{ fontSize: "16px", fontWeight: 600, color: "#f0f6fc", marginBottom: "4px" }}>
+                  <div style={{ fontSize: "16px", fontWeight: 600, color: "var(--text)", marginBottom: "4px" }}>
                     《{data.title}》
                   </div>
-                  <div style={{ fontSize: "12px", color: "#8b949e" }}>
+                  <div style={{ fontSize: "12px", color: "var(--muted)" }}>
                     全书共 {data.chapter_count} 个章节 ｜ 当前总字数：约 {data.total_words} 字
                   </div>
                 </div>
 
                 {/* Format switcher */}
                 <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
-                  <span style={{ color: "#8b949e", fontSize: "12px" }}>格式：</span>
+                  <span style={{ color: "var(--muted)", fontSize: "12px" }}>格式：</span>
                   <button
                     onClick={() => setFormat("txt")}
                     style={{
                       padding: "6px 12px",
                       borderRadius: "6px",
-                      backgroundColor: format === "txt" ? "#1f6feb" : "#21262d",
+                      backgroundColor: format === "txt" ? "var(--accent)" : "var(--panel-2)",
                       border: "1px solid",
-                      borderColor: format === "txt" ? "#58a6ff" : "#30363d",
-                      color: format === "txt" ? "#ffffff" : "#c9d1d9",
+                      borderColor: format === "txt" ? "var(--accent)" : "var(--line)",
+                      color: format === "txt" ? "var(--on-accent)" : "var(--text)",
                       cursor: "pointer",
                       fontSize: "12px",
                       fontWeight: format === "txt" ? 600 : 400,
@@ -180,10 +180,10 @@ export const ExportModal: React.FC<ExportModalProps> = ({ isOpen, onClose, proje
                     style={{
                       padding: "6px 12px",
                       borderRadius: "6px",
-                      backgroundColor: format === "markdown" ? "#1f6feb" : "#21262d",
+                      backgroundColor: format === "markdown" ? "var(--accent)" : "var(--panel-2)",
                       border: "1px solid",
-                      borderColor: format === "markdown" ? "#58a6ff" : "#30363d",
-                      color: format === "markdown" ? "#ffffff" : "#c9d1d9",
+                      borderColor: format === "markdown" ? "var(--accent)" : "var(--line)",
+                      color: format === "markdown" ? "var(--on-accent)" : "var(--text)",
                       cursor: "pointer",
                       fontSize: "12px",
                       fontWeight: format === "markdown" ? 600 : 400,
@@ -197,15 +197,15 @@ export const ExportModal: React.FC<ExportModalProps> = ({ isOpen, onClose, proje
               {/* Text Preview Window */}
               <div style={{ marginBottom: "16px" }}>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "8px" }}>
-                  <span style={{ color: "#8b949e", fontSize: "12px" }}>
+                  <span style={{ color: "var(--muted)", fontSize: "12px" }}>
                     排版预览（自动根据网络小说平台规范分卷分章排版）：
                   </span>
                   <button
                     onClick={handleCopy}
                     style={{
                       background: "none",
-                      border: "1px solid #30363d",
-                      color: copied ? "#7ee787" : "#58a6ff",
+                      border: "1px solid var(--line)",
+                      color: copied ? "var(--good)" : "var(--accent)",
                       padding: "4px 10px",
                       borderRadius: "4px",
                       cursor: "pointer",
@@ -217,13 +217,13 @@ export const ExportModal: React.FC<ExportModalProps> = ({ isOpen, onClose, proje
                 </div>
                 <pre
                   style={{
-                    backgroundColor: "#0d1117",
-                    border: "1px solid #30363d",
+                    backgroundColor: "var(--bg)",
+                    border: "1px solid var(--line)",
                     borderRadius: "8px",
                     padding: "16px",
                     maxHeight: "360px",
                     overflowY: "auto",
-                    color: "#f0f6fc",
+                    color: "var(--text)",
                     fontSize: "13px",
                     lineHeight: 1.6,
                     whiteSpace: "pre-wrap",
@@ -242,14 +242,14 @@ export const ExportModal: React.FC<ExportModalProps> = ({ isOpen, onClose, proje
         <div
           style={{
             padding: "14px 20px",
-            borderTop: "1px solid #30363d",
+            borderTop: "1px solid var(--line)",
             display: "flex",
             justifyContent: "space-between",
             alignItems: "center",
-            backgroundColor: "#0d1117",
+            backgroundColor: "var(--bg)",
           }}
         >
-          <div style={{ color: "#8b949e", fontSize: "12px" }}>
+          <div style={{ color: "var(--muted)", fontSize: "12px" }}>
             支持一键直发起点、番茄小说等作家后台
           </div>
           <div style={{ display: "flex", gap: "10px" }}>
@@ -262,8 +262,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({ isOpen, onClose, proje
               disabled={loading || !data}
               style={{
                 padding: "8px 20px",
-                backgroundColor: "#238636",
-                borderColor: "#2ea043",
+                backgroundColor: "var(--good)",
+                borderColor: "var(--good)",
                 fontWeight: 600,
               }}
             >

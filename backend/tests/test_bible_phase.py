@@ -27,7 +27,11 @@ from app.schemas.bible_v3 import (
     BibleWorld,
     EraInfo,
 )
-from app.schemas.document_envelope import AuditIssue
+from app.schemas.document_envelope import (
+    AuditCacheRecord,
+    AuditIssue,
+    DocumentVersionEnvelope,
+)
 from app.services import bible_audit
 from app.services import document_envelope as doc_service
 from app.services.bible_spec import (
@@ -75,6 +79,8 @@ def test_expansion_paths_are_classified_as_expansion(path):
         "world.core_premise",
         "world.name",
         "world.background",
+        "world.setting",
+        "world.summary",
         "world.world_rules[0].description",
         "characters[0].public_identity",
         "characters[0].baseline_goal",
@@ -120,6 +126,9 @@ def _skeleton_aggregate(**overrides) -> BibleAggregate:
                 name="旧世界",
                 world_type="fictional",
                 core_premise="黑雾之后只剩城邦",
+                background="黑雾之前，沿海城邦靠潮汐电网维持秩序",
+                setting="黑雾笼罩后的城邦，配给站与钟楼是唯一亮着灯的地方",
+                summary="黑雾吞掉世界后，一座靠配给站活着的城邦。",
             )
         ],
         rules=[
@@ -193,17 +202,27 @@ def test_skeleton_only_drops_expansion_fields_and_keeps_nested_rules():
     assert pruned["characters"][0]["public_identity"] == "城邦的拾荒者"
 
 
-def test_skeleton_only_does_not_leak_world_summary_through_background():
-    """`background` 是 `summary or core_premise` 的镜像，投影必须重算成核心前提。"""
+def test_skeleton_only_keeps_world_texts_distinct():
+    """世界四段各写一件事，投影不能再把 summary 复制成 background/setting。"""
     bible = _skeleton_aggregate()
-    bible.worlds[0].summary = "扩写期才有的世界总述"
+    bible.worlds[0].summary = "扩写期的世界总述"
     data = bible.to_legacy_dict()
-    assert data["world"]["background"] == "扩写期才有的世界总述"
+    assert data["world"]["background"] == "黑雾之前，沿海城邦靠潮汐电网维持秩序"
+    assert data["world"]["setting"] == "黑雾笼罩后的城邦，配给站与钟楼是唯一亮着灯的地方"
+    assert data["world"]["summary"] == "扩写期的世界总述"
 
     pruned = skeleton_only(data)
 
-    assert pruned["world"]["background"] == "黑雾之后只剩城邦"
-    assert pruned["world"]["setting"] == "黑雾之后只剩城邦"
+    assert pruned["world"]["background"] == data["world"]["background"]
+    assert pruned["world"]["setting"] == data["world"]["setting"]
+    assert pruned["world"]["summary"] == "扩写期的世界总述"
+    # 四段如果完全相同，页面和审计看到的就只是同一句话的回声。
+    assert len({
+        pruned["world"]["core_premise"],
+        pruned["world"]["background"],
+        pruned["world"]["setting"],
+        pruned["world"]["summary"],
+    }) == 4
 
 
 def test_skeleton_only_tolerates_empty_input():
@@ -283,7 +302,9 @@ def test_reordering_entities_is_not_a_change():
 def test_regenerating_a_skeleton_over_an_expanded_bible_scopes_both():
     before = _expanded_legacy()
     after = skeleton_only(before)
-    assert change_scope(before, after) == {PHASE_SKELETON, PHASE_EXPANSION}
+    # 旧形状里没有 background/setting/summary 时，骨架投影不会凭空补三段；
+    # 差异只剩被裁掉的扩写字段。
+    assert change_scope(before, after) == {PHASE_EXPANSION}
 
 
 # ---------------------------------------------------------------------------
@@ -294,7 +315,11 @@ def test_system_prompt_declares_the_phase():
     expansion = bible_audit.build_bible_audit_system(PHASE_EXPANSION)
 
     assert "本轮审计阶段：骨架" in skeleton
-    assert "本来就该是空的" in skeleton
+    # 骨架期扩写字段已被 `skeleton_only()` 裁掉，提示词不该再列一张
+    # 「这些字段本来就该是空的」清单——模型看不到它们，列出来只会制造噪音。
+    assert "已经被服务端裁剪成骨架字段" in skeleton
+    assert "world.era" not in skeleton
+    assert "world.era / world.era_and_tech_level" in expansion
     assert "本轮审计阶段：完整稿" in expansion
     assert skeleton.startswith(bible_audit.BIBLE_AUDIT_SYSTEM)
     assert expansion.startswith(bible_audit.BIBLE_AUDIT_SYSTEM)
@@ -307,8 +332,33 @@ def test_user_prompt_labels_the_phase_near_the_document():
     assert "本轮阶段：骨架" in prompt
 
 
+def test_user_prompt_carries_confirmed_genesis():
+    """Genesis 是 Bible 的下游、正文的上游：审计必须拿它做一致性对照。"""
+    prompt = bible_audit.build_bible_audit_user_prompt(
+        raw_idea="末世",
+        kernel={},
+        genesis={
+            "genesis_version": "2.0",
+            "world_state": {"conditions": [{"value": {"subject": "钟楼已倒塌"}}]},
+        },
+        bible={},
+        phase=PHASE_EXPANSION,
+    )
+    assert "已确认的初始状态" in prompt
+    assert "钟楼已倒塌" in prompt
+    assert "尚未生成" not in prompt
+
+
+def test_user_prompt_marks_missing_genesis():
+    """骨架期 Genesis 还没推导出来，提示词要明说「忽略对照」，不能留空。"""
+    prompt = bible_audit.build_bible_audit_user_prompt(
+        raw_idea="末世", kernel={}, bible={}, phase=PHASE_SKELETON
+    )
+    assert "尚未生成" in prompt
+
+
 def _issue(*paths: str) -> AuditIssue:
-    return AuditIssue(field_paths=list(paths), issue="占位", suggested_value=None)
+    return AuditIssue(field_paths=list(paths), issue="占位", suggested_fix=None)
 
 
 def test_split_downgrades_issues_that_are_purely_expansion():
@@ -344,7 +394,29 @@ def test_split_is_a_noop_outside_the_skeleton_phase():
     assert downgraded == []
 
 
-async def _run_audit(report: dict, phase: str):
+def test_audit_issue_accepts_a_multi_field_fix_plan():
+    """多字段问题（角色 A/B 外貌太像）也要能给出方案，而不是硬塞一个值。"""
+    issue = AuditIssue(
+        field_paths=[
+            "characters.char_protagonist.appearance",
+            "characters.char_support_01.appearance",
+        ],
+        issue="两名角色的外貌几乎完全相同。",
+        suggested_fix="保留主角的圆框眼镜与手册，把配角改成短发、左眉疤与工装裤。",
+    )
+    assert issue.suggested_fix.startswith("保留主角")
+
+    # 模型偶尔把数组/对象塞进这个字段：转成文本，而不是让整份审计解析失败
+    coerced = AuditIssue(field_paths=["a", "b"], issue="x", suggested_fix=["改 A", "改 B"])
+    assert coerced.suggested_fix == '["改 A", "改 B"]'
+
+
+async def _run_audit(
+    report: dict,
+    phase: str,
+    data: dict | None = None,
+    genesis: dict | None = None,
+):
     captured: dict = {}
 
     async def fake_completion(**kwargs):
@@ -359,7 +431,7 @@ async def _run_audit(report: dict, phase: str):
         "E",
         (),
         {
-            "data": {"characters": []},
+            "data": data if data is not None else {"characters": []},
             "field_sources": {},
             "audit_cache": None,
             "version": 1,
@@ -379,10 +451,83 @@ async def _run_audit(report: dict, phase: str):
         ),
         patch.object(doc_service, "save_envelope", AsyncMock(return_value=envelope)),
         patch.object(doc_service, "_bible_phase", AsyncMock(return_value=phase)),
+        patch.object(
+            doc_service.genesis_service,
+            "get_genesis",
+            AsyncMock(return_value=genesis),
+        ),
         patch.object(doc_service.model_gateway, "chat_completion", fake_completion),
     ):
         result = await doc_service.audit_document(AsyncMock(), "proj_x", "bible")
     return result, captured
+
+
+@pytest.mark.asyncio
+async def test_audit_sends_the_confirmed_genesis_to_the_model():
+    """审计接口没有请求体：Genesis 只能由服务端按项目从库里取。
+
+    以前 Bible 审计只发 Kernel + Bible，扩写期把「Genesis 里已毁的地点写成完好」
+    这类跨阶段矛盾整条漏掉，作者带着错位的初始状态往下写。
+    """
+    report = {"passed": True, "blocking_conflicts": [], "warnings": []}
+    _, captured = await _run_audit(
+        report,
+        PHASE_EXPANSION,
+        data={"world": {"core_premise": "黑雾之后只剩城邦"}},
+        genesis={
+            "genesis_version": "2.0",
+            "world_state": {"conditions": [{"value": {"subject": "钟楼已倒塌"}}]},
+        },
+    )
+    user_prompt = captured["messages"][1]["content"]
+    assert "已确认的初始状态" in user_prompt
+    assert "钟楼已倒塌" in user_prompt
+
+
+def test_bible_audit_cache_invalidates_when_genesis_changes():
+    """圣经原文没动、作者重推了初始状态：旧审计结论同样过期。"""
+    data = {"world": {"core_premise": "黑雾之后只剩城邦"}}
+    genesis_before = {
+        "genesis_version": "2.0",
+        "world_state": {"conditions": [{"value": {"subject": "钟楼完好"}}]},
+    }
+    genesis_after = {
+        "genesis_version": "2.0",
+        "world_state": {"conditions": [{"value": {"subject": "钟楼已倒塌"}}]},
+    }
+    envelope = DocumentVersionEnvelope(
+        project_id="p1",
+        doc_type="bible",
+        data=data,
+        audit_cache=AuditCacheRecord(
+            content_hash=doc_service.compute_audit_hash(
+                "bible", data, genesis_before
+            ),
+            passed=True,
+            phase=PHASE_EXPANSION,
+        ),
+    )
+
+    assert doc_service.report_from_cache(envelope, genesis_before) is not None
+    assert doc_service.report_from_cache(envelope, genesis_after) is None
+
+
+def test_skeleton_audit_cache_ignores_genesis():
+    """骨架审计在上游，Genesis 还没生成；它不该因为 Genesis 变化而失效。"""
+    data = {"world": {"core_premise": "黑雾之后只剩城邦"}}
+    envelope = DocumentVersionEnvelope(
+        project_id="p1",
+        doc_type="bible",
+        data=data,
+        audit_cache=AuditCacheRecord(
+            content_hash=doc_service.compute_audit_hash("bible", data),
+            passed=True,
+            phase=PHASE_SKELETON,
+        ),
+    )
+
+    genesis_after = {"genesis_version": "2.0", "world_state": {"conditions": []}}
+    assert doc_service.report_from_cache(envelope, genesis_after) is not None
 
 
 @pytest.mark.asyncio
@@ -398,7 +543,7 @@ async def test_skeleton_audit_downgrades_the_full_scope_complaints():
                     "relationships[0].emotional_foundation",
                 ],
                 "issue": "扩写字段全部为空",
-                "suggested_value": None,
+                "suggested_fix": None,
             }
         ],
         "warnings": [],
@@ -412,6 +557,89 @@ async def test_skeleton_audit_downgrades_the_full_scope_complaints():
 
 
 @pytest.mark.asyncio
+async def test_skeleton_audit_only_sends_the_skeleton_fields():
+    """审计输入必须与骨架生成要求一致，不能把还没生成的扩写字段塞给模型。
+
+    以前 `audit_document` 直接把整份旧形状文档发过去：里面既有几十个空扩写
+    字段，也有从 core_premise 镜像出来的 background/setting。模型于是对着一堆
+    空字段编问题，作者看到的审计和页面都对不上。
+    """
+    data = {
+        "bible_version": "2.0",
+        "world": {
+            "name": "旧世界",
+            "world_type": "fictional",
+            "core_premise": "黑雾之后只剩城邦",
+            "background": "黑雾之前，沿海城邦靠潮汐电网维持秩序",
+            "setting": "黑雾笼罩后的城邦，配给站与钟楼是唯一亮着灯的地方",
+            "summary": "黑雾吞掉世界后，一座靠配给站活着的城邦。",
+            "era": {"name": "黑雾纪元", "description": "科技倒退两百年"},
+            "environment": {"description": "资源匮乏", "key_features": ["黑雾"]},
+            "world_rules": [
+                {
+                    "rule_id": "rule_01",
+                    "name": "严寒法则",
+                    "description": "体温低于零度即冻结",
+                    "conditions": ["暴露在室外"],
+                }
+            ],
+        },
+        "characters": [
+            {
+                "character_id": "char_01",
+                "name": "陆沉",
+                "public_identity": "配给站的夜班值守员",
+                "appearance": "短发",
+                "personality": "冷静",
+            }
+        ],
+        "locations": [],
+        "relationships": [],
+        "factions": [],
+        "key_items": [],
+        "mystery_registry": [],
+        "power_systems": [],
+        "common_knowledge_baseline": ["黑雾不可吸入"],
+        "unresolved_items": [],
+    }
+    report = {"passed": True, "blocking_conflicts": [], "warnings": []}
+
+    _, captured = await _run_audit(report, PHASE_SKELETON, data)
+    prompt = captured["messages"][1]["content"]
+
+    # 骨架字段必须在：世界四段、角色骨架、规则骨架。
+    for key in ('"core_premise"', '"background"', '"setting"', '"summary"'):
+        assert key in prompt
+    assert '"public_identity"' in prompt
+    assert '"rule_01"' in prompt
+    # 扩写字段一个都不该出现：模型看不到才不会对它们报问题。
+    for key in ('"appearance"', '"personality"', '"era"', '"environment"',
+                '"conditions"', '"common_knowledge_baseline"'):
+        assert key not in prompt, key
+
+
+@pytest.mark.asyncio
+async def test_audit_parses_the_fix_plan_from_the_model_report():
+    """审计返回的 `suggested_fix` 必须原样落到 issue 上，供前端展示。"""
+    report = {
+        "passed": False,
+        "blocking_conflicts": [
+            {
+                "field_paths": ["world.core_premise"],
+                "issue": "与 Kernel 的核心前提矛盾",
+                "suggested_fix": "保留 Kernel 的身份设定，把世界前提里残留的旧身份同步掉。",
+            }
+        ],
+        "warnings": [],
+    }
+    result, _ = await _run_audit(report, PHASE_EXPANSION)
+
+    assert result.blocking_conflicts[0].suggested_fix == (
+        "保留 Kernel 的身份设定，把世界前提里残留的旧身份同步掉。"
+    )
+
+
+@pytest.mark.asyncio
 async def test_skeleton_audit_still_blocks_real_skeleton_conflicts():
     report = {
         "passed": False,
@@ -419,7 +647,7 @@ async def test_skeleton_audit_still_blocks_real_skeleton_conflicts():
             {
                 "field_paths": ["world.core_premise"],
                 "issue": "与 Kernel 的核心前提矛盾",
-                "suggested_value": None,
+                "suggested_fix": None,
             }
         ],
         "warnings": [],
@@ -435,7 +663,7 @@ async def test_expansion_audit_does_not_downgrade_anything():
     report = {
         "passed": False,
         "blocking_conflicts": [
-            {"field_paths": ["characters[0].appearance"], "issue": "仍是空的", "suggested_value": None}
+            {"field_paths": ["characters[0].appearance"], "issue": "仍是空的", "suggested_fix": None}
         ],
         "warnings": [],
     }

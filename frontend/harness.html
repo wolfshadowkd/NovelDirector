@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <title>BibleCard harness</title>
+    <style>
+      body {
+        margin: 0;
+        background: #14141a;
+        color: #e8e6e3;
+        font-family: -apple-system, "PingFang SC", sans-serif;
+      }
+      :root {
+        --bg: #14141a;
+        --bg-soft: #1b1b22;
+        --panel: #1e1e26;
+        --panel-2: #24242d;
+        --line: #33333f;
+        --line-soft: #2a2a34;
+        --text: #e8e6e3;
+        --text-soft: #c4c1bc;
+        --muted: #8a8a95;
+        --accent: #c9a96b;
+        --accent-soft: rgba(201, 169, 107, 0.14);
+        --good: #6fbf8f;
+        --good-soft: rgba(111, 191, 143, 0.14);
+        --bad: #e07070;
+        --bad-soft: rgba(224, 112, 112, 0.14);
+        --warn: #e0b060;
+        --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+      }
+      #root {
+        padding: 18px;
+        max-width: 1180px;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/harness.tsx"></script>
+  </body>
+</html>

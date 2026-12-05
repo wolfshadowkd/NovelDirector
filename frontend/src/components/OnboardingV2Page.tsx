@@ -248,11 +248,11 @@ const BIBLE_WAVE_MODULES: Record<string, string[]> = {
 };
 
 const BIBLE_MODULE_TONE: Record<string, { color: string; label: string }> = {
-  expanded: { color: "#3fb950", label: "已扩写" },
-  blueprint: { color: "#d29922", label: "仅骨架" },
-  pending: { color: "#8b949e", label: "未开始" },
-  failed: { color: "#f85149", label: "失败" },
-  not_applicable: { color: "#6e7681", label: "不适用" },
+  expanded: { color: "var(--good)", label: "已扩写" },
+  blueprint: { color: "var(--warn)", label: "仅骨架" },
+  pending: { color: "var(--muted)", label: "未开始" },
+  failed: { color: "var(--bad)", label: "失败" },
+  not_applicable: { color: "var(--muted)", label: "不适用" },
 };
 
 /**
@@ -313,9 +313,9 @@ function TagPicker({
                 fontSize: 12,
                 borderRadius: 999,
                 cursor: "pointer",
-                backgroundColor: active ? "#1f6feb33" : "transparent",
-                border: `1px solid ${active ? "#58a6ff" : "#30363d"}`,
-                color: active ? "#58a6ff" : "#8b949e",
+                backgroundColor: active ? "rgba(201, 169, 107, 0.20)" : "transparent",
+                border: `1px solid ${active ? "var(--accent)" : "var(--line)"}`,
+                color: active ? "var(--accent)" : "var(--muted)",
               }}
             >
               {active ? "✓ " : ""}
@@ -324,7 +324,7 @@ function TagPicker({
           );
         })}
       </div>
-      <div style={{ fontSize: 11, color: "#6e7681", marginTop: 5 }}>
+      <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 5 }}>
         {value.length > 0 ? `已选：${value.join("、")}` : emptyHint}
       </div>
     </div>
@@ -472,13 +472,14 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
   const [isAuditingBible, setIsAuditingBible] = useState(false);
   const [bibleFix, setBibleFix] = useState<WarningFixResult | null>(null);
   const [isFixingBible, setIsFixingBible] = useState(false);
+  /** 正在修硬冲突（和修软警告是两个独立按钮，各自转圈） */
+  const [isFixingBibleConflicts, setIsFixingBibleConflicts] = useState(false);
   /** 确认被阻塞时，把审计面板闪一下——不然按钮看起来像没反应。 */
   const [auditPulse, setAuditPulse] = useState<"kernel" | "bible" | null>(null);
 
   const [kernelFix, setKernelFix] = useState<WarningFixResult | null>(null);
   const [isFixingKernel, setIsFixingKernel] = useState(false);
-  /** 正在应用审计建议的字段路径（按钮转圈用） */
-  const [applyingSuggestion, setApplyingSuggestion] = useState<string | null>(null);
+  const [isFixingKernelConflicts, setIsFixingKernelConflicts] = useState(false);
 
   const refreshKernelEnvelope = useCallback(async () => {
     const id = draftIdRef.current;
@@ -490,6 +491,9 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
       if (res.envelope?.data && isKernelDocument(res.envelope.data)) {
         setKernel(res.envelope.data as StoryKernel);
       }
+      // 审计结论存在服务端：刷新 / 切换步骤回来后从缓存恢复，不能让提示区凭空消失。
+      // 内容改过时服务端返回 null，旧结论不会冒充当前状态。
+      setKernelAudit(res.audit ?? null);
     } catch {
       // ignore
     }
@@ -505,6 +509,8 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
       if (res.envelope?.data) {
         setBible(res.envelope.data as NovelBibleV0);
       }
+      // 与内核同理：刷新后从服务端审计缓存恢复提示区，过期的缓存不展示。
+      setBibleAudit(res.audit ?? null);
     } catch {
       // ignore
     }
@@ -525,39 +531,10 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
     }
   };
 
-  /**
-   * 应用审计给出的单条建议值，然后立刻复审。
-   *
-   * 必须复审：一条建议常常只是把冲突挪了个位置（改对了 stakes，却和
-   * ending_direction 对不上了）。不复审的话作者看到的是过期的审计结果。
-   */
-  const applyKernelSuggestion = async (fieldPath: string, value: unknown) => {
-    const id = draftIdRef.current;
-    if (!id) return;
-    setApplyingSuggestion(fieldPath);
-    try {
-      const res = await api.patchDocumentField(
-        id,
-        "kernel",
-        fieldPath,
-        value,
-        kernelPointer?.working_version ?? 1,
-      );
-      setKernelPointer(res.pointer);
-      await refreshKernelEnvelope();
-      setKernelFix(null);
-      const audit = await api.auditDocument(id, "kernel");
-      setKernelAudit(audit);
-    } catch (e) {
-      setError(errorText(e));
-    } finally {
-      setApplyingSuggestion(null);
-    }
-  };
-
   const handleFixKernelWarnings = async () => {
     const id = draftIdRef.current;
     if (!id) return;
+    setError(null);
     setIsFixingKernel(true);
     try {
       const res = await api.fixDocumentWarnings(
@@ -576,6 +553,37 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
       setError(errorText(e));
     } finally {
       setIsFixingKernel(false);
+    }
+  };
+
+  /**
+   * 一键修复硬冲突。
+   *
+   * 硬冲突原来只有「报给你看」：作者得照着 issue 描述逐字改字段，改完再手动点
+   * 一次审计才知道有没有改对。它和软警告走同一条后端流水线，这里只是换一个入口。
+   */
+  const handleFixKernelConflicts = async () => {
+    const id = draftIdRef.current;
+    if (!id) return;
+    setError(null);
+    setIsFixingKernelConflicts(true);
+    try {
+      const res = await api.fixDocumentConflicts(
+        id,
+        "kernel",
+        kernelPointer?.working_version ?? 1,
+      );
+      setKernelFix(res.fix);
+      setKernelEnvelope(res.envelope);
+      setKernelPointer(res.pointer);
+      if (res.envelope?.data && isKernelDocument(res.envelope.data)) {
+        setKernel(res.envelope.data as StoryKernel);
+      }
+      if (res.fix.audit) setKernelAudit(res.fix.audit);
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setIsFixingKernelConflicts(false);
     }
   };
 
@@ -609,6 +617,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
   const handleFixBibleWarnings = async () => {
     const id = draftIdRef.current;
     if (!id) return;
+    setError(null);
     setIsFixingBible(true);
     try {
       const res = await api.fixDocumentWarnings(
@@ -625,6 +634,29 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
       setError(errorText(e));
     } finally {
       setIsFixingBible(false);
+    }
+  };
+
+  const handleFixBibleConflicts = async () => {
+    const id = draftIdRef.current;
+    if (!id) return;
+    setError(null);
+    setIsFixingBibleConflicts(true);
+    try {
+      const res = await api.fixDocumentConflicts(
+        id,
+        "bible",
+        biblePointer?.working_version ?? 1,
+      );
+      setBibleFix(res.fix);
+      setBibleEnvelope(res.envelope);
+      setBiblePointer(res.pointer);
+      if (res.envelope?.data) setBible(res.envelope.data as NovelBibleV0);
+      if (res.fix.audit) setBibleAudit(res.fix.audit);
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setIsFixingBibleConflicts(false);
     }
   };
 
@@ -1043,65 +1075,24 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
       // 否则「生成后刷新再点下一步」会绕过审计直接确认。以服务端当前工作版本为准。
       const fresh = await api.getDocumentEnvelope(id, "kernel");
       const freshData = fresh.envelope?.data;
-      let current: StoryKernel =
+      const current: StoryKernel =
         freshData && isKernelDocument(freshData) ? (freshData as StoryKernel) : kernel;
       setKernelEnvelope(fresh.envelope);
       setKernelPointer(fresh.pointer);
-      let workingVersion = fresh.pointer.working_version;
+      const workingVersion = fresh.pointer.working_version;
       // 1. 语义审计与冲突防线
       {
         setIsAuditingKernel(true);
         try {
           const audit = await api.auditDocument(id, "kernel");
           setKernelAudit(audit);
-          let latest = audit;
+          const latest = audit;
           if (audit.blocking_conflicts.length > 0) {
-            // 局部改动（改了主角身份，core_payoffs 还留着旧身份）最常见。
-            // 与其让作者自己去逐条找，不如把 AI 给出的建议值一次性同步掉，
-            // 同步完再复审一次——通不过才把剩下的交回给作者。
-            const syncable = audit.blocking_conflicts.filter(
-              (c) => c.field_paths && c.field_paths.length > 0 && c.suggested_value !== null && c.suggested_value !== undefined,
-            );
-            const lines = audit.blocking_conflicts
-              .map((c) => `· ${c.field_paths.join(" 与 ") || "（未标注字段）"}：${c.issue}`)
-              .join("\n");
-            if (syncable.length === 0) {
-              // 没有可套用的建议值：交给面板（那里连字段名和原文一起列着）。
-              pulseAuditPanel("kernel");
-              return;
-            }
-            const ok = window.confirm(
-              `检测到 ${audit.blocking_conflicts.length} 处阻塞冲突：\n${lines}\n\n` +
-                `其中 ${syncable.length} 处 AI 已给出建议值。\n` +
-                "是否先「一键同步受影响字段」，同步后自动复审并继续确认？",
-            );
-            if (!ok) {
-              throw new Error("已停止确认。可以逐条手动修改后再点确认。");
-            }
-            for (const fix of syncable) {
-              const patched = await api.patchDocumentField(
-                id,
-                "kernel",
-                fix.field_paths[0],
-                fix.suggested_value,
-                workingVersion,
-              );
-              workingVersion = patched.pointer.working_version;
-            }
-            await refreshKernelEnvelope();
-            const recheck = await api.auditDocument(id, "kernel");
-            setKernelAudit(recheck);
-            latest = recheck;
-            if (recheck.blocking_conflicts.length > 0) {
-              pulseAuditPanel("kernel");
-              return;
-            }
-            const refreshed = await api.getDocumentEnvelope(id, "kernel");
-            if (refreshed.envelope?.data && isKernelDocument(refreshed.envelope.data)) {
-              current = refreshed.envelope.data as StoryKernel;
-              setKernel(current);
-            }
-            workingVersion = refreshed.pointer.working_version;
+            // 审计现在只给「修改方案」（suggested_fix），不再给可直接写回的字段值。
+            // 逐条套值会把一句修改说明写进字段；把问题交给面板与「一键修复硬冲突」，
+            // 由引擎校验后写入，再复审。
+            pulseAuditPanel("kernel");
+            return;
           }
           if (latest.warnings.length > 0) {
             const proceed = window.confirm(
@@ -1962,6 +1953,99 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
           }
         : undefined;
 
+  /**
+   * 模块扩写进度挂在圣经概览卡里，不再另起一块堆在正文最下方。
+   *
+   * 原来它是独立面板、位置在整份圣经之后——骨架期九个模块全「未开始」，
+   * 作者要滚过几千字的设定才看得到「其实还没跑扩写」，顺序完全是反的。
+   *
+   * 现在只列**还需要处理的**模块：九个都写完时收成一行「全部已扩写」，
+   * 不再排九个同样的绿点占掉一整行。
+   */
+  const bibleModuleEntries = Object.entries(BIBLE_MODULE_LABEL).map(([key, label]) => {
+    const state = bibleModules[key] || "pending";
+    return { key, label, state, tone: BIBLE_MODULE_TONE[state] ?? BIBLE_MODULE_TONE.pending };
+  });
+  const bibleExpandedCount = bibleModuleEntries.filter((m) => m.state === "expanded").length;
+  const bibleAllExpanded =
+    bibleModuleEntries.length > 0 &&
+    bibleModuleEntries.every((m) => m.state === "expanded" || m.state === "not_applicable");
+  const biblePendingModules = bibleModuleEntries.filter(
+    (m) => m.state !== "expanded" && m.state !== "not_applicable",
+  );
+
+  const bibleStatusStrip =
+    bibleModuleEntries.length > 0 || biblePipelineProblems.length > 0 ? (
+      <div
+        style={{
+          display: "flex",
+          flexDirection: "column",
+          gap: 6,
+          paddingTop: 8,
+          borderTop: "1px solid var(--line-soft)",
+        }}
+      >
+        <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+          <span style={{ fontSize: 11, color: "var(--muted)", whiteSpace: "nowrap" }}>
+            扩写进度 {bibleExpandedCount}/{bibleModuleEntries.length}
+          </span>
+
+          {bibleAllExpanded ? (
+            <span style={{ fontSize: 11, color: "var(--good)" }}>全部模块已扩写</span>
+          ) : (
+            biblePendingModules.map((m) => (
+              <span
+                key={m.key}
+                title={`${m.label}：${m.tone.label}`}
+                style={{
+                  fontSize: 11,
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 4,
+                  color: m.tone.color,
+                  whiteSpace: "nowrap",
+                }}
+              >
+                <i
+                  style={{
+                    width: 6,
+                    height: 6,
+                    borderRadius: "50%",
+                    backgroundColor: m.tone.color,
+                    display: "inline-block",
+                  }}
+                />
+                {m.label}
+                <span style={{ color: "var(--muted)" }}>{m.tone.label}</span>
+              </span>
+            ))
+          )}
+
+          {pendingBibleWaves.length > 0 && (
+            <button
+              className="ghost"
+              onClick={() => retryBibleWaves(pendingBibleWaves)}
+              disabled={saving}
+              style={{ padding: "2px 10px", fontSize: 11, marginLeft: "auto" }}
+              title="只重跑未完成的波次，已完成的模块不会被重抽"
+            >
+              {busy === "bible-expand"
+                ? "正在补齐..."
+                : `补齐未完成的 ${pendingBibleWaves.length} 路扩写`}
+            </button>
+          )}
+        </div>
+
+        {biblePipelineProblems.length > 0 && (
+          <ul style={{ margin: 0, paddingLeft: 18, fontSize: 11, color: "var(--warn)" }}>
+            {biblePipelineProblems.slice(0, 6).map((item, i) => (
+              <li key={i}>{item}</li>
+            ))}
+          </ul>
+        )}
+      </div>
+    ) : undefined;
+
   return (
     <div className="onboarding-page">
       <header className="onboarding-head">
@@ -2204,7 +2288,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                   <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "14px" }}>
                     {/* 人称视角 */}
                     <div>
-                      <label style={{ display: "block", marginBottom: "6px", fontSize: "12px", color: "#8b949e" }}>
+                      <label style={{ display: "block", marginBottom: "6px", fontSize: "12px", color: "var(--muted)" }}>
                         人称视角（POV）：
                       </label>
                       <select
@@ -2212,11 +2296,11 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                         onChange={(e) => setPovMode(e.target.value as POVMode)}
                         style={{
                           width: "100%",
-                          backgroundColor: "#0d1117",
-                          border: "1px solid #30363d",
+                          backgroundColor: "var(--bg)",
+                          border: "1px solid var(--line)",
                           borderRadius: "6px",
                           padding: "7px 10px",
-                          color: "#f0f6fc",
+                          color: "var(--text)",
                           fontSize: "13px",
                         }}
                       >
@@ -2229,7 +2313,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
 
                     {/* 开局切入偏好 */}
                     <div>
-                      <label style={{ display: "block", marginBottom: "6px", fontSize: "12px", color: "#8b949e" }}>
+                      <label style={{ display: "block", marginBottom: "6px", fontSize: "12px", color: "var(--muted)" }}>
                         开局切入偏好：
                       </label>
                       <select
@@ -2237,11 +2321,11 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                         onChange={(e) => setOpeningStyle(e.target.value as OpeningStyle)}
                         style={{
                           width: "100%",
-                          backgroundColor: "#0d1117",
-                          border: "1px solid #30363d",
+                          backgroundColor: "var(--bg)",
+                          border: "1px solid var(--line)",
                           borderRadius: "6px",
                           padding: "7px 10px",
-                          color: "#f0f6fc",
+                          color: "var(--text)",
                           fontSize: "13px",
                         }}
                       >
@@ -2254,7 +2338,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
 
                     {/* 全书体量档位 */}
                     <div>
-                      <label style={{ display: "block", marginBottom: "6px", fontSize: "12px", color: "#8b949e" }}>
+                      <label style={{ display: "block", marginBottom: "6px", fontSize: "12px", color: "var(--muted)" }}>
                         全书体量规划：
                       </label>
                       <select
@@ -2269,11 +2353,11 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                         }}
                         style={{
                           width: "100%",
-                          backgroundColor: "#0d1117",
-                          border: "1px solid #30363d",
+                          backgroundColor: "var(--bg)",
+                          border: "1px solid var(--line)",
                           borderRadius: "6px",
                           padding: "7px 10px",
-                          color: "#f0f6fc",
+                          color: "var(--text)",
                           fontSize: "13px",
                         }}
                       >
@@ -2287,7 +2371,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                     {/* 目标字数与单章建议字数 */}
                     <div style={{ display: "flex", gap: "10px" }}>
                       <div style={{ flex: 1 }}>
-                        <label style={{ display: "block", marginBottom: "6px", fontSize: "12px", color: "#8b949e" }}>
+                        <label style={{ display: "block", marginBottom: "6px", fontSize: "12px", color: "var(--muted)" }}>
                           预计总字数（万字）：
                         </label>
                         <input
@@ -2304,17 +2388,17 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                           }}
                           style={{
                             width: "100%",
-                            backgroundColor: "#0d1117",
-                            border: "1px solid #30363d",
+                            backgroundColor: "var(--bg)",
+                            border: "1px solid var(--line)",
                             borderRadius: "6px",
                             padding: "7px 10px",
-                            color: "#f0f6fc",
+                            color: "var(--text)",
                             fontSize: "13px",
                           }}
                         />
                       </div>
                       <div style={{ flex: 1 }}>
-                        <label style={{ display: "block", marginBottom: "6px", fontSize: "12px", color: "#8b949e" }}>
+                        <label style={{ display: "block", marginBottom: "6px", fontSize: "12px", color: "var(--muted)" }}>
                           单章建议字数（字）：
                         </label>
                         <input
@@ -2331,11 +2415,11 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                           }}
                           style={{
                             width: "100%",
-                            backgroundColor: "#0d1117",
-                            border: "1px solid #30363d",
+                            backgroundColor: "var(--bg)",
+                            border: "1px solid var(--line)",
                             borderRadius: "6px",
                             padding: "7px 10px",
-                            color: "#f0f6fc",
+                            color: "var(--text)",
                             fontSize: "13px",
                           }}
                         />
@@ -2349,8 +2433,8 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                     style={{
                       marginTop: 16,
                       padding: "12px 16px",
-                      backgroundColor: "#161b22",
-                      border: "1px solid #30363d",
+                      backgroundColor: "var(--panel)",
+                      border: "1px solid var(--line)",
                       borderRadius: 6,
                       display: "flex",
                       alignItems: "center",
@@ -2358,10 +2442,10 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                     }}
                   >
                     <div>
-                      <div style={{ fontSize: 13, fontWeight: 600, color: "#7ee787" }}>
+                      <div style={{ fontSize: 13, fontWeight: 600, color: "var(--good)" }}>
                         ✓ 故事内核已生成（版本 v{kernelPointer?.working_version || 1}）
                       </div>
-                      <div style={{ fontSize: 12, color: "#8b949e", marginTop: 2 }}>
+                      <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 2 }}>
                         小说设定已就绪。点击下方主按钮或右侧进入【第 2 步：故事内核】查看并微调 AI 推演出的内核全要素。
                       </div>
                     </div>
@@ -2369,7 +2453,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                       type="button"
                       className="ghost"
                       onClick={() => setGate(2)}
-                      style={{ fontSize: 12, color: "#58a6ff", border: "1px solid #58a6ff44" }}
+                      style={{ fontSize: 12, color: "var(--accent)", border: "1px solid rgba(201, 169, 107, 0.267)" }}
                     >
                       查看故事内核 →
                     </button>
@@ -2421,10 +2505,10 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                         <DocumentAuditPanel
                           auditReport={kernelAudit}
                           onFixWarnings={handleFixKernelWarnings}
-                          onApplySuggestion={applyKernelSuggestion}
-                          applyingPath={applyingSuggestion}
+                          onFixConflicts={handleFixKernelConflicts}
                           isFixingWarnings={isFixingKernel}
-                          warningFix={kernelFix}
+                          isFixingConflicts={isFixingKernelConflicts}
+                          fixResult={kernelFix}
                           data={kernel}
                         />
                       </div>
@@ -2439,7 +2523,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                     </div>
 
                     {gateDone[2] && (
-                      <div style={{ fontSize: 11, color: "#3fb950", marginTop: 10 }}>
+                      <div style={{ fontSize: 11, color: "var(--good)", marginTop: 10 }}>
                         ✓ 内核已确认，后续步骤只读它；要改身份请开修订版本。
                       </div>
                     )}
@@ -2455,26 +2539,31 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                 {gate === 3 && (
                   <div
                     style={{
-                      backgroundColor: "#1c2128",
-                      border: "1px solid #30363d",
-                      borderRadius: 8,
-                      padding: "10px 14px",
+                      display: "flex",
+                      alignItems: "baseline",
+                      gap: 8,
+                      padding: "0 2px",
                       fontSize: 12,
-                      color: "#8b949e",
+                      color: "var(--muted)",
                       lineHeight: 1.6,
                     }}
                   >
-                    🦴 <strong style={{ color: "#f0f6fc" }}>阶段 1 / 2：骨架</strong>
-                    ：只生成支撑开篇的世界前提、规则边界、关键人物与谜题骨架；外貌、声线、道具外观、揭示路径属于<strong style={{ color: "#c9d1d9" }}>阶段 2</strong>。确认骨架后先去第 4 步定下「初始状态」，再回到这一步补全。
+                    <span style={{ color: "var(--accent)", fontWeight: 600, whiteSpace: "nowrap" }}>
+                      🦴 阶段 1 / 2 · 骨架
+                    </span>
+                    <span>
+                      先定支撑开篇的世界前提、规则边界、人物与谜题；外貌、声线、道具外观、揭示路径留给阶段
+                      2。确认骨架后先去第 4 步定下「初始状态」，再回来补全。
+                    </span>
                   </div>
                 )}
 
                 {gate === 5 && (
                   <div
                     style={{
-                      backgroundColor: "#1c2128",
-                      border: `1px solid ${bibleNeedsExpansion ? "#a371f7" : "#238636"}`,
-                      borderRadius: 8,
+                      backgroundColor: "var(--panel)",
+                      border: `1px solid ${bibleNeedsExpansion ? "rgba(201, 169, 107, 0.45)" : "var(--line)"}`,
+                      borderRadius: 10,
                       padding: "12px 16px",
                       display: "flex",
                       alignItems: "center",
@@ -2483,18 +2572,20 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                       gap: 12,
                     }}
                   >
-                    <div style={{ fontSize: 12, color: "#c9d1d9", lineHeight: 1.6 }}>
+                    <div style={{ fontSize: 12, color: "var(--text)", lineHeight: 1.6 }}>
                       {bibleNeedsExpansion ? (
                         <>
-                          🌍 <strong style={{ color: "#d2a8ff" }}>阶段 2 / 2：补全（初始状态已就绪）</strong>
-                          <div style={{ color: "#8b949e" }}>
-                            将基于 Story Kernel 与第 4 步锁定的开局锚点、Genesis 初始状态并发扩写剩余细节，不覆盖你已改过的骨架。
+                          <strong style={{ color: "var(--accent)" }}>
+                            🌍 阶段 2 / 2 · 补全（初始状态已就绪）
+                          </strong>
+                          <div style={{ color: "var(--muted)" }}>
+                            基于 Story Kernel 与第 4 步锁定的开局锚点、Genesis 初始状态并发扩写剩余细节，不覆盖你已改过的骨架。
                           </div>
                         </>
                       ) : (
                         <>
-                          ✅ <strong style={{ color: "#7ee787" }}>故事圣经已补全</strong>
-                          <div style={{ color: "#8b949e" }}>
+                          <strong style={{ color: "var(--good)" }}>✅ 故事圣经已补全</strong>
+                          <div style={{ color: "var(--muted)" }}>
                             请审阅下方完整设定，确认无误后点击底部「确认完整圣经，进入创作契约」。
                           </div>
                         </>
@@ -2533,8 +2624,10 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                       <DocumentAuditPanel
                         auditReport={bibleAudit}
                         onFixWarnings={handleFixBibleWarnings}
+                        onFixConflicts={handleFixBibleConflicts}
                         isFixingWarnings={isFixingBible}
-                        warningFix={bibleFix}
+                        isFixingConflicts={isFixingBibleConflicts}
+                        fixResult={bibleFix}
                         data={bible}
                       />
                     </div>
@@ -2546,70 +2639,8 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                       isConfirmedDoc={bibleEnvelope?.lifecycle_status === "confirmed"}
                       onRefreshEnvelope={refreshBibleEnvelope}
                       phase={biblePhase}
+                      statusExtra={bibleStatusStrip}
                     />
-
-                    {(Object.keys(bibleModules).length > 0 || biblePipelineProblems.length > 0) && (
-                      <div
-                        style={{
-                          display: "grid",
-                          gap: 8,
-                          padding: "10px 12px",
-                          border: "1px solid #30363d",
-                          borderRadius: 8,
-                          backgroundColor: "#0d1117",
-                        }}
-                      >
-                        <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
-                          <span style={{ fontSize: 12, color: "#8b949e" }}>模块进度</span>
-                          {Object.entries(BIBLE_MODULE_LABEL).map(([key, label]) => {
-                            const state = bibleModules[key] || "pending";
-                            const tone = BIBLE_MODULE_TONE[state] ?? BIBLE_MODULE_TONE.pending;
-                            return (
-                              <span
-                                key={key}
-                                title={`${label}：${tone.label}`}
-                                style={{
-                                  fontSize: 11,
-                                  padding: "1px 7px",
-                                  borderRadius: 999,
-                                  color: tone.color,
-                                  border: `1px solid ${tone.color}55`,
-                                  backgroundColor: `${tone.color}14`,
-                                }}
-                              >
-                                {label} · {tone.label}
-                              </span>
-                            );
-                          })}
-                        </div>
-
-                        {biblePipelineProblems.length > 0 && (
-                          <ul style={{ margin: 0, paddingLeft: 18, fontSize: 11, color: "#d29922" }}>
-                            {biblePipelineProblems.slice(0, 6).map((item, i) => (
-                              <li key={i}>{item}</li>
-                            ))}
-                          </ul>
-                        )}
-
-                        {pendingBibleWaves.length > 0 && (
-                          <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
-                            <button
-                              className="ghost"
-                              onClick={() => retryBibleWaves(pendingBibleWaves)}
-                              disabled={saving}
-                              style={{ padding: "4px 12px", fontSize: 12 }}
-                            >
-                              {busy === "bible-expand"
-                                ? "正在补齐..."
-                                : `补齐未完成的 ${pendingBibleWaves.length} 路（不重抽已完成的）`}
-                            </button>
-                            <span style={{ fontSize: 11, color: "#6e7681" }}>
-                              扩写只在骨架基础上补细节，不会改动已定的人物与规则。
-                            </span>
-                          </div>
-                        )}
-                      </div>
-                    )}
                   </div>
                 )}
               </div>
@@ -2765,8 +2796,8 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
               <div style={{ display: "grid", gap: 16 }}>
                 <div
                   style={{
-                    backgroundColor: "#1c2128",
-                    border: "1px solid #30363d",
+                    backgroundColor: "var(--panel-2)",
+                    border: "1px solid var(--line)",
                     borderRadius: 8,
                     padding: "12px 16px",
                   }}
@@ -2775,13 +2806,13 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                     style={{
                       fontSize: 14,
                       fontWeight: 600,
-                      color: "#58a6ff",
+                      color: "var(--accent)",
                       marginBottom: 4,
                     }}
                   >
                     ⚖️ 基础创作契约（Baseline Contract）
                   </div>
-                  <div style={{ fontSize: 12, color: "#8b949e", lineHeight: 1.6 }}>
+                  <div style={{ fontSize: 12, color: "var(--muted)", lineHeight: 1.6 }}>
                     确定性代码自动编译 Genesis 与 Bible 中的时间线禁区、剧透锁与规则天花板；LLM 提炼角色防 OOC 语言指纹与全书文风护栏。作为后续叙事架构与细纲规划的硬边界。
                   </div>
                 </div>
@@ -2789,16 +2820,16 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                 {!baselineContract && (
                   <div
                     style={{
-                      border: "1px dashed #30363d",
+                      border: "1px dashed var(--line)",
                       borderRadius: 8,
                       padding: "24px 16px",
                       textAlign: "center",
                     }}
                   >
-                    <div style={{ fontSize: 13, color: "#c9d1d9", marginBottom: 6 }}>
+                    <div style={{ fontSize: 13, color: "var(--text)", marginBottom: 6 }}>
                       尚未编译基础创作契约
                     </div>
-                    <div style={{ fontSize: 12, color: "#8b949e", marginBottom: 12 }}>
+                    <div style={{ fontSize: 12, color: "var(--muted)", marginBottom: 12 }}>
                       代码将确定性抽取 Genesis 未发生里程碑、Bible 谜题与能力上限，并生成人物防 OOC 规则。
                     </div>
                     <button
@@ -2832,7 +2863,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                     >
                       {busy === "compile-contract" ? "重新编译中..." : "重新编译契约"}
                     </button>
-                    <span style={{ fontSize: 11, color: "#6e7681", lineHeight: 1.7 }}>
+                    <span style={{ fontSize: 11, color: "var(--muted)", lineHeight: 1.7 }}>
                       确认后进入第 7 步（叙事架构与细纲规划）。后续规划中若引入新实体，将触发增量 Bible 同步与契约升级。
                     </span>
                   </div>
@@ -3438,11 +3469,11 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
           <div
             style={{
               padding: "14px 20px",
-              borderTop: "1px solid #30363d",
+              borderTop: "1px solid var(--line)",
               display: "flex",
               justifyContent: "space-between",
               alignItems: "center",
-              backgroundColor: "#0d1117",
+              backgroundColor: "var(--bg)",
             }}
           >
             <div>

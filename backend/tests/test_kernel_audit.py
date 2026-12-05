@@ -184,6 +184,12 @@ async def test_audit_keeps_the_generic_prompt_for_other_documents():
         patch.object(doc_service, "save_envelope", AsyncMock(return_value=envelope)),
         # 阶段由内容判定，这里只关心提示词本身，直接给一个骨架期。
         patch.object(doc_service, "_bible_phase", AsyncMock(return_value="skeleton")),
+        # Bible 审计会取一次已确认的 Genesis；本用例不关心它，给 None 即可。
+        patch.object(
+            doc_service.genesis_service,
+            "get_genesis",
+            AsyncMock(return_value=None),
+        ),
         patch.object(doc_service.model_gateway, "chat_completion", fake_completion),
     ):
         await doc_service.audit_document(AsyncMock(), "proj_x", "bible")

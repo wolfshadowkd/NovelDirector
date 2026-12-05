@@ -1,5 +1,220 @@
 import { useState, type CSSProperties, type ReactNode } from "react";
 
+/* ---------------------------------------------------------------- 版式基元
+   全站只有这一套「卡片语法」：Panel 是分区，Item 是分区里的条目，SectionHead
+   是分区标题，FieldRow 是只读字段行。故事圣经页先用起来，其余页面逐步换过来——
+   原来每个页面各写一份 CARD/SUB_CARD 常量，圆角、底色、边框各差一点，
+   拼在一起就像几个不同的应用。 */
+
+export const PANEL_STYLE: CSSProperties = {
+  backgroundColor: "var(--panel)",
+  border: "1px solid var(--line)",
+  borderRadius: 10,
+  padding: "14px 16px",
+};
+
+export const ITEM_STYLE: CSSProperties = {
+  backgroundColor: "var(--bg-soft)",
+  border: "1px solid var(--line-soft)",
+  borderRadius: 8,
+  padding: "12px 14px",
+  boxSizing: "border-box",
+  minWidth: 0,
+};
+
+export const MUTED_TEXT: CSSProperties = {
+  color: "var(--muted)",
+  fontSize: 12,
+  lineHeight: 1.6,
+};
+
+export const BODY_TEXT: CSSProperties = {
+  color: "var(--text)",
+  fontSize: 13,
+  lineHeight: 1.65,
+  whiteSpace: "pre-wrap",
+  overflowWrap: "anywhere",
+};
+
+/**
+ * 只读值的颜色。
+ *
+ * 「能改的」用 `--text`（亮），「只能看的」用 `--text-soft`（暗一档）——
+ * 这是全站唯一的静态区分手段，不靠图标、不靠边框，扫一眼就知道哪些能动手。
+ */
+export const SOFT_TEXT: CSSProperties = {
+  ...BODY_TEXT,
+  color: "var(--text-soft)",
+};
+
+export function Panel({
+  children,
+  style,
+  id,
+}: {
+  children: ReactNode;
+  style?: CSSProperties;
+  id?: string;
+}) {
+  return (
+    <div id={id} style={{ ...PANEL_STYLE, ...style }}>
+      {children}
+    </div>
+  );
+}
+
+export function ItemCard({
+  children,
+  style,
+}: {
+  children: ReactNode;
+  style?: CSSProperties;
+}) {
+  return <div style={{ ...ITEM_STYLE, ...style }}>{children}</div>;
+}
+
+/**
+ * 分区标题。
+ *
+ * `editable` 是这个分区里**有没有能改的值**：写了就是 `✎ 可编辑`，没写就是
+ * `🔒 只读`。挂在标题上而不是每个字段上，是因为一个人物卡有十来个字段，
+ * 每个都挂图标会变成一排小图钉；标题一处标清楚，字段只靠明暗区分。
+ */
+export function SectionHead({
+  icon,
+  title,
+  count,
+  hint,
+  editable,
+  actions,
+}: {
+  icon?: string;
+  title: ReactNode;
+  count?: number;
+  hint?: string;
+  editable?: boolean;
+  actions?: ReactNode;
+}) {
+  return (
+    <div
+      style={{
+        display: "flex",
+        alignItems: "center",
+        gap: 8,
+        marginBottom: 10,
+        paddingBottom: 8,
+        borderBottom: "1px solid var(--line-soft)",
+        minWidth: 0,
+      }}
+    >
+      <span
+        style={{
+          fontSize: 13,
+          fontWeight: 600,
+          color: "var(--text)",
+          whiteSpace: "nowrap",
+          display: "inline-flex",
+          alignItems: "center",
+          gap: 6,
+        }}
+      >
+        {icon && <span>{icon}</span>}
+        {title}
+      </span>
+      {count !== undefined && (
+        <span
+          style={{
+            fontSize: 11,
+            color: "var(--muted)",
+            fontFamily: "var(--mono)",
+            backgroundColor: "rgba(255,255,255,0.03)",
+            border: "1px solid var(--line-soft)",
+            borderRadius: 999,
+            padding: "0 6px",
+            lineHeight: "16px",
+          }}
+        >
+          {count}
+        </span>
+      )}
+      {editable !== undefined && (
+        <Badge tone={editable ? "accent" : "neutral"}>
+          {editable ? "✎ 可编辑" : "🔒 只读"}
+        </Badge>
+      )}
+      {hint && (
+        <span
+          title={hint}
+          style={{
+            marginLeft: "auto",
+            fontSize: 11,
+            color: "var(--muted)",
+            whiteSpace: "nowrap",
+            overflow: "hidden",
+            textOverflow: "ellipsis",
+            maxWidth: "46%",
+          }}
+        >
+          {hint}
+        </span>
+      )}
+      {actions && <div style={{ marginLeft: hint ? 8 : "auto", flexShrink: 0 }}>{actions}</div>}
+    </div>
+  );
+}
+
+/**
+ * 只读字段行：与 `EditableFieldCard` 的 `inline` 版式对齐（标签上、值下），
+ * 差别只在值的颜色（暗一档）和没有悬停反馈。
+ *
+ * `lock` 用于「同一块里既有能改的也有不能改的」——这时候分区级标签不够用，
+ * 得逐个标出来，否则作者会去点一个点不动的地方。
+ */
+export function FieldRow({
+  label,
+  value,
+  lock = false,
+  style,
+}: {
+  label: ReactNode;
+  value?: ReactNode;
+  lock?: boolean;
+  style?: CSSProperties;
+}) {
+  const content = textOf(value);
+  if (!content) return null;
+  return (
+    <div style={{ padding: "5px 8px", minWidth: 0, ...style }}>
+      <div
+        style={{
+          fontSize: 11,
+          color: "var(--muted)",
+          letterSpacing: "0.02em",
+          display: "flex",
+          alignItems: "center",
+          gap: 4,
+        }}
+      >
+        {label}
+        {lock && (
+          <span title="只读字段" style={{ opacity: 0.5, fontSize: 10 }}>
+            🔒
+          </span>
+        )}
+      </div>
+      <div style={SOFT_TEXT}>{content}</div>
+    </div>
+  );
+}
+
+function textOf(value: ReactNode): ReactNode {
+  if (value === null || value === undefined) return "";
+  if (typeof value === "string") return value;
+  if (typeof value === "number") return String(value);
+  if (Array.isArray(value)) return value.map(textOf).filter(Boolean).join("、");
+  return value;
+}
+
 export function Badge({
   children,
   tone = "neutral",

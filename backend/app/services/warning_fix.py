@@ -1,7 +1,10 @@
-"""软警告一键修复。
+"""审计问题的定点修复（软警告 + 硬冲突共用一条流水线）。
 
-审计给出的软警告是「哪条设定有瑕疵」，不是「改成什么」。这个模块把两者接起来：
+审计给出的是「哪条设定有问题」，不是「改成什么」。这个模块把两者接起来：
 模型只负责**给出编辑清单**（路径 + 新值），引擎负责定位、校验、写入。
+
+软警告与硬冲突走的是同一套机制，区别只在取哪一份问题清单（`scope`）：
+硬冲突同样要「模型给值、引擎校验」，只是它阻断确认，作者更需要一键修。
 
 和章节精修（`quality/edits.py`）同一条原则：**没被清单点到的字节一个都不动**。
 这不是靠提示词约束模型，而是靠代码——`apply` 只走 `set_field_by_path`，
@@ -36,12 +39,14 @@ from app.schemas.document_envelope import (
     AuditReport,
     DocType,
     DocumentVersionEnvelope,
+    FixScope,
     WarningFixEdit,
     WarningFixReference,
     WarningFixRequest,
     WarningFixResult,
     WarningFixSkipped,
 )
+from app.services.audit_heuristics import cosmetic_edit_reason, looks_like_instruction
 from app.services.common import json_dumps
 from app.services.document_envelope import (
     audit_document,
@@ -60,6 +65,7 @@ from app.services.model_gateway import model_gateway
 
 logger = logging.getLogger("noveldirector.warning_fix")
 
+
 #: 只有这些字段的改动才会产生「别处还在用旧名字」的问题。
 RENAME_SUFFIXES = (".name", ".tier_name", ".title", ".alias", ".designation")
 
@@ -76,39 +82,71 @@ _PATH_SEP = re.compile(r"\s*[/／、；;]\s*")
 MAX_CASCADES = 8
 
 
-SYSTEM_PROMPT = """你是商业网络小说的设定微调编辑。任务是**只针对一致性审计给出的软警告**做定点修改，
+SYSTEM_PROMPT = """你是商业网络小说的设定微调编辑。任务是**只针对一致性审计点名的问题**做定点修改，
 不改动任何其他设定。
 
 ## 铁律
 1. 只输出**编辑清单**，不要重写整份文档。一条编辑只改一个字段。
-2. `kind="fix"` 的 `field_path` 必须**逐字复制**警告里给出的那条路径（含 `[3]` 这类下标），
-   不要自己改写成别的写法。一条警告最多一条 fix。
-3. `kind="cascade"` 只在**同一个实体内部**、且那处文本逐字引用了你刚改掉的旧名时才允许提交，
+2. `field_path` 必须**逐字复制**审计里给出的那条路径（含 `[3]` 这类下标），
+   不要自己改写成别的写法。**同一个字段最多一条 fix；一个问题点名了几个字段，
+   就要给几条 fix**——少给一条，这个问题就没修完，复审还会报同一件事。
+3. 修「雷同 / 同质化 / 模板化」这类问题时，**必须把重复的具体细节换掉**：
+   不能只调换语序、删两个词、或换成近义词。为了让两个角色的视觉/语言锚点不重叠，
+   写出新的具体细节（外貌、习惯、道具、口癖）是这次修复的**本职工作**，
+   不属于「编造设定」；但也不要顺手改掉与问题无关的字段。
+4. **不许把当前值原样交回来**，哪怕理由写「保留原貌」「作为基准」「后续再改」。
+   一次修复就要把所有点名的问题改到位，没有「这一步先保留、下一步再改」这回事。
+5. `kind="cascade"` 只在**同一个实体内部**、且那处文本逐字引用了你刚改掉的旧名时才允许提交，
    并在 `because` 里写触发它的 fix 路径。同一实体 = 路径前两段相同
    （`power_systems.sys_01.…` 与 `power_systems.sys_01.…`）。
    跨实体的同名引用（尤其是**另一个角色/势力本来就叫这个名字**）**不要改**——改了等于把别人改名。
    不确定就不提交，引擎会把剩下的引用列给作者。
-4. `new_value` 必须与字段原值同类型：字符串字段给**完整的替换文本**（不是 diff、不是说明），
-   数组给完整数组，对象给完整对象。
-5. 不要照抄「审计建议」里那句建议。要写出真正能用的设定文本。
-6. 不许改动受保护字段（下方清单里的路径，都是作者原文事实）。
-7. 改不动就跳过：写进 `skipped` 并说明原因，不要硬改，也不要为了消除警告而编造新设定。
-8. `field_path` 只能是**单个**字段路径，不要用 `/`、`、`、`；` 拼接多个字段。
-   一条警告点名了两个字段时，分别提交两条 fix。
-9. 不要复述文档，不要把整份文档塞进 `new_value`。只给被改字段的新值。
-10. 只输出 JSON，不要 Markdown 围栏、不要解释。
+6. `new_value` 必须是**字段的最终值本身**，不是「该怎么改」的说明：
+   字符串字段给完整的替换文本（不是 diff、不是说明、不是「请将 A 改为 B」），
+   数组给完整数组，对象给完整对象。类型必须与字段原值一致。
+7. 不要照抄「审计修改方案」里那句话——它描述的是往哪个方向改，不是可用的设定文本。要写出真正能用的最终值。
+8. 不许改动受保护字段（下方清单里的路径，都是作者原文事实）。
+9. 真改不动才跳过：写进 `skipped` 并说明原因。**「要区分就得写出新的具体细节」
+   不是改不动的理由**——那正是要你做的事。
+10. `field_path` 只能是**单个**字段路径，不要用 `/`、`、`、`；` 拼接多个字段。
+11. 不要复述文档，不要把整份文档塞进 `new_value`。只给被改字段的新值。
+12. `reason` 必须写明**换掉了哪个共享细节、换成了什么**（如「去掉眼镜与手册，
+    改为秃顶与烫伤疤」），不要写「优化表述」「保留原貌」这类空话。
+13. 只输出 JSON，不要 Markdown 围栏、不要解释。
 
 ## 输出
 {
   "edits": [
-    {"field_path": "逐字复制的警告路径", "kind": "fix", "new_value": "完整替换值",
+    {"field_path": "逐字复制的审计路径", "kind": "fix", "new_value": "完整替换值",
      "reason": "30 字内说明改了什么", "because": null}
   ],
   "skipped": [
-    {"field_path": "警告路径", "reason": "为什么改不了"}
+    {"field_path": "审计路径", "reason": "为什么改不了"}
   ]
 }
 """
+
+#: scope → （中文名，提示词里的标题）。`all` 先修硬冲突：硬冲突不修完，
+#: 确认按钮本来就不给点，先修软警告等于白改一遍。
+_SCOPE_LABEL: dict[FixScope, str] = {
+    "warnings": "软警告",
+    "blocking": "硬冲突",
+    "all": "问题",
+}
+
+
+def _select_issues(
+    report: AuditReport, scope: FixScope
+) -> list[AuditIssue]:
+    """本轮要修的问题清单。硬冲突排在前面。"""
+    blocking = list(report.blocking_conflicts)
+    warnings = list(report.warnings)
+    if scope == "blocking":
+        return blocking
+    if scope == "all":
+        return blocking + warnings
+    return warnings
+
 
 
 def _strip_fence(content: str) -> str:
@@ -371,22 +409,26 @@ def _remaining_references(
 
 
 def _build_user_prompt(
-    warnings: list[AuditIssue],
+    issues: list[AuditIssue],
     data: dict[str, Any],
     protected: list[str],
     original_idea: str,
     user_constraints: Any,
+    label: str = "软警告",
 ) -> str:
-    lines: list[str] = ["## 待修软警告"]
-    for index, warning in enumerate(warnings, start=1):
+    lines: list[str] = [f"## 待修{label}"]
+    for index, warning in enumerate(issues, start=1):
         targets = _target_paths(data, warning)
         lines.append(f"{index}. 问题：{warning.issue}")
         lines.append(f"   （审计原文路径：{' '.join(warning.field_paths or [])}）")
-        if warning.suggested_value:
-            lines.append(f"   审计建议（仅供参考，别照抄）：{warning.suggested_value}")
+        if warning.suggested_fix:
+            lines.append(
+                "   审计给出的修改方案（**只作方向参考**：它描述的是往哪个方向改，"
+                f"不是可以照抄的值）：{warning.suggested_fix}"
+            )
         if len(targets) > 1:
             lines.append(
-                "   这条警告涉及多个字段，请**分别**提交 fix（每个字段一条，路径不要拼接）："
+                "   这个问题涉及多个字段，请**分别**提交 fix（每个字段一条，路径不要拼接）："
             )
             for target in targets:
                 lines.append(
@@ -396,7 +438,7 @@ def _build_user_prompt(
             lines.append(f"   要改的字段：{targets[0]}")
             lines.append(f"   当前值：{json_dumps(get_field_by_path(data, targets[0]))}")
         else:
-            lines.append("   这条警告定位不到具体字段，请直接写进 skipped。")
+            lines.append("   这个问题定位不到具体字段，请直接写进 skipped。")
         if any(_mirror_paths(t) for t in targets):
             lines.append(
                 "   注意：这些字段在文档里各有一份镜像副本，引擎会自动同步，你不用提交它。"
@@ -441,7 +483,7 @@ async def fix_audit_warnings(
     doc_type: DocType,
     req: WarningFixRequest,
 ) -> tuple[DocumentVersionEnvelope, WarningFixResult]:
-    """一键修掉当前审计的全部软警告；改完立刻再审计一次。"""
+    """一键修掉当前审计点名的问题；`req.scope` 决定修软警告还是硬冲突，改完立刻再审计一次。"""
     pointer = await get_or_create_pointer(session, project_id, doc_type)
     if pointer.working_version != req.expected_working_version:
         raise Conflict(
@@ -451,14 +493,16 @@ async def fix_audit_warnings(
 
     envelope = await get_working_envelope(session, project_id, doc_type)
     report = await audit_document(session, project_id, doc_type)
-    warnings = list(report.warnings)
+    issues = _select_issues(report, req.scope)
+    label = _SCOPE_LABEL[req.scope]
 
-    if not warnings:
+    if not issues:
         return envelope, WarningFixResult(
+            scope=req.scope,
             warnings_before=[],
             warnings_after=[],
             blocking_after=list(report.blocking_conflicts),
-            note="当前审计没有软警告，无需修复。",
+            note=f"当前审计没有{label}，无需修复。",
             audit=report,
         )
 
@@ -466,7 +510,7 @@ async def fix_audit_warnings(
     # 受保护 = 作者亲手改过的字段 + 按定义属于作者的字段（must_preserve）。
     protected = protected_paths(envelope.field_sources)
     # 收窄要在**改之前**算：改完之后旧名已经不在文档里，再收窄就收不到了
-    warnings_targets = [_target_paths(data, w) for w in warnings]
+    issue_targets = [_target_paths(data, w) for w in issues]
 
     proj_row = await fetch_one(
         session,
@@ -482,7 +526,7 @@ async def fix_audit_warnings(
     user_constraints = setup_state.get("user_constraints", [])
 
     user_prompt = _build_user_prompt(
-        warnings, data, protected, original_idea, user_constraints
+        issues, data, protected, original_idea, user_constraints, label
     )
 
     applied: list[WarningFixEdit] = []
@@ -507,7 +551,7 @@ async def fix_audit_warnings(
         try:
             res = await model_gateway.chat_completion(
                 node="document_warning_fix",
-                task_name=f"软警告一键修复 ({doc_type})",
+                task_name=f"{label}一键修复 ({doc_type})",
                 messages=messages,
                 session=session,
                 temperature=0.3,
@@ -524,7 +568,7 @@ async def fix_audit_warnings(
         raw_edits, raw_skipped = _parse_payload(res.content)
 
         data, applied, skipped, feedback = _apply_edits(
-            data, doc_type, raw_edits, raw_skipped, warnings, protected
+            data, doc_type, raw_edits, raw_skipped, issues, protected
         )
         if applied:
             break
@@ -542,16 +586,17 @@ async def fix_audit_warnings(
         )
 
     if not applied:
-        note = "没有产生任何可用修改，文档保持原样。"
+        note = f"没有产生任何可用的{label}修复，文档保持原样。"
         if model_error:
             note = f"模型这一轮没能返回可用的编辑清单（{model_error[:80]}），文档保持原样，可以稍后重试。"
         return envelope, WarningFixResult(
             applied=[],
             skipped=skipped,
-            warnings_before=warnings,
-            warnings_after=warnings,
+            scope=req.scope,
+            warnings_before=issues,
+            warnings_after=issues,
             blocking_after=list(report.blocking_conflicts),
-            unresolved=[p for w in warnings for p in (w.field_paths or [])],
+            unresolved=[p for w in issues for p in (w.field_paths or [])],
             note=note,
             audit=report,
         )
@@ -577,9 +622,9 @@ async def fix_audit_warnings(
 
     fixed_paths = {e.field_path for e in applied if e.kind == "fix"}
     unresolved: list[str] = []
-    for index, warning in enumerate(warnings):
-        # 一条警告可能点名多个字段（`a / b`、`characters[*].x`）：**全都改到**才算修完
-        fragments = warnings_targets[index] or (warning.field_paths or [])
+    for index, warning in enumerate(issues):
+        # 一个问题可能点名多个字段（`a / b`、`characters[*].x`）：**全都改到**才算修完
+        fragments = issue_targets[index] or (warning.field_paths or [])
         edited_all = all(
             any(_same_field(data, fragment, p) for p in fixed_paths)
             for fragment in fragments
@@ -607,29 +652,30 @@ async def fix_audit_warnings(
 
     fix_count = len([e for e in applied if e.kind == "fix"])
     cascade_count = len([e for e in applied if e.kind == "cascade"])
-    note_parts = [f"已修正 {fix_count} 个警告字段"]
+    note_parts = [f"已修正 {fix_count} 个{label}字段"]
     if cascade_count:
         note_parts.append(f"连带同步 {cascade_count} 处")
     if unresolved:
-        note_parts.append(f"{len(unresolved)} 条警告未修掉")
+        note_parts.append(f"{len(unresolved)} 条{label}未修掉")
     if after is None:
         note_parts.append("复审未完成（模型调用失败），请手动点一次「运行语义审计」")
     elif after_warnings:
         same = sum(
             1
             for w in after_warnings
-            if any(_same_field(saved.data, w_path, b_path) for w in warnings for w_path in (w.field_paths or []) for b in warnings for b_path in (b.field_paths or []))
+            if any(_same_field(saved.data, w_path, b_path) for w in issues for w_path in (w.field_paths or []) for b in issues for b_path in (b.field_paths or []))
         )
-        note_parts.append(f"复审仍有 {len(after_warnings)} 处软警告（{same} 处与修复前相同）")
+        note_parts.append(f"复审仍有 {len(after_warnings)} 处{label}（{same} 处与修复前相同）")
     else:
-        note_parts.append("复审已无软警告")
-    if after_blocking:
+        note_parts.append(f"复审已无{label}")
+    if after_blocking and req.scope != "blocking":
         note_parts.append(f"⚠ 复审出现 {len(after_blocking)} 处硬冲突，需人工确认")
 
     return saved, WarningFixResult(
         applied=applied,
         skipped=skipped,
-        warnings_before=warnings,
+        scope=req.scope,
+        warnings_before=issues,
         warnings_after=after_warnings,
         blocking_after=after_blocking,
         unresolved=unresolved,
@@ -653,12 +699,12 @@ def _apply_edits(
     doc_type: DocType,
     raw_edits: list[dict[str, Any]],
     raw_skipped: list[dict[str, Any]],
-    warnings: list[AuditIssue],
+    issues: list[AuditIssue],
     protected: list[str],
 ) -> tuple[dict[str, Any], list[WarningFixEdit], list[WarningFixSkipped], list[str]]:
     """逐条校验并落地，返回（新文档, 采纳的修改, 跳过的修改, 回灌给模型的反馈）。"""
     warn_paths: list[str] = []
-    for warning in warnings:
+    for warning in issues:
         for target in _target_paths(data, warning):
             if target not in warn_paths:
                 warn_paths.append(target)
@@ -691,7 +737,7 @@ def _apply_edits(
         if kind == "fix":
             target = next((p for p in warn_paths if _same_field(data, p, path)), None)
             if target is None:
-                reject(path, "不在本次警告清单里，一键修复只改警告字段")
+                reject(path, "不在本次问题清单里，一键修复只改审计点名的字段")
                 continue
             if target in protected or path in protected:
                 reject(path, "该字段属于作者原文事实，不允许自动改写")
@@ -709,8 +755,21 @@ def _apply_edits(
             if isinstance(new_value, str) and not new_value.strip():
                 reject(path, "新值为空")
                 continue
+            # 模型偶尔会把审计建议那句「请将 A 改为 B」当成 new_value 抄过来。
+            # 写进去等于把字段变成一句修改说明，下一轮审计会直接判成硬冲突。
+            instruction = looks_like_instruction(new_value)
+            if instruction:
+                reject(path, instruction)
+                continue
             if old_value == new_value:
                 reject(path, "与当前值相同，没有实际修改")
+                continue
+            # 换汤不换药：字节变了，内容没变（调换语序 / 换近义词）。
+            # 这种「修改」写进去之后复审照样报同一件事，作者会觉得根本没修。
+            # 级联不走这里——级联按定义就是「旧名换新名」，相似度天然很高。
+            cosmetic = cosmetic_edit_reason(old_value, new_value)
+            if cosmetic:
+                reject(path, cosmetic)
                 continue
 
             trial, why = _try_apply(data, doc_type, target, new_value)

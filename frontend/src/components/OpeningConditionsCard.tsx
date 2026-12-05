@@ -4,17 +4,12 @@ import type {
   OpeningConditionsDocument,
   StoryMilestone,
 } from "../types";
-import { Badge } from "./ui";
+import { Badge, PANEL_STYLE } from "./ui";
 
-const CARD: React.CSSProperties = {
-  backgroundColor: "#0d1117",
-  border: "1px solid #30363d",
-  borderRadius: 8,
-  padding: "16px",
-};
+const CARD: React.CSSProperties = PANEL_STYLE;
 
-const MUTED: React.CSSProperties = { color: "#8b949e", fontSize: 12, lineHeight: 1.6 };
-const BODY: React.CSSProperties = { color: "#c9d1d9", fontSize: 13, lineHeight: 1.6 };
+const MUTED: React.CSSProperties = { color: "var(--muted)", fontSize: 12, lineHeight: 1.6 };
+const BODY: React.CSSProperties = { color: "var(--text)", fontSize: 13, lineHeight: 1.6 };
 
 export function anchorConfirmed(document: OpeningConditionsDocument): boolean {
   if (!document) return false;
@@ -68,7 +63,7 @@ export const OpeningConditionsCard: React.FC<{
         {/* 1. 因果里程碑时间轴 */}
         <div style={CARD}>
           <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 12 }}>
-            <span style={{ fontSize: 15, fontWeight: 600, color: "#58a6ff" }}>
+            <span style={{ fontSize: 15, fontWeight: 600, color: "var(--accent)" }}>
               ⏳ 前期因果时间轴（Story Milestones）
             </span>
             <Badge tone="neutral">{milestones.length} 个里程碑</Badge>
@@ -84,27 +79,27 @@ export const OpeningConditionsCard: React.FC<{
                   display: "flex",
                   alignItems: "flex-start",
                   gap: 12,
-                  backgroundColor: "#161b22",
+                  backgroundColor: "var(--panel)",
                   padding: "10px 12px",
                   borderRadius: 6,
-                  border: "1px solid #21262d",
+                  border: "1px solid var(--line-soft)",
                 }}
               >
                 <span
                   style={{
-                    backgroundColor: "#1f6feb22",
-                    color: "#58a6ff",
+                    backgroundColor: "rgba(201, 169, 107, 0.13)",
+                    color: "var(--accent)",
                     fontWeight: 700,
                     fontSize: 12,
                     padding: "2px 8px",
                     borderRadius: 4,
-                    border: "1px solid #1f6feb44",
+                    border: "1px solid rgba(201, 169, 107, 0.27)",
                   }}
                 >
                   {m.milestone_id}
                 </span>
                 <div style={{ flex: 1, ...BODY }}>
-                  <span style={{ color: "#8b949e", marginRight: 6 }}>第 {idx + 1} 阶段:</span>
+                  <span style={{ color: "var(--muted)", marginRight: 6 }}>第 {idx + 1} 阶段:</span>
                   <span>{m.summary}</span>
                 </div>
               </div>
@@ -115,7 +110,7 @@ export const OpeningConditionsCard: React.FC<{
         {/* 2. 候选开局切入点（Anchor Options） */}
         <div style={CARD}>
           <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 12 }}>
-            <span style={{ fontSize: 15, fontWeight: 600, color: "#3fb950" }}>
+            <span style={{ fontSize: 15, fontWeight: 600, color: "var(--good)" }}>
               🎬 开局切入点候选（Anchor Options）
             </span>
             <Badge tone={confirmed ? "good" : "warn"}>{confirmed ? "✓ 已锁定切入点" : "请选择开局时刻"}</Badge>
@@ -135,8 +130,8 @@ export const OpeningConditionsCard: React.FC<{
                     setSelectedOption(opt);
                   }}
                   style={{
-                    backgroundColor: isSelected ? "#1c2128" : "#161b22",
-                    border: `2px solid ${isSelected ? "#3fb950" : "#30363d"}`,
+                    backgroundColor: isSelected ? "var(--panel-2)" : "var(--panel)",
+                    border: `2px solid ${isSelected ? "var(--good)" : "var(--line)"}`,
                     borderRadius: 8,
                     padding: "14px",
                     cursor: confirmed || busy ? "default" : "pointer",
@@ -146,8 +141,8 @@ export const OpeningConditionsCard: React.FC<{
                   <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 8 }}>
                     <span
                       style={{
-                        backgroundColor: isSelected ? "#3fb950" : "#30363d",
-                        color: isSelected ? "#0d1117" : "#c9d1d9",
+                        backgroundColor: isSelected ? "var(--good)" : "var(--line)",
+                        color: isSelected ? "var(--bg)" : "var(--text)",
                         fontWeight: 700,
                         fontSize: 13,
                         padding: "2px 10px",
@@ -156,41 +151,41 @@ export const OpeningConditionsCard: React.FC<{
                     >
                       方案 {opt.option_id}
                     </span>
-                    <span style={{ fontSize: 15, fontWeight: 600, color: "#f0f6fc" }}>
+                    <span style={{ fontSize: 15, fontWeight: 600, color: "var(--text)" }}>
                       {opt.label}
                     </span>
                     {opt.is_recommended && (
                       <Badge tone="good">⭐ 推荐切入点</Badge>
                     )}
                     {isSelected && (
-                      <span style={{ color: "#3fb950", fontSize: 12, marginLeft: "auto", fontWeight: 600 }}>
+                      <span style={{ color: "var(--good)", fontSize: 12, marginLeft: "auto", fontWeight: 600 }}>
                         ✓ 当前选中
                       </span>
                     )}
                   </div>
 
-                  <div style={{ ...BODY, color: "#c9d1d9", marginBottom: 8, backgroundColor: "#0d1117", padding: "8px 10px", borderRadius: 4 }}>
-                    <span style={{ color: "#8b949e" }}>开局画面：</span>
+                  <div style={{ ...BODY, color: "var(--text)", marginBottom: 8, backgroundColor: "var(--bg)", padding: "8px 10px", borderRadius: 4 }}>
+                    <span style={{ color: "var(--muted)" }}>开局画面：</span>
                     {opt.opening_scene_preview}
                   </div>
 
-                  <div style={{ ...MUTED, color: "#e3b341", marginBottom: 10 }}>
+                  <div style={{ ...MUTED, color: "var(--warn)", marginBottom: 10 }}>
                     💡 节奏抓手：{opt.pacing_note}
                   </div>
 
                   <div style={{ display: "flex", flexWrap: "wrap", gap: 8, fontSize: 12 }}>
                     <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
-                      <span style={{ color: "#3fb950" }}>[已发生前提]:</span>
+                      <span style={{ color: "var(--good)" }}>[已发生前提]:</span>
                       {opt.occurred_milestone_ids.map((id) => (
-                        <span key={id} style={{ backgroundColor: "#23863633", color: "#3fb950", padding: "1px 6px", borderRadius: 3, border: "1px solid #23863655" }}>
+                        <span key={id} style={{ backgroundColor: "rgba(116, 191, 156, 0.200)", color: "var(--good)", padding: "1px 6px", borderRadius: 3, border: "1px solid rgba(116, 191, 156, 0.333)" }}>
                           {id}
                         </span>
                       ))}
                     </div>
                     <div style={{ display: "flex", alignItems: "center", gap: 4, marginLeft: 12 }}>
-                      <span style={{ color: "#f85149" }}>[严禁写入的未来事件]:</span>
+                      <span style={{ color: "var(--bad)" }}>[严禁写入的未来事件]:</span>
                       {opt.excluded_milestone_ids.map((id) => (
-                        <span key={id} style={{ backgroundColor: "#da363322", color: "#f85149", padding: "1px 6px", borderRadius: 3, border: "1px solid #da363344" }}>
+                        <span key={id} style={{ backgroundColor: "rgba(217, 124, 109, 0.13)", color: "var(--bad)", padding: "1px 6px", borderRadius: 3, border: "1px solid rgba(217, 124, 109, 0.27)" }}>
                           {id}
                         </span>
                       ))}
@@ -243,10 +238,10 @@ export const OpeningConditionsCard: React.FC<{
   return (
     <div style={CARD}>
       <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 8 }}>
-        <span style={{ fontSize: 14, fontWeight: 600, color: "#f0f6fc" }}>开局时间锚点</span>
+        <span style={{ fontSize: 14, fontWeight: 600, color: "var(--text)" }}>开局时间锚点</span>
         <Badge tone={confirmed ? "good" : "warn"}>{confirmed ? "已确认" : "待确认"}</Badge>
       </div>
-      <div style={{ ...BODY, color: "#e3b341", marginBottom: 12 }}>
+      <div style={{ ...BODY, color: "var(--warn)", marginBottom: 12 }}>
         {anchorVal || "尚未生成锚点"}
       </div>
       {!confirmed && onConfirm && (

@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import logging
 from dataclasses import dataclass, field
@@ -285,7 +286,13 @@ BLUEPRINT_SYSTEM = """你是商业网络小说创作系统的核心设定骨架�
 4. 跨实体引用严谨：
    - 所有实体 ID 在全局内唯一且稳定（如 world_01, rule_01, sys_01, char_protagonist, fac_01, loc_01, item_01, rel_01, mys_01）。
    - relationships 中的 party_a_id / party_b_id、factions 中的 base_location_id 必须严格引用本骨架内已声明的合法 ID。
-5. 思考与输出收敛：
+5. 世界四字段各司其职（严禁互相复制，四段内容必须能回答四个不同问题）：
+   - core_premise：这个世界的底层运转逻辑与最核心矛盾，高度概括，不铺陈历史。
+   - background：世界的历史成因或故事开始前的状态（灾变/穿越/战争之前发生过什么），写「来路」。
+   - setting：故事当前可见的地理与社会表象（城邦、街区、气候、阶层、日常秩序），写「现在长什么样」。
+   - summary：面向读者的一句话推介语，像书封文案，用有画面感的一句话概括世界看点。
+   四段不得是同一段话的改写或复制；每段控制在 1~3 句，避免写成背景百科。
+6. 思考与输出收敛：
    - 内部思考紧扣人物阵营对抗、规则边界与开篇舞台搭建，控制精炼，严禁提前起草完整 JSON。
    - 只输出一个合法 JSON 对象（首字符为 {{，末字符为 }}），不使用 Markdown 代码块或任何解释。除 JSON 键名和枚举值外，全部使用简体中文。
 
@@ -655,6 +662,41 @@ async def run_blueprint(
 
 def _skeleton_problems(payload: dict[str, Any], not_applicable: list[str]) -> list[str]:
     problems: list[str] = []
+    worlds = [w for w in (payload.get("worlds") or []) if isinstance(w, dict)]
+    if worlds:
+        # 四个字段各写一件事。模型很容易把一句核心前提复制成四段，页面上
+        # 看起来「写了很多」，实际没有任何历史成因、当前表象或推介语。
+        labels = {
+            "core_premise": "核心前提",
+            "background": "世界背景（历史成因）",
+            "setting": "当前世界表象（地理与社会）",
+            "summary": "一句话推介",
+        }
+        missing = [
+            label for key, label in labels.items()
+            if not str(worlds[0].get(key) or "").strip()
+        ]
+        if missing:
+            problems.append(f"世界设定缺少 {', '.join(missing)}")
+        values = {
+            label: str(worlds[0].get(key) or "").strip()
+            for key, label in labels.items()
+            if str(worlds[0].get(key) or "").strip()
+        }
+        # 只抓「四段全一样」还不够：模型常把 background 复制成 setting，或者
+        # 拿 core_premise 顶掉 summary，剩下两段是真的——页面看起来像写了四段，
+        # 实际有两段是回声。任意两段完全相同都算复制。
+        duplicated = sorted(
+            {
+                " / ".join(sorted((a, b)))
+                for a, b in itertools.combinations(values, 2)
+                if values[a] == values[b]
+            }
+        )
+        if duplicated:
+            problems.append(
+                "世界的四段文案不能互相复制，以下字段内容相同：" + "；".join(duplicated)
+            )
     chars = [c for c in (payload.get("characters") or []) if isinstance(c, dict)]
     if chars:
         if len([c for c in chars if c.get("role_tier") == "protagonist"]) != 1:

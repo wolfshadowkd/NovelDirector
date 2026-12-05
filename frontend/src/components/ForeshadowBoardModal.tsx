@@ -119,7 +119,7 @@ export const ForeshadowBoardModal: React.FC<ForeshadowBoardModalProps> = ({
           display: "flex",
           flexDirection: "column",
           boxShadow: "0 24px 64px rgba(0, 0, 0, 0.8), 0 0 0 1px rgba(255, 255, 255, 0.04)",
-          color: "#c9d1d9",
+          color: "var(--text)",
           overflow: "hidden",
         }}
       >
@@ -138,17 +138,17 @@ export const ForeshadowBoardModal: React.FC<ForeshadowBoardModalProps> = ({
             <span style={{ fontSize: "22px" }}>🕸️</span>
             <div>
               <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
-                <h2 style={{ margin: 0, fontSize: "18px", color: "#f0f6fc", fontWeight: 700 }}>
+                <h2 style={{ margin: 0, fontSize: "18px", color: "var(--text)", fontWeight: 700 }}>
                   伏笔与剧情线因果追踪看板
                 </h2>
                 {data && (
                   <>
                     <Badge tone="accent">当前第 {data.current_chapter_no} 章</Badge>
-                    <span style={{ fontSize: "12px", color: "#8b949e" }}>作品：《{data.title}》</span>
+                    <span style={{ fontSize: "12px", color: "var(--muted)" }}>作品：《{data.title}》</span>
                   </>
                 )}
               </div>
-              <div style={{ fontSize: "12px", color: "#8b949e", marginTop: "2px" }}>
+              <div style={{ fontSize: "12px", color: "var(--muted)", marginTop: "2px" }}>
                 全书暗线伏笔埋设与回收生命周期、剧情线履约窗口及世界底层真相因果全景
               </div>
             </div>
@@ -168,7 +168,7 @@ export const ForeshadowBoardModal: React.FC<ForeshadowBoardModalProps> = ({
               style={{
                 background: "none",
                 border: "none",
-                color: "#8b949e",
+                color: "var(--muted)",
                 fontSize: "22px",
                 cursor: "pointer",
                 padding: "4px 8px",
@@ -193,8 +193,8 @@ export const ForeshadowBoardModal: React.FC<ForeshadowBoardModalProps> = ({
             <div
               style={{
                 backgroundColor: "rgba(218, 54, 51, 0.15)",
-                border: "1px solid #f85149",
-                color: "#ff7b72",
+                border: "1px solid var(--bad)",
+                color: "var(--bad)",
                 padding: "12px 16px",
                 borderRadius: "8px",
                 marginBottom: "16px",
@@ -215,46 +215,46 @@ export const ForeshadowBoardModal: React.FC<ForeshadowBoardModalProps> = ({
                   marginBottom: "16px",
                 }}
               >
-                <div style={{ backgroundColor: "#141a24", padding: "12px 16px", borderRadius: "10px", border: "1px solid #232d3d" }}>
-                  <div style={{ fontSize: "11px", color: "#8b949e", fontWeight: 600 }}>伏笔总数</div>
-                  <div style={{ fontSize: "22px", fontWeight: 700, color: "#f0f6fc", marginTop: "4px" }}>
-                    {data.metrics.total_foreshadows} <span style={{ fontSize: "12px", color: "#8b949e", fontWeight: 400 }}>条</span>
+                <div style={{ backgroundColor: "var(--panel)", padding: "12px 16px", borderRadius: "10px", border: "1px solid var(--line)" }}>
+                  <div style={{ fontSize: "11px", color: "var(--muted)", fontWeight: 600 }}>伏笔总数</div>
+                  <div style={{ fontSize: "22px", fontWeight: 700, color: "var(--text)", marginTop: "4px" }}>
+                    {data.metrics.total_foreshadows} <span style={{ fontSize: "12px", color: "var(--muted)", fontWeight: 400 }}>条</span>
                   </div>
                 </div>
-                <div style={{ backgroundColor: "#141a24", padding: "12px 16px", borderRadius: "10px", border: "1px solid #232d3d" }}>
-                  <div style={{ fontSize: "11px", color: "#e3b341", fontWeight: 600 }}>埋设推进中</div>
-                  <div style={{ fontSize: "22px", fontWeight: 700, color: "#e3b341", marginTop: "4px" }}>
-                    {data.metrics.planted_count} <span style={{ fontSize: "12px", color: "#8b949e", fontWeight: 400 }}>条</span>
+                <div style={{ backgroundColor: "var(--panel)", padding: "12px 16px", borderRadius: "10px", border: "1px solid var(--line)" }}>
+                  <div style={{ fontSize: "11px", color: "var(--warn)", fontWeight: 600 }}>埋设推进中</div>
+                  <div style={{ fontSize: "22px", fontWeight: 700, color: "var(--warn)", marginTop: "4px" }}>
+                    {data.metrics.planted_count} <span style={{ fontSize: "12px", color: "var(--muted)", fontWeight: 400 }}>条</span>
                   </div>
                 </div>
-                <div style={{ backgroundColor: "#141a24", padding: "12px 16px", borderRadius: "10px", border: "1px solid #232d3d" }}>
-                  <div style={{ fontSize: "11px", color: "#7ee787", fontWeight: 600 }}>已闭环回收</div>
-                  <div style={{ fontSize: "22px", fontWeight: 700, color: "#7ee787", marginTop: "4px" }}>
-                    {data.metrics.resolved_count} <span style={{ fontSize: "12px", color: "#8b949e", fontWeight: 400 }}>条</span>
+                <div style={{ backgroundColor: "var(--panel)", padding: "12px 16px", borderRadius: "10px", border: "1px solid var(--line)" }}>
+                  <div style={{ fontSize: "11px", color: "var(--good)", fontWeight: 600 }}>已闭环回收</div>
+                  <div style={{ fontSize: "22px", fontWeight: 700, color: "var(--good)", marginTop: "4px" }}>
+                    {data.metrics.resolved_count} <span style={{ fontSize: "12px", color: "var(--muted)", fontWeight: 400 }}>条</span>
                   </div>
                 </div>
-                <div style={{ backgroundColor: "#141a24", padding: "12px 16px", borderRadius: "10px", border: "1px solid #232d3d" }}>
-                  <div style={{ fontSize: "11px", color: "#58a6ff", fontWeight: 600 }}>全书回收履约率</div>
-                  <div style={{ fontSize: "22px", fontWeight: 700, color: "#58a6ff", marginTop: "4px" }}>
+                <div style={{ backgroundColor: "var(--panel)", padding: "12px 16px", borderRadius: "10px", border: "1px solid var(--line)" }}>
+                  <div style={{ fontSize: "11px", color: "var(--accent)", fontWeight: 600 }}>全书回收履约率</div>
+                  <div style={{ fontSize: "22px", fontWeight: 700, color: "var(--accent)", marginTop: "4px" }}>
                     {data.metrics.resolution_rate_percent}%
                   </div>
                 </div>
                 <div
                   style={{
-                    backgroundColor: data.metrics.overdue_count > 0 ? "rgba(248, 81, 73, 0.12)" : "#141a24",
+                    backgroundColor: data.metrics.overdue_count > 0 ? "rgba(217, 124, 109, 0.12)" : "var(--panel)",
                     padding: "12px 16px",
                     borderRadius: "10px",
-                    border: `1px solid ${data.metrics.overdue_count > 0 ? "#f85149" : "#232d3d"}`,
+                    border: `1px solid ${data.metrics.overdue_count > 0 ? "var(--bad)" : "var(--line)"}`,
                   }}
                 >
-                  <div style={{ fontSize: "11px", color: data.metrics.overdue_count > 0 ? "#ff7b72" : "#8b949e", fontWeight: 600 }}>
+                  <div style={{ fontSize: "11px", color: data.metrics.overdue_count > 0 ? "var(--bad)" : "var(--muted)", fontWeight: 600 }}>
                     超期未回收告警
                   </div>
                   <div
                     style={{
                       fontSize: "22px",
                       fontWeight: 700,
-                      color: data.metrics.overdue_count > 0 ? "#ff7b72" : "#8b949e",
+                      color: data.metrics.overdue_count > 0 ? "var(--bad)" : "var(--muted)",
                       marginTop: "4px",
                     }}
                   >
@@ -267,8 +267,8 @@ export const ForeshadowBoardModal: React.FC<ForeshadowBoardModalProps> = ({
               {data.overdue_warnings.length > 0 && (
                 <div
                   style={{
-                    backgroundColor: "rgba(248, 81, 73, 0.12)",
-                    border: "1px solid #f85149",
+                    backgroundColor: "rgba(217, 124, 109, 0.12)",
+                    border: "1px solid var(--bad)",
                     borderRadius: "8px",
                     padding: "10px 16px",
                     marginBottom: "14px",
@@ -278,7 +278,7 @@ export const ForeshadowBoardModal: React.FC<ForeshadowBoardModalProps> = ({
                   }}
                 >
                   <span style={{ fontSize: "18px" }}>🚨</span>
-                  <div style={{ flex: 1, fontSize: "13px", color: "#ff7b72" }}>
+                  <div style={{ flex: 1, fontSize: "13px", color: "var(--bad)" }}>
                     <b>剧情填坑节奏提醒：</b>
                     {data.overdue_warnings.join("；")}
                   </div>
@@ -300,9 +300,9 @@ export const ForeshadowBoardModal: React.FC<ForeshadowBoardModalProps> = ({
                   style={{
                     display: "flex",
                     flexDirection: "column",
-                    backgroundColor: "#131822",
+                    backgroundColor: "var(--bg-soft)",
                     borderRadius: "10px",
-                    border: "1px solid #232d3d",
+                    border: "1px solid var(--line)",
                     overflow: "hidden",
                   }}
                 >
@@ -310,11 +310,11 @@ export const ForeshadowBoardModal: React.FC<ForeshadowBoardModalProps> = ({
                   <div
                     style={{
                       padding: "12px 18px",
-                      borderBottom: "1px solid #232d3d",
+                      borderBottom: "1px solid var(--line)",
                       display: "flex",
                       justifyContent: "space-between",
                       alignItems: "center",
-                      backgroundColor: "#161d28",
+                      backgroundColor: "var(--panel)",
                     }}
                   >
                     <div style={{ display: "flex", gap: "8px" }}>
@@ -331,10 +331,10 @@ export const ForeshadowBoardModal: React.FC<ForeshadowBoardModalProps> = ({
                           style={{
                             padding: "5px 12px",
                             borderRadius: "6px",
-                            backgroundColor: statusFilter === tab.id ? "#1f6feb" : "#1e2634",
+                            backgroundColor: statusFilter === tab.id ? "var(--accent)" : "var(--panel-2)",
                             border: "1px solid",
-                            borderColor: statusFilter === tab.id ? "#58a6ff" : "#2f3a4c",
-                            color: statusFilter === tab.id ? "#ffffff" : "#c9d1d9",
+                            borderColor: statusFilter === tab.id ? "var(--accent)" : "var(--line)",
+                            color: statusFilter === tab.id ? "var(--on-accent)" : "var(--text)",
                             cursor: "pointer",
                             fontSize: "12px",
                             fontWeight: statusFilter === tab.id ? 600 : 400,
@@ -353,8 +353,8 @@ export const ForeshadowBoardModal: React.FC<ForeshadowBoardModalProps> = ({
                           onChange={(e) => setThreadFilter(e.target.value)}
                           style={{
                             backgroundColor: "#10151f",
-                            color: "#c9d1d9",
-                            border: "1px solid #2f3a4c",
+                            color: "var(--text)",
+                            border: "1px solid var(--line)",
                             borderRadius: "6px",
                             padding: "4px 8px",
                             fontSize: "12px",
@@ -389,9 +389,9 @@ export const ForeshadowBoardModal: React.FC<ForeshadowBoardModalProps> = ({
                         <div
                           key={f.id}
                           style={{
-                            backgroundColor: "#161d28",
+                            backgroundColor: "var(--panel)",
                             border: "1px solid",
-                            borderColor: f.is_overdue ? "rgba(248, 81, 73, 0.6)" : "#263242",
+                            borderColor: f.is_overdue ? "rgba(217, 124, 109, 0.6)" : "var(--panel-2)",
                             borderRadius: "8px",
                             padding: "14px 16px",
                             boxShadow: "0 2px 6px rgba(0, 0, 0, 0.2)",
@@ -400,24 +400,24 @@ export const ForeshadowBoardModal: React.FC<ForeshadowBoardModalProps> = ({
                           {/* 卡片顶部：标题、状态与剧情线 */}
                           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: "8px" }}>
                             <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
-                              <span style={{ fontWeight: 600, color: "#f0f6fc", fontSize: "14px" }}>
+                              <span style={{ fontWeight: 600, color: "var(--text)", fontSize: "14px" }}>
                                 {f.name || f.content}
                               </span>
                               {getStatusBadge(f.current_state, f.is_overdue)}
                               {f.thread_name && (
-                                <span style={{ fontSize: "11px", background: "rgba(56, 139, 253, 0.15)", color: "#58a6ff", border: "1px solid rgba(56, 139, 253, 0.3)", padding: "2px 6px", borderRadius: "4px" }}>
+                                <span style={{ fontSize: "11px", background: "rgba(201, 169, 107, 0.15)", color: "var(--accent)", border: "1px solid rgba(201, 169, 107, 0.3)", padding: "2px 6px", borderRadius: "4px" }}>
                                   🧵 {f.thread_name}
                                 </span>
                               )}
                             </div>
-                            <div style={{ fontSize: "12px", color: "#e3b341", letterSpacing: "1px" }}>
+                            <div style={{ fontSize: "12px", color: "var(--warn)", letterSpacing: "1px" }}>
                               {"⭐".repeat(Math.min(5, Math.max(1, f.significance || 3)))}
                             </div>
                           </div>
 
                           {/* 伏笔详细内容（若有且不与标题完全重复） */}
                           {f.content && f.name && f.content !== f.name && (
-                            <p style={{ margin: "0 0 10px 0", fontSize: "12px", color: "#8b949e", lineHeight: 1.5 }}>
+                            <p style={{ margin: "0 0 10px 0", fontSize: "12px", color: "var(--muted)", lineHeight: 1.5 }}>
                               {f.content}
                             </p>
                           )}
@@ -425,20 +425,20 @@ export const ForeshadowBoardModal: React.FC<ForeshadowBoardModalProps> = ({
                           {/* 可视化生命周期轨道 (Lifecycle Track) */}
                           <div
                             style={{
-                              backgroundColor: "#0d1117",
+                              backgroundColor: "var(--bg)",
                               borderRadius: "6px",
                               padding: "10px 12px",
                               marginTop: "8px",
                               border: "1px solid #1f2735",
                             }}
                           >
-                            <div style={{ display: "flex", justifyContent: "space-between", fontSize: "11px", color: "#8b949e", marginBottom: "6px" }}>
+                            <div style={{ display: "flex", justifyContent: "space-between", fontSize: "11px", color: "var(--muted)", marginBottom: "6px" }}>
                               <span>🌱 埋设：第 <b>{lc.planted}</b> 章</span>
                               <span>
                                 {lc.isResolved ? (
-                                  <b style={{ color: "#7ee787" }}>✅ 第 {f.resolved_chapter || lc.target} 章已回收</b>
+                                  <b style={{ color: "var(--good)" }}>✅ 第 {f.resolved_chapter || lc.target} 章已回收</b>
                                 ) : lc.isOverdue ? (
-                                  <b style={{ color: "#ff7b72" }}>🚨 预定第 {lc.target} 章回收（已逾期 {lc.current - lc.target} 章）</b>
+                                  <b style={{ color: "var(--bad)" }}>🚨 预定第 {lc.target} 章回收（已逾期 {lc.current - lc.target} 章）</b>
                                 ) : (
                                   <span>🎯 预定回收：第 <b>{lc.target}</b> 章</span>
                                 )}
@@ -452,17 +452,17 @@ export const ForeshadowBoardModal: React.FC<ForeshadowBoardModalProps> = ({
                                   height: "100%",
                                   width: `${lc.isResolved ? 100 : lc.currentProgress}%`,
                                   backgroundColor: lc.isResolved
-                                    ? "#2ea043"
+                                    ? "var(--good)"
                                     : lc.isOverdue
-                                    ? "#da3633"
-                                    : "#1f6feb",
+                                    ? "var(--bad)"
+                                    : "var(--accent)",
                                   borderRadius: "3px",
                                   transition: "width 0.3s ease",
                                 }}
                               />
                             </div>
 
-                            <div style={{ display: "flex", justifyContent: "space-between", fontSize: "10px", color: "#6e7681", marginTop: "4px" }}>
+                            <div style={{ display: "flex", justifyContent: "space-between", fontSize: "10px", color: "var(--muted)", marginTop: "4px" }}>
                               <span>起点</span>
                               <span>当前全书处于第 {data.current_chapter_no} 章</span>
                               <span>终局预期</span>
@@ -473,7 +473,7 @@ export const ForeshadowBoardModal: React.FC<ForeshadowBoardModalProps> = ({
                     })}
 
                     {filteredForeshadows.length === 0 && (
-                      <div style={{ textAlign: "center", padding: "60px 20px", color: "#8b949e" }}>
+                      <div style={{ textAlign: "center", padding: "60px 20px", color: "var(--muted)" }}>
                         <div style={{ fontSize: "28px", marginBottom: "8px" }}>📭</div>
                         <div>没有符合筛选条件的伏笔记录</div>
                       </div>
@@ -493,15 +493,15 @@ export const ForeshadowBoardModal: React.FC<ForeshadowBoardModalProps> = ({
                   {/* 卡片 1: 全书剧情线脉络 (Plot Threads) */}
                   <div
                     style={{
-                      backgroundColor: "#131822",
+                      backgroundColor: "var(--bg-soft)",
                       borderRadius: "10px",
-                      border: "1px solid #232d3d",
+                      border: "1px solid var(--line)",
                       padding: "16px",
                     }}
                   >
                     <div style={{ display: "flex", alignItems: "center", gap: "8px", marginBottom: "12px" }}>
                       <span style={{ fontSize: "16px" }}>🧵</span>
-                      <h4 style={{ margin: 0, fontSize: "14px", color: "#f0f6fc", fontWeight: 600 }}>
+                      <h4 style={{ margin: 0, fontSize: "14px", color: "var(--text)", fontWeight: 600 }}>
                         全书剧情线约束 ({data.threads.length})
                       </h4>
                     </div>
@@ -511,20 +511,20 @@ export const ForeshadowBoardModal: React.FC<ForeshadowBoardModalProps> = ({
                         <div
                           key={t.id}
                           style={{
-                            backgroundColor: "#161d28",
-                            border: "1px solid #263242",
+                            backgroundColor: "var(--panel)",
+                            border: "1px solid var(--panel-2)",
                             borderRadius: "6px",
                             padding: "10px 12px",
                             fontSize: "12px",
                           }}
                         >
                           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "4px" }}>
-                            <b style={{ color: "#f0f6fc" }}>{t.name}</b>
+                            <b style={{ color: "var(--text)" }}>{t.name}</b>
                             <Badge tone={t.thread_type === "main" ? "accent" : "neutral"}>
                               {t.thread_type === "main" ? "主线" : "支线"}
                             </Badge>
                           </div>
-                          <div style={{ color: "#8b949e", fontSize: "11px" }}>
+                          <div style={{ color: "var(--muted)", fontSize: "11px" }}>
                             承诺兑现：第 <b>{t.promised_payoff_chapter}</b> 章
                             <span style={{ marginLeft: "8px" }}>状态：{t.status === "active" ? "进行中" : t.status}</span>
                           </div>
@@ -542,16 +542,16 @@ export const ForeshadowBoardModal: React.FC<ForeshadowBoardModalProps> = ({
                   {/* 卡片 2: 世界底层暗线真相 (Truth Fragments) */}
                   <div
                     style={{
-                      backgroundColor: "#131822",
+                      backgroundColor: "var(--bg-soft)",
                       borderRadius: "10px",
-                      border: "1px solid #232d3d",
+                      border: "1px solid var(--line)",
                       padding: "16px",
                       flex: 1,
                     }}
                   >
                     <div style={{ display: "flex", alignItems: "center", gap: "8px", marginBottom: "12px" }}>
                       <span style={{ fontSize: "16px" }}>🔮</span>
-                      <h4 style={{ margin: 0, fontSize: "14px", color: "#f0f6fc", fontWeight: 600 }}>
+                      <h4 style={{ margin: 0, fontSize: "14px", color: "var(--text)", fontWeight: 600 }}>
                         世界底层暗线真相碎片 ({data.truth_fragments.length})
                       </h4>
                     </div>
@@ -561,23 +561,23 @@ export const ForeshadowBoardModal: React.FC<ForeshadowBoardModalProps> = ({
                         <div
                           key={tf.id}
                           style={{
-                            backgroundColor: "#161d28",
+                            backgroundColor: "var(--panel)",
                             border: "1px solid",
-                            borderColor: tf.is_revealed ? "rgba(46, 160, 67, 0.4)" : "#263242",
+                            borderColor: tf.is_revealed ? "rgba(116, 191, 156, 0.4)" : "var(--panel-2)",
                             borderRadius: "6px",
                             padding: "10px 12px",
                             fontSize: "12px",
                           }}
                         >
                           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "6px" }}>
-                            <span style={{ color: "#d2a8ff", fontWeight: 600, fontSize: "11px" }}>
+                            <span style={{ color: "var(--accent)", fontWeight: 600, fontSize: "11px" }}>
                               碎片 #{tf.seq}
                             </span>
                             <Badge tone={tf.is_revealed ? "good" : "neutral"}>
                               {tf.is_revealed ? `第 ${tf.revealed_chapter} 章已揭露` : "🔒 潜伏中"}
                             </Badge>
                           </div>
-                          <div style={{ color: "#c9d1d9", lineHeight: 1.5, fontSize: "12px" }}>
+                          <div style={{ color: "var(--text)", lineHeight: 1.5, fontSize: "12px" }}>
                             {tf.content}
                           </div>
                         </div>
@@ -604,10 +604,10 @@ export const ForeshadowBoardModal: React.FC<ForeshadowBoardModalProps> = ({
             display: "flex",
             justifyContent: "space-between",
             alignItems: "center",
-            backgroundColor: "#0d1117",
+            backgroundColor: "var(--bg)",
           }}
         >
-          <div style={{ fontSize: "12px", color: "#8b949e" }}>
+          <div style={{ fontSize: "12px", color: "var(--muted)" }}>
             💡 提示：伏笔在 Director v3.0 推进时会作为叙事引力自动对齐，若出现超期请在推演中规划回收。
           </div>
           <button className="primary" onClick={onClose} style={{ padding: "6px 20px" }}>

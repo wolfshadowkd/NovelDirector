@@ -186,8 +186,8 @@ export const BeatStudio: React.FC<BeatStudioProps> = ({
       {/* Left Beat List */}
       <div
         style={{
-          backgroundColor: "#161b22",
-          border: "1px solid #30363d",
+          backgroundColor: "var(--panel)",
+          border: "1px solid var(--line)",
           borderRadius: "8px",
           padding: "14px",
           maxHeight: "700px",
@@ -198,7 +198,7 @@ export const BeatStudio: React.FC<BeatStudioProps> = ({
           style={{
             fontWeight: 600,
             fontSize: "14px",
-            color: "#f0f6fc",
+            color: "var(--text)",
             marginBottom: "12px",
             display: "flex",
             justifyContent: "space-between",
@@ -220,9 +220,9 @@ export const BeatStudio: React.FC<BeatStudioProps> = ({
                 style={{
                   padding: "10px 12px",
                   borderRadius: "6px",
-                  backgroundColor: isSelected ? "#1f6feb22" : "#0d1117",
+                  backgroundColor: isSelected ? "rgba(201, 169, 107, 0.13)" : "var(--bg)",
                   border: "1px solid",
-                  borderColor: isSelected ? "#58a6ff" : "#21262d",
+                  borderColor: isSelected ? "var(--accent)" : "var(--line-soft)",
                   cursor: "pointer",
                   transition: "all 0.15s ease",
                 }}
@@ -239,19 +239,19 @@ export const BeatStudio: React.FC<BeatStudioProps> = ({
                     style={{
                       fontWeight: 600,
                       fontSize: "12px",
-                      color: isSelected ? "#58a6ff" : "#c9d1d9",
+                      color: isSelected ? "var(--accent)" : "var(--text)",
                     }}
                   >
                     Beat #{b.seq} · {b.beat_type}
                   </span>
-                  <span style={{ fontSize: "11px", color: "#8b949e" }}>
+                  <span style={{ fontSize: "11px", color: "var(--muted)" }}>
                     {sc ? sc.location_name || `场景 ${sc.seq}` : ""}
                   </span>
                 </div>
                 <div
                   style={{
                     fontSize: "11px",
-                    color: "#8b949e",
+                    color: "var(--muted)",
                     lineHeight: 1.4,
                     overflow: "hidden",
                     textOverflow: "ellipsis",
@@ -266,7 +266,7 @@ export const BeatStudio: React.FC<BeatStudioProps> = ({
         </div>
 
         {!locked && (
-          <div style={{ marginTop: "12px", borderTop: "1px dashed #30363d", paddingTop: "12px" }}>
+          <div style={{ marginTop: "12px", borderTop: "1px dashed var(--line)", paddingTop: "12px" }}>
             {!creatingTransition ? (
               <button
                 className="ghost"
@@ -277,7 +277,7 @@ export const BeatStudio: React.FC<BeatStudioProps> = ({
               </button>
             ) : (
               <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
-                <span style={{ fontSize: "11px", color: "#8b949e" }}>
+                <span style={{ fontSize: "11px", color: "var(--muted)" }}>
                   在选中的拍子后插入纯过渡拍（无事实绑定/不推状态）：
                 </span>
                 <input
@@ -288,10 +288,10 @@ export const BeatStudio: React.FC<BeatStudioProps> = ({
                   style={{
                     padding: "6px 8px",
                     fontSize: "12px",
-                    backgroundColor: "#0d1117",
-                    border: "1px solid #30363d",
+                    backgroundColor: "var(--bg)",
+                    border: "1px solid var(--line)",
                     borderRadius: "4px",
-                    color: "#c9d1d9",
+                    color: "var(--text)",
                   }}
                 />
                 <div style={{ display: "flex", gap: "6px", justifyContent: "flex-end" }}>
@@ -321,8 +321,8 @@ export const BeatStudio: React.FC<BeatStudioProps> = ({
       {/* Right Studio Area */}
       <div
         style={{
-          backgroundColor: "#161b22",
-          border: "1px solid #30363d",
+          backgroundColor: "var(--panel)",
+          border: "1px solid var(--line)",
           borderRadius: "8px",
           padding: "18px",
           display: "flex",
@@ -337,25 +337,25 @@ export const BeatStudio: React.FC<BeatStudioProps> = ({
                 display: "flex",
                 justifyContent: "space-between",
                 alignItems: "flex-start",
-                borderBottom: "1px solid #21262d",
+                borderBottom: "1px solid var(--line-soft)",
                 paddingBottom: "12px",
                 marginBottom: "12px",
               }}
             >
               <div>
                 <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-                  <h3 style={{ margin: 0, fontSize: "16px", color: "#f0f6fc" }}>
+                  <h3 style={{ margin: 0, fontSize: "16px", color: "var(--text)" }}>
                     Beat #{selectedBeat.seq} 细化工作台
                   </h3>
                   <Badge tone="good">{selectedBeat.beat_type}</Badge>
                 </div>
                 {selectedScene && (
-                  <div style={{ fontSize: "12px", color: "#8b949e", marginTop: "4px" }}>
+                  <div style={{ fontSize: "12px", color: "var(--muted)", marginTop: "4px" }}>
                     📍 场景地点：{selectedScene.location_name || "未指定"} ｜ 冲突：
                     {selectedScene.conflict || "待发生"}
                   </div>
                 )}
-                <div style={{ fontSize: "12px", color: "#c9d1d9", marginTop: "4px" }}>
+                <div style={{ fontSize: "12px", color: "var(--text)", marginTop: "4px" }}>
                   🎯 拍子意图：{selectedBeat.delta_summary || "暂无描述"}
                 </div>
               </div>
@@ -387,14 +387,14 @@ export const BeatStudio: React.FC<BeatStudioProps> = ({
             {/* Reroll Configuration Bar */}
             <div
               style={{
-                backgroundColor: "#0d1117",
-                border: "1px solid #30363d",
+                backgroundColor: "var(--bg)",
+                border: "1px solid var(--line)",
                 borderRadius: "8px",
                 padding: "14px",
                 marginBottom: "16px",
               }}
             >
-              <div style={{ fontWeight: 600, fontSize: "13px", color: "#f0f6fc", marginBottom: "8px" }}>
+              <div style={{ fontWeight: 600, fontSize: "13px", color: "var(--text)", marginBottom: "8px" }}>
                 🎲 换个写法 (Re-roll / 生成新 Take)
               </div>
               <div style={{ display: "flex", flexWrap: "wrap", gap: "8px", marginBottom: "10px" }}>
@@ -405,10 +405,10 @@ export const BeatStudio: React.FC<BeatStudioProps> = ({
                     style={{
                       padding: "6px 12px",
                       borderRadius: "6px",
-                      backgroundColor: stylePreference === opt.value ? "#1f6feb" : "#21262d",
+                      backgroundColor: stylePreference === opt.value ? "var(--accent)" : "var(--panel-2)",
                       border: "1px solid",
-                      borderColor: stylePreference === opt.value ? "#58a6ff" : "#30363d",
-                      color: stylePreference === opt.value ? "#ffffff" : "#c9d1d9",
+                      borderColor: stylePreference === opt.value ? "var(--accent)" : "var(--line)",
+                      color: stylePreference === opt.value ? "var(--on-accent)" : "var(--text)",
                       cursor: "pointer",
                       fontSize: "12px",
                       fontWeight: stylePreference === opt.value ? 600 : 400,
@@ -428,11 +428,11 @@ export const BeatStudio: React.FC<BeatStudioProps> = ({
                   placeholder="可选自定义微调指令（如：加一句主角内心独白、强化周围路人震惊反应...）"
                   style={{
                     flex: 1,
-                    backgroundColor: "#161b22",
-                    border: "1px solid #30363d",
+                    backgroundColor: "var(--panel)",
+                    border: "1px solid var(--line)",
                     borderRadius: "6px",
                     padding: "8px 12px",
-                    color: "#f0f6fc",
+                    color: "var(--text)",
                     fontSize: "12px",
                   }}
                   disabled={rerendering || locked}
@@ -458,7 +458,7 @@ export const BeatStudio: React.FC<BeatStudioProps> = ({
                   marginBottom: "10px",
                 }}
               >
-                <div style={{ fontWeight: 600, fontSize: "13px", color: "#f0f6fc" }}>
+                <div style={{ fontWeight: 600, fontSize: "13px", color: "var(--text)" }}>
                   🎬 历史 Take 镜头库 ({takes.length} 个版本)
                 </div>
                 {currentViewingTake && !currentViewingTake.is_current && (
@@ -494,10 +494,10 @@ export const BeatStudio: React.FC<BeatStudioProps> = ({
                           style={{
                             padding: "6px 12px",
                             borderRadius: "6px",
-                            backgroundColor: isSelected ? "#21262d" : "#0d1117",
+                            backgroundColor: isSelected ? "var(--panel-2)" : "var(--bg)",
                             border: "1px solid",
-                            borderColor: isSelected ? "#58a6ff" : "#30363d",
-                            color: isSelected ? "#58a6ff" : "#8b949e",
+                            borderColor: isSelected ? "var(--accent)" : "var(--line)",
+                            color: isSelected ? "var(--accent)" : "var(--muted)",
                             cursor: "pointer",
                             fontSize: "12px",
                             fontWeight: isSelected ? 600 : 400,
@@ -518,9 +518,9 @@ export const BeatStudio: React.FC<BeatStudioProps> = ({
                   {currentViewingTake && (
                     <div
                       style={{
-                        backgroundColor: "#0d1117",
+                        backgroundColor: "var(--bg)",
                         border: "1px solid",
-                        borderColor: currentViewingTake.is_current ? "#238636" : "#30363d",
+                        borderColor: currentViewingTake.is_current ? "var(--good)" : "var(--line)",
                         borderRadius: "8px",
                         padding: "16px",
                       }}
@@ -530,9 +530,9 @@ export const BeatStudio: React.FC<BeatStudioProps> = ({
                           display: "flex",
                           justifyContent: "space-between",
                           fontSize: "11px",
-                          color: "#8b949e",
+                          color: "var(--muted)",
                           marginBottom: "12px",
-                          borderBottom: "1px solid #21262d",
+                          borderBottom: "1px solid var(--line-soft)",
                           paddingBottom: "8px",
                         }}
                       >
@@ -542,11 +542,11 @@ export const BeatStudio: React.FC<BeatStudioProps> = ({
                           <span>生成时间：{new Date(currentViewingTake.created_at).toLocaleString()}</span>
                         </div>
                         {currentViewingTake.is_current ? (
-                          <span style={{ color: "#7ee787", fontWeight: 600 }}>
+                          <span style={{ color: "var(--good)", fontWeight: 600 }}>
                             ● 当前正在使用的正文片段
                           </span>
                         ) : (
-                          <span style={{ color: "#d29922" }}>○ 备选历史版本（未采纳）</span>
+                          <span style={{ color: "var(--warn)" }}>○ 备选历史版本（未采纳）</span>
                         )}
                       </div>
 
@@ -554,7 +554,7 @@ export const BeatStudio: React.FC<BeatStudioProps> = ({
                         style={{
                           fontSize: "14px",
                           lineHeight: 1.8,
-                          color: "#e6edf3",
+                          color: "var(--text)",
                           fontFamily: "var(--font-serif, serif)",
                           whiteSpace: "pre-wrap",
                         }}

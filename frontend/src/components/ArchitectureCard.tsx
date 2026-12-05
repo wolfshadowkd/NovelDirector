@@ -6,7 +6,7 @@ import type {
   ArchitectureStatus,
   ArchitectureThread,
 } from "../types";
-import { Badge } from "./ui";
+import { Badge, PANEL_STYLE } from "./ui";
 
 /**
  * Narrative Architecture 的展示与确认（Stage 7）。
@@ -27,31 +27,26 @@ import { Badge } from "./ui";
  * 而「没有」与「还没定」在写作时是完全不同的两件事。
  */
 
-const CARD: React.CSSProperties = {
-  backgroundColor: "#0d1117",
-  border: "1px solid #30363d",
-  borderRadius: 8,
-  padding: "12px 14px",
-};
+const CARD: React.CSSProperties = PANEL_STYLE;
 
-const MUTED: React.CSSProperties = { color: "#8b949e", fontSize: 11, lineHeight: 1.7 };
-const BODY: React.CSSProperties = { color: "#c9d1d9", fontSize: 12, lineHeight: 1.7 };
+const MUTED: React.CSSProperties = { color: "var(--muted)", fontSize: 11, lineHeight: 1.7 };
+const BODY: React.CSSProperties = { color: "var(--text)", fontSize: 12, lineHeight: 1.7 };
 const MONO: React.CSSProperties = {
   fontFamily: "ui-monospace, monospace",
   fontSize: 10,
-  color: "#6e7681",
+  color: "var(--muted)",
 };
 
 const STATUS_LABEL: Record<ArchitectureStatus, { text: string; color: string }> = {
-  confirmed: { text: "已确认", color: "#3fb950" },
-  proposed: { text: "候选", color: "#d29922" },
-  unknown: { text: "未定", color: "#6e7681" },
+  confirmed: { text: "已确认", color: "var(--good)" },
+  proposed: { text: "候选", color: "var(--warn)" },
+  unknown: { text: "未定", color: "var(--muted)" },
 };
 
 const THREAD_LABEL: Record<string, { text: string; color: string }> = {
   main: { text: "主线", color: "#f778ba" },
-  secondary: { text: "支线", color: "#58a6ff" },
-  supporting: { text: "辅线", color: "#6e7681" },
+  secondary: { text: "支线", color: "var(--accent)" },
+  supporting: { text: "辅线", color: "var(--muted)" },
 };
 
 const INTERACTION_LABEL: Record<string, string> = {
@@ -64,22 +59,22 @@ const INTERACTION_LABEL: Record<string, string> = {
 };
 
 const BOUNDARY_LABEL: Record<string, { text: string; color: string }> = {
-  required: { text: "必须", color: "#3fb950" },
-  allowed: { text: "允许", color: "#58a6ff" },
-  prohibited: { text: "禁止", color: "#f85149" },
-  undecided: { text: "未定", color: "#6e7681" },
+  required: { text: "必须", color: "var(--good)" },
+  allowed: { text: "允许", color: "var(--accent)" },
+  prohibited: { text: "禁止", color: "var(--bad)" },
+  undecided: { text: "未定", color: "var(--muted)" },
 };
 
 const PRIORITY_LABEL: Record<string, { text: string; color: string }> = {
-  high: { text: "高", color: "#f85149" },
-  medium: { text: "中", color: "#d29922" },
-  low: { text: "低", color: "#6e7681" },
+  high: { text: "高", color: "var(--bad)" },
+  medium: { text: "中", color: "var(--warn)" },
+  low: { text: "低", color: "var(--muted)" },
 };
 
 const VERDICT_LABEL: Record<string, { text: string; color: string }> = {
-  pass: { text: "通过", color: "#3fb950" },
-  warning: { text: "待深化", color: "#d29922" },
-  fail: { text: "不通过", color: "#f85149" },
+  pass: { text: "通过", color: "var(--good)" },
+  warning: { text: "待深化", color: "var(--warn)" },
+  fail: { text: "不通过", color: "var(--bad)" },
 };
 
 const VERDICT_FIELD: Record<string, string> = {
@@ -120,7 +115,7 @@ const Section: React.FC<{ title: string; hint?: string; children: React.ReactNod
 };
 
 const Empty: React.FC<{ children: React.ReactNode }> = ({ children }) => (
-  <div style={{ ...MUTED, color: "#6e7681", fontSize: 12 }}>{children}</div>
+  <div style={{ ...MUTED, color: "var(--muted)", fontSize: 12 }}>{children}</div>
 );
 
 /** 一条设计项：内容 + 可信度。`unknown` 明说「未定」，不留空。 */
@@ -138,7 +133,7 @@ const DesignLine: React.FC<{
       {item.content ? (
         <span>{item.content}</span>
       ) : (
-        <span style={{ color: "#6e7681" }}>未定</span>
+        <span style={{ color: "var(--muted)" }}>未定</span>
       )}
       {showStatus && (
         <span style={{ color: status.color, fontSize: 10 }}>{status.text}</span>
@@ -152,9 +147,9 @@ const Field: React.FC<{ label: string; value: string | null; strong?: boolean }>
   value,
   strong = false,
 }) => (
-  <div style={{ ...BODY, fontSize: strong ? 12 : 11, color: strong ? "#c9d1d9" : "#8b949e" }}>
-    <span style={{ color: "#6e7681" }}>{label}：</span>
-    {value ? value : <span style={{ color: "#6e7681" }}>未定</span>}
+  <div style={{ ...BODY, fontSize: strong ? 12 : 11, color: strong ? "var(--text)" : "var(--muted)" }}>
+    <span style={{ color: "var(--muted)" }}>{label}：</span>
+    {value ? value : <span style={{ color: "var(--muted)" }}>未定</span>}
   </div>
 );
 
@@ -164,8 +159,8 @@ const ThreadBlock: React.FC<{ thread: ArchitectureThread }> = ({ thread }) => {
   return (
     <div
       style={{
-        backgroundColor: "#161b22",
-        border: "1px solid #30363d",
+        backgroundColor: "var(--panel)",
+        border: "1px solid var(--line)",
         borderLeft: `3px solid ${kind.color}`,
         borderRadius: 6,
         padding: "8px 10px",
@@ -239,20 +234,21 @@ export const ArchitectureCard: React.FC<{
       <div
         style={{
           ...CARD,
-          borderColor: confirmed ? "#3fb950" : "#d29922",
-          boxShadow: confirmed ? "0 0 0 1px #3fb95033" : "0 0 0 1px #d2992233",
+          borderColor: confirmed ? "var(--good)" : "var(--warn)",
+          boxShadow: confirmed ? "0 0 0 1px rgba(116, 191, 156, 0.200)" : "0 0 0 1px rgba(212, 169, 85, 0.200)",
         }}
       >
         <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
           <span
             style={{
-              color: confirmed ? "#3fb950" : "#d29922",
+              color: confirmed ? "var(--good)" : "var(--warn)",
               fontWeight: 600,
               fontSize: 13,
             }}
           >
             全书的叙事架构
           </span>
+          <Badge tone="neutral">🔒 只读</Badge>
           <span style={{ flex: 1 }} />
           <button
             type="button"
@@ -279,17 +275,17 @@ export const ArchitectureCard: React.FC<{
 
         <div style={{ display: "flex", gap: 14, flexWrap: "wrap", marginTop: 8, ...MUTED }}>
           <span>
-            主线 <b style={{ color: "#c9d1d9" }}>{mainThreads.length}</b>
+            主线 <b style={{ color: "var(--text)" }}>{mainThreads.length}</b>
           </span>
           <span>
-            叙事线 <b style={{ color: "#c9d1d9" }}>{threads.length}</b>
+            叙事线 <b style={{ color: "var(--text)" }}>{threads.length}</b>
           </span>
           <span>
-            谜题 <b style={{ color: "#c9d1d9" }}>{mysteries.length}</b>
-            <span style={{ color: "#6e7681" }}>（必答 {requiredMysteries.length}）</span>
+            谜题 <b style={{ color: "var(--text)" }}>{mysteries.length}</b>
+            <span style={{ color: "var(--muted)" }}>（必答 {requiredMysteries.length}）</span>
           </span>
           <span>
-            因果链 <b style={{ color: "#c9d1d9" }}>
+            因果链 <b style={{ color: "var(--text)" }}>
               {document.story_spine?.core_causal_chain?.length ?? 0}
             </b>{" "}
             环
@@ -297,7 +293,7 @@ export const ArchitectureCard: React.FC<{
           <span>
             未决 <b
               style={{
-                color: document.unresolved_decisions?.length ? "#d29922" : "#3fb950",
+                color: document.unresolved_decisions?.length ? "var(--warn)" : "var(--good)",
               }}
             >
               {document.unresolved_decisions?.length ?? 0}
@@ -308,8 +304,8 @@ export const ArchitectureCard: React.FC<{
       </div>
 
       {problems.length > 0 && (
-        <div style={{ ...CARD, borderColor: "#f8514955" }}>
-          <div style={{ ...MUTED, color: "#f85149", marginBottom: 4 }}>
+        <div style={{ ...CARD, borderColor: "rgba(217, 124, 109, 0.333)" }}>
+          <div style={{ ...MUTED, color: "var(--bad)", marginBottom: 4 }}>
             确定性自检（不阻断确认，但这几条会让后面几十章跟着错）
           </div>
           {problems.map((problem, index) => (
@@ -339,7 +335,7 @@ export const ArchitectureCard: React.FC<{
                   <div
                     key={step.local_key || index}
                     style={{
-                      backgroundColor: "#161b22",
+                      backgroundColor: "var(--panel)",
                       borderRadius: 6,
                       padding: "6px 8px",
                     }}
@@ -373,7 +369,7 @@ export const ArchitectureCard: React.FC<{
 
       {/* 单元剧情弧切片 (Story Arcs) */}
       {Boolean(document.story_arcs && document.story_arcs.length > 0) && (
-        <div style={{ ...CARD, borderColor: "#1f6feb88" }}>
+        <div style={{ ...CARD, borderColor: "rgba(201, 169, 107, 0.53)" }}>
           <Section
             title="单元剧情弧切片（Story Arcs · 第一卷阶段波浪）"
             hint="划分 3~15 章一个单元节奏波浪，明确战役目标与情绪调剂"
@@ -383,14 +379,14 @@ export const ArchitectureCard: React.FC<{
                 <div
                   key={arc.arc_id}
                   style={{
-                    backgroundColor: "#161b22",
-                    border: "1px solid #30363d",
+                    backgroundColor: "var(--panel)",
+                    border: "1px solid var(--line)",
                     borderRadius: 6,
                     padding: "10px 12px",
                   }}
                 >
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
-                    <strong style={{ color: "#58a6ff", fontSize: 13 }}>
+                    <strong style={{ color: "var(--accent)", fontSize: 13 }}>
                       {arc.arc_id}：{arc.arc_name}
                     </strong>
                     <Badge tone="accent">第 {arc.estimated_chapter_range} 章</Badge>
@@ -416,7 +412,7 @@ export const ArchitectureCard: React.FC<{
 
       {/* 外部压力升级时钟 (World Escalation Clock) */}
       {Boolean(document.world_escalation_clock && document.world_escalation_clock.length > 0) && (
-        <div style={{ ...CARD, borderColor: "#f8514966" }}>
+        <div style={{ ...CARD, borderColor: "rgba(217, 124, 109, 0.400)" }}>
           <Section
             title="外部压力升级时钟（World Escalation Clock）"
             hint="独立于主角主观行动之外的外部危机自恶化机制，确保剧情不跑偏"
@@ -426,18 +422,18 @@ export const ArchitectureCard: React.FC<{
                 <div
                   key={wc.clock_step}
                   style={{
-                    backgroundColor: "#161b22",
+                    backgroundColor: "var(--panel)",
                     padding: "8px 12px",
                     borderRadius: 6,
-                    borderLeft: "3px solid #f85149",
+                    borderLeft: "3px solid var(--bad)",
                     fontSize: 11,
                   }}
                 >
                   <div style={{ display: "flex", gap: 6, alignItems: "center", marginBottom: 2 }}>
                     <Badge tone="bad">Step {wc.clock_step}</Badge>
-                    <strong style={{ color: "#f0f6fc" }}>{wc.pressure_source}</strong>
+                    <strong style={{ color: "var(--text)" }}>{wc.pressure_source}</strong>
                   </div>
-                  <div style={{ color: "#8b949e" }}>
+                  <div style={{ color: "var(--muted)" }}>
                     ⚠️ 倒逼影响：{wc.escalation_effect}
                   </div>
                 </div>
@@ -449,7 +445,7 @@ export const ArchitectureCard: React.FC<{
 
       {/* 人物阶段弧光 (Character Arcs) */}
       {Boolean(document.character_arcs && document.character_arcs.length > 0) && (
-        <div style={{ ...CARD, borderColor: "#a371f766" }}>
+        <div style={{ ...CARD, borderColor: "rgba(201, 169, 107, 0.400)" }}>
           <Section
             title="人物阶段弧光（Character Arcs · 心理与行为蜕变链）"
             hint="分阶段设计心理/行为蜕变，为后续推演节点锚定人物成长"
@@ -459,17 +455,17 @@ export const ArchitectureCard: React.FC<{
                 <div
                   key={ca.character_id}
                   style={{
-                    backgroundColor: "#161b22",
+                    backgroundColor: "var(--panel)",
                     borderRadius: 6,
                     padding: "10px 12px",
-                    border: "1px solid #30363d",
+                    border: "1px solid var(--line)",
                   }}
                 >
                   <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 6, flexWrap: "wrap" }}>
-                    <span style={{ fontWeight: 600, color: "#f0f6fc", fontSize: 13 }}>
+                    <span style={{ fontWeight: 600, color: "var(--text)", fontSize: 13 }}>
                       👤 角色：{getCharName(ca.character_id)}
                     </span>
-                    <span style={{ fontFamily: "monospace", fontSize: 11, color: "#8b949e" }}>
+                    <span style={{ fontFamily: "monospace", fontSize: 11, color: "var(--muted)" }}>
                       ({ca.character_id})
                     </span>
                     <Badge tone="neutral">{ca.narrative_role}</Badge>
@@ -482,20 +478,20 @@ export const ArchitectureCard: React.FC<{
                       <div
                         key={st.stage_id || sIdx}
                         style={{
-                          backgroundColor: "#0d1117",
+                          backgroundColor: "var(--bg)",
                           padding: "6px 10px",
                           borderRadius: 4,
-                          borderLeft: "3px solid #a371f7",
+                          borderLeft: "3px solid var(--accent)",
                           fontSize: 11,
                         }}
                       >
-                        <div style={{ color: "#a371f7", fontWeight: 600, marginBottom: 2 }}>
+                        <div style={{ color: "var(--accent)", fontWeight: 600, marginBottom: 2 }}>
                           {st.stage_id} · {st.stage_name}
                         </div>
-                        <div style={{ color: "#c9d1d9", marginBottom: 2 }}>
+                        <div style={{ color: "var(--text)", marginBottom: 2 }}>
                           ⚡ <strong>触发催化：</strong>{st.trigger_event}
                         </div>
-                        <div style={{ color: "#8b949e" }}>
+                        <div style={{ color: "var(--muted)" }}>
                           🔄 <strong>转变表现：</strong>{st.behavioral_and_emotional_shift}
                         </div>
                       </div>
@@ -531,7 +527,7 @@ export const ArchitectureCard: React.FC<{
               <div key={item.local_key} style={{ ...BODY, marginBottom: 6 }}>
                 <div style={{ display: "flex", gap: 6, alignItems: "baseline" }}>
                   <span style={MONO}>{item.threads.join(" × ")}</span>
-                  <span style={{ color: "#a371f7", fontSize: 10 }}>
+                  <span style={{ color: "var(--accent)", fontSize: 10 }}>
                     {INTERACTION_LABEL[item.interaction_type] ?? item.interaction_type}
                   </span>
                 </div>
@@ -546,7 +542,7 @@ export const ArchitectureCard: React.FC<{
       </div>
 
       {/* 谜题 */}
-      <div style={{ ...CARD, borderColor: "#a371f744" }}>
+      <div style={{ ...CARD, borderColor: "rgba(201, 169, 107, 0.267)" }}>
         <Section
           title="谜题架构"
           hint="读者认知 / 人物认知 / 客观真相必须分开：混起来就会出现「读者刚知道，人物已经在用」"
@@ -563,8 +559,8 @@ export const ArchitectureCard: React.FC<{
               <div
                 key={mystery.local_key}
                 style={{
-                  backgroundColor: "#161b22",
-                  border: "1px solid #30363d",
+                  backgroundColor: "var(--panel)",
+                  border: "1px solid var(--line)",
                   borderRadius: 6,
                   padding: "8px 10px",
                   marginBottom: 8,
@@ -596,7 +592,7 @@ export const ArchitectureCard: React.FC<{
                 )}
                 <div style={{ marginTop: 6 }}>
                   {mystery.reveal_layers.length === 0 ? (
-                    <div style={{ ...MUTED, color: "#d29922", fontSize: 11 }}>
+                    <div style={{ ...MUTED, color: "var(--warn)", fontSize: 11 }}>
                       没有揭露层级：读者不知道什么时候该知道什么
                     </div>
                   ) : (
@@ -604,12 +600,12 @@ export const ArchitectureCard: React.FC<{
                       <div
                         key={`${layer.layer}-${index}`}
                         style={{
-                          borderLeft: "2px solid #a371f755",
+                          borderLeft: "2px solid rgba(201, 169, 107, 0.333)",
                           paddingLeft: 8,
                           marginBottom: 4,
                         }}
                       >
-                        <div style={{ ...MONO, color: "#a371f7" }}>
+                        <div style={{ ...MONO, color: "var(--accent)" }}>
                           {layer.layer || `层级 ${index + 1}`}
                         </div>
                         <div style={{ ...BODY, fontSize: 11 }}>
@@ -691,8 +687,8 @@ export const ArchitectureCard: React.FC<{
               <div style={{ ...MUTED, fontSize: 10, marginBottom: 2 }}>推进维度</div>
               {document.dramatic_progression.progression_dimensions.map((item) => (
                 <div key={item.dimension} style={{ ...BODY, fontSize: 11, marginBottom: 3 }}>
-                  <span style={{ color: "#58a6ff" }}>{item.dimension}</span>
-                  <span style={{ color: "#6e7681" }}> · </span>
+                  <span style={{ color: "var(--accent)" }}>{item.dimension}</span>
+                  <span style={{ color: "var(--muted)" }}> · </span>
                   {item.progression || "未定"}
                 </div>
               ))}
@@ -723,7 +719,7 @@ export const ArchitectureCard: React.FC<{
       </div>
 
       {/* 结局要求 */}
-      <div style={{ ...CARD, borderColor: "#f8514944" }}>
+      <div style={{ ...CARD, borderColor: "rgba(217, 124, 109, 0.267)" }}>
         <Section
           title="结局要求"
           hint="这一阶段只能定义「必须解决什么」，不能替作者决定结局"
@@ -761,8 +757,8 @@ export const ArchitectureCard: React.FC<{
       </div>
 
       {/* 未决事项 */}
-      <div style={{ ...CARD, borderColor: "#d2992244" }}>
-        <div style={{ ...MUTED, color: "#d29922", marginBottom: 4 }}>
+      <div style={{ ...CARD, borderColor: "rgba(212, 169, 85, 0.267)" }}>
+        <div style={{ ...MUTED, color: "var(--warn)", marginBottom: 4 }}>
           仍需你决定的事 —— 不是失败清单，是「下一步必须先问作者什么」
         </div>
         {document.unresolved_decisions.length === 0 ? (
@@ -787,7 +783,7 @@ export const ArchitectureCard: React.FC<{
             );
           })
         )}
-        <div style={{ ...MUTED, marginTop: 8, color: "#8b949e" }}>
+        <div style={{ ...MUTED, marginTop: 8, color: "var(--muted)" }}>
           确认之后，下一步生成黄金三章细纲时会把这些当作「不许替你拍板」的清单：
           细纲里不会给出这些问题的答案。
         </div>
@@ -809,13 +805,13 @@ export const ArchitectureCard: React.FC<{
               <div
                 key={key}
                 style={{
-                  backgroundColor: "#161b22",
-                  border: "1px solid #30363d",
+                  backgroundColor: "var(--panel)",
+                  border: "1px solid var(--line)",
                   borderRadius: 6,
                   padding: "6px 8px",
                 }}
               >
-                <div style={{ ...MONO, color: "#8b949e" }}>{VERDICT_FIELD[key] ?? key}</div>
+                <div style={{ ...MONO, color: "var(--muted)" }}>{VERDICT_FIELD[key] ?? key}</div>
                 <div style={{ color: label.color, fontSize: 11 }}>{label.text}</div>
               </div>
             );

@@ -225,14 +225,14 @@ function renderThinkingBadge(entry: LLMLogEntry) {
   if (mode) {
     if (mode === "disabled_by_config" || mode === "disabled_via_no_think") {
       return (
-        <span style={{ color: "#f85149", fontWeight: 600 }} title={hint}>
+        <span style={{ color: "var(--bad)", fontWeight: 600 }} title={hint}>
           ❌ 关闭
         </span>
       );
     }
     if (mode.startsWith("enabled")) {
       return (
-        <span style={{ color: "#a371f7", fontWeight: 600 }} title={hint}>
+        <span style={{ color: "var(--accent)", fontWeight: 600 }} title={hint}>
           🧠 开启
         </span>
       );
@@ -241,13 +241,13 @@ function renderThinkingBadge(entry: LLMLogEntry) {
     // 这种「我们没管它、它却在想」的状态值得留一句，否则读者会以为没思考。
     if (reasoningTokens > 0) {
       return (
-        <span style={{ color: "#d29922", fontWeight: 600 }} title={hint}>
+        <span style={{ color: "var(--warn)", fontWeight: 600 }} title={hint}>
           ⚠️ 未注入收敛指令
         </span>
       );
     }
     return (
-      <span style={{ color: "#8b949e" }} title={hint}>
+      <span style={{ color: "var(--muted)" }} title={hint}>
         — 未启用
       </span>
     );
@@ -263,7 +263,7 @@ function renderThinkingBadge(entry: LLMLogEntry) {
 
   if (isThinkingExplicitlyFalse) {
     return (
-      <span style={{ color: "#f85149", fontWeight: 600 }} title="请求里带了 enable_thinking=false">
+      <span style={{ color: "var(--bad)", fontWeight: 600 }} title="请求里带了 enable_thinking=false">
         ❌ 关闭
       </span>
     );
@@ -271,7 +271,7 @@ function renderThinkingBadge(entry: LLMLogEntry) {
   if (isThinkingExplicitlyTrue || isReasoning) {
     return (
       <span
-        style={{ color: "#a371f7", fontWeight: 600 }}
+        style={{ color: "var(--accent)", fontWeight: 600 }}
         title={isReasoning ? "模型名命中思考模型特征" : "请求里带了 enable_thinking=true"}
       >
         🧠 开启
@@ -280,12 +280,12 @@ function renderThinkingBadge(entry: LLMLogEntry) {
   }
   if (reasoningTokens > 0) {
     return (
-      <span style={{ color: "#d29922", fontWeight: 600 }} title="网关没标注为思考模型，但确实产生了思考 token">
+      <span style={{ color: "var(--warn)", fontWeight: 600 }} title="网关没标注为思考模型，但确实产生了思考 token">
         ⚠️ 未标注为思考模型
       </span>
     );
   }
-  return <span style={{ color: "#8b949e" }}>— 未启用</span>;
+  return <span style={{ color: "var(--muted)" }}>— 未启用</span>;
 }
 
 export function LogViewerModal({ open, onClose, projectId }: Props) {
@@ -468,20 +468,20 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
           width: "95%",
           maxWidth: 1050,
           height: "88vh",
-          backgroundColor: "#161b22",
-          border: "1px solid #30363d",
+          backgroundColor: "var(--panel)",
+          border: "1px solid var(--line)",
           borderRadius: 8,
           display: "flex",
           flexDirection: "column",
           boxShadow: "0 20px 45px rgba(0,0,0,0.75)",
-          color: "#e6edf3",
+          color: "var(--text)",
         }}
       >
         {/* Header */}
         <div
           style={{
             padding: "14px 20px",
-            borderBottom: "1px solid #30363d",
+            borderBottom: "1px solid var(--line)",
             display: "flex",
             justifyContent: "space-between",
             alignItems: "center",
@@ -489,7 +489,7 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
         >
           <div style={{ display: "flex", alignItems: "center", gap: 16 }}>
             <h3 style={{ margin: 0, fontSize: 16, fontWeight: 600 }}>任务日志</h3>
-            <div style={{ display: "flex", gap: 6, backgroundColor: "#0d1117", padding: 3, borderRadius: 6 }}>
+            <div style={{ display: "flex", gap: 6, backgroundColor: "var(--bg)", padding: 3, borderRadius: 6 }}>
               <button
                 onClick={() => setActiveTab("llm")}
                 style={{
@@ -497,8 +497,8 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                   fontSize: 12,
                   borderRadius: 4,
                   border: "none",
-                  backgroundColor: activeTab === "llm" ? "#21262d" : "transparent",
-                  color: activeTab === "llm" ? "#58a6ff" : "#8b949e",
+                  backgroundColor: activeTab === "llm" ? "var(--panel-2)" : "transparent",
+                  color: activeTab === "llm" ? "var(--accent)" : "var(--muted)",
                   fontWeight: activeTab === "llm" ? 600 : 400,
                   cursor: "pointer",
                 }}
@@ -512,8 +512,8 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                   fontSize: 12,
                   borderRadius: 4,
                   border: "none",
-                  backgroundColor: activeTab === "system" ? "#21262d" : "transparent",
-                  color: activeTab === "system" ? "#58a6ff" : "#8b949e",
+                  backgroundColor: activeTab === "system" ? "var(--panel-2)" : "transparent",
+                  color: activeTab === "system" ? "var(--accent)" : "var(--muted)",
                   fontWeight: activeTab === "system" ? 600 : 400,
                   cursor: "pointer",
                 }}
@@ -532,7 +532,7 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                 border: "1px solid rgba(217,124,109,0.45)",
                 borderRadius: 4,
                 padding: "4px 10px",
-                color: "#ff7b72",
+                color: "var(--bad)",
                 cursor: "pointer",
               }}
             >
@@ -542,7 +542,7 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
               className="ghost"
               onClick={() => fetchLogs()}
               disabled={loading}
-              style={{ border: "1px solid #30363d", borderRadius: 4, padding: "4px 10px", cursor: "pointer" }}
+              style={{ border: "1px solid var(--line)", borderRadius: 4, padding: "4px 10px", cursor: "pointer" }}
             >
               {loading ? "刷新中..." : "刷新"}
             </button>
@@ -551,7 +551,7 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
               style={{
                 background: "none",
                 border: "none",
-                color: "#8b949e",
+                color: "var(--muted)",
                 fontSize: 22,
                 cursor: "pointer",
                 lineHeight: 1,
@@ -566,8 +566,8 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
         <div
           style={{
             padding: "8px 20px",
-            borderBottom: "1px solid #21262d",
-            backgroundColor: "#0d1117",
+            borderBottom: "1px solid var(--line-soft)",
+            backgroundColor: "var(--bg)",
             display: "flex",
             flexWrap: "wrap",
             gap: 12,
@@ -578,15 +578,15 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
         >
           {activeTab === "llm" ? (
             <>
-              <span style={{ color: "#8b949e", whiteSpace: "nowrap" }}>筛选任务/节点:</span>
+              <span style={{ color: "var(--muted)", whiteSpace: "nowrap" }}>筛选任务/节点:</span>
               <select
                 value={nodeFilter}
                 onChange={(e) => setNodeFilter(e.target.value)}
                 style={{
                   padding: "4px 8px",
-                  backgroundColor: "#161b22",
-                  border: "1px solid #30363d",
-                  color: "#c9d1d9",
+                  backgroundColor: "var(--panel)",
+                  border: "1px solid var(--line)",
+                  color: "var(--text)",
                   borderRadius: 4,
                   fontSize: 12,
                   maxWidth: 220,
@@ -607,15 +607,15 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                 <option value="reviewer">Reviewer (正文质量校审)</option>
               </select>
 
-              <span style={{ color: "#8b949e", whiteSpace: "nowrap" }}>状态:</span>
+              <span style={{ color: "var(--muted)", whiteSpace: "nowrap" }}>状态:</span>
               <select
                 value={statusFilter}
                 onChange={(e) => setStatusFilter(e.target.value)}
                 style={{
                   padding: "4px 8px",
-                  backgroundColor: "#161b22",
-                  border: "1px solid #30363d",
-                  color: "#c9d1d9",
+                  backgroundColor: "var(--panel)",
+                  border: "1px solid var(--line)",
+                  color: "var(--text)",
                   borderRadius: 4,
                   fontSize: 12,
                   maxWidth: 160,
@@ -639,7 +639,7 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                     display: "flex",
                     alignItems: "center",
                     gap: 4,
-                    color: "#8b949e",
+                    color: "var(--muted)",
                     cursor: "pointer",
                     whiteSpace: "nowrap",
                   }}
@@ -653,22 +653,22 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                 </label>
               )}
 
-              <span style={{ color: "#8b949e", marginLeft: "auto", whiteSpace: "nowrap" }}>
+              <span style={{ color: "var(--muted)", marginLeft: "auto", whiteSpace: "nowrap" }}>
                 共 {llmLogs.length} 条记录
                 {roundCount > 0 && ` · ${roundCount} 轮`}
               </span>
             </>
           ) : (
             <>
-              <span style={{ color: "#8b949e" }}>日志级别:</span>
+              <span style={{ color: "var(--muted)" }}>日志级别:</span>
               <select
                 value={systemLevel}
                 onChange={(e) => setSystemLevel(e.target.value)}
                 style={{
                   padding: "4px 8px",
-                  backgroundColor: "#161b22",
-                  border: "1px solid #30363d",
-                  color: "#c9d1d9",
+                  backgroundColor: "var(--panel)",
+                  border: "1px solid var(--line)",
+                  color: "var(--text)",
                   borderRadius: 4,
                   fontSize: 12,
                 }}
@@ -679,7 +679,7 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                 <option value="ERROR">ERROR</option>
               </select>
 
-              <span style={{ color: "#8b949e", marginLeft: 8 }}>搜索:</span>
+              <span style={{ color: "var(--muted)", marginLeft: 8 }}>搜索:</span>
               <input
                 type="text"
                 placeholder="搜索日志关键字..."
@@ -687,16 +687,16 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                 onChange={(e) => setSystemSearch(e.target.value)}
                 style={{
                   padding: "4px 8px",
-                  backgroundColor: "#161b22",
-                  border: "1px solid #30363d",
-                  color: "#c9d1d9",
+                  backgroundColor: "var(--panel)",
+                  border: "1px solid var(--line)",
+                  color: "var(--text)",
                   borderRadius: 4,
                   fontSize: 12,
                   width: 200,
                 }}
               />
 
-              <span style={{ color: "#8b949e", marginLeft: "auto" }}>
+              <span style={{ color: "var(--muted)", marginLeft: "auto" }}>
                 共 {systemLogs.length} 条日志
               </span>
             </>
@@ -707,9 +707,9 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
           <div
             style={{
               padding: "8px 20px",
-              borderBottom: "1px solid #21262d",
-              backgroundColor: "rgba(63,185,80,0.12)",
-              color: "#7ee787",
+              borderBottom: "1px solid var(--line-soft)",
+              backgroundColor: "rgba(116, 191, 156,0.12)",
+              color: "var(--good)",
               fontSize: 12,
             }}
           >
@@ -720,7 +720,7 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
         {/* Content Body */}
         <div style={{ flex: 1, display: "flex", overflow: "hidden" }}>
           {error && (
-            <div style={{ padding: 16, color: "#ff7b72", width: "100%" }}>
+            <div style={{ padding: 16, color: "var(--bad)", width: "100%" }}>
               加载日志失败: {error}
             </div>
           )}
@@ -731,9 +731,9 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
               <div
                 style={{
                   width: 380,
-                  borderRight: "1px solid #30363d",
+                  borderRight: "1px solid var(--line)",
                   overflowY: "auto",
-                  backgroundColor: "#0d1117",
+                  backgroundColor: "var(--bg)",
                 }}
               >
                 {cancelNotice && (
@@ -748,9 +748,9 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                   </Notice>
                 )}
                 {llmLogs.length === 0 ? (
-                  <div style={{ padding: 20, textAlign: "center", color: "#8b949e" }}>
+                  <div style={{ padding: 20, textAlign: "center", color: "var(--muted)" }}>
                     <div style={{ marginBottom: 6 }}>暂无大模型交互记录</div>
-                    <div style={{ fontSize: 11, color: "#7d8590" }}>
+                    <div style={{ fontSize: 11, color: "var(--muted)" }}>
                       {onlyThisProject
                         ? "当前只显示本项目调用，取消「仅当前项目」可查看全部"
                         : nodeFilter || statusFilter
@@ -767,10 +767,10 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                           top: 0,
                           zIndex: 1,
                           padding: "6px 14px",
-                          backgroundColor: "#161b22",
-                          borderBottom: "1px solid #30363d",
+                          backgroundColor: "var(--panel)",
+                          borderBottom: "1px solid var(--line)",
                           fontSize: 11,
-                          color: "#8b949e",
+                          color: "var(--muted)",
                           display: "flex",
                           justifyContent: "space-between",
                           gap: 8,
@@ -790,8 +790,8 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                             onClick={() => setSelectedLlmLog(entry)}
                             style={{
                               padding: "10px 14px",
-                              borderBottom: "1px solid #21262d",
-                              backgroundColor: isSelected ? "rgba(56,139,253,0.15)" : "transparent",
+                              borderBottom: "1px solid var(--line-soft)",
+                              backgroundColor: isSelected ? "rgba(201, 169, 107,0.15)" : "transparent",
                               cursor: "pointer",
                               transition: "background-color 0.15s",
                             }}
@@ -817,7 +817,7 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                                   style={{
                                     fontWeight: 600,
                                     fontSize: 13,
-                                    color: "#e6edf3",
+                                    color: "var(--text)",
                                     overflow: "hidden",
                                     textOverflow: "ellipsis",
                                     whiteSpace: "nowrap",
@@ -832,8 +832,8 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                                       fontSize: 10,
                                       padding: "1px 5px",
                                       borderRadius: 3,
-                                      border: "1px solid #bb8009",
-                                      color: "#e3b341",
+                                      border: "1px solid var(--warn)",
+                                      color: "var(--warn)",
                                       flexShrink: 0,
                                     }}
                                   >
@@ -863,18 +863,18 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                                 )}
                               </span>
                             </div>
-                            <div style={{ fontSize: 11, color: "#8b949e", marginBottom: 4 }}>
+                            <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 4 }}>
                               [{entry.node}] {entry.timestamp} | {entry.model} ({entry.provider})
                             </div>
                             {entry.previous_error && (
                               <div
-                                style={{ fontSize: 11, color: "#d29922", marginBottom: 4 }}
+                                style={{ fontSize: 11, color: "var(--warn)", marginBottom: 4 }}
                                 title="上一次尝试为什么失败"
                               >
                                 上次失败：{entry.previous_error}
                               </div>
                             )}
-                            <div style={{ display: "flex", gap: 10, fontSize: 11, color: "#7d8590", alignItems: "center" }}>
+                            <div style={{ display: "flex", gap: 10, fontSize: 11, color: "var(--muted)", alignItems: "center" }}>
                               <span>
                                 {isPending ? "已等待" : "耗时"}:{" "}
                                 {isPending
@@ -886,7 +886,7 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                                 Out: {entry.metrics.output_tokens}
                                 {typeof entry.metrics.reasoning_tokens === "number" &&
                                   entry.metrics.reasoning_tokens > 0 && (
-                                    <span style={{ color: "#a371f7", marginLeft: 4 }}>
+                                    <span style={{ color: "var(--accent)", marginLeft: 4 }}>
                                       (🧠{entry.metrics.reasoning_tokens}/📝{entry.metrics.content_tokens ?? Math.max(0, entry.metrics.output_tokens - entry.metrics.reasoning_tokens)})
                                     </span>
                                   )}
@@ -895,7 +895,7 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                                 (entry.input?.parameters?.enable_thinking !== false &&
                                   (entry.input?.parameters?.is_reasoning_model ||
                                     /inkling|deepseek-r1|qwq|reasoner/i.test(entry.model)))) && (
-                                <span style={{ color: "#a371f7", fontWeight: 600 }}>🧠 思考</span>
+                                <span style={{ color: "var(--accent)", fontWeight: 600 }}>🧠 思考</span>
                               )}
                             </div>
                           </div>
@@ -923,9 +923,9 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                     <div
                       style={{
                         padding: "10px 14px",
-                        backgroundColor: "#0d1117",
+                        backgroundColor: "var(--bg)",
                         borderRadius: 6,
-                        border: "1px solid #21262d",
+                        border: "1px solid var(--line-soft)",
                         display: "flex",
                         justifyContent: "space-between",
                         alignItems: "center",
@@ -934,7 +934,7 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                       <div>
                         <div style={{ fontSize: 14, fontWeight: 600 }}>
                           [{formatTaskName(selectedLlmLog)}] 调用详情
-                          <span style={{ fontSize: 12, fontWeight: 400, color: "#8b949e", marginLeft: 8 }}>
+                          <span style={{ fontSize: 12, fontWeight: 400, color: "var(--muted)", marginLeft: 8 }}>
                             (node: {selectedLlmLog.node})
                           </span>
                           {typeof selectedLlmLog.attempt === "number" &&
@@ -943,7 +943,7 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                                 style={{
                                   fontSize: 12,
                                   fontWeight: 400,
-                                  color: "#e3b341",
+                                  color: "var(--warn)",
                                   marginLeft: 8,
                                 }}
                               >
@@ -951,7 +951,7 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                               </span>
                             )}
                         </div>
-                        <div style={{ fontSize: 11, color: "#8b949e", marginTop: 2 }}>
+                        <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 2 }}>
                           模型: {selectedLlmLog.model} | 提供商: {selectedLlmLog.provider} | 时间:{" "}
                           {selectedLlmLog.timestamp}
                         </div>
@@ -970,7 +970,7 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                           <strong>{selectedLlmLog.metrics.output_tokens}</strong> out
                           {typeof selectedLlmLog.metrics.reasoning_tokens === "number" &&
                             selectedLlmLog.metrics.reasoning_tokens > 0 && (
-                              <span style={{ marginLeft: 6, color: "#a371f7", fontWeight: 500 }}>
+                              <span style={{ marginLeft: 6, color: "var(--accent)", fontWeight: 500 }}>
                                 (🧠 思考: <strong>{selectedLlmLog.metrics.reasoning_tokens}</strong> / 📝 正文:{" "}
                                 <strong>
                                   {selectedLlmLog.metrics.content_tokens ??
@@ -1004,10 +1004,10 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                       <div
                         style={{
                           padding: "10px 12px",
-                          backgroundColor: "rgba(187,128,9,0.15)",
-                          border: "1px solid #bb8009",
+                          backgroundColor: "rgba(212, 169, 85,0.15)",
+                          border: "1px solid var(--warn)",
                           borderRadius: 6,
-                          color: "#e3b341",
+                          color: "var(--warn)",
                           fontSize: 12,
                         }}
                       >
@@ -1033,9 +1033,9 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                       <div
                         style={{
                           padding: "10px 14px",
-                          backgroundColor: "#0d1117",
+                          backgroundColor: "var(--bg)",
                           borderRadius: 6,
-                          border: "1px solid #21262d",
+                          border: "1px solid var(--line-soft)",
                         }}
                       >
                         <div
@@ -1057,12 +1057,12 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                                 gap: 10,
                                 alignItems: "center",
                                 fontSize: 11,
-                                color: "#8b949e",
+                                color: "var(--muted)",
                                 flexWrap: "wrap",
                               }}
                             >
                               <span
-                                style={{ color: "#c9d1d9", fontWeight: 600, minWidth: 26 }}
+                                style={{ color: "var(--text)", fontWeight: 600, minWidth: 26 }}
                               >
                                 #{a.attempt}
                               </span>
@@ -1070,7 +1070,7 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                               <span>Out {a.output_tokens}</span>
                               {typeof a.reasoning_tokens === "number" &&
                                 a.reasoning_tokens > 0 && (
-                                  <span style={{ color: "#a371f7" }}>
+                                  <span style={{ color: "var(--accent)" }}>
                                     🧠 {a.reasoning_tokens}
                                   </span>
                                 )}
@@ -1079,7 +1079,7 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                                 <span
                                   title={a.error}
                                   style={{
-                                    color: "#d29922",
+                                    color: "var(--warn)",
                                     maxWidth: 320,
                                     overflow: "hidden",
                                     textOverflow: "ellipsis",
@@ -1099,10 +1099,10 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                       <div
                         style={{
                           padding: "10px 12px",
-                          backgroundColor: "rgba(248,81,73,0.15)",
-                          border: "1px solid #f85149",
+                          backgroundColor: "rgba(217, 124, 109,0.15)",
+                          border: "1px solid var(--bad)",
                           borderRadius: 6,
-                          color: "#ff7b72",
+                          color: "var(--bad)",
                           fontSize: 12,
                         }}
                       >
@@ -1115,9 +1115,9 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                     <div
                       style={{
                         padding: "10px 14px",
-                        backgroundColor: "#0d1117",
+                        backgroundColor: "var(--bg)",
                         borderRadius: 6,
-                        border: "1px solid #21262d",
+                        border: "1px solid var(--line-soft)",
                         display: "flex",
                         flexDirection: "column",
                         gap: 10,
@@ -1127,7 +1127,7 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                         style={{
                           fontSize: 12,
                           fontWeight: 600,
-                          color: "#c9d1d9",
+                          color: "var(--text)",
                           display: "flex",
                           alignItems: "center",
                           justifyContent: "space-between",
@@ -1148,8 +1148,8 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                       >
                         {/* Temperature */}
                         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                          <span style={{ color: "#8b949e" }}>Temperature:</span>
-                          <span style={{ fontFamily: "monospace", color: "#58a6ff", fontWeight: 600 }}>
+                          <span style={{ color: "var(--muted)" }}>Temperature:</span>
+                          <span style={{ fontFamily: "monospace", color: "var(--accent)", fontWeight: 600 }}>
                             {selectedLlmLog.input.parameters?.temperature !== undefined
                               ? String(selectedLlmLog.input.parameters.temperature)
                               : "默认"}
@@ -1158,8 +1158,8 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
 
                         {/* Max Tokens */}
                         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                          <span style={{ color: "#8b949e" }}>Max Tokens:</span>
-                          <span style={{ fontFamily: "monospace", color: "#58a6ff", fontWeight: 600 }}>
+                          <span style={{ color: "var(--muted)" }}>Max Tokens:</span>
+                          <span style={{ fontFamily: "monospace", color: "var(--accent)", fontWeight: 600 }}>
                             {selectedLlmLog.input.parameters?.max_tokens !== undefined
                               ? String(selectedLlmLog.input.parameters.max_tokens)
                               : "未限 / 默认"}
@@ -1168,15 +1168,15 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
 
                         {/* Response Format */}
                         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                          <span style={{ color: "#8b949e" }}>Response Format:</span>
+                          <span style={{ color: "var(--muted)" }}>Response Format:</span>
                           <span
                             style={{
                               fontFamily: "monospace",
                               color:
                                 selectedLlmLog.input.parameters?.response_format &&
                                 selectedLlmLog.input.parameters.response_format !== "none"
-                                  ? "#7ee787"
-                                  : "#8b949e",
+                                  ? "var(--good)"
+                                  : "var(--muted)",
                               fontWeight: 600,
                             }}
                           >
@@ -1186,7 +1186,7 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
 
                         {/* Thinking Mode */}
                         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                          <span style={{ color: "#8b949e" }}>思考机制 (Thinking):</span>
+                          <span style={{ color: "var(--muted)" }}>思考机制 (Thinking):</span>
                           {renderThinkingBadge(selectedLlmLog)}
                         </div>
                       </div>
@@ -1205,15 +1205,15 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                         <div
                           style={{
                             padding: "8px 10px",
-                            backgroundColor: "#161b22",
-                            border: "1px solid #30363d",
+                            backgroundColor: "var(--panel)",
+                            border: "1px solid var(--line)",
                             borderRadius: 4,
                           }}
                         >
                           <div
                             style={{
                               fontWeight: 600,
-                              color: "#7ee787",
+                              color: "var(--good)",
                               marginBottom: 6,
                               display: "flex",
                               alignItems: "center",
@@ -1224,7 +1224,7 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                             <span
                               style={{
                                 fontWeight: 400,
-                                color: "#6e7681",
+                                color: "var(--muted)",
                                 fontSize: 10,
                               }}
                               title="messages 在下方「消息」区；response_format 只留 schema 摘要（字段数 / 字节数），正文由代码里的 Pydantic 模型决定"
@@ -1236,9 +1236,9 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                             style={{
                               margin: 0,
                               padding: 6,
-                              backgroundColor: "#0d1117",
+                              backgroundColor: "var(--bg)",
                               borderRadius: 4,
-                              color: "#c9d1d9",
+                              color: "var(--text)",
                               fontSize: 11,
                               whiteSpace: "pre-wrap",
                               wordBreak: "break-all",
@@ -1258,15 +1258,15 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                         <div
                           style={{
                             padding: "8px 10px",
-                            backgroundColor: "#161b22",
-                            border: "1px solid #30363d",
+                            backgroundColor: "var(--panel)",
+                            border: "1px solid var(--line)",
                             borderRadius: 4,
                           }}
                         >
                           <div
                             style={{
                               fontWeight: 600,
-                              color: "#d2a8ff",
+                              color: "var(--accent)",
                               marginBottom: 6,
                               display: "flex",
                               alignItems: "center",
@@ -1275,7 +1275,7 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                           >
                             <span>🔍 网关运行时诊断注解 (Diagnostics)</span>
                           </div>
-                          <div style={{ display: "flex", flexDirection: "column", gap: 4, color: "#8b949e" }}>
+                          <div style={{ display: "flex", flexDirection: "column", gap: 4, color: "var(--muted)" }}>
                             <div>
                               <span>思考模型探测: </span>
                               <strong
@@ -1283,8 +1283,8 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                                   color:
                                     (selectedLlmLog.input.parameters?.diagnostics as Record<string, unknown>)
                                       ?.is_reasoning_model ?? selectedLlmLog.input.parameters?.is_reasoning_model
-                                      ? "#d2a8ff"
-                                      : "#8b949e",
+                                      ? "var(--accent)"
+                                      : "var(--muted)",
                                 }}
                               >
                                 {String(
@@ -1297,7 +1297,7 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                             </div>
                             <div>
                               <span>思考模式策略: </span>
-                              <strong style={{ color: "#c9d1d9" }}>
+                              <strong style={{ color: "var(--text)" }}>
                                 {String(
                                   (selectedLlmLog.input.parameters?.diagnostics as Record<string, unknown>)
                                     ?.thinking_mode ??
@@ -1309,7 +1309,7 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                             </div>
                             <div>
                               <span>语法锁掩码策略: </span>
-                              <strong style={{ color: "#c9d1d9" }}>
+                              <strong style={{ color: "var(--text)" }}>
                                 {String(
                                   (selectedLlmLog.input.parameters?.diagnostics as Record<string, unknown>)
                                     ?.grammar_mask ??
@@ -1326,7 +1326,7 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                       {/* Optional raw parameters inspection */}
                       {selectedLlmLog.input.parameters &&
                         Object.keys(selectedLlmLog.input.parameters).length > 0 && (
-                          <details style={{ marginTop: 4, fontSize: 11, color: "#8b949e" }}>
+                          <details style={{ marginTop: 4, fontSize: 11, color: "var(--muted)" }}>
                             <summary style={{ cursor: "pointer", userSelect: "none" }}>
                               查看完整底层结构 JSON (HTTP Payload & Diagnostics)
                             </summary>
@@ -1334,11 +1334,11 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                               style={{
                                 marginTop: 6,
                                 padding: 8,
-                                backgroundColor: "#161b22",
+                                backgroundColor: "var(--panel)",
                                 borderRadius: 4,
-                                border: "1px solid #30363d",
+                                border: "1px solid var(--line)",
                                 fontSize: 11,
-                                color: "#c9d1d9",
+                                color: "var(--text)",
                                 whiteSpace: "pre-wrap",
                                 wordBreak: "break-all",
                               }}
@@ -1380,8 +1380,8 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                         21k 字符的 prompt 会把输出挤到屏幕外。 */}
                     <details
                       style={{
-                        backgroundColor: "#0d1117",
-                        border: "1px solid #21262d",
+                        backgroundColor: "var(--bg)",
+                        border: "1px solid var(--line-soft)",
                         borderRadius: 6,
                         padding: "10px 12px",
                       }}
@@ -1392,12 +1392,12 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                           userSelect: "none",
                           fontSize: 13,
                           fontWeight: 600,
-                          color: "#58a6ff",
+                          color: "var(--accent)",
                         }}
                       >
                         📥 完整输入 (Prompt / Messages)
                         <span
-                          style={{ fontSize: 11, color: "#8b949e", fontWeight: 400, marginLeft: 6 }}
+                          style={{ fontSize: 11, color: "var(--muted)", fontWeight: 400, marginLeft: 6 }}
                         >
                           ({selectedLlmLog.input.messages.length} 条消息，点击展开/收起)
                         </span>
@@ -1411,7 +1411,7 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                         }}
                       >
                         {selectedLlmLog.input.messages.length === 0 && (
-                          <div style={{ fontSize: 12, color: "#8b949e" }}>
+                          <div style={{ fontSize: 12, color: "var(--muted)" }}>
                             这条调用没有记录到消息（旧版本日志或调用方未传 messages）。
                           </div>
                         )}
@@ -1419,8 +1419,8 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                           <div
                             key={idx}
                             style={{
-                              backgroundColor: "#0d1117",
-                              border: "1px solid #21262d",
+                              backgroundColor: "var(--bg)",
+                              border: "1px solid var(--line-soft)",
                               borderRadius: 6,
                               padding: "10px 12px",
                             }}
@@ -1429,7 +1429,7 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                               style={{
                                 fontSize: 11,
                                 fontWeight: 600,
-                                color: m.role === "system" ? "#d29922" : "#58a6ff",
+                                color: m.role === "system" ? "var(--warn)" : "var(--accent)",
                                 marginBottom: 4,
                                 textTransform: "uppercase",
                               }}
@@ -1443,7 +1443,7 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                                 wordBreak: "break-word",
                                 fontSize: 12,
                                 fontFamily: "monospace",
-                                color: "#c9d1d9",
+                                color: "var(--text)",
                                 lineHeight: 1.5,
                               }}
                             >
@@ -1460,7 +1460,7 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                         style={{
                           fontSize: 13,
                           fontWeight: 600,
-                          color: "#3fb950",
+                          color: "var(--good)",
                           marginBottom: 6,
                         }}
                       >
@@ -1468,8 +1468,8 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                       </div>
                       <div
                         style={{
-                          backgroundColor: "#0d1117",
-                          border: "1px solid #21262d",
+                          backgroundColor: "var(--bg)",
+                          border: "1px solid var(--line-soft)",
                           borderRadius: 6,
                           padding: "12px",
                         }}
@@ -1481,7 +1481,7 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                             wordBreak: "break-word",
                             fontSize: 12,
                             fontFamily: "monospace",
-                            color: "#c9d1d9",
+                            color: "var(--text)",
                             lineHeight: 1.5,
                           }}
                         >
@@ -1491,7 +1491,7 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
 
                       {!selectedLlmLog.output.raw_content &&
                         !selectedLlmLog.output.parsed_json && (
-                          <div style={{ fontSize: 12, color: "#d29922", marginTop: 6 }}>
+                          <div style={{ fontSize: 12, color: "var(--warn)", marginTop: 6 }}>
                             {selectedLlmLog.status === "PENDING"
                               ? "模型还没有返回，所以这里暂时是空的。「输入」一栏已经是真实发出的请求。"
                               : selectedLlmLog.status === "ABANDONED"
@@ -1508,19 +1508,19 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
 
                       {Boolean(selectedLlmLog.output.parsed_json) && (
                         <div style={{ marginTop: 10 }}>
-                          <div style={{ fontSize: 12, color: "#8b949e", marginBottom: 4 }}>
+                          <div style={{ fontSize: 12, color: "var(--muted)", marginBottom: 4 }}>
                             结构化解析结果 (Parsed JSON):
                           </div>
                           <pre
                             style={{
                               margin: 0,
-                              backgroundColor: "#0d1117",
-                              border: "1px solid #30363d",
+                              backgroundColor: "var(--bg)",
+                              border: "1px solid var(--line)",
                               borderRadius: 6,
                               padding: "10px",
                               fontSize: 11,
                               fontFamily: "monospace",
-                              color: "#7ee787",
+                              color: "var(--good)",
                               overflowX: "auto",
                             }}
                           >
@@ -1531,7 +1531,7 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                     </div>
                   </>
                 ) : (
-                  <div style={{ padding: 40, textAlign: "center", color: "#8b949e" }}>
+                  <div style={{ padding: 40, textAlign: "center", color: "var(--muted)" }}>
                     请选择左侧的大模型交互调用查看输入输出详情
                   </div>
                 )}
@@ -1546,21 +1546,21 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                 padding: "12px 16px",
                 fontFamily: "monospace",
                 fontSize: 12,
-                backgroundColor: "#0d1117",
+                backgroundColor: "var(--bg)",
               }}
             >
               {systemLogs.length === 0 ? (
-                <div style={{ color: "#8b949e", textAlign: "center", padding: 20 }}>
+                <div style={{ color: "var(--muted)", textAlign: "center", padding: 20 }}>
                   暂无系统运行日志
                 </div>
               ) : (
                 systemLogs.map((log) => {
                   const levelColor =
                     log.level === "ERROR"
-                      ? "#ff7b72"
+                      ? "var(--bad)"
                       : log.level === "WARNING"
-                      ? "#d29922"
-                      : "#8b949e";
+                      ? "var(--warn)"
+                      : "var(--muted)";
                   return (
                     <div
                       key={log.id}
@@ -1572,7 +1572,7 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                         alignItems: "flex-start",
                       }}
                     >
-                      <span style={{ color: "#484f58", whiteSpace: "nowrap" }}>
+                      <span style={{ color: "var(--line)", whiteSpace: "nowrap" }}>
                         {log.timestamp}
                       </span>
                       <span
@@ -1585,10 +1585,10 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                       >
                         [{log.level}]
                       </span>
-                      <span style={{ color: "#58a6ff", whiteSpace: "nowrap" }}>
+                      <span style={{ color: "var(--accent)", whiteSpace: "nowrap" }}>
                         {log.name}:
                       </span>
-                      <span style={{ color: "#c9d1d9", wordBreak: "break-word" }}>
+                      <span style={{ color: "var(--text)", wordBreak: "break-word" }}>
                         {log.message}
                       </span>
                     </div>

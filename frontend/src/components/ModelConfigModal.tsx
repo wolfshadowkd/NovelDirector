@@ -137,20 +137,20 @@ export function ModelConfigModal({ open, onClose, onSaved }: Props) {
           width: "90%",
           maxWidth: 680,
           maxHeight: "85vh",
-          backgroundColor: "#161b22",
-          border: "1px solid #30363d",
+          backgroundColor: "var(--panel)",
+          border: "1px solid var(--line)",
           borderRadius: 8,
           display: "flex",
           flexDirection: "column",
           boxShadow: "0 16px 36px rgba(0,0,0,0.7)",
-          color: "#e6edf3",
+          color: "var(--text)",
         }}
       >
         {/* Header */}
         <div
           style={{
             padding: "16px 20px",
-            borderBottom: "1px solid #30363d",
+            borderBottom: "1px solid var(--line)",
             display: "flex",
             justifyContent: "space-between",
             alignItems: "center",
@@ -158,7 +158,7 @@ export function ModelConfigModal({ open, onClose, onSaved }: Props) {
         >
           <div>
             <h3 style={{ margin: 0, fontSize: 16, fontWeight: 600 }}>模型配置（本地与远程大模型）</h3>
-            <div style={{ fontSize: 12, color: "#8b949e", marginTop: 4 }}>
+            <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 4 }}>
               本地模型与 OpenAI 兼容端点各存一套参数，切换即可生效
             </div>
           </div>
@@ -167,7 +167,7 @@ export function ModelConfigModal({ open, onClose, onSaved }: Props) {
             style={{
               background: "none",
               border: "none",
-              color: "#8b949e",
+              color: "var(--muted)",
               fontSize: 20,
               cursor: "pointer",
             }}
@@ -183,10 +183,10 @@ export function ModelConfigModal({ open, onClose, onSaved }: Props) {
             <div
               style={{
                 padding: "10px 12px",
-                backgroundColor: "rgba(248,81,73,0.15)",
-                border: "1px solid #f85149",
+                backgroundColor: "rgba(217, 124, 109,0.15)",
+                border: "1px solid var(--bad)",
                 borderRadius: 6,
-                color: "#ff7b72",
+                color: "var(--bad)",
                 fontSize: 13,
                 marginBottom: 16,
               }}
@@ -198,10 +198,10 @@ export function ModelConfigModal({ open, onClose, onSaved }: Props) {
             <div
               style={{
                 padding: "10px 12px",
-                backgroundColor: "rgba(46,160,67,0.15)",
-                border: "1px solid #2ea043",
+                backgroundColor: "rgba(116, 191, 156,0.15)",
+                border: "1px solid var(--good)",
                 borderRadius: 6,
-                color: "#3fb950",
+                color: "var(--good)",
                 fontSize: 13,
                 marginBottom: 16,
               }}
@@ -232,9 +232,9 @@ export function ModelConfigModal({ open, onClose, onSaved }: Props) {
                         minWidth: 96,
                         padding: "8px 12px",
                         borderRadius: 6,
-                        border: `1px solid ${config.provider === p.id ? "#58a6ff" : "#30363d"}`,
+                        border: `1px solid ${config.provider === p.id ? "var(--accent)" : "var(--line)"}`,
                         backgroundColor:
-                          config.provider === p.id ? "rgba(56,139,253,0.15)" : "#0d1117",
+                          config.provider === p.id ? "rgba(201, 169, 107,0.15)" : "var(--bg)",
                         cursor: "pointer",
                         fontSize: 12,
                         display: "flex",
@@ -253,11 +253,11 @@ export function ModelConfigModal({ open, onClose, onSaved }: Props) {
                     </label>
                   ))}
                 </div>
-                <div style={{ fontSize: 11, color: "#8b949e", marginTop: 6 }}>
+                <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 6 }}>
                   两个档位各存一套地址 / Key / 模型名，互相切换不会覆盖。
                 </div>
                 {config.provider === "fake" && (
-                  <div style={{ fontSize: 11, color: "#d29922", marginTop: 6 }}>
+                  <div style={{ fontSize: 11, color: "var(--warn)", marginTop: 6 }}>
                     当前生效：确定性模拟（由服务端 LLM_PROVIDER 控制，界面不可切换）
                   </div>
                 )}
@@ -271,31 +271,31 @@ export function ModelConfigModal({ open, onClose, onSaved }: Props) {
                       <label style={{ fontSize: 13, fontWeight: 500 }}>
                         服务接口地址 (Base URL)
                       </label>
-                      <div style={{ fontSize: 11, color: "#8b949e", display: "flex", gap: 8 }}>
+                      <div style={{ fontSize: 11, color: "var(--muted)", display: "flex", gap: 8 }}>
                         {config.provider === "local" ? "快捷预设:" : null}
                         {config.provider === "local" && (
                           <>
                             <span
-                              style={{ color: "#58a6ff", cursor: "pointer", textDecoration: "underline" }}
+                              style={{ color: "var(--accent)", cursor: "pointer", textDecoration: "underline" }}
                               onClick={() => setConfig({ ...config, base_url: "http://127.0.0.1:11434/v1" })}
                             >
                               Ollama
                             </span>
                             <span
-                              style={{ color: "#58a6ff", cursor: "pointer", textDecoration: "underline" }}
+                              style={{ color: "var(--accent)", cursor: "pointer", textDecoration: "underline" }}
                               onClick={() => setConfig({ ...config, base_url: "http://127.0.0.1:8888/v1" })}
                             >
                               omlx
                             </span>
                             <span
-                              style={{ color: "#58a6ff", cursor: "pointer", textDecoration: "underline" }}
+                              style={{ color: "var(--accent)", cursor: "pointer", textDecoration: "underline" }}
                               title="vLLM 常用端口 8001（避开 NovelDirector 后端默认使用的 8000 端口）"
                               onClick={() => setConfig({ ...config, base_url: "http://127.0.0.1:8001/v1" })}
                             >
                               vLLM
                             </span>
                             <span
-                              style={{ color: "#58a6ff", cursor: "pointer", textDecoration: "underline" }}
+                              style={{ color: "var(--accent)", cursor: "pointer", textDecoration: "underline" }}
                               onClick={() => setConfig({ ...config, base_url: "http://127.0.0.1:1234/v1" })}
                             >
                               LM Studio
@@ -312,9 +312,9 @@ export function ModelConfigModal({ open, onClose, onSaved }: Props) {
                         width: "100%",
                         padding: "8px 10px",
                         borderRadius: 6,
-                        border: "1px solid #30363d",
-                        backgroundColor: "#0d1117",
-                        color: "#c9d1d9",
+                        border: "1px solid var(--line)",
+                        backgroundColor: "var(--bg)",
+                        color: "var(--text)",
                         fontSize: 13,
                         boxSizing: "border-box",
                       }}
@@ -337,9 +337,9 @@ export function ModelConfigModal({ open, onClose, onSaved }: Props) {
                         width: "100%",
                         padding: "8px 10px",
                         borderRadius: 6,
-                        border: "1px solid #30363d",
-                        backgroundColor: "#0d1117",
-                        color: "#c9d1d9",
+                        border: "1px solid var(--line)",
+                        backgroundColor: "var(--bg)",
+                        color: "var(--text)",
                         fontSize: 13,
                         boxSizing: "border-box",
                       }}
@@ -360,9 +360,9 @@ export function ModelConfigModal({ open, onClose, onSaved }: Props) {
                         width: "100%",
                         padding: "8px 10px",
                         borderRadius: 6,
-                        border: "1px solid #30363d",
-                        backgroundColor: "#0d1117",
-                        color: "#c9d1d9",
+                        border: "1px solid var(--line)",
+                        backgroundColor: "var(--bg)",
+                        color: "var(--text)",
                         fontSize: 13,
                         boxSizing: "border-box",
                       }}
@@ -386,9 +386,9 @@ export function ModelConfigModal({ open, onClose, onSaved }: Props) {
                         width: "100%",
                         padding: "8px 10px",
                         borderRadius: 6,
-                        border: "1px solid #30363d",
-                        backgroundColor: "#0d1117",
-                        color: "#c9d1d9",
+                        border: "1px solid var(--line)",
+                        backgroundColor: "var(--bg)",
+                        color: "var(--text)",
                         fontSize: 13,
                         boxSizing: "border-box",
                       }}
@@ -397,7 +397,7 @@ export function ModelConfigModal({ open, onClose, onSaved }: Props) {
                       <option value="on">强制开启：总是注入思考收敛指令</option>
                       <option value="off">强制关闭：不注入任何思考相关参数</option>
                     </select>
-                    <div style={{ marginTop: 4, fontSize: 11, color: "#8b949e" }}>
+                    <div style={{ marginTop: 4, fontSize: 11, color: "var(--muted)" }}>
                       本地跑的新模型常常不在名称白名单里（如 Qwen3.8-27B）。自动模式下本地端点
                       一律按思考模型处理，并注入「思考收敛硬约束」——漏判会让思考链无上限膨胀，
                       把 max_tokens 吃光。
@@ -427,9 +427,9 @@ export function ModelConfigModal({ open, onClose, onSaved }: Props) {
                         width: "100%",
                         padding: "8px 10px",
                         borderRadius: 6,
-                        border: "1px solid #30363d",
-                        backgroundColor: "#0d1117",
-                        color: "#c9d1d9",
+                        border: "1px solid var(--line)",
+                        backgroundColor: "var(--bg)",
+                        color: "var(--text)",
                         fontSize: 13,
                         boxSizing: "border-box",
                         opacity: config.thinking_mode === "off" ? 0.5 : 1,
@@ -442,7 +442,7 @@ export function ModelConfigModal({ open, onClose, onSaved }: Props) {
                       <option value="low">低 (low)：更快，适合执笔/校审</option>
                       <option value="minimal">最低 (minimal)：几乎不思考</option>
                     </select>
-                    <div style={{ marginTop: 4, fontSize: 11, color: "#8b949e" }}>
+                    <div style={{ marginTop: 4, fontSize: 11, color: "var(--muted)" }}>
                       只在确认是思考模型时下发（思考链关闭时不发）。它是<strong>起点不是上限</strong>：输出被截断时
                       仍会自动往下挪一档，「思考吃掉正文」时仍会强压到 minimal——否则「设了 high 就永远
                       high」，思考链吃光预算的问题会回来。
@@ -471,14 +471,14 @@ export function ModelConfigModal({ open, onClose, onSaved }: Props) {
                         width: "100%",
                         padding: "8px 10px",
                         borderRadius: 6,
-                        border: "1px solid #30363d",
-                        backgroundColor: "#0d1117",
-                        color: "#c9d1d9",
+                        border: "1px solid var(--line)",
+                        backgroundColor: "var(--bg)",
+                        color: "var(--text)",
                         fontSize: 13,
                         boxSizing: "border-box",
                       }}
                     />
-                    <div style={{ marginTop: 4, fontSize: 11, color: "#8b949e" }}>
+                    <div style={{ marginTop: 4, fontSize: 11, color: "var(--muted)" }}>
                       思考链和正文<strong>共用</strong>这个预算。开启思考的调用不会低于 32768
                       （16384 实测被思考吃光、正文零产出）；这里设得更大时按这里来，但不要超过模型的
                       上下文窗口，否则请求会直接报错。
@@ -489,20 +489,20 @@ export function ModelConfigModal({ open, onClose, onSaved }: Props) {
                   <div
                     style={{
                       padding: "12px",
-                      backgroundColor: "#0d1117",
+                      backgroundColor: "var(--bg)",
                       borderRadius: 6,
-                      border: "1px solid #21262d",
+                      border: "1px solid var(--line-soft)",
                     }}
                   >
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                      <span style={{ fontSize: 12, color: "#8b949e" }}>
+                      <span style={{ fontSize: 12, color: "var(--muted)" }}>
                         检测当前档位的连通性并列出可用模型
                       </span>
                       <button
                         className="ghost"
                         onClick={handleTest}
                         disabled={testing}
-                        style={{ border: "1px solid #30363d", borderRadius: 4, padding: "4px 10px", cursor: "pointer" }}
+                        style={{ border: "1px solid var(--line)", borderRadius: 4, padding: "4px 10px", cursor: "pointer" }}
                       >
                         {testing ? "正在测试..." : "测试连接并探测模型"}
                       </button>
@@ -520,14 +520,14 @@ export function ModelConfigModal({ open, onClose, onSaved }: Props) {
                                   ? "请先补全配置"
                                   : "连接失败"}
                           </Badge>
-                          <span style={{ color: "#8b949e" }}>耗时 {testResult.latency_ms}ms</span>
+                          <span style={{ color: "var(--muted)" }}>耗时 {testResult.latency_ms}ms</span>
                         </div>
-                        <div style={{ color: testResult.ok ? "#3fb950" : "#ff7b72" }}>
+                        <div style={{ color: testResult.ok ? "var(--good)" : "var(--bad)" }}>
                           {testResult.message}
                         </div>
                         {testResult.models && testResult.models.length > 0 && (
                           <div style={{ marginTop: 8 }}>
-                            <div style={{ color: "#8b949e", marginBottom: 4 }}>点击快速选用探测到的模型：</div>
+                            <div style={{ color: "var(--muted)", marginBottom: 4 }}>点击快速选用探测到的模型：</div>
                             <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
                               {testResult.models.map((m) => (
                                 <button
@@ -537,9 +537,9 @@ export function ModelConfigModal({ open, onClose, onSaved }: Props) {
                                     padding: "3px 8px",
                                     fontSize: 11,
                                     borderRadius: 4,
-                                    border: "1px solid #30363d",
-                                    backgroundColor: config.model === m ? "#1f6feb" : "#21262d",
-                                    color: "#e6edf3",
+                                    border: "1px solid var(--line)",
+                                    backgroundColor: config.model === m ? "var(--accent)" : "var(--panel-2)",
+                                    color: "var(--text)",
                                     cursor: "pointer",
                                   }}
                                 >
@@ -556,8 +556,8 @@ export function ModelConfigModal({ open, onClose, onSaved }: Props) {
               )}
 
               {/* Node Overrides (collapsible/advanced) */}
-              <details style={{ fontSize: 12, color: "#8b949e", marginTop: 4 }}>
-                <summary style={{ cursor: "pointer", color: "#58a6ff" }}>
+              <details style={{ fontSize: 12, color: "var(--muted)", marginTop: 4 }}>
+                <summary style={{ cursor: "pointer", color: "var(--accent)" }}>
                   高级配置：各节点专用模型微调 (Director / Actor / Narrator / Reviewer)
                 </summary>
                 <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginTop: 10 }}>
@@ -571,9 +571,9 @@ export function ModelConfigModal({ open, onClose, onSaved }: Props) {
                       style={{
                         width: "100%",
                         padding: "6px 8px",
-                        backgroundColor: "#0d1117",
-                        border: "1px solid #30363d",
-                        color: "#c9d1d9",
+                        backgroundColor: "var(--bg)",
+                        border: "1px solid var(--line)",
+                        color: "var(--text)",
                         borderRadius: 4,
                         fontSize: 12,
                         boxSizing: "border-box",
@@ -590,9 +590,9 @@ export function ModelConfigModal({ open, onClose, onSaved }: Props) {
                       style={{
                         width: "100%",
                         padding: "6px 8px",
-                        backgroundColor: "#0d1117",
-                        border: "1px solid #30363d",
-                        color: "#c9d1d9",
+                        backgroundColor: "var(--bg)",
+                        border: "1px solid var(--line)",
+                        color: "var(--text)",
                         borderRadius: 4,
                         fontSize: 12,
                         boxSizing: "border-box",
@@ -609,9 +609,9 @@ export function ModelConfigModal({ open, onClose, onSaved }: Props) {
                       style={{
                         width: "100%",
                         padding: "6px 8px",
-                        backgroundColor: "#0d1117",
-                        border: "1px solid #30363d",
-                        color: "#c9d1d9",
+                        backgroundColor: "var(--bg)",
+                        border: "1px solid var(--line)",
+                        color: "var(--text)",
                         borderRadius: 4,
                         fontSize: 12,
                         boxSizing: "border-box",
@@ -628,9 +628,9 @@ export function ModelConfigModal({ open, onClose, onSaved }: Props) {
                       style={{
                         width: "100%",
                         padding: "6px 8px",
-                        backgroundColor: "#0d1117",
-                        border: "1px solid #30363d",
-                        color: "#c9d1d9",
+                        backgroundColor: "var(--bg)",
+                        border: "1px solid var(--line)",
+                        color: "var(--text)",
                         borderRadius: 4,
                         fontSize: 12,
                         boxSizing: "border-box",
@@ -647,7 +647,7 @@ export function ModelConfigModal({ open, onClose, onSaved }: Props) {
         <div
           style={{
             padding: "12px 20px",
-            borderTop: "1px solid #30363d",
+            borderTop: "1px solid var(--line)",
             display: "flex",
             justifyContent: "flex-end",
             gap: 10,

@@ -1780,6 +1780,8 @@ export const api = {
     request<{
       pointer: import("./types").ProjectDocPointer;
       envelope: import("./types").DocumentVersionEnvelope | null;
+      /** 与当前内容一致的审计缓存；过期或无缓存时为 null */
+      audit: import("./types").AuditReport | null;
     }>(`/api/projects/${projectId}/docs/${docType}`),
 
   patchDocumentField: (
@@ -1860,6 +1862,26 @@ export const api = {
       envelope: import("./types").DocumentVersionEnvelope;
       fix: import("./types").WarningFixResult;
     }>(`/api/projects/${projectId}/docs/${docType}/warnings/fix`, {
+      method: "POST",
+      body: JSON.stringify({ expected_working_version: expectedWorkingVersion }),
+    }),
+
+  /**
+   * 一键修复硬冲突。
+   *
+   * 和软警告走同一条后端流水线（模型给编辑清单 → 引擎逐条校验写入 → 复审），
+   * 只是取的问题清单不同。硬冲突阻断确认，作者比软警告更需要这条路。
+   */
+  fixDocumentConflicts: (
+    projectId: string,
+    docType: import("./types").DocType,
+    expectedWorkingVersion: number,
+  ) =>
+    request<{
+      pointer: import("./types").ProjectDocPointer;
+      envelope: import("./types").DocumentVersionEnvelope;
+      fix: import("./types").WarningFixResult;
+    }>(`/api/projects/${projectId}/docs/${docType}/conflicts/fix`, {
       method: "POST",
       body: JSON.stringify({ expected_working_version: expectedWorkingVersion }),
     }),

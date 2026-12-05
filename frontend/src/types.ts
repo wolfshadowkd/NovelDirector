@@ -920,17 +920,25 @@ export interface WorldRule {
 }
 
 export interface WorldSetting {
+  /** 故事当前可见的地理与社会表象（城邦、街区、气候、阶层与日常秩序）。 */
   setting?: any;
+  /** 世界的历史成因或故事开始前的状态（写「来路」）。 */
   background?: string;
   era_and_tech_level?: string | null;
   macro_environment?: string;
   world_state_premise?: any;
   world_rules?: WorldRule[];
   /** v3：世界名 / 类型 / 核心前提 / 时代 / 文明 / 空间格局。 */
+  world_id?: string;
   name?: string;
   world_type?: string;
+  /** 世界的底层运转逻辑（不是历史，也不是当前地图）。 */
   core_premise?: string;
+  /** 面向读者的一句话推介语。 */
+  summary?: string | null;
   era?: { name?: string; description?: string } | null;
+  /** v3：一段环境描述 + 若干条关键特征。 */
+  environment?: { description?: string; key_features?: string[] } | null;
   civilization?: {
     development_level?: string;
     social_structure?: string;
@@ -948,6 +956,9 @@ export interface PowerTier {
   tier_level?: number | null;
   tier_name: string;
   description: string;
+  /** v3：进入这一层需要满足什么，以及在这一层能做到什么。 */
+  requirements?: string[];
+  capabilities?: string[];
   cost_or_limits?: string | null;
 }
 
@@ -957,6 +968,8 @@ export interface PowerSystem {
   category?: string;
   core_mechanic?: string;
   core_function?: any;
+  /** v3：主角能靠它拿到什么优势（爽点抓手）。 */
+  benefits_or_uses?: string[];
   tier_system?: PowerTier[];
   tiers_or_stages?: string[];
   hard_rules?: string[];
@@ -1026,11 +1039,28 @@ export interface KeyItem {
   related_rule_ids?: string[];
 }
 
+/**
+ * 人物级语言特征。v3 把「口吻」从一句 `speech_style` 拆成七个字段：
+ * `sentence_pattern` / `vocabulary` / `voice_distinction` 是防「所有人一个腔调」
+ * 的抓手，每一个都要在界面上单独可见，不能被压成一行。
+ */
+export interface VoiceProfile {
+  speech_style?: string;
+  sentence_pattern?: string;
+  vocabulary?: string;
+  emotional_expression?: string;
+  dialogue_habits?: string[];
+  catchphrase?: string;
+  voice_distinction?: string;
+}
+
 export interface CharacterProfile {
   character_id: string;
   name: string;
   role_tier?: string;
   role?: any;
+  /** v3：叙事锚点（core / recurring / background），由档位派生、可显式覆盖。 */
+  narrative_anchor?: string;
   gender?: string;
   age?: string;
   appearance?: string;
@@ -1038,6 +1068,7 @@ export interface CharacterProfile {
   identity?: any;
   personality?: string;
   speech_style?: string;
+  voice_profile?: VoiceProfile | null;
   stable_traits?: any[];
   initial_abilities_or_skills?: string[];
   goals?: any[];
@@ -1079,11 +1110,15 @@ export interface MysteryEntry {
 }
 
 export interface UnresolvedItem {
+  /** v3 `open_decisions` 的正本 ID 与「卡住什么」。 */
+  decision_id?: string;
   domain?: string;
   item?: string;
   field?: string;
   importance?: "high" | "medium" | "low";
   reason?: string;
+  impact?: string;
+  related_entity_ids?: string[];
 }
 
 export interface BibleKnowledgeBoundaries {
@@ -3454,7 +3489,11 @@ export type DocLifecycleStatus = "draft" | "confirmed" | "outdated";
 export interface AuditIssue {
   field_paths: string[];
   issue: string;
-  suggested_value?: any;
+  /**
+   * 针对这条问题的具体修改方案（自然语言，允许涉及多个字段）。
+   * 它不是可以回填字段的值：写入统一走「一键修复」或手动修改。
+   */
+  suggested_fix?: string | null;
 }
 
 export interface AuditCacheRecord {
@@ -3540,9 +3579,17 @@ export interface WarningFixReference {
   snippet: string;
 }
 
+/** 一键修复的作用域：软警告 / 硬冲突 / 两者都修 */
+export type FixScope = "warnings" | "blocking" | "all";
+
 export interface WarningFixResult {
   applied: WarningFixEdit[];
   skipped: WarningFixSkipped[];
+  /**
+   * 本次修复的作用域。`blocking` 时 `warnings_before` / `warnings_after`
+   * 里装的是**硬冲突**，界面据此把措辞从「警告」换成「硬冲突」。
+   */
+  scope?: FixScope;
   warnings_before: AuditIssue[];
   warnings_after: AuditIssue[];
   blocking_after: AuditIssue[];

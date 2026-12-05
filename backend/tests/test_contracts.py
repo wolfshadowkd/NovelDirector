@@ -53,13 +53,11 @@ def test_migration_head_and_table_count(engine):
         # 0034：三层压力体系 L0 (projects.pressure_canon / pressure_canon_version)。
         # 0035：质量闸门状态 (chapter_versions.gate_status / chapters.gate_detail)。
         # 0036：回合级执行断点 (chapter_execution_checkpoints)。
-        # 0037：Spec 驱动的 Story Bible v3——`bibles` + 9 张 `bible_*` 实体表
-        #       + `bible_blueprint_specs` + `contract_clauses` + `contract_documents`；
-        #       旧 Bible 存储（story_bibles / world_bible_versions /
-        #       project_document_versions[bible]）退役。
+        # 0038：`bible_worlds` 增加独立的世界背景 / 当前表象
+        #       （之前投影层把同一句话复制进 background/setting/summary，四段一模一样）。
         # 每次新增迁移都要改这里——它钉的是「库到底跑到了哪一版」，
         # 不改就会出现「代码以为有这一列、库其实没有」的静默 500。
-        assert version == "0037"
+        assert version == "0038"
         count = conn.execute(
             text("SELECT count(*) FROM pg_tables WHERE schemaname = 'public'")
         ).scalar_one()

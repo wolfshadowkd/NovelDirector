@@ -8,7 +8,10 @@ from app.main import app
 from app.schemas.document_envelope import (
     AiReviseRequest,
     ApplyRevisionRequest,
+    AuditCacheRecord,
+    AuditIssue,
     ConfirmDocRequest,
+    DocumentVersionEnvelope,
     FieldPatchRequest,
 )
 from app.services import document_envelope as doc_service
@@ -17,6 +20,52 @@ from app.services import document_envelope as doc_service
 @pytest.fixture
 async def sample_project(project):
     return str(project["project"]["id"])
+
+
+def test_report_from_cache_restores_a_current_audit():
+    """刷新页面靠这份缓存恢复审计提示区，不必再跑一次 LLM 审计。"""
+    data = {"story_premise": "原前提"}
+    envelope = DocumentVersionEnvelope(
+        project_id="p1",
+        doc_type="kernel",
+        data=data,
+        audit_cache=AuditCacheRecord(
+            content_hash=doc_service.compute_content_hash(data),
+            passed=False,
+            blocking_conflicts=[
+                AuditIssue(
+                    field_paths=["story_premise"],
+                    issue="前提与主角身份矛盾",
+                    suggested_fix="保留主角身份，把前提里残留的旧身份同步掉。",
+                )
+            ],
+            warnings=[],
+            phase="skeleton",
+        ),
+    )
+
+    report = doc_service.report_from_cache(envelope)
+
+    assert report is not None
+    assert report.cached is True
+    assert report.phase == "skeleton"
+    assert report.blocking_conflicts[0].suggested_fix.startswith("保留主角身份")
+
+
+def test_report_from_cache_drops_a_stale_audit():
+    """内容改过之后，旧结论不能冒充当前审计。"""
+    data = {"story_premise": "原前提"}
+    envelope = DocumentVersionEnvelope(
+        project_id="p1",
+        doc_type="kernel",
+        data=data,
+        audit_cache=AuditCacheRecord(
+            content_hash=doc_service.compute_content_hash({"story_premise": "更早的前提"}),
+            passed=True,
+        ),
+    )
+
+    assert doc_service.report_from_cache(envelope) is None
 
 
 def test_path_navigation():
@@ -229,6 +278,38 @@ async def test_api_endpoints_integration(sample_project):
         dec_data = dec_res.json()
         assert dec_data["decision_key"] == "title"
         assert isinstance(dec_data["options"], list)
+
+
+@pytest.mark.asyncio
+async def test_get_envelope_returns_the_current_audit_for_page_reload(
+    session_factory, sample_project
+):
+    """审计结果不能只活在前端内存里：刷新后 GET 文档要把缓存一并带回来。"""
+    async with session_factory() as session:
+        env = await doc_service.get_working_envelope(session, sample_project, "kernel")
+        env.audit_cache = AuditCacheRecord(
+            content_hash=doc_service.compute_content_hash(env.data),
+            passed=False,
+            blocking_conflicts=[
+                AuditIssue(
+                    field_paths=["story_premise"],
+                    issue="前提与主角身份矛盾",
+                    suggested_fix="保留主角身份，把前提里残留的旧身份同步掉。",
+                )
+            ],
+            warnings=[],
+        )
+        await doc_service.save_envelope(session, env)
+        await session.commit()
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        res = await client.get(f"/api/projects/{sample_project}/docs/kernel")
+
+    assert res.status_code == 200
+    body = res.json()
+    assert body["audit"]["cached"] is True
+    assert body["audit"]["blocking_conflicts"][0]["suggested_fix"].startswith("保留主角身份")
 
 
 @pytest.mark.asyncio

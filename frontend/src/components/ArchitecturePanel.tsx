@@ -89,7 +89,7 @@ export function ArchitecturePanel({
           <>
             <div
               className="muted small"
-              style={{ lineHeight: 1.7, marginBottom: 12, color: "#3fb950" }}
+              style={{ lineHeight: 1.7, marginBottom: 12, color: "var(--good)" }}
             >
               架构已确认：下面是这本书的结构。它不进状态库——每章实际发生了什么仍然
               由「Genesis + 已提交的 Delta」决定，这里定的是这些事件必须落在一个

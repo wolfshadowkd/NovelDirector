@@ -194,12 +194,38 @@ class BibleWorld(_Entity):
     world_id: str
     name: str
     world_type: WorldType = "other"
-    core_premise: str = ""
+    core_premise: str = Field(
+        default="",
+        description=(
+            "世界的底层运转逻辑：这个世界靠什么成立、最核心的矛盾是什么。"
+            "高度概括，不铺陈历史，也不写地理清单。"
+        ),
+    )
+    background: str = Field(
+        default="",
+        description=(
+            "世界的历史成因或故事开始前的状态：灾变/穿越/战争之前发生过什么，"
+            "为什么今天会变成这样。写「来路」，不要复述核心前提。"
+        ),
+    )
+    setting: str = Field(
+        default="",
+        description=(
+            "故事当前可见的地理与社会表象：读者开局能看到的城邦、街区、气候、"
+            "阶层与日常秩序。写「现在长什么样」，不要写历史成因。"
+        ),
+    )
     era: EraInfo | None = None
     environment: EnvironmentInfo | None = None
     civilization: CivilizationInfo | None = None
     spatial_structure: SpatialStructure | None = None
-    summary: str | None = None
+    summary: str | None = Field(
+        default=None,
+        description=(
+            "面向读者的一句话推介语：像书封文案那样，用一句有画面感的话概括"
+            "这个世界的看点，不重复设定说明。"
+        ),
+    )
 
 
 class BibleRule(_Entity):
@@ -404,8 +430,11 @@ class BibleAggregate(BaseModel):
         """
         world = self.world
         world_block: dict[str, Any] = {
-            "background": (world.summary if world and world.summary else (world.core_premise if world else "")),
-            "setting": (world.summary if world and world.summary else (world.core_premise if world else "")),
+            # 四个字段各写一件事，不再用 `summary or core_premise` 互相顶替。
+            # 以前骨架期这里会把同一句话复制进 background/setting/summary，
+            # 页面和审计都以为「已经写了四段」，其实只是同一段回声。
+            "background": world.background if world else "",
+            "setting": world.setting if world else "",
             "era_and_tech_level": (world.era.description if world and world.era else ""),
             "macro_environment": (
                 "；".join([world.environment.description, *world.environment.key_features])
@@ -413,10 +442,16 @@ class BibleAggregate(BaseModel):
             ),
             # v3 正本字段。旧形状只留一段 background，世界名/类型/核心前提/
             # 时代/文明/空间格局都会在投影时蒸发，作者在界面上看不到也改不了。
+            "world_id": world.world_id if world else "",
             "name": world.name if world else "",
             "world_type": world.world_type if world else "other",
             "core_premise": world.core_premise if world else "",
+            "summary": world.summary if world else None,
             "era": world.era.model_dump(mode="json") if world and world.era else None,
+            "environment": (
+                world.environment.model_dump(mode="json")
+                if world and world.environment else None
+            ),
             "civilization": (
                 world.civilization.model_dump(mode="json")
                 if world and world.civilization else None
@@ -531,6 +566,7 @@ class BibleAggregate(BaseModel):
                     "character_id": c.character_id,
                     "name": c.name,
                     "role_tier": c.role_tier,
+                    "narrative_anchor": c.narrative_anchor,
                     "gender": c.gender,
                     "age": c.age,
                     "appearance": c.appearance or "",
@@ -579,11 +615,17 @@ class BibleAggregate(BaseModel):
             "common_knowledge_baseline": list(self.common_knowledge_baseline),
             "unresolved_items": [
                 {
+                    # `decision_id` / `impact` / `related_entity_ids` 也要带出去：
+                    # 它们是 `OpenDecision` 的正本字段，投影时丢掉之后，界面上既
+                    # 看不到「这条未决会卡住什么」，作者也没法改。
+                    "decision_id": d.decision_id,
                     "domain": "world",
                     "item": d.question or d.decision_id,
                     "field": d.question or d.decision_id,
                     "importance": d.importance or "medium",
                     "reason": d.reason,
+                    "impact": d.impact,
+                    "related_entity_ids": list(d.related_entity_ids or []),
                 }
                 for d in self.open_decisions
             ],

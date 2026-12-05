@@ -185,7 +185,7 @@ export function TaskPanel() {
                 <div className="task-row-meta">
                   <span className="task-row-status">{STATUS_TEXT[t.status]}</span>
                   {typeof t.attempt === "number" && t.attempt > 1 && (
-                    <span className="task-row-time" style={{ color: "#e3b341" }}>
+                    <span className="task-row-time" style={{ color: "var(--warn)" }}>
                       · 第 {t.attempt} 次尝试
                     </span>
                   )}
@@ -196,7 +196,7 @@ export function TaskPanel() {
                     title={t.last_error}
                     style={{
                       fontSize: 11,
-                      color: "#d29922",
+                      color: "var(--warn)",
                       marginTop: 2,
                       overflow: "hidden",
                       textOverflow: "ellipsis",

@@ -43,6 +43,7 @@ BIBLE_AUDIT_SYSTEM = """你是商业网络小说设定集（Core Bible）的语�
 ## 分级判定标准
 1. blocking_conflicts（阻断性硬冲突，必须修正后才可确认）：
    - 违背 Kernel 核心设定与边界：例如篡改主角开局身份、丢失 Kernel 核心能力/机制、违背 creative_boundaries 中的基调或禁忌；
+   - 与已确认的初始状态（Genesis）冲突：Genesis 记录的是开篇那一刻的世界/人物/物品状态，Bible 扩写不得与之矛盾（例如 Genesis 里已毁的地点被写成完好、已死的人物被写成在场、开局已持有的物品在 Bible 里归属相反）。本次未提供 Genesis 时忽略此项；
    - 静动态混淆：把开篇后才会发生的剧情事件或中后期外挂写入静态档案或 common_knowledge_baseline；
    - 缺乏前期对抗性：全部角色的目标与主角一致，没有可在开篇卷直接制造冲突的具名对手；
    - 设定自相矛盾或无效：例如谜题真相与主角背景冲突、能力只有惩罚没有收益、出现“未知/不详/暂无”等占位符；
@@ -56,7 +57,11 @@ BIBLE_AUDIT_SYSTEM = """你是商业网络小说设定集（Core Bible）的语�
 0. 字段路径必须精确到具体子项：数组元素用下标定位（如 items[0].physical_appearance，不是 items）；嵌套对象用点号（如 characters.char_protagonist.appearance）。不要只写一层模块名。
 1. 实事求是，宁缺毋滥：若文档忠实 Kernel、逻辑严密、可演性强，blocking_conflicts 与 warnings 均返回 []，passed 设为 true。
 2. 凡是 blocking_conflicts 非空，passed 必须为 false。
-3. 每条问题都必须给出明确可执行的 suggested_value（若需作者手动决策则填 null）。
+3. `suggested_fix` 是**针对这条问题的具体修改方案**，不是「改成什么值」：
+   - 写清「保留哪一处、把哪一处往哪个方向改」（如「保留主角的圆框眼镜，把配角改成短发与左眉疤」）；
+   - 一条问题牵连多个字段时，就在同一段里分别说明，不要硬凑一个单字段的替换值；
+   - 骨架期只写方向即可（扩写字段还没填，给出具体文案反而会被当成已完成）；
+   - 需要作者拍板、或该字段属于作者原文事实时，只描述方向，不替作者写定稿；确实没有方案就填 null。
 4. 只输出合法 JSON 对象（首字符为 {，末字符为 }），纯简体中文输出，禁止 Markdown 代码块或任何额外解释。
 
 ## 输出 JSON Schema
@@ -66,14 +71,14 @@ BIBLE_AUDIT_SYSTEM = """你是商业网络小说设定集（Core Bible）的语�
     {
       "field_paths": ["string（使用语义ID定位，如 characters.char_support_01.initial_abilities_or_skills；数组元素必须用下标定位，多个字段用数组）"],
       "issue": "string（一句话说明具体矛盾或违背点）",
-      "suggested_value": "string | null（建议修改内容）"
+      "suggested_fix": "string | null（针对这条问题的具体修改方案，可自然语言、可涉及多个字段；无明确方案填 null）"
     }
   ],
   "warnings": [
     {
       "field_paths": ["string（使用语义ID定位，数组元素必须用下标定位，如 items[0].physical_appearance）"],
       "issue": "string（一句话说明可优化点）",
-      "suggested_value": "string | null（建议优化内容）"
+      "suggested_fix": "string | null（同上：针对这条问题的具体修改方向，不是要写回字段的值）"
     }
   ]
 }
@@ -86,6 +91,8 @@ BIBLE_AUDIT_USER_PROMPT = """请对照上游权威依据，审计以下 Core Bib
 - 手动硬约束：{constraints}
 - 已确认的 Story Kernel：
 {kernel_json_pretty}
+- 已确认的初始状态（Genesis，开篇那一刻的人物/物品/世界事实）：
+{genesis_json_pretty}
 
 ## 待审计的 Core Bible（本轮阶段：{phase_label}）
 {bible_json_pretty}
@@ -103,8 +110,12 @@ BIBLE_AUDIT_USER_PROMPT = """请对照上游权威依据，审计以下 Core Bib
 # 后端另有一道按字段集过滤的兜底（`split_expansion_blockers`），因为小参数
 # 模型不保证听提示词。
 
-#: 骨架期本来就该为空的字段清单。与 `bible_spec.expansion_fields()` 同源，
-#: 这里只是写成人能读的路径，方便模型对上号。
+#: 扩写阶段用来判断「只是没填满」的字段清单。与 `bible_spec.expansion_fields()`
+#: 同源，这里只是写成人能读的路径，方便模型对上号。
+#:
+#: 骨架期**不再**把这张表塞进提示词：`audit_document` 已用 `skeleton_only()`
+#: 把扩写字段整体裁掉，模型看不到它们，自然不该对它们提问题。再列一遍只会
+#: 让模型知道「有一堆字段我没看到」，反而制造噪音。
 SKELETON_EMPTY_PATHS = """- world.era / world.era_and_tech_level / world.civilization / world.spatial_structure / world.macro_environment
 - characters[*].appearance / personality / speech_style / voice_profile / stable_traits / initial_abilities_or_skills / background
 - relationships[*].emotional_foundation / interaction_chemistry
@@ -115,20 +126,27 @@ SKELETON_EMPTY_PATHS = """- world.era / world.era_and_tech_level / world.civiliz
 - mystery_registry[*].reveal_plan / must_hide_until_reveal
 - common_knowledge_baseline"""
 
-PHASE_SKELETON_RULES = f"""
+PHASE_SKELETON_RULES = """
 ## 本轮审计阶段：骨架（Phase 1）
 
 这份 Bible 只完成了**骨架**：它回答「世界是什么、有哪些人、彼此什么关系、有哪些规则与悬念」，
-细节留给下一轮扩写。因此：
+细节留给下一轮扩写。
 
-1. 下列字段**此刻本来就该是空的**。空不是缺陷，既不要写进 blocking_conflicts，
-   也不要写进 warnings（作者会在扩写阶段补，现在提出来只会造成重复噪音）：
-{SKELETON_EMPTY_PATHS}
-2. 只审「已经写出来的骨架字段」：彼此是否自相矛盾、是否违背 Kernel 的核心设定与
-   creative_boundaries、谜题 truth_summary 是否只是同义反复、角色目标是否全与主角一致
-   （开篇卷没有具名对手）。
-3. 字段路径必须落在骨架字段上（world.name / world.core_premise / characters[*].public_identity
-   / characters[*].baseline_goal / relationships[*].relation_label / mystery_registry[*].truth_summary …）。
+**输入已经被服务端裁剪成骨架字段**：扩写字段（时代/环境/文明/空间格局、角色外貌与声线、
+关系化学反应、势力结构与手段、地点的地形与感官细节、物品外观与来历、能力进阶与阶层、
+谜题揭示路径、常识基线等）根本不在待审计文档里。因此：
+- 不要对「文档里不存在的扩写字段」提出任何问题，既不要写进 blocking_conflicts，
+  也不要写进 warnings——你看不到它们，是因为它们此刻还没生成，不是缺失。
+- 只审「已经写出来的骨架字段」：彼此是否自相矛盾、是否违背 Kernel 的核心设定与
+  creative_boundaries、谜题 truth_summary 是否只是同义反复、角色目标是否全与主角一致
+  （开篇卷没有具名对手）。Genesis 在本阶段尚未生成，不要审计 Genesis 对照。
+  - world 的 core_premise / background / setting / summary 是四个不同问题：
+    底层逻辑、历史成因、当前表象、读者推介语。若其中两段以上只是同一段话的复制，
+    属于骨架本身没写完，应报 blocking。
+- 字段路径必须落在骨架字段上（world.name / world.core_premise / world.background /
+  world.setting / world.summary / characters[*].public_identity /
+  characters[*].baseline_goal / relationships[*].relation_label /
+  mystery_registry[*].truth_summary …）。
 """
 
 PHASE_EXPANSION_RULES = f"""
@@ -136,8 +154,8 @@ PHASE_EXPANSION_RULES = f"""
 
 这份 Bible 已经过扩写，全部字段都在审计范围内。判定分级时注意：
 
-1. blocking_conflicts 只收**真冲突**：违背 Kernel、静动态混淆、页内自相矛盾、
-   开篇卷没有具名对手、主配同质化。
+1. blocking_conflicts 只收**真冲突**：违背 Kernel、与已确认的 Genesis 冲突、
+   静动态混淆、页内自相矛盾、开篇卷没有具名对手、主配同质化。
 2. 下列字段只是**没填满**，属于「还差细节」而不是「矛盾」，一律进 warnings：
 {SKELETON_EMPTY_PATHS}
 3. 若某处扩写内容与骨架字段（world.core_premise、角色 public_identity、谜题 truth_summary）
@@ -183,6 +201,7 @@ def build_bible_audit_user_prompt(
     raw_idea: str | None,
     constraints: str | None = None,
     kernel: dict[str, Any] | None = None,
+    genesis: dict[str, Any] | None = None,
     bible: dict[str, Any] | None = None,
     phase: str = PHASE_SKELETON,
 ) -> str:
@@ -191,13 +210,23 @@ def build_bible_audit_user_prompt(
     与 Kernel 审计同样用 `indent=2` 展开：Bible 动辄上千行，一行压缩 JSON 会让
     小参数模型看漏字段；但 Bible 是审计对象本身，展开的 token 花得值。
 
+    Genesis 是 Bible 下游、正文上游的 L0 事实：骨架期它通常还没生成（Genesis
+    在骨架确认之后才推导），扩写期它已经冻结。传进来时审计必须拿它做一致性
+    对照——「Genesis 里已毁的地点被扩写写成完好」这类矛盾只能在这一步发现。
+
     阶段写进 user prompt 的标题行，不只写在 system：模型的注意力会落在「待审计
     文档」附近，标题行是它唯一一定会读到的一行。
     """
+    genesis_label = (
+        json.dumps(genesis, ensure_ascii=False, indent=2)
+        if isinstance(genesis, dict) and genesis
+        else "（尚未生成；本次审计忽略 Genesis 对照）"
+    )
     return BIBLE_AUDIT_USER_PROMPT.format(
         raw_idea=(raw_idea or "").strip() or "（未提供）",
         constraints=(constraints or "").strip() or "（未提供）",
         kernel_json_pretty=json.dumps(kernel or {}, ensure_ascii=False, indent=2),
+        genesis_json_pretty=genesis_label,
         bible_json_pretty=json.dumps(bible or {}, ensure_ascii=False, indent=2),
         phase_label="完整稿，全字段审计" if phase == PHASE_EXPANSION else "骨架，扩写字段尚未填充",
     )

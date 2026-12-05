@@ -264,11 +264,19 @@ def normalize_bible(raw: Any) -> OnboardingBibleResponse:
     )
 
     # 1. World & WorldRules
-    setting_val = _extract_str(
+    # 四个字段各写一件事；只有老数据确实只给了一段时，才让另一段跟着它。
+    background_val = _extract_str(
         world_raw.get("background")
         or world_raw.get("setting")
         or world_raw.get("world_state_premise")
     )
+    setting_val = _extract_str(
+        world_raw.get("setting")
+        or world_raw.get("background")
+        or world_raw.get("world_state_premise")
+    )
+    core_premise_val = _extract_str(world_raw.get("core_premise")) or background_val
+    summary_val = _extract_str(world_raw.get("summary")) or None
     era_val = _extract_str(world_raw.get("era_and_tech_level")) or None
     macro_env = _extract_str(
         world_raw.get("macro_environment") or apoc_raw.get("survival_environment")
@@ -329,7 +337,9 @@ def normalize_bible(raw: Any) -> OnboardingBibleResponse:
 
     world = WorldSetting(
         setting=setting_val,
-        background=setting_val,
+        background=background_val,
+        core_premise=core_premise_val,
+        summary=summary_val,
         era_and_tech_level=era_val,
         macro_environment=macro_env,
         world_rules=world_rules,
@@ -361,6 +371,15 @@ def normalize_bible(raw: Any) -> OnboardingBibleResponse:
                         tier_level=t.get("tier_level"),
                         tier_name=_extract_str(t.get("tier_name")),
                         description=_extract_str(t.get("description")),
+                        # v3 的原始字段。只留 `description` 的话，整份重建会把
+                        # 「晋级要求」和「该层能力」压成一段摘要，界面上刚加的两行
+                        # 就会在下次重生成时一起变空。
+                        requirements=[
+                            _text(x) for x in _items(t.get("requirements")) if _text(x)
+                        ],
+                        capabilities=[
+                            _text(x) for x in _items(t.get("capabilities")) if _text(x)
+                        ],
                         cost_or_limits=_extract_nullable_str(t.get("cost_or_limits")),
                     )
                 )
@@ -676,11 +695,19 @@ def normalize_bible(raw: Any) -> OnboardingBibleResponse:
         u_rsn = _extract_str(item.get("reason"))
         unresolved.append(
             UnresolvedItem(
+                # `decision_id` / `impact` / `related_entity_ids` 是 v3 正本字段：
+                # 不带上就会被重新编号成 `dec_01`，「这条未决卡住什么」也一起丢。
+                decision_id=_extract_str(item.get("decision_id")),
                 domain=u_dom,  # type: ignore[arg-type]
                 item=u_fld,
                 field=u_fld,
                 importance=u_imp,  # type: ignore[arg-type]
                 reason=u_rsn,
+                impact=_extract_str(item.get("impact")),
+                related_entity_ids=[
+                    _extract_str(x) for x in _items(item.get("related_entity_ids"))
+                    if _extract_str(x)
+                ],
             )
         )
 
@@ -736,7 +763,10 @@ _CARRY_ATTR = {
     "power_systems": "power_systems",
 }
 
-_WORLD_CARRY = ("name", "world_type", "core_premise", "era", "civilization", "spatial_structure")
+_WORLD_CARRY = (
+    "name", "world_type", "core_premise", "era", "environment", "civilization",
+    "spatial_structure",
+)
 _RULE_CARRY = ("domain", "conditions", "effects", "exceptions", "related_rule_ids")
 
 

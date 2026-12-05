@@ -56,7 +56,10 @@ SPEC_VERSION = "1.0"
 BIBLE_BLUEPRINT_SPEC: dict[str, Any] = {
     "spec_version": SPEC_VERSION,
     "modules": {
-        "worlds": ["world_id", "name", "world_type", "core_premise"],
+        "worlds": [
+            "world_id", "name", "world_type", "core_premise",
+            "background", "setting", "summary",
+        ],
         "rules": ["rule_id", "name", "domain", "statement", "scope", "limitations"],
         "power_systems": [
             "system_id", "name", "category", "core_mechanic",
@@ -84,6 +87,16 @@ BIBLE_BLUEPRINT_SPEC: dict[str, Any] = {
 _DERIVED_FIELDS: dict[str, frozenset[str]] = {
     # 由 role_tier 推导：core / recurring / background。
     "characters": frozenset({"narrative_anchor"}),
+}
+
+#: 即使模型给了默认值、也必须在骨架输出里出现的字段。
+#:
+#: `BibleWorld` 为了兼容老数据把 `core_premise` / `background` / `setting` /
+#: `summary` 的默认值设成 ""/None，Pydantic 因此不会把它们列进 `required`。
+#: 但它们是骨架正文的一部分：漏掉就会在页面上留下空框，审计也只能对着一份
+#: 「只有 world_id + name」的世界提问题。骨架 Schema 必须显式要求它们。
+_REQUIRED_SKELETON_FIELDS: dict[str, frozenset[str]] = {
+    "worlds": frozenset({"core_premise", "background", "setting", "summary"}),
 }
 
 #: 不属于任何模块、但在 Phase 1 就要模型声明的表级字段。
@@ -178,6 +191,22 @@ def build_blueprint_schema() -> dict[str, Any]:
     for module in BIBLE_MODULES:
         body, sub = _model_schema(module, include=skeleton_fields(module))
         _merge_defs(defs, sub)
+        extra_required = _REQUIRED_SKELETON_FIELDS.get(module)
+        if extra_required:
+            # 这些字段在模型上有默认值，Pydantic 不会列进 required；骨架阶段
+            # 必须由模型写出来，所以在这里补上。
+            body["required"] = list(
+                dict.fromkeys([*(body.get("required") or []), *sorted(extra_required)])
+            )
+        # `summary` 在模型里是 `str | None`（兼容老数据的 NULL），但生成阶段
+        # 不接受 null：一句推介语是骨架的一部分，不是可选项。
+        summary_prop = body["properties"].get("summary")
+        if module == "worlds" and summary_prop is not None:
+            body["properties"]["summary"] = {
+                "type": "string",
+                "title": summary_prop.get("title", "Summary"),
+                "description": summary_prop.get("description", ""),
+            }
         props[module] = {"type": "array", "items": body}
         required.append(module)
     for name, spec in _BLUEPRINT_TABLE_FIELDS.items():
@@ -283,13 +312,12 @@ _LEGACY_FIELD_ALIAS: dict[str, dict[str, str]] = {
 
 #: 派生字段的阶段与 v3 字段名不一致的，显式覆盖。
 #:
-#: `background` / `setting` 是 `summary or core_premise` 的镜像，骨架期就等于
-#: `core_premise`，所以算骨架；`era_and_tech_level` / `macro_environment` 分别由
-#: `era.description` / `environment` 拼出，属于扩写。
+#: `background` / `setting` / `summary` 已经是骨架字段（各写一件事，见
+#: `BIBLE_BLUEPRINT_SPEC`），不再是 `core_premise` 的镜像。
+#: `era_and_tech_level` / `macro_environment` 分别由 `era.description` /
+#: `environment` 拼出，属于扩写。
 _LEGACY_FIELD_PHASE_OVERRIDE: dict[str, dict[str, str]] = {
     "world": {
-        "background": PHASE_SKELETON,
-        "setting": PHASE_SKELETON,
         "era_and_tech_level": PHASE_EXPANSION,
         "macro_environment": PHASE_EXPANSION,
     },
@@ -330,12 +358,15 @@ def _has_content(value: Any) -> bool:
 #: 骨架期会被顺带写上的**镜像**扩写字段：它们只是骨架字段的副本，不能当成
 #: 「扩写跑过了」的证据。
 #:
-#: 实测一份纯骨架只会命中这几个槽位（`summary` 抄 `core_premise`、`doctrine`
-#: 抄 `purpose`），真正跑完扩写则是九十多个槽位有内容。把它们排除掉，判据就
-#: 变成「有没有任何一处真的补了细节」——既不因为多抄一个副本就翻面，也不会
-#: 把只跑了一波的稿子当成纯骨架。
+#: 实测一份纯骨架只会命中这几个槽位（`doctrine` 抄 `purpose`），真正跑完扩写则是
+#: 九十多个槽位有内容。把它们排除掉，判据就变成「有没有任何一处真的补了细节」——
+#: 既不因为多抄一个副本就翻面，也不会把只跑了一波的稿子当成纯骨架。
+#:
+#: worlds 的 `summary` 曾经是 `core_premise` 的副本，现在它是独立的骨架字段，
+#: 因此不再登记在这里。世界四段任何一段相同都会被 `_skeleton_problems` 拦下。
 _MIRROR_EXPANSION_FIELDS: dict[str, frozenset[str]] = {
-    "worlds": frozenset({"summary"}),  # = core_premise 的副本
+    # `doctrine` 在骨架期会由 `purpose` 顶替，不能当成「扩写跑过了」的证据。
+    # worlds 的 summary 已经是骨架字段，不再登记在这里。
     "factions": frozenset({"doctrine"}),  # = purpose 的副本
 }
 
@@ -432,7 +463,10 @@ def classify_legacy_path(path: str) -> str | None:
 #: 用白名单而不是黑名单：模型上新增一个扩写字段时，黑名单会静默把它漏给
 #: Genesis，白名单不会。
 _LEGACY_SKELETON_KEYS: dict[str, tuple[str, ...]] = {
-    "world": ("name", "world_type", "core_premise"),
+    "world": (
+        "world_id", "name", "world_type", "core_premise",
+        "background", "setting", "summary",
+    ),
     "power_systems": (
         "system_id", "name", "category", "core_mechanic",
         "benefits_or_uses", "limitations_and_costs",
@@ -481,8 +515,8 @@ def skeleton_only(data: dict[str, Any] | None) -> dict[str, Any]:
     一份已扩写的 Bible 塞给它。这个投影就是那道前提：**服务端**裁剪，不看
     客户端传了什么。
 
-    `background` / `setting` 保留但重算为 `core_premise`：它们是同一句话的
-    镜像，留着能让下游继续按老键名读，又不会把 `summary`（扩写字段）漏出去。
+    `background` / `setting` / `summary` 现在都是骨架字段，原样保留，不再
+    重算成 `core_premise`——它们各自回答不同问题，重算只会制造四段回声。
     """
     if not isinstance(data, dict):
         return {}
@@ -496,9 +530,6 @@ def skeleton_only(data: dict[str, Any] | None) -> dict[str, Any]:
 
     world = pruned.get("world")
     if isinstance(world, dict):
-        premise = world.get("core_premise") or ""
-        world["background"] = premise
-        world["setting"] = premise
         source_world = data.get("world")
         if isinstance(source_world, dict):
             world["world_rules"] = _project_items(

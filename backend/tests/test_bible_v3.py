@@ -90,6 +90,24 @@ def test_blueprint_schema_only_carries_skeleton_fields():
     assert set(loc_props) == set(skeleton_fields("locations"))
 
 
+def test_blueprint_schema_requires_all_four_world_texts():
+    """世界四段是骨架正文，不能因为模型有默认值就变成「可省略」。
+
+    旧 Schema 只把 `world_id` / `name` 列进 required，模型于是只回一句
+    `core_premise`，页面和审计里就出现 background/setting 为空、summary
+    复制 core_premise 的错位。骨架阶段必须强制模型把四段都写出来。
+    """
+    world_item = build_blueprint_schema()["properties"]["worlds"]["items"]
+    assert set(world_item["required"]) >= {
+        "core_premise",
+        "background",
+        "setting",
+        "summary",
+    }
+    # summary 在模型里是 Optional（兼容老数据 NULL），生成 Schema 必须是纯 string。
+    assert world_item["properties"]["summary"]["type"] == "string"
+
+
 def test_expansion_schema_only_requires_the_business_id():
     schema = build_expansion_schema(["characters", "mysteries"])
     char_item = schema["properties"]["characters"]["items"]
@@ -210,6 +228,39 @@ def _blueprint(**overrides):
 
 def test_clean_skeleton_has_no_problems():
     assert pipeline._skeleton_problems(_blueprint(), []) == []
+
+
+def test_partially_copied_world_texts_are_flagged():
+    """四段里只要有两段相同就算复制——不必等到四段全一样。
+
+    模型最常见的偷懒是 `background` 抄 `setting`，或者 `summary` 抄
+    `core_premise`；剩下两段是真的，页面上看着「写全了」，实际有两段是回声。
+    """
+    world = {
+        "world_id": "world_01",
+        "name": "潮汐城邦",
+        "world_type": "fictional",
+        "core_premise": "潮汐电网停摆，阶层秩序随之崩塌",
+        "background": "黑雾之前，城邦靠潮汐电网维持三百年配给秩序",
+        "setting": "黑雾之前，城邦靠潮汐电网维持三百年配给秩序",
+        "summary": "黑雾吞掉世界后，一座靠配给站活着的城邦。",
+    }
+    problems = pipeline._skeleton_problems(_blueprint(worlds=[world]), [])
+    assert any("互相复制" in p and "世界背景" in p and "当前世界表象" in p for p in problems)
+
+
+def test_missing_world_text_is_flagged():
+    world = {
+        "world_id": "world_01",
+        "name": "潮汐城邦",
+        "world_type": "fictional",
+        "core_premise": "潮汐电网停摆，阶层秩序随之崩塌",
+        "background": "黑雾之前的三百年配给秩序",
+        "setting": "",
+        "summary": "黑雾吞掉世界后，一座靠配给站活着的城邦。",
+    }
+    problems = pipeline._skeleton_problems(_blueprint(worlds=[world]), [])
+    assert any("当前世界表象" in p for p in problems)
 
 
 def test_minor_characters_are_required_to_have_a_full_profile():
@@ -361,6 +412,46 @@ def test_projection_and_split_round_trip():
     assert groups["characters"][0].narrative_value == "唯一听得懂钟声的人"
     assert groups["locations"][0].sensory_detail == "铁锈混着柴油的味道"
     assert groups["locations"][0].stable_features == ["唯一的柴油发电机"]
+
+
+def test_world_four_texts_stay_distinct_through_projection_and_split():
+    """世界的四段话各写一件事，投影与拆表都不能把它们压成同一段。
+
+    这是骨架期最常见的复制粘贴事故：`background`/`setting`/`summary` 全被写成
+    `core_premise`，页面上四行一模一样。这里钉住「各进各的列、各回各的字段」，
+    这样即便某次 `to_legacy_dict()` 偷懒用 `summary or core_premise` 兜底也会被
+    立刻抓到。
+    """
+    aggregate = BibleAggregate(
+        id="b1",
+        project_id="p1",
+        version=1,
+        worlds=[
+            BibleWorld(
+                world_id="world_01",
+                name="潮汐城邦",
+                world_type="fictional",
+                core_premise="潮汐电网一旦停摆，整座城邦的阶层秩序就会崩塌",
+                background="黑雾降临前，沿海城邦靠潮汐电网维持了三百年的配给秩序",
+                setting="黑雾笼罩后的城邦：配给站与钟楼是唯一还亮着灯的地方",
+                summary="黑雾吞掉世界后，一座靠配给站活着的城邦。",
+            )
+        ],
+    )
+    document = aggregate.to_legacy_dict()
+    world = document["world"]
+    assert world["core_premise"].startswith("潮汐电网")
+    assert world["background"].startswith("黑雾降临前")
+    assert world["setting"].startswith("黑雾笼罩后")
+    assert world["summary"] == "黑雾吞掉世界后，一座靠配给站活着的城邦。"
+    assert len({world["core_premise"], world["background"], world["setting"], world["summary"]}) == 4
+
+    groups = from_legacy_document(document)
+    round_tripped = groups["worlds"][0]
+    assert round_tripped.core_premise == world["core_premise"]
+    assert round_tripped.background == world["background"]
+    assert round_tripped.setting == world["setting"]
+    assert round_tripped.summary == world["summary"]
 
 
 def test_legacy_document_without_v3_fields_still_splits():

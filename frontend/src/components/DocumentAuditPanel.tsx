@@ -14,14 +14,17 @@ interface DocumentAuditPanelProps {
   /** 一键修掉当前审计的全部软警告（只改警告点名的字段，改完自动复审） */
   onFixWarnings?: () => void;
   /**
-   * 应用审计给出的单条建议值（`suggested_value`）。
-   * 审计只指出问题不够：作者还得自己把建议抄回字段里，抄漏一个字就白审一次。
+   * 一键修掉当前审计的硬冲突。
+   *
+   * 硬冲突原来只能「报给你看」：作者得照着 issue 描述逐字改字段，改完再手动
+   * 点一次审计才知道有没有改对。它和软警告走的是同一条后端流水线，所以这里
+   * 只是多一个入口，不是另造一套机制。
    */
-  onApplySuggestion?: (fieldPath: string, value: unknown) => void | Promise<void>;
-  /** 正在应用的字段路径（按钮转圈用） */
-  applyingPath?: string | null;
+  onFixConflicts?: () => void;
   isFixingWarnings?: boolean;
-  warningFix?: WarningFixResult | null;
+  isFixingConflicts?: boolean;
+  /** 最近一次一键修复的结果；`scope` 决定它显示在硬冲突块还是警告块里 */
+  fixResult?: WarningFixResult | null;
   /** 文档数据，用于解析字段路径的中文标签和 tooltip 内容 */
   data?: unknown;
 }
@@ -35,29 +38,42 @@ function short(value: unknown, limit = 46): string {
 /**
  * 可读的字段标签：加粗、可 hover、可点击。
  * hover 或点击时弹出该字段的实际内容（tooltip）。
+ *
+ * 多个路径可能指向同一显示名（`world.setting` 与 `world.background` 都是
+ * 「世界背景设定」——它们是同一份内容的两种写法）。这时只显示一次，
+ * 否则会读成「世界背景设定 与 世界背景设定」。
  */
 function FieldLabel({ fieldPaths, data }: { fieldPaths: string[]; data?: unknown }): ReactNode {
   const [showIndex, setShowIndex] = useState<number | null>(null);
-  const labels = fieldPaths.map((p) => formatFieldPath(p, data));
-  const contents = fieldPaths.map((p) => getFieldContent(p, data));
+  const entries: { label: string; content: string }[] = [];
+  for (const path of fieldPaths) {
+    const label = formatFieldPath(path, data);
+    const content = getFieldContent(path, data);
+    const existing = entries.find((entry) => entry.label === label);
+    if (existing) {
+      if (!existing.content) existing.content = content;
+      continue;
+    }
+    entries.push({ label, content });
+  }
   return (
     <span>
-      {labels.map((label, i) => (
-        <span key={i} style={{ position: "relative", display: "inline-block" }}>
+      {entries.map((entry, i) => (
+        <span key={`${entry.label}-${i}`} style={{ position: "relative", display: "inline-block" }}>
           {i > 0 && " 与 "}
           <strong
             style={{
-              cursor: contents[i] ? "pointer" : "default",
-              borderBottom: contents[i] ? "1px dotted #e3b341" : "none",
-              color: "#e3b341",
+              cursor: entry.content ? "pointer" : "default",
+              borderBottom: entry.content ? "1px dotted var(--warn)" : "none",
+              color: "var(--warn)",
             }}
             onMouseEnter={() => setShowIndex(i)}
             onMouseLeave={() => setShowIndex(null)}
             onClick={() => setShowIndex((v) => (v === i ? null : i))}
           >
-            [{label}]
+            [{entry.label}]
           </strong>
-          {showIndex === i && contents[i] && (
+          {showIndex === i && entry.content && (
             <span
               style={{
                 position: "absolute",
@@ -67,8 +83,8 @@ function FieldLabel({ fieldPaths, data }: { fieldPaths: string[]; data?: unknown
                 marginTop: 4,
                 width: "min(600px, 80vw)",
                 padding: "10px 12px",
-                backgroundColor: "#161b22",
-                border: "1px solid #30363d",
+                backgroundColor: "var(--panel)",
+                border: "1px solid var(--line)",
                 borderRadius: 8,
                 boxShadow: "0 8px 24px rgba(0,0,0,0.6)",
               }}
@@ -78,23 +94,23 @@ function FieldLabel({ fieldPaths, data }: { fieldPaths: string[]; data?: unknown
                   display: "block",
                   fontSize: 11,
                   fontWeight: 600,
-                  color: "#e3b341",
+                  color: "var(--warn)",
                   marginBottom: 4,
                   letterSpacing: 0.3,
                 }}
               >
-                {label}
+                {entry.label}
               </span>
               <span
                 style={{
                   display: "block",
                   fontSize: 12,
-                  color: "#c9d1d9",
+                  color: "var(--text)",
                   lineHeight: 1.7,
                   whiteSpace: "pre-wrap",
                 }}
               >
-                {contents[i]}
+                {entry.content}
               </span>
             </span>
           )}
@@ -107,6 +123,13 @@ function FieldLabel({ fieldPaths, data }: { fieldPaths: string[]; data?: unknown
 function FixResultBlock({ fix, data }: { fix: WarningFixResult; data?: unknown }): ReactNode {
   const fixes = fix.applied.filter((e) => e.kind === "fix");
   const cascades = fix.applied.filter((e) => e.kind === "cascade");
+  // `blocking` 作用域下 warnings_before/after 里装的是硬冲突，措辞得跟着换，
+  // 否则作者会看到「已修正 1 个警告字段」而实际上修的是阻断项。
+  const isConflict = fix.scope === "blocking";
+  const noun = isConflict ? "硬冲突" : "警告";
+  // 一条都没落地时，note 说的是「文档保持原样」。这句话不能挂绿色——那会让
+  // 作者以为修好了，其实是模型交回来的新值与原文实质相同，全被引擎拒收。
+  const nothingApplied = fix.applied.length === 0;
   return (
     <div
       style={{
@@ -114,10 +137,14 @@ function FixResultBlock({ fix, data }: { fix: WarningFixResult; data?: unknown }
         gap: 6,
       }}
     >
-      <div style={{ color: "#3fb950", fontWeight: 600 }}>🪄 {fix.note}</div>
+      <div style={{ color: nothingApplied ? "var(--warn)" : "var(--good)", fontWeight: 600 }}>
+        {nothingApplied ? "⚠" : "🪄"} {fix.note}
+      </div>
 
-      {fix.blocking_after.length > 0 && (
-        <div style={{ color: "#ff7b72" }}>
+      {/* 修警告时冒出来的硬冲突要单独提醒；修硬冲突时剩下的就列在下面那块列表里，
+          再在这里重复一遍只会让作者以为「越修越多」。 */}
+      {!isConflict && fix.blocking_after.length > 0 && (
+        <div style={{ color: "var(--bad)" }}>
           ⛔ 复审出现 {fix.blocking_after.length} 处硬冲突，请人工确认：
           <ul style={{ margin: "2px 0 0", paddingLeft: 18 }}>
             {fix.blocking_after.map((b, i) => (
@@ -131,16 +158,16 @@ function FixResultBlock({ fix, data }: { fix: WarningFixResult; data?: unknown }
 
       {fix.applied.length > 0 && (
         <details open={fix.applied.length <= 4}>
-          <summary style={{ cursor: "pointer", color: "#e3b341" }}>
-            已改动 {fixes.length} 个警告字段
+          <summary style={{ cursor: "pointer", color: "var(--warn)" }}>
+            已改动 {fixes.length} 个{noun}字段
             {cascades.length > 0 ? `，连带同步 ${cascades.length} 处` : ""}
           </summary>
-          <ul style={{ margin: "4px 0 0", paddingLeft: 18, color: "#8b949e" }}>
+          <ul style={{ margin: "4px 0 0", paddingLeft: 18, color: "var(--muted)" }}>
             {fix.applied.map((e, i) => (
               <li key={`${e.field_path}-${i}`} style={{ marginBottom: 2 }}>
                 <FieldLabel fieldPaths={[e.field_path]} data={data} />
                 {e.kind === "cascade" && (
-                  <span style={{ color: "#58a6ff", marginLeft: 4 }}>
+                  <span style={{ color: "var(--accent)", marginLeft: 4 }}>
                     {e.auto ? "（镜像自动同步）" : "（连带）"}
                   </span>
                 )}
@@ -149,7 +176,7 @@ function FixResultBlock({ fix, data }: { fix: WarningFixResult; data?: unknown }
                     {short(e.old_value)}
                   </span>
                   {" → "}
-                  <span style={{ color: "#3fb950" }}>{short(e.new_value)}</span>
+                  <span style={{ color: "var(--good)" }}>{short(e.new_value)}</span>
                 </div>
               </li>
             ))}
@@ -158,22 +185,27 @@ function FixResultBlock({ fix, data }: { fix: WarningFixResult; data?: unknown }
       )}
 
       {fix.unresolved.length > 0 && (
-        <div style={{ color: "#d29922" }}>
-          仍有 {fix.unresolved.length} 条警告没能自动修好，需要手动处理：
-          <ul style={{ margin: "2px 0 0", paddingLeft: 18, color: "#8b949e" }}>
+        <div style={{ color: "var(--warn)" }}>
+          仍有 {fix.unresolved.length} 条{noun}没能自动修好，需要手动处理：
+          <ul style={{ margin: "2px 0 0", paddingLeft: 18, color: "var(--muted)" }}>
             {fix.unresolved.map((p, i) => (
-              <li key={i}>{p}</li>
+              <li key={i}>
+                {/* 这里原来直接打印原始路径，作者会看到 `world.setting` 这种键名 */}
+                <FieldLabel fieldPaths={[p]} data={data} />
+              </li>
             ))}
           </ul>
         </div>
       )}
 
       {fix.skipped.length > 0 && (
-        <details>
-          <summary style={{ cursor: "pointer", color: "#8b949e" }}>
-            被拒绝的修改 {fix.skipped.length} 条（越界或改不动）
+        // 一条都没落地时默认展开：这时「为什么被拒」就是作者唯一能看的信息，
+        // 折叠起来等于告诉他「修了，但没说改了什么」。
+        <details open={nothingApplied}>
+          <summary style={{ cursor: "pointer", color: "var(--muted)" }}>
+            被拒绝的修改 {fix.skipped.length} 条（越界、改不动，或与原文实质相同）
           </summary>
-          <ul style={{ margin: "4px 0 0", paddingLeft: 18, color: "#6e7681", fontSize: 11 }}>
+          <ul style={{ margin: "4px 0 0", paddingLeft: 18, color: "var(--muted)", fontSize: 11 }}>
             {fix.skipped.map((s, i) => (
               <li key={i}>
                 <FieldLabel fieldPaths={[s.field_path]} data={data} />：{s.reason}
@@ -185,14 +217,14 @@ function FixResultBlock({ fix, data }: { fix: WarningFixResult; data?: unknown }
 
       {fix.remaining_references.length > 0 && (
         <details>
-          <summary style={{ cursor: "pointer", color: "#8b949e" }}>
+          <summary style={{ cursor: "pointer", color: "var(--muted)" }}>
             旧名称仍在 {fix.remaining_references.length} 处出现（属于其他设定，未自动改）
           </summary>
-          <div style={{ fontSize: 11, color: "#6e7681", marginTop: 4, lineHeight: 1.7 }}>
+          <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 4, lineHeight: 1.7 }}>
             这些位置可能指的是另一个实体（例如反派本来就叫这个名字），
             所以引擎只报告、不替换。请确认后再手动处理。
           </div>
-          <ul style={{ margin: "4px 0 0", paddingLeft: 18, color: "#6e7681", fontSize: 11 }}>
+          <ul style={{ margin: "4px 0 0", paddingLeft: 18, color: "var(--muted)", fontSize: 11 }}>
             {fix.remaining_references.map((r, i) => (
               <li key={i}>
                 <FieldLabel fieldPaths={[r.field_path]} data={data} />：{short(r.snippet, 40)}
@@ -206,54 +238,18 @@ function FixResultBlock({ fix, data }: { fix: WarningFixResult; data?: unknown }
 }
 
 /**
- * 一条审计建议 + 应用按钮。
+ * 一条审计问题的修改方案（只读）。
  *
- * 审计的价值全在 `suggested_value` 上：只把问题念一遍，作者还得自己把建议抄回
- * 字段里，抄漏一个字就白审一次。`null` 表示"该由作者拍板"，这时只显示问题本身。
+ * `suggested_fix` 描述的是「往哪个方向改」：可以点名多个字段、可以是自然语言，
+ * 所以这里只展示，不提供「一键写回」——写字段必须走「一键修复」（模型给编辑
+ * 清单、引擎逐条校验）或作者手动改。早期把这条文本直接写进字段，字段里就躺着
+ * 一句修改说明，下一轮审计立刻判成硬冲突。
  */
-function SuggestionRow({
-  fieldPath,
-  suggestedValue,
-  onApply,
-  applying,
-}: {
-  fieldPath: string;
-  suggestedValue: unknown;
-  onApply?: (fieldPath: string, value: unknown) => void | Promise<void>;
-  applying: boolean;
-}): ReactNode {
-  if (suggestedValue === null || suggestedValue === undefined) return null;
+function SuggestionRow({ suggestedFix }: { suggestedFix?: string | null }): ReactNode {
+  if (!suggestedFix) return null;
   return (
-    <div
-      style={{
-        display: "flex",
-        gap: 8,
-        alignItems: "flex-start",
-        marginTop: 3,
-        flexWrap: "wrap",
-      }}
-    >
-      <span style={{ color: "#8b949e" }}>建议：{short(suggestedValue, 70)}</span>
-      {onApply && (
-        <button
-          type="button"
-          disabled={applying}
-          onClick={() => void onApply(fieldPath, suggestedValue)}
-          title="把这条建议写进对应字段，然后自动复审一遍"
-          style={{
-            flex: "0 0 auto",
-            fontSize: 11,
-            padding: "1px 8px",
-            borderRadius: 4,
-            backgroundColor: "#21262d",
-            color: applying ? "#6e7681" : "#58a6ff",
-            border: "1px solid #30363d",
-            cursor: applying ? "not-allowed" : "pointer",
-          }}
-        >
-          {applying ? "应用中…" : "✓ 应用建议"}
-        </button>
-      )}
+    <div style={{ marginTop: 3, color: "var(--muted)", lineHeight: 1.6 }}>
+      修改方案：{suggestedFix}
     </div>
   );
 }
@@ -261,76 +257,122 @@ function SuggestionRow({
 export function DocumentAuditPanel({
   auditReport,
   onFixWarnings,
-  onApplySuggestion,
-  applyingPath = null,
+  onFixConflicts,
   isFixingWarnings = false,
-  warningFix,
+  isFixingConflicts = false,
+  fixResult,
   data,
 }: DocumentAuditPanelProps) {
-  if (!auditReport && !warningFix) return null;
+  if (!auditReport && !fixResult) return null;
+
+  // 修复结果按作用域归位：修硬冲突的结果要落在红块里，不能被当成「警告修复明细」
+  // 塞进黄块——那会让作者以为修的是软警告。
+  const conflictFix = fixResult?.scope === "blocking" ? fixResult : null;
+  const softFix = fixResult && fixResult.scope !== "blocking" ? fixResult : null;
+  const blocking = auditReport?.blocking_conflicts ?? [];
+  const warnings = auditReport?.warnings ?? [];
 
   return (
     <div style={{ display: "grid", gap: 6 }}>
       {auditReport?.phase === "skeleton" && (
-        <div style={{ fontSize: 11, color: "#8b949e", lineHeight: 1.6 }}>
+        <div style={{ fontSize: 11, color: "var(--muted)", lineHeight: 1.6 }}>
           本轮按<b>骨架</b>审计：外貌、声线、道具外观、揭示路径等扩写字段此刻本来就不该有内容，
           不计入阻断（补齐后终审会按全量再查一次）。
         </div>
       )}
-      {auditReport && auditReport.blocking_conflicts.length > 0 && (
+      {(blocking.length > 0 || conflictFix) && (
         <div
           style={{
-            backgroundColor: "#da363318",
-            border: "1px solid #da363344",
+            backgroundColor: "rgba(217, 124, 109, 0.09)",
+            border: "1px solid rgba(217, 124, 109, 0.27)",
             borderRadius: 6,
             padding: "8px 12px",
             fontSize: 12,
-            color: "#ff7b72",
+            color: "var(--bad)",
             lineHeight: 1.6,
           }}
         >
-          <div style={{ fontWeight: 600, marginBottom: 2 }}>
-            ⛔ 发现 {auditReport.blocking_conflicts.length} 处阻断性硬冲突（必须修复后才能确认进入下一步）：
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+              gap: 10,
+              marginBottom: 2,
+            }}
+          >
+            <span style={{ fontWeight: 600 }}>
+              ⛔ 发现 {blocking.length} 处阻断性硬冲突（必须修复后才能确认进入下一步）：
+            </span>
+            {onFixConflicts && blocking.length > 0 && (
+              <button
+                type="button"
+                className="ghost"
+                disabled={isFixingConflicts}
+                onClick={onFixConflicts}
+                title="模型给出替换值，引擎逐条校验后写入，只改冲突点名的字段；改完立刻复审"
+                style={{
+                  flex: "0 0 auto",
+                  fontSize: 12,
+                  color: isFixingConflicts ? "var(--muted)" : "var(--bad)",
+                  border: "1px solid rgba(217, 124, 109, 0.45)",
+                  borderRadius: 4,
+                  padding: "4px 10px",
+                  cursor: isFixingConflicts ? "not-allowed" : "pointer",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                {isFixingConflicts ? "修复并复审中…（约 1 分钟）" : "🛠 一键修复硬冲突"}
+              </button>
+            )}
           </div>
-          <ul style={{ margin: 0, paddingLeft: 18 }}>
-            {auditReport.blocking_conflicts.map((b, i) => (
-              <li key={i}>
-                <FieldLabel fieldPaths={b.field_paths} data={data} /> {b.issue}
-                <SuggestionRow
-                  fieldPath={b.field_paths[0] || ""}
-                  suggestedValue={b.suggested_value}
-                  onApply={onApplySuggestion}
-                  applying={applyingPath === (b.field_paths[0] || "")}
-                />
-              </li>
-            ))}
-          </ul>
+          {blocking.length > 0 && (
+            <ul style={{ margin: 0, paddingLeft: 18 }}>
+              {blocking.map((b, i) => (
+                <li key={i}>
+                  <FieldLabel fieldPaths={b.field_paths} data={data} /> {b.issue}
+                  <SuggestionRow suggestedFix={b.suggested_fix} />
+                </li>
+              ))}
+            </ul>
+          )}
+          {conflictFix && (
+            <div
+              style={{
+                marginTop: 8,
+                borderTop: "1px dashed rgba(217, 124, 109, 0.4)",
+                paddingTop: 8,
+              }}
+            >
+              <FixResultBlock fix={conflictFix} data={data} />
+            </div>
+          )}
         </div>
       )}
 
       {/* 软警告与一键修复结果整合在一个块里：修复明细在上，剩余警告在下 */}
-      {((auditReport && auditReport.warnings.length > 0) || warningFix) && (
+      {(warnings.length > 0 || softFix) && (
         <div
           style={{
-            backgroundColor: "#d2992218",
-            border: "1px solid #d2992244",
+            backgroundColor: "rgba(212, 169, 85, 0.094)",
+            border: "1px solid rgba(212, 169, 85, 0.267)",
             borderRadius: 6,
             padding: "8px 12px",
             fontSize: 12,
-            color: "#e3b341",
+            color: "var(--warn)",
             lineHeight: 1.6,
           }}
         >
           {/* 修复明细（applied / skipped / remaining_references / blocking_after） */}
-          {warningFix && <FixResultBlock fix={warningFix} data={data} />}
+          {softFix && <FixResultBlock fix={softFix} data={data} />}
 
           {/* 复审后的剩余警告 + 重试按钮 */}
-          {auditReport && auditReport.warnings.length > 0 && (
+          {warnings.length > 0 && (
             <div
               style={{
-                marginTop: warningFix ? 8 : 0,
-                borderTop: warningFix ? "1px dashed #d2992255" : "none",
-                paddingTop: warningFix ? 8 : 0,
+                marginTop: softFix ? 8 : 0,
+                borderTop: softFix ? "1px dashed rgba(212, 169, 85, 0.333)" : "none",
+                paddingTop: softFix ? 8 : 0,
               }}
             >
               <div
@@ -342,8 +384,8 @@ export function DocumentAuditPanel({
                   marginBottom: 2,
                 }}
               >
-                <span style={{ fontWeight: 600, color: "#e3b341" }}>
-                  💡 发现 {auditReport.warnings.length} 处软警告（建议参考微调，或在确认时选择忽略）：
+                <span style={{ fontWeight: 600, color: "var(--warn)" }}>
+                  💡 发现 {warnings.length} 处软警告（建议参考微调，或在确认时选择忽略）：
                 </span>
                 {onFixWarnings && (
                   <button
@@ -355,8 +397,8 @@ export function DocumentAuditPanel({
                     style={{
                       flex: "0 0 auto",
                       fontSize: 12,
-                      color: isFixingWarnings ? "#6e7681" : "#e3b341",
-                      border: "1px solid #d2992266",
+                      color: isFixingWarnings ? "var(--muted)" : "var(--warn)",
+                      border: "1px solid rgba(212, 169, 85, 0.400)",
                       borderRadius: 4,
                       padding: "4px 10px",
                       cursor: isFixingWarnings ? "not-allowed" : "pointer",
@@ -368,15 +410,10 @@ export function DocumentAuditPanel({
                 )}
               </div>
               <ul style={{ margin: 0, paddingLeft: 18 }}>
-                {auditReport.warnings.map((w, i) => (
+                {warnings.map((w, i) => (
                   <li key={i}>
                     <FieldLabel fieldPaths={w.field_paths} data={data} /> {w.issue}
-                    <SuggestionRow
-                      fieldPath={w.field_paths[0] || ""}
-                      suggestedValue={w.suggested_value}
-                      onApply={onApplySuggestion}
-                      applying={applyingPath === (w.field_paths[0] || "")}
-                    />
+                    <SuggestionRow suggestedFix={w.suggested_fix} />
                   </li>
                 ))}
               </ul>
@@ -392,7 +429,7 @@ export function DocumentAuditPanel({
           <div
             style={{
               fontSize: 12,
-              color: "#3fb950",
+              color: "var(--good)",
               padding: "4px 8px",
               display: "flex",
               alignItems: "center",
@@ -401,7 +438,7 @@ export function DocumentAuditPanel({
           >
             <span>✓ 双层一致性审计已通过，本设定与原文及上游完全自洽</span>
             {auditReport.cached && (
-              <span style={{ color: "#6e7681", fontSize: 11 }}>（命中缓存）</span>
+              <span style={{ color: "var(--muted)", fontSize: 11 }}>（命中缓存）</span>
             )}
           </div>
         )}

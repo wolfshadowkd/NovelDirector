@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import json
 from datetime import datetime, timezone
 from typing import Any, Generic, Literal, Optional, TypeVar
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 T = TypeVar("T")
 
@@ -23,7 +24,20 @@ DocLifecycleStatus = Literal["draft", "confirmed", "outdated"]
 class AuditIssue(BaseModel):
     field_paths: list[str] = Field(default_factory=list)
     issue: str
-    suggested_value: Any = None
+    #: 针对这条 issue 的具体修改方案，给人读的，不是可回填字段的值。
+    #:
+    #: 一条问题经常牵连多个字段（「角色 A 与 B 的外貌太像」），所以它允许
+    #: 自然语言、允许同时点名几处。真正的写入走「一键修复」流水线（模型给
+    #: 编辑清单、引擎逐条校验）或作者手动改，不存在「把这句话写进字段」的入口。
+    suggested_fix: Optional[str] = None
+
+    @field_validator("suggested_fix", mode="before")
+    @classmethod
+    def _coerce_suggested_fix(cls, value: Any) -> Optional[str]:
+        """模型偶尔会把数组/对象塞进 `suggested_fix`，转成文本而不是让整份审计失败。"""
+        if value is None or isinstance(value, str):
+            return value
+        return json.dumps(value, ensure_ascii=False)
 
 
 class AuditCacheRecord(BaseModel):
@@ -31,6 +45,8 @@ class AuditCacheRecord(BaseModel):
     passed: bool
     blocking_conflicts: list[AuditIssue] = Field(default_factory=list)
     warnings: list[AuditIssue] = Field(default_factory=list)
+    #: 这次审计依据的阶段（只有 Bible 有）。刷新页面时据此恢复「骨架/完整稿」提示。
+    phase: Optional[str] = None
     audited_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 
@@ -147,8 +163,15 @@ class DecisionProposeResponse(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+#: 一键修复的作用域。硬冲突和软警告走同一条「模型给编辑清单 → 引擎校验写入 → 复审」
+#: 流水线，区别只在取哪一份问题清单。`all` 先修硬冲突再修警告（硬冲突不修完，
+#: 确认按钮本来就不给点）。
+FixScope = Literal["warnings", "blocking", "all"]
+
+
 class WarningFixRequest(BaseModel):
     expected_working_version: int
+    scope: FixScope = "warnings"
 
 
 class WarningFixEdit(BaseModel):
@@ -179,6 +202,10 @@ class WarningFixReference(BaseModel):
 class WarningFixResult(BaseModel):
     applied: list[WarningFixEdit] = Field(default_factory=list)
     skipped: list[WarningFixSkipped] = Field(default_factory=list)
+    #: 本次修复的作用域。`blocking` 时 `warnings_before` / `warnings_after` 里装的是
+    #: **硬冲突**，界面据此把措辞从「警告」换成「硬冲突」。
+    scope: FixScope = "warnings"
+    #: 本轮要修的问题清单（按 scope 取自软警告或硬冲突）
     warnings_before: list[AuditIssue] = Field(default_factory=list)
     warnings_after: list[AuditIssue] = Field(default_factory=list)
     blocking_after: list[AuditIssue] = Field(default_factory=list)

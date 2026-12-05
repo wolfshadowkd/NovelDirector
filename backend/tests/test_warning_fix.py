@@ -86,12 +86,12 @@ WARNINGS = [
     {
         "field_path": "power_systems.sys_01.tier_system[3].tier_name",
         "issue": f"第四层级名称为「{TIER_NAME}」，与反派墨渊的身份重名，易造成混淆。",
-        "suggested_value": "建议改为「归途者」等与反派区分的名称",
+        "suggested_fix": "保留反派墨渊的身份，把这一层级改名为「归途者」一类不撞名的称呼。",
     },
     {
         "field_path": "characters.char_recurring_01.appearance",
         "issue": "林晓的外貌描述与主角沈一鸣几乎完全相同。",
-        "suggested_value": "为林晓设计与主角明显不同的外貌特征",
+        "suggested_fix": "保留主角的圆框眼镜与手册，把林晓改成短发、左眉疤与工装裤。",
     },
 ]
 
@@ -378,7 +378,7 @@ async def test_fix_rejects_edits_outside_the_warning_list(
     assert envelope.data["world"]["world_rules"][0]["description"] == _bible()["world"][
         "world_rules"
     ][0]["description"]
-    assert any("不在本次警告清单里" in s.reason for s in result.skipped)
+    assert any("不在本次问题清单里" in s.reason for s in result.skipped)
 
 
 @pytest.mark.asyncio
@@ -748,3 +748,379 @@ def test_tier_system_array_fix_rebuilds_the_stage_mirror():
     )
     assert new_data["power_systems"][0]["tiers_or_stages"][3] == "归途者"
     assert any(e.auto and e.field_path.endswith("tiers_or_stages") for e in applied)
+
+
+# ---------------------------------------------------------------------------
+# 5. 硬冲突也能一键修（原来是「只报告、不修」）
+# ---------------------------------------------------------------------------
+
+BLOCKING = {
+    "field_paths": ["power_systems.sys_01.tier_system[3].tier_name"],
+    "issue": f"第四层级名为「{TIER_NAME}」，与反派墨渊的公开身份完全一致，主配失去区分度。",
+    "suggested_fix": f"保留反派墨渊的公开身份，把这一层级改名为「{NEW_TIER_NAME}」一类不撞名的称呼。",
+}
+
+
+def _install_gateway_with_blocking(monkeypatch, fix_payload):
+    """审计只在文档仍带病灶时报硬冲突，修好之后复审自动通过。"""
+
+    async def fake_chat_completion(*, node=None, messages=None, **kwargs):
+        if node == "document_audit":
+            prompt = messages[-1]["content"]
+            blocking = [BLOCKING] if f'"tier_name": "{TIER_NAME}"' in prompt else []
+            return SimpleNamespace(
+                content=json.dumps(
+                    {"passed": not blocking, "blocking_conflicts": blocking, "warnings": []},
+                    ensure_ascii=False,
+                )
+            )
+        if node == "document_warning_fix":
+            payload = fix_payload(messages) if callable(fix_payload) else fix_payload
+            return SimpleNamespace(content=json.dumps(payload, ensure_ascii=False))
+        raise AssertionError(f"意外的 node: {node}")
+
+    monkeypatch.setattr(fix_service.model_gateway, "chat_completion", fake_chat_completion)
+
+
+@pytest.mark.asyncio
+async def test_fix_blocking_scope_repairs_hard_conflicts(
+    session_factory, bible_project, monkeypatch
+):
+    _install_gateway_with_blocking(
+        monkeypatch,
+        {
+            "edits": [
+                {
+                    "field_path": "power_systems.sys_01.tier_system[3].tier_name",
+                    "kind": "fix",
+                    "new_value": NEW_TIER_NAME,
+                    "reason": "层级改名，避开反派身份",
+                }
+            ]
+        },
+    )
+
+    async with session_factory() as session:
+        envelope, result = await fix_service.fix_audit_warnings(
+            session,
+            bible_project,
+            "bible",
+            WarningFixRequest(expected_working_version=1, scope="blocking"),
+        )
+        await session.commit()
+
+    assert result.scope == "blocking"
+    assert envelope.data["power_systems"][0]["tier_system"][3]["tier_name"] == NEW_TIER_NAME
+    assert envelope.data["power_systems"][0]["tiers_or_stages"][3] == NEW_TIER_NAME
+    assert result.warnings_before and result.warnings_before[0].issue == BLOCKING["issue"]
+    # 复审已经不再报硬冲突
+    assert result.blocking_after == []
+    assert result.note.startswith("已修正 1 个硬冲突字段")
+
+
+@pytest.mark.asyncio
+async def test_fix_blocking_scope_is_a_noop_when_nothing_blocks(
+    session_factory, bible_project, monkeypatch
+):
+    """没有硬冲突时不该白调一次模型。"""
+    _install_gateway_with_blocking(monkeypatch, {"edits": []})
+    async with session_factory() as session:
+        env = await doc_service.get_working_envelope(session, bible_project, "bible")
+        env.data["power_systems"][0]["tier_system"][3]["tier_name"] = NEW_TIER_NAME
+        env.data["power_systems"][0]["tiers_or_stages"][3] = NEW_TIER_NAME
+        await doc_service.save_envelope(session, env)
+        await session.commit()
+
+    async with session_factory() as session:
+        _envelope, result = await fix_service.fix_audit_warnings(
+            session,
+            bible_project,
+            "bible",
+            WarningFixRequest(expected_working_version=1, scope="blocking"),
+        )
+
+    assert result.applied == []
+    assert "没有硬冲突" in result.note
+
+
+# ---------------------------------------------------------------------------
+# 6. 建议文本不能被当成值写进字段
+# ---------------------------------------------------------------------------
+
+def test_instruction_like_value_is_rejected():
+    """审计把「怎么改」当「改成什么」返回时，一键修复必须拒收。"""
+    data = _bible()
+    warning = fix_service.AuditIssue(
+        field_paths=["characters.char_recurring_01.appearance"],
+        issue="林晓的外貌描述与主角沈一鸣几乎完全相同。",
+        suggested_fix="保留主角的圆框眼镜与手册，把林晓改成短发、左眉疤与工装裤。",
+    )
+    _data, applied, skipped, _ = fix_service._apply_edits(
+        data,
+        "bible",
+        [
+            {
+                "field_path": "characters.char_recurring_01.appearance",
+                "kind": "fix",
+                "new_value": "建议将林晓的外貌改为身材瘦小，与主角区分开",
+                "reason": "照抄审计建议",
+            }
+        ],
+        [],
+        [warning],
+        [],
+    )
+    assert applied == []
+    assert any("修改说明" in s.reason for s in skipped)
+
+
+@pytest.mark.asyncio
+async def test_conflicts_fix_endpoint_returns_blocking_scope(
+    session_factory, bible_project, monkeypatch
+):
+    """硬冲突有自己的入口，结果里的 scope 要如实标成 blocking——
+    前端靠它把明细放进红块，而不是当成「警告修复」塞进黄块。"""
+    _install_gateway_with_blocking(
+        monkeypatch,
+        {
+            "edits": [
+                {
+                    "field_path": "power_systems.sys_01.tier_system[3].tier_name",
+                    "kind": "fix",
+                    "new_value": NEW_TIER_NAME,
+                    "reason": "改名",
+                }
+            ]
+        },
+    )
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post(
+            f"/api/projects/{bible_project}/docs/bible/conflicts/fix",
+            json={"expected_working_version": 1},
+        )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["fix"]["scope"] == "blocking"
+    assert body["fix"]["blocking_after"] == []
+    assert body["envelope"]["data"]["power_systems"][0]["tiers_or_stages"][3] == NEW_TIER_NAME
+
+
+# ---------------------------------------------------------------------------
+# 7. 「换汤不换药」的修改必须被拒（修了但等于没修）
+# ---------------------------------------------------------------------------
+
+#: 实测里模型交回来的原文（顾衡的外貌）。审计说它和反派雷同。
+REAL_APPEARANCE = (
+    "55岁，身材中等偏胖，穿着局内正式的灰色制服，领带总是打得端端正正。"
+    "戴一副厚镜片的圆框眼镜，镜片上常有雾气模糊。"
+    "手里总拿着一本厚厚的考核手册，翻页时会先看标题再看内容，袖口有明显的旧痕迹。"
+)
+
+#: 只把「袖口」那句挪到前面、删掉半句——字节变了，共享细节一个没动。
+REORDERED_APPEARANCE = (
+    "55岁，身材中等偏胖，穿着局内正式的灰色制服，领带总是打得端端正正，袖口有明显的旧痕迹。"
+    "戴一副厚镜片的圆框眼镜，镜片上常有雾气模糊。"
+    "手里总拿着一本厚厚的考核手册，翻页时会先看标题再看内容。"
+)
+
+#: 近义词替换：眼镜、手册、袖口、先看标题再看内容全在。
+SYNONYM_APPEARANCE = (
+    "55岁，身材中等偏胖，穿着局内正式的灰色制服，领带总是系得端端正正。"
+    "架着一副厚镜片的圆框眼镜，镜片常被雾气蒙住。"
+    "手里总拿着一本厚厚的考核手册，翻页时会先看标题再看内容，袖口有明显的旧痕迹。"
+)
+
+#: 真改写：把共享的眼镜/手册/袖口换成独有细节。
+DIFFERENTIATED_APPEARANCE = (
+    "55岁，身材中等偏胖，头顶已经全秃，只剩两鬓一圈灰白短发，走路时右肩比左肩低。"
+    "不戴眼镜，左眼下方有一道旧烫伤。随身带着一只磨掉漆的搪瓷缸，说话前先敲两下缸沿。"
+)
+
+
+def _appearance_data(value: str) -> dict:
+    return {
+        "world": {"background": "异世界由一套隐藏的规则体系驱动。"},
+        "characters": [
+            {"character_id": "char_a", "name": "顾衡", "appearance": value},
+        ],
+    }
+
+
+def _appearance_issue():
+    return fix_service.AuditIssue(
+        field_paths=["characters.char_a.appearance"],
+        issue="主要配角与反派的外貌描述高度雷同（眼镜、雾气、手册、袖口旧痕迹）。",
+    )
+
+
+def test_cosmetic_reorder_is_rejected():
+    """调换语序后字节不同，旧守卫（old == new）拦不住——但它什么都没修。"""
+    _data, applied, skipped, feedback = fix_service._apply_edits(
+        _appearance_data(REAL_APPEARANCE),
+        "bible",
+        [
+            {
+                "field_path": "characters.char_a.appearance",
+                "kind": "fix",
+                "new_value": REORDERED_APPEARANCE,
+                "reason": "保留原貌，作为基准，后续修改反派以区分",
+            }
+        ],
+        [],
+        [_appearance_issue()],
+        [],
+    )
+    assert applied == []
+    assert any("调换了语序" in s.reason for s in skipped)
+    # 拒绝理由要回灌给模型，否则重试还是照着原样再来一遍
+    assert any("调换了语序" in f for f in feedback)
+
+
+def test_cosmetic_synonym_swap_is_rejected():
+    _data, applied, skipped, _feedback = fix_service._apply_edits(
+        _appearance_data(REAL_APPEARANCE),
+        "bible",
+        [
+            {
+                "field_path": "characters.char_a.appearance",
+                "kind": "fix",
+                "new_value": SYNONYM_APPEARANCE,
+                "reason": "优化表述",
+            }
+        ],
+        [],
+        [_appearance_issue()],
+        [],
+    )
+    assert applied == []
+    assert any("换了说法" in s.reason for s in skipped)
+
+
+def test_real_rewrite_is_accepted():
+    """守卫不能把真正的改写也拦掉——那是这个功能的全部意义。"""
+    data, applied, skipped, _feedback = fix_service._apply_edits(
+        _appearance_data(REAL_APPEARANCE),
+        "bible",
+        [
+            {
+                "field_path": "characters.char_a.appearance",
+                "kind": "fix",
+                "new_value": DIFFERENTIATED_APPEARANCE,
+                "reason": "去掉眼镜与手册，改为秃顶与烫伤疤",
+            }
+        ],
+        [],
+        [_appearance_issue()],
+        [],
+    )
+    assert len(applied) == 1
+    assert skipped == []
+    assert data["characters"][0]["appearance"] == DIFFERENTIATED_APPEARANCE
+
+
+def test_short_field_rename_is_not_treated_as_cosmetic():
+    """`tier_name` 这类短字段本来就是一词对换，不能按「换汤不换药」拦。"""
+    from app.services.audit_heuristics import cosmetic_edit_reason
+
+    assert cosmetic_edit_reason("回廊之主", "归途者") is None
+    assert cosmetic_edit_reason("初醒者", "初醒者·残") is None
+
+
+@pytest.mark.asyncio
+async def test_model_echoing_the_current_value_changes_nothing(
+    session_factory, bible_project, monkeypatch
+):
+    """复刻线上那次「硬冲突修完基本没变」。
+
+    审计说顾衡与反派外貌雷同，模型把「当前值」原样交回来（理由写「保留原貌，
+    作为基准，后续修改反派以区分」）。引擎必须一条都不写，并且如实告诉作者
+    「文档保持原样」——而不是假装修好了。
+    """
+    import re
+
+    path = "characters.char_recurring_01.appearance"
+    async with session_factory() as session:
+        env = await doc_service.get_working_envelope(session, bible_project, "bible")
+        env.data, ok = doc_service.set_field_by_path(env.data, path, REAL_APPEARANCE)
+        assert ok
+        await doc_service.save_envelope(session, env)
+        await session.commit()
+
+    blocking = {
+        "field_paths": [path],
+        "issue": "林晓的外貌与反派高度雷同（眼镜、雾气、手册、袖口旧痕迹全同）。",
+        "suggested_fix": None,
+    }
+
+    async def fake_chat_completion(*, node=None, messages=None, **kwargs):
+        if node == "document_audit":
+            found = [blocking] if "厚镜片的圆框眼镜" in messages[-1]["content"] else []
+            return SimpleNamespace(
+                content=json.dumps(
+                    {"passed": not found, "blocking_conflicts": found, "warnings": []},
+                    ensure_ascii=False,
+                )
+            )
+        if node == "document_warning_fix":
+            # 完全照抄「当前值」，复刻线上模型的行为。
+            # 单字段问题是「要改的字段：X」+「当前值：…」两行，
+            # 多字段问题是「- X 当前值：…」一行，两种都要认。
+            prompt = messages[1]["content"]
+            edits = []
+            pending = None
+            for line in prompt.splitlines():
+                text = line.strip()
+                multi = re.match(r'^-\s+(\S+) 当前值：(".*")$', text)
+                if multi:
+                    pending, raw = multi.group(1), multi.group(2)
+                else:
+                    single = re.match(r'^要改的字段：(\S+)$', text)
+                    if single:
+                        pending = single.group(1)
+                        continue
+                    value_line = re.match(r'^当前值：(".*")$', text)
+                    if not (value_line and pending):
+                        continue
+                    raw = value_line.group(1)
+                try:
+                    value = json.loads(raw)
+                except Exception:
+                    pending = None
+                    continue
+                edits.append(
+                    {
+                        "field_path": pending,
+                        "kind": "fix",
+                        "new_value": value,
+                        "reason": "保留原貌，作为基准，后续修改反派以区分",
+                    }
+                )
+                pending = None
+            return SimpleNamespace(
+                content=json.dumps({"edits": edits, "skipped": []}, ensure_ascii=False)
+            )
+        raise AssertionError(f"意外的 node: {node}")
+
+    monkeypatch.setattr(fix_service.model_gateway, "chat_completion", fake_chat_completion)
+
+    async with session_factory() as session:
+        envelope, result = await fix_service.fix_audit_warnings(
+            session,
+            bible_project,
+            "bible",
+            WarningFixRequest(expected_working_version=1, scope="blocking"),
+        )
+        await session.commit()
+
+    # 一条都没写
+    assert result.applied == []
+    assert (
+        doc_service.get_field_by_path(envelope.data, path) == REAL_APPEARANCE
+    )
+    # 提示必须如实：不能让作者以为修好了
+    assert "文档保持原样" in result.note
+    # 而且要说清楚为什么——「与当前值相同」是作者唯一能看到的线索
+    assert any("与当前值相同" in s.reason for s in result.skipped)

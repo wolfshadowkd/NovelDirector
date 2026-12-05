@@ -92,6 +92,20 @@ _JSON_COLUMNS = frozenset({
     "connected_location_ids", "usage_conditions", "reveal_plan", "must_hide_until_reveal",
 })
 
+#: 同名列在不同表里类型不同的例外。
+#:
+#: `characters.background` 是 `{origin, key_history}` 的 JSONB；`worlds.background`
+#: 是一段人类可读的历史成因文本（TEXT）。全局集合分不清表，会把一段中文当
+#: JSON 去 `CAST(... AS jsonb)`，写库直接失败。
+_TEXT_COLUMNS: frozenset[tuple[str, str]] = frozenset({
+    ("worlds", "background"),
+    ("worlds", "setting"),
+})
+
+
+def _is_json_column(module: str, column: str) -> bool:
+    return column in _JSON_COLUMNS and (module, column) not in _TEXT_COLUMNS
+
 #: 模块 -> 实体表名。
 _TABLE = {
     "worlds": "bible_worlds",
@@ -211,7 +225,7 @@ def _row_values(module: str, model: Any) -> dict[str, Any]:
         if value is None:
             out[column] = None
             continue
-        if column in _JSON_COLUMNS:
+        if _is_json_column(module, column):
             out[column] = json_dumps(value)
         else:
             out[column] = value
@@ -471,7 +485,7 @@ async def replace_module(
             placeholders = []
             params: dict[str, Any] = {"bid": bible_id}
             for column in columns:
-                if column in _JSON_COLUMNS:
+                if _is_json_column(module, column):
                     placeholders.append(f"CAST(:{column} AS jsonb)")
                 else:
                     placeholders.append(f":{column}")
@@ -545,7 +559,7 @@ async def upsert_entities(
             assignments = []
             params: dict[str, Any] = {"bid": bible_id, "eid": entity_id}
             for column, value in values.items():
-                if column in _JSON_COLUMNS:
+                if _is_json_column(module, column):
                     assignments.append(f"{column} = CAST(:{column} AS jsonb)")
                     params[column] = None if value is None else json_dumps(value)
                 else:
@@ -868,6 +882,20 @@ async def _read_legacy_document(session: AsyncSession, project_id: str) -> dict[
     return {}
 
 
+def _split_text_list(value: Any) -> list[str]:
+    """把「数组」或「；拼起来的一句字符串」统一成 `list[str]`。
+
+    旧形状里 `rules.absolute_limits` 是一句话（三条约束用「；」连着），v3 正本是
+    `limitations: list[str]`。原样 `[str(value)]` 收下的话，三条约束会塌成一条，
+    作者在界面上改一个字，整段就被合并成一句长文。
+    """
+    if isinstance(value, list):
+        return [str(item).strip() for item in value if str(item).strip()]
+    if isinstance(value, str):
+        return [part.strip() for part in value.split("；") if part.strip()]
+    return []
+
+
 def from_legacy_document(document: dict[str, Any]) -> dict[str, list[Any]]:
     """把旧 `NovelBibleV2` 形状拆成 9 组 v3 实体。
 
@@ -879,7 +907,11 @@ def from_legacy_document(document: dict[str, Any]) -> dict[str, list[Any]]:
     data = bible.model_dump(mode="json")
 
     world_raw = data.get("world") or {}
-    background = (world_raw.get("background") or world_raw.get("setting") or "").strip()
+    # `background` / `setting` 是两件事，不能再用 `or` 互相顶替。只有在老数据
+    # 确实只写了一段时，才让另一段跟着它（`normalize_bible` 已做这层兼容）。
+    background = (world_raw.get("background") or "").strip()
+    setting = (world_raw.get("setting") or "").strip()
+    summary = str(world_raw.get("summary") or "").strip() or None
     # 老形状的 `era` 就是一句人话（"现代" / "近未来"），v3 才是
     # `{name, description}`。不是 dict 就当时代名收下——否则作者写的时代
     # 会在拆表时静默消失。
@@ -890,6 +922,10 @@ def from_legacy_document(document: dict[str, Any]) -> dict[str, list[Any]]:
         era_raw = {"name": era_field.strip()}
     else:
         era_raw = {}
+    env_raw = (
+        world_raw.get("environment")
+        if isinstance(world_raw.get("environment"), dict) else {}
+    )
     civ_raw = (
         world_raw.get("civilization")
         if isinstance(world_raw.get("civilization"), dict) else {}
@@ -906,12 +942,19 @@ def from_legacy_document(document: dict[str, Any]) -> dict[str, list[Any]]:
             core_premise=str(
                 world_raw.get("core_premise") or (background[:200] if background else "（未填）")
             ),
+            background=background,
+            setting=setting,
             era=EraInfo(
                 name=str(era_raw.get("name") or ""),
                 description=str(era_raw.get("description") or world_raw.get("era_and_tech_level") or ""),
             ),
             environment=EnvironmentInfo(
-                description=str(world_raw.get("macro_environment") or "")
+                # 正本是 `environment = {description, key_features}`；
+                # `macro_environment` 只是它的一句旧摘要，只在没有正本时兜底。
+                description=str(
+                    env_raw.get("description") or world_raw.get("macro_environment") or ""
+                ),
+                key_features=[str(x) for x in (env_raw.get("key_features") or [])],
             ),
             civilization=CivilizationInfo(
                 development_level=str(civ_raw.get("development_level") or ""),
@@ -922,7 +965,7 @@ def from_legacy_document(document: dict[str, Any]) -> dict[str, list[Any]]:
                 description=str(space_raw.get("description") or ""),
                 regions=[str(x) for x in (space_raw.get("regions") or [])],
             ),
-            summary=background or None,
+            summary=summary,
         )
     ]
 
@@ -932,7 +975,7 @@ def from_legacy_document(document: dict[str, Any]) -> dict[str, list[Any]]:
             name=str(item.get("name") or f"世界规则_{idx}"),
             statement=str(item.get("description") or ""),
             scope=str(item.get("scope") or "universal"),
-            limitations=[str(item["absolute_limits"])] if item.get("absolute_limits") else [],
+            limitations=_split_text_list(item.get("absolute_limits")),
             domain=str(item.get("domain") or "other"),
             conditions=list(item.get("conditions") or []),
             effects=list(item.get("effects") or []),
@@ -956,8 +999,11 @@ def from_legacy_document(document: dict[str, Any]) -> dict[str, list[Any]]:
                 PowerTierV3(
                     tier_level=t.get("tier_level"),
                     tier_name=t.get("tier_name") or "",
-                    requirements=[],
-                    capabilities=[t.get("description")] if t.get("description") else [],
+                    requirements=[str(x) for x in (t.get("requirements") or []) if str(x).strip()],
+                    capabilities=(
+                        [str(x) for x in (t.get("capabilities") or []) if str(x).strip()]
+                        or ([str(t["description"])] if t.get("description") else [])
+                    ),
                     cost_or_limits=t.get("cost_or_limits") or "",
                 )
                 for t in (item.get("tier_system") or [])
@@ -1106,12 +1152,14 @@ def from_legacy_document(document: dict[str, Any]) -> dict[str, list[Any]]:
         "_common_knowledge_baseline": list(data.get("common_knowledge_baseline") or []),
         "_open_decisions": [
             OpenDecision(
-                decision_id=f"dec_{idx:02d}",
+                decision_id=str(item.get("decision_id") or f"dec_{idx:02d}"),
                 question=str(item.get("item") or item.get("field") or ""),
                 reason=str(item.get("reason") or ""),
-                impact="",
+                impact=str(item.get("impact") or ""),
                 importance=str(item.get("importance") or "medium"),
-                related_entity_ids=[],
+                related_entity_ids=[
+                    str(x) for x in (item.get("related_entity_ids") or [])
+                ],
             ).model_dump(mode="json")
             for idx, item in enumerate(data.get("unresolved_items") or [], start=1)
         ],
@@ -1211,7 +1259,11 @@ _LEGACY_FIELD_MAP: dict[str, dict[str, str]] = {
         "name": "name",
         "world_type": "world_type",
         "core_premise": "core_premise",
+        "background": "background",
+        "setting": "setting",
+        "summary": "summary",
         "era": "era",
+        "environment": "environment",
         "civilization": "civilization",
         "spatial_structure": "spatial_structure",
     },
@@ -1342,18 +1394,31 @@ def _patches_from_legacy(document: dict[str, Any]) -> dict[str, list[dict[str, A
     # 世界：单例，从 world 顶层取。
     world = document.get("world") if isinstance(document.get("world"), dict) else {}
     world_patch: dict[str, Any] = {}
+    # 按映射表逐字段取，而不是只认 background/name 两个键：`world_type` /
+    # `era` / `civilization` / `spatial_structure` / `environment` 早就在映射表里
+    # 登记过，但这里漏了就等于「界面上能改、保存后静默丢失」——刷新一次又变回
+    # 旧值，作者会以为是自己没保存上。
+    for legacy_key, target in _LEGACY_FIELD_MAP["worlds"].items():
+        if legacy_key in world:
+            world_patch[target] = world[legacy_key]
     background = world.get("background") or world.get("setting")
-    if background is not None:
-        world_patch["summary"] = background
+    if background is not None and not str(world_patch.get("core_premise") or "").strip():
+        # 老形状没有独立的 `core_premise`，只能从 background 截一段顶上。
+        # 现在 core_premise 是独立字段，作者改过的值不能被 background 覆盖。
         world_patch["core_premise"] = (str(background)[:200] or "").strip()
-    if world.get("name"):
-        world_patch["name"] = world["name"]
     if world_patch:
         world_patch["world_id"] = world.get("world_id") or "world_01"
         out["worlds"].append(world_patch)
 
     for module, array_key in _LEGACY_ARRAY_KEY.items():
         items = document.get(array_key)
+        # 规则在旧形状里挂在 `world.world_rules` 下（v3 里是独立模块）。
+        # 只认顶层 `rules` 的话 `_patches_from_legacy` 对规则永远产出 0 条补丁，
+        # 界面上改规则看着保存成功、刷新一次又复原。
+        if items is None and module == "rules":
+            world_block = document.get("world")
+            if isinstance(world_block, dict):
+                items = world_block.get("world_rules")
         if not isinstance(items, list):
             continue
         mapping = _LEGACY_FIELD_MAP[module]
@@ -1371,10 +1436,7 @@ def _patches_from_legacy(document: dict[str, Any]) -> dict[str, list[dict[str, A
                     # 有的给数组（factions / items 的 `limitations`）。一律 `[str(value)]`
                     # 会把数组变成「一个装着数组 repr 的字符串」，落库后读出来是
                     # `["['资源匮乏…', '规模小…']"]`，界面上就是一串方括号。
-                    if isinstance(value, list):
-                        patch[target] = [str(v) for v in value if str(v).strip()]
-                    else:
-                        patch[target] = [str(value)] if str(value or "").strip() else []
+                    patch[target] = _split_text_list(value)
                 else:
                     patch[target] = value
             if not patch:
@@ -1474,12 +1536,16 @@ async def apply_legacy_document(
                 bible.id,
                 open_decisions=[
                     {
-                        "decision_id": f"dec_{idx:02d}",
+                        "decision_id": str(item.get("decision_id") or f"dec_{idx:02d}"),
                         "question": str(item.get("item") or item.get("field") or ""),
                         "reason": str(item.get("reason") or ""),
-                        "impact": "",
+                        # `impact` / `related_entity_ids` 是正本字段：每次都重建成
+                        # 空串的话，作者在界面上写「这条未决卡住哪些卷」保存一次就没了。
+                        "impact": str(item.get("impact") or ""),
                         "importance": str(item.get("importance") or "medium"),
-                        "related_entity_ids": [],
+                        "related_entity_ids": [
+                            str(x) for x in (item.get("related_entity_ids") or [])
+                        ],
                     }
                     for idx, item in enumerate(unresolved, start=1)
                     if isinstance(item, dict)
@@ -1518,7 +1584,7 @@ async def _update_entity(
     assignments = []
     params: dict[str, Any] = {"bid": bible_id, "eid": eid}
     for column, value in values.items():
-        if column in _JSON_COLUMNS:
+        if _is_json_column(module, column):
             assignments.append(f"{column} = CAST(:{column} AS jsonb)")
             params[column] = None if value is None else json_dumps(value)
         else:
@@ -1551,7 +1617,7 @@ async def _insert_entity(
     if not columns:
         return
     placeholders = [
-        f"CAST(:{column} AS jsonb)" if column in _JSON_COLUMNS else f":{column}"
+        f"CAST(:{column} AS jsonb)" if _is_json_column(module, column) else f":{column}"
         for column in columns
     ]
     params: dict[str, Any] = {"bid": bible_id}

@@ -404,6 +404,8 @@ class WorldRule(BaseModel):
 
 class WorldSetting(BaseModel):
     background: str = ""
+    setting: str = ""
+    summary: str | None = None
     era_and_tech_level: str | None = Field(default=None, exclude=True)
     macro_environment: str = Field(default="", exclude=True)
     world_rules: list[WorldRule] = Field(default_factory=list)
@@ -415,16 +417,11 @@ class WorldSetting(BaseModel):
     #: 老形状写一句人话（"现代"），v3 写 `{name, description}`：两种都要收，
     #: 否则作者写过的时代在拆表/投影时静默消失。
     era: dict[str, Any] | str | None = None
+    #: v3 的 `environment = {description, key_features}`。旧形状只把它拍平成一句
+    #: `macro_environment`，`key_features` 就再也回不去了。
+    environment: dict[str, Any] | None = None
     civilization: dict[str, Any] | None = None
     spatial_structure: dict[str, Any] | None = None
-
-    @property
-    def setting(self) -> str:
-        return self.background
-
-    @setting.setter
-    def setting(self, val: str) -> None:
-        self.background = val
 
     @property
     def apocalypse(self) -> Any:
@@ -438,10 +435,13 @@ class WorldSetting(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def _coerce_setting(cls, data: Any) -> Any:
+        # 老数据只写一段背景：哪一边有值就把另一边补上，避免拆表时出现一半
+        # 有内容、一半空白的「半截世界」。两边都有值时保持原样，不再互相覆盖。
         if isinstance(data, dict):
-            if "setting" in data and not data.get("background"):
+            if data.get("setting") and not data.get("background"):
                 data["background"] = data["setting"]
-            data.pop("setting", None)
+            if data.get("background") and not data.get("setting"):
+                data["setting"] = data["background"]
         return data
 
     @model_validator(mode="after")
@@ -454,6 +454,11 @@ class PowerTier(BaseModel):
     tier_level: int | None = None
     tier_name: str = ""
     description: str = ""
+    #: v3 `bible_power_systems.tier_system` 的原始字段。`description` 是
+    #: `capabilities` 拼出来的一句摘要，只有它的话「这一层要满足什么、能做到
+    #: 什么」在整份重建时会被压成一段话。
+    requirements: list[str] = Field(default_factory=list)
+    capabilities: list[str] = Field(default_factory=list)
     cost_or_limits: str | None = None
 
     @model_validator(mode="before")
@@ -807,11 +812,16 @@ class MysteryEntry(BaseModel):
 
 
 class UnresolvedItem(BaseModel):
+    #: v3 `open_decisions` 的正本 ID 与影响面。不带的话每次整份重建都会重新编号
+    #: （`dec_01`…），契约里指向某条未决的引用会全部指错。
+    decision_id: str = ""
     domain: DomainName = "world"
     item: str = ""
     field: str = ""
     importance: Importance = "medium"
     reason: str = ""
+    impact: str = ""
+    related_entity_ids: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def normalize_fields(self) -> UnresolvedItem:
@@ -1343,7 +1353,9 @@ class OnboardingCompleteRequest(BaseModel):
     length_preset: Literal["compact", "standard", "rich"] = "standard"
     pov_mode: POVMode = "third_limited"
     story_scale: StoryScale = "long"
-    chapter_word_target: int = Field(default=2500, ge=500, le=10000)
+    #: 不给时按平台默认值补（起点 2800 / 番茄 2500），否则非空的默认值会把
+    #: `PLATFORM_CREATION_DEFAULTS` 完全挡住，起点新书的单章目标会静默变成 2500。
+    chapter_word_target: int | None = Field(default=None, ge=500, le=10000)
     word_count_target: int | None = Field(default=800000, ge=1000)
     opening_style: OpeningStyle = "auto"
     #: 故事内核。给了就按它派生闸门条款；不给则退回只有平台不变量的默认契约。

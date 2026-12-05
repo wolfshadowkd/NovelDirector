@@ -1787,6 +1787,8 @@ CREATE TABLE bible_worlds (
     name                       VARCHAR(200) NOT NULL,
     world_type                 VARCHAR(32) NOT NULL DEFAULT 'other',
     core_premise               TEXT NOT NULL,
+    background                 TEXT NOT NULL DEFAULT '',
+    setting                    TEXT NOT NULL DEFAULT '',
     era                        JSONB,
     environment                JSONB,
     civilization               JSONB,

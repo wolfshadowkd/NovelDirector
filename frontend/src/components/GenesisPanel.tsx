@@ -110,7 +110,7 @@ export function GenesisPanel({
           <>
             <div
               className="muted small"
-              style={{ lineHeight: 1.7, marginBottom: 12, color: "#3fb950" }}
+              style={{ lineHeight: 1.7, marginBottom: 12, color: "var(--good)" }}
             >
               Genesis 已冻结：下面是故事开始那一刻的客观状态。之后每一章的变化都以它
               为基准，不再回头修改。

@@ -6,9 +6,13 @@
   --line: #272c35;
   --line-soft: #1f242b;
   --text: #e9e6df;
+  /* 只读值的颜色：比 --text 暗一档，用来区分「能改的」和「只能看的」 */
+  --text-soft: #b3b2ab;
   --muted: #93948f;
   --accent: #c9a96b;
   --accent-soft: rgba(201, 169, 107, 0.14);
+  /* 金色底上的字：白字在 #c9a96b 上只有 2:1，读不清 */
+  --on-accent: #17140d;
   --good: #74bf9c;
   --good-soft: rgba(116, 191, 156, 0.12);
   --bad: #d97c6d;
@@ -608,6 +612,80 @@ button.big {
   color: var(--text);
   border-color: var(--line);
   background: var(--panel-2);
+}
+
+/* 紧凑字段行：嵌在别的卡片里，平时只是一行「标签 / 值」，悬停才浮起。
+   一个角色档案放九张带边框的卡片会套成三层，这里用无边框行把层级压平；
+   点击值即进入编辑，编辑态只留一个「确定」。 */
+.field-inline {
+  position: relative;
+  padding: 5px 8px 6px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  transition: background 0.15s ease, border-color 0.15s ease;
+  min-width: 0;
+}
+
+.field-inline:hover {
+  background: rgba(255, 255, 255, 0.025);
+  border-color: var(--line-soft);
+}
+
+.field-inline.is-editing {
+  background: var(--panel-2);
+  border-color: rgba(201, 169, 107, 0.45);
+}
+
+.field-inline-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 16px;
+}
+
+/* 「能改」的标记：卡片态常驻（一张卡一个，不吵），行内态只在悬停时出现
+   （一个人物档案有十来个字段，常驻会变成一排小铅笔）。 */
+.field-pen {
+  font-size: 10px;
+  line-height: 1;
+  color: var(--accent);
+  opacity: 0.55;
+  flex: 0 0 auto;
+}
+
+.field-inline .field-pen {
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+
+.field-inline:hover .field-pen,
+.field-inline.is-editing .field-pen {
+  opacity: 0.6;
+}
+
+.field-inline-label {
+  font-size: 11px;
+  letter-spacing: 0.02em;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.field-inline-actions {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  transition: opacity 0.15s ease;
+}
+
+.field-inline-hint {
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.4;
+  margin-top: 2px;
 }
 
 .badge {

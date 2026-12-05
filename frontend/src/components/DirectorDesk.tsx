@@ -194,7 +194,7 @@ function PressurePackCard({
 
   const header = (
     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "10px" }}>
-      <span style={{ fontSize: "14px", fontWeight: 600, color: "#e6c387" }}>
+      <span style={{ fontSize: "14px", fontWeight: 600, color: "var(--accent)" }}>
         🗡️ 本章压力包（L1 对抗结构）
       </span>
       <button
@@ -211,18 +211,18 @@ function PressurePackCard({
 
   const shell: React.CSSProperties = {
     background: "#161a22",
-    border: "1px solid #2d3340",
+    border: "1px solid var(--line)",
     borderRadius: "8px",
     padding: "14px 16px",
     marginBottom: "16px",
   };
   const rowLabel: React.CSSProperties = {
     fontSize: "11px",
-    color: "#8b949e",
+    color: "var(--muted)",
     letterSpacing: "0.04em",
     paddingTop: "2px",
   };
-  const rowBody: React.CSSProperties = { fontSize: "12px", color: "#c9d1d9", lineHeight: 1.75 };
+  const rowBody: React.CSSProperties = { fontSize: "12px", color: "var(--text)", lineHeight: 1.75 };
 
   if (!pressure) {
     return (
@@ -248,7 +248,7 @@ function PressurePackCard({
       {header}
 
       {exhausted && (
-        <div style={{ fontSize: "12px", color: "#e74c3c", marginBottom: "10px", lineHeight: 1.7 }}>
+        <div style={{ fontSize: "12px", color: "var(--bad)", marginBottom: "10px", lineHeight: 1.7 }}>
           ⚠️ 本章的牌已打完、升级阶梯也用完了。Director 这一拍只能硬编或重复上一张——
           点上面按钮换一批牌。
         </div>
@@ -258,17 +258,17 @@ function PressurePackCard({
       <div style={{ display: "grid", gridTemplateColumns: "64px minmax(0, 1fr)", gap: "10px", marginBottom: "10px" }}>
         <div style={rowLabel}>对手</div>
         <div style={rowBody}>
-          <div style={{ color: "#f0f6fc", fontWeight: 600 }}>
+          <div style={{ color: "var(--text)", fontWeight: 600 }}>
             {pressure.antagonist_name || "（未命名）"}
             {pressure.antagonist_id && pressure.antagonist_id !== pressure.antagonist_name && (
-              <span style={{ color: "#6e7681", fontWeight: 400, marginLeft: "6px" }}>{pressure.antagonist_id}</span>
+              <span style={{ color: "var(--muted)", fontWeight: 400, marginLeft: "6px" }}>{pressure.antagonist_id}</span>
             )}
           </div>
           {pressure.antagonist_want && (
-            <div style={{ color: "#a9b3c1" }}>要：{pressure.antagonist_want}</div>
+            <div style={{ color: "var(--muted)" }}>要：{pressure.antagonist_want}</div>
           )}
           {pressure.antagonist_intent && (
-            <div style={{ color: "#a9b3c1" }}>本章：{pressure.antagonist_intent}</div>
+            <div style={{ color: "var(--muted)" }}>本章：{pressure.antagonist_intent}</div>
           )}
         </div>
       </div>
@@ -278,26 +278,26 @@ function PressurePackCard({
         <div style={{ display: "grid", gridTemplateColumns: "64px minmax(0, 1fr)", gap: "10px", marginBottom: "10px" }}>
           <div style={rowLabel}>倒计时</div>
           <div style={rowBody}>
-            <div style={{ color: "#f0f6fc", fontWeight: 600 }}>
+            <div style={{ color: "var(--text)", fontWeight: 600 }}>
               {clock.name || clock.clock_id}
-              <span style={{ color: remain <= 0 ? "#e74c3c" : "#e6c387", fontWeight: 600, marginLeft: "8px" }}>
+              <span style={{ color: remain <= 0 ? "var(--bad)" : "var(--accent)", fontWeight: 600, marginLeft: "8px" }}>
                 剩 {remain.toFixed(1)}
                 {total > 0 ? ` / ${total.toFixed(0)}` : ""} 小时
               </span>
             </div>
             {total > 0 && (
-              <div style={{ height: "4px", background: "#232a36", borderRadius: "2px", margin: "6px 0", overflow: "hidden" }}>
+              <div style={{ height: "4px", background: "var(--line)", borderRadius: "2px", margin: "6px 0", overflow: "hidden" }}>
                 <div
                   style={{
                     width: `${pct * 100}%`,
                     height: "100%",
-                    background: pct > 0.4 ? "#d29922" : "#e74c3c",
+                    background: pct > 0.4 ? "var(--warn)" : "var(--bad)",
                   }}
                 />
               </div>
             )}
-            {clock.visible_signal && <div style={{ color: "#8b949e" }}>信号：{clock.visible_signal}</div>}
-            {clock.on_expire && <div style={{ color: "#e67e22" }}>到期：{clock.on_expire}</div>}
+            {clock.visible_signal && <div style={{ color: "var(--muted)" }}>信号：{clock.visible_signal}</div>}
+            {clock.on_expire && <div style={{ color: "var(--warn)" }}>到期：{clock.on_expire}</div>}
           </div>
         </div>
       )}
@@ -306,7 +306,7 @@ function PressurePackCard({
       <div style={{ display: "grid", gridTemplateColumns: "64px minmax(0, 1fr)", gap: "10px", marginBottom: "10px" }}>
         <div style={rowLabel}>
           可打的牌
-          <div style={{ color: usedCount > 0 ? "#e67e22" : "#8b949e" }}>
+          <div style={{ color: usedCount > 0 ? "var(--warn)" : "var(--muted)" }}>
             {usedCount}/{pressure.costs.length}
           </div>
         </div>
@@ -320,23 +320,23 @@ function PressurePackCard({
                 gridTemplateColumns: "76px minmax(0, 1fr)",
                 gap: "8px",
                 padding: "6px 8px",
-                background: c.spent ? "#141821" : "#10141b",
-                border: `1px solid ${c.spent ? "#242b36" : "#232a36"}`,
+                background: c.spent ? "#141821" : "var(--bg)",
+                border: `1px solid ${c.spent ? "var(--line-soft)" : "var(--line)"}`,
                 borderRadius: "6px",
                 opacity: c.spent ? 0.55 : 1,
                 fontSize: "12px",
                 lineHeight: 1.7,
               }}
             >
-              <div style={{ color: c.spent ? "#6e7681" : "#e6c387", fontFamily: "ui-monospace, monospace" }}>
+              <div style={{ color: c.spent ? "var(--muted)" : "var(--accent)", fontFamily: "ui-monospace, monospace" }}>
                 {c.cost_id || "—"}
-                {c.spent && <div style={{ color: "#6e7681", fontSize: "11px" }}>已用</div>}
+                {c.spent && <div style={{ color: "var(--muted)", fontSize: "11px" }}>已用</div>}
               </div>
-              <div style={{ minWidth: 0, color: c.spent ? "#8b949e" : "#c9d1d9" }}>
+              <div style={{ minWidth: 0, color: c.spent ? "var(--muted)" : "var(--text)" }}>
                 <div style={{ textDecoration: c.spent ? "line-through" : "none" }}>{c.cost}</div>
-                <div style={{ color: "#8b949e", fontSize: "11px" }}>
+                <div style={{ color: "var(--muted)", fontSize: "11px" }}>
                   {c.action && <>触发：{c.action}　</>}
-                  {c.irreversible && <span style={{ color: "#e74c3c" }}>不可逆</span>}
+                  {c.irreversible && <span style={{ color: "var(--bad)" }}>不可逆</span>}
                 </div>
               </div>
             </div>
@@ -350,15 +350,15 @@ function PressurePackCard({
           <div style={rowLabel}>已打过</div>
           <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
             {pressure.spent.map((s, i) => (
-              <div key={`spent-${s.turn_no}-${i}`} style={{ fontSize: "12px", color: "#8b949e", lineHeight: 1.7 }}>
-                <span style={{ color: "#e6c387", marginRight: "6px" }}>T{s.turn_no}</span>
+              <div key={`spent-${s.turn_no}-${i}`} style={{ fontSize: "12px", color: "var(--muted)", lineHeight: 1.7 }}>
+                <span style={{ color: "var(--accent)", marginRight: "6px" }}>T{s.turn_no}</span>
                 {s.actor || "—"} / {s.method || "—"} / {s.cost || "—"}
               </div>
             ))}
             {/* 早期账本只存了模型写的描述文本，没存代价 id，对不上具体牌面。
                 这里如实说明，否则「已打过 1」配「已用 0/2」看起来像记账坏了。 */}
             {pressure.spent.length > usedCount && (
-              <div style={{ fontSize: "11px", color: "#6e7681", lineHeight: 1.7 }}>
+              <div style={{ fontSize: "11px", color: "var(--muted)", lineHeight: 1.7 }}>
                 其中 {pressure.spent.length - usedCount} 条是早期记录（只存描述文本、没有代价 id），
                 对不上具体牌面；之后的回合会按 id 记账。
               </div>
@@ -371,13 +371,13 @@ function PressurePackCard({
       {pressure.next_escalation && (
         <div style={{ display: "grid", gridTemplateColumns: "64px minmax(0, 1fr)", gap: "10px", marginBottom: "10px" }}>
           <div style={rowLabel}>下一级</div>
-          <div style={{ ...rowBody, color: "#f0d5a3" }}>
-            <span style={{ color: "#d29922", fontWeight: 600 }}>L{pressure.next_escalation.level}</span>{" "}
+          <div style={{ ...rowBody, color: "var(--accent)" }}>
+            <span style={{ color: "var(--warn)", fontWeight: 600 }}>L{pressure.next_escalation.level}</span>{" "}
             {pressure.next_escalation.new_pressure}
             {pressure.next_escalation.new_cost && (
-              <span style={{ color: "#8b949e" }}>（同时新增代价：{pressure.next_escalation.new_cost}）</span>
+              <span style={{ color: "var(--muted)" }}>（同时新增代价：{pressure.next_escalation.new_cost}）</span>
             )}
-            <div style={{ color: "#6e7681", fontSize: "11px" }}>
+            <div style={{ color: "var(--muted)", fontSize: "11px" }}>
               触发：{pressure.next_escalation.trigger || "本章常规代价用完"}
               {pressure.escalation_ladder.length > 1 && `　共 ${pressure.escalation_ladder.length} 级`}
             </div>
@@ -389,13 +389,13 @@ function PressurePackCard({
       {pressure.required_material.length > 0 && (
         <div style={{ display: "grid", gridTemplateColumns: "64px minmax(0, 1fr)", gap: "10px", marginBottom: "6px" }}>
           <div style={rowLabel}>必现物</div>
-          <div style={{ ...rowBody, color: "#a9b3c1" }}>{pressure.required_material.join("、")}</div>
+          <div style={{ ...rowBody, color: "var(--muted)" }}>{pressure.required_material.join("、")}</div>
         </div>
       )}
       {pressure.kill_rules.length > 0 && (
         <div style={{ display: "grid", gridTemplateColumns: "64px minmax(0, 1fr)", gap: "10px" }}>
           <div style={rowLabel}>环境压力</div>
-          <div style={{ ...rowBody, color: "#8b949e", fontSize: "11px" }}>
+          <div style={{ ...rowBody, color: "var(--muted)", fontSize: "11px" }}>
             {pressure.kill_rules.join("　·　")}
           </div>
         </div>
@@ -1117,9 +1117,9 @@ export function DirectorDesk({
           {notice && <p className="notice-box" style={{ marginBottom: 12 }}>{notice}</p>}
 
           {/* V3 Execution Action Header */}
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: "16px", background: "#161920", padding: "10px 14px", borderRadius: "8px", border: "1px solid #282f3a" }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: "16px", background: "var(--bg-soft)", padding: "10px 14px", borderRadius: "8px", border: "1px solid var(--line)" }}>
             <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
-              <span style={{ fontWeight: 600, color: "#d4af37", fontSize: "14px" }}>
+              <span style={{ fontWeight: 600, color: "var(--accent)", fontSize: "14px" }}>
                 🚀 动态场景回合推演台 (Director v3.0)
               </span>
               <span className="muted small" style={{ borderLeft: "1px solid #333", paddingLeft: "10px" }}>
@@ -1135,10 +1135,10 @@ export function DirectorDesk({
                 style={{
                   background:
                     execCtx.status === "finalized" || chapter.status === "finalized"
-                      ? "#21262d"
-                      : "linear-gradient(135deg, #d4af37, #aa8010)",
+                      ? "var(--line-soft)"
+                      : "linear-gradient(135deg, var(--accent), #a8894f)",
                   border: "none",
-                  color: execCtx.status === "finalized" || chapter.status === "finalized" ? "#8b949e" : "#111",
+                  color: execCtx.status === "finalized" || chapter.status === "finalized" ? "var(--muted)" : "#111",
                   fontWeight: 700,
                 }}
               >
@@ -1155,7 +1155,7 @@ export function DirectorDesk({
 
           <div className="v3-execution-container">
               {execLoading && !execCtx && (
-                <div style={{ textAlign: "center", padding: "40px 20px", background: "#161920", borderRadius: "8px", border: "1px dashed #c9a96b", marginBottom: "16px" }}>
+                <div style={{ textAlign: "center", padding: "40px 20px", background: "var(--bg-soft)", borderRadius: "8px", border: "1px dashed #c9a96b", marginBottom: "16px" }}>
                   <Spinner
                     label={
                       chapter.status === "finalized"
@@ -1172,8 +1172,8 @@ export function DirectorDesk({
               )}
 
               {execError && !execCtx && (
-                <div style={{ textAlign: "center", padding: "30px 20px", background: "#1c1414", borderRadius: "8px", border: "1px solid #e74c3c", marginBottom: "16px" }}>
-                  <p style={{ color: "#e74c3c", fontWeight: 600, margin: "0 0 12px" }}>⚠️ 加载推演上下文失败：{execError}</p>
+                <div style={{ textAlign: "center", padding: "30px 20px", background: "rgba(217, 124, 109, 0.10)", borderRadius: "8px", border: "1px solid var(--bad)", marginBottom: "16px" }}>
+                  <p style={{ color: "var(--bad)", fontWeight: 600, margin: "0 0 12px" }}>⚠️ 加载推演上下文失败：{execError}</p>
                   <button type="button" className="primary small" onClick={loadExecutionContext}>
                     🔄 重试加载推演台
                   </button>
@@ -1182,10 +1182,10 @@ export function DirectorDesk({
 
               {/* 引力坐标系与时钟标头 */}
               {execCtx && (
-                <div style={{ background: "#1a1e27", border: "1px solid #c9a96b", borderRadius: "8px", padding: "16px", marginBottom: "16px" }}>
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", borderBottom: "1px solid #2d3340", paddingBottom: "10px", marginBottom: "10px" }}>
+                <div style={{ background: "var(--panel)", border: "1px solid #c9a96b", borderRadius: "8px", padding: "16px", marginBottom: "16px" }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", borderBottom: "1px solid var(--line)", paddingBottom: "10px", marginBottom: "10px" }}>
                     <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
-                      <span style={{ fontSize: "16px", fontWeight: 700, color: "#d4af37" }}>
+                      <span style={{ fontSize: "16px", fontWeight: 700, color: "var(--accent)" }}>
                         🎯 回合坐标：第 {execCtx.current_turn} / {execCtx.estimated_turns} 回合
                       </span>
                       {execCtx.current_turn >= execCtx.estimated_turns && (
@@ -1200,7 +1200,7 @@ export function DirectorDesk({
                         {execCtx.prose_rendered === false ? (
                           <>
                             已规划: <b>{execCtx.scene_summaries?.length ?? 0} 个场景</b>
-                            <span style={{ color: "#7d8590" }}>
+                            <span style={{ color: "var(--muted)" }}>
                               （摘要 {execCtx.current_chars} 字，正文待整章渲染）
                             </span>
                           </>
@@ -1208,7 +1208,7 @@ export function DirectorDesk({
                           <>
                             已生成: <b>{execCtx.current_chars} / {execCtx.target_word_count} 字</b>
                             {typeof execCtx.current_hanzi === "number" && execCtx.current_hanzi > 0 && (
-                              <span style={{ color: "#7d8590" }}>（读者口径 {execCtx.current_hanzi} 汉字）</span>
+                              <span style={{ color: "var(--muted)" }}>（读者口径 {execCtx.current_hanzi} 汉字）</span>
                             )}
                           </>
                         )}
@@ -1217,12 +1217,12 @@ export function DirectorDesk({
                   </div>
 
                   <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "12px", fontSize: "13px", marginBottom: "12px" }}>
-                    <div style={{ background: "#13161c", padding: "8px 12px", borderRadius: "6px" }}>
-                      <span style={{ color: "#d4af37", fontWeight: 600 }}>🎨 自由推演空间：</span>
+                    <div style={{ background: "var(--bg-soft)", padding: "8px 12px", borderRadius: "6px" }}>
+                      <span style={{ color: "var(--accent)", fontWeight: 600 }}>🎨 自由推演空间：</span>
                       <span style={{ color: "#ccc" }}>{execCtx.freedom_space || "作者与导演临场博弈策略"}</span>
                     </div>
-                    <div style={{ background: "#13161c", padding: "8px 12px", borderRadius: "6px" }}>
-                      <span style={{ color: "#e67e22", fontWeight: 600 }}>🪝 章末引力钩子：</span>
+                    <div style={{ background: "var(--bg-soft)", padding: "8px 12px", borderRadius: "6px" }}>
+                      <span style={{ color: "var(--warn)", fontWeight: 600 }}>🪝 章末引力钩子：</span>
                       <span style={{ color: "#ccc" }}>{execCtx.exit_hook?.hook_target || "向下一章抛出悬念"}</span>
                     </div>
                   </div>
@@ -1232,12 +1232,12 @@ export function DirectorDesk({
                     <div className="muted small" style={{ marginBottom: "6px" }}>📍 章节有序路标引力：</div>
                     <div style={{ display: "flex", flexWrap: "wrap", gap: "8px" }}>
                       {execCtx.completed_waypoints && execCtx.completed_waypoints.map((wp, i) => (
-                        <span key={`comp-${i}`} style={{ background: "rgba(46, 204, 113, 0.15)", border: "1px solid #2ecc71", color: "#2ecc71", padding: "4px 8px", borderRadius: "4px", fontSize: "12px" }}>
+                        <span key={`comp-${i}`} style={{ background: "rgba(116, 191, 156, 0.15)", border: "1px solid var(--good)", color: "var(--good)", padding: "4px 8px", borderRadius: "4px", fontSize: "12px" }}>
                           ✅ [路标{wp.order}] {wp.objective}
                         </span>
                       ))}
                       {execCtx.pending_waypoints && execCtx.pending_waypoints.map((wp, i) => (
-                        <span key={`pend-${i}`} style={{ background: "rgba(241, 196, 15, 0.15)", border: "1px solid #f1c40f", color: "#f1c40f", padding: "4px 8px", borderRadius: "4px", fontSize: "12px" }}>
+                        <span key={`pend-${i}`} style={{ background: "rgba(212, 169, 85, 0.15)", border: "1px solid var(--warn)", color: "var(--warn)", padding: "4px 8px", borderRadius: "4px", fontSize: "12px" }}>
                           ⏳ [路标{wp.order}] {wp.objective} {wp.unlocks_timeline_guard ? `(🔒 解锁: ${wp.unlocks_timeline_guard})` : ""}
                         </span>
                       ))}
@@ -1249,14 +1249,14 @@ export function DirectorDesk({
               {/* 章节策略（P2/P3）：先定「这一章怎么论证」，再逐场设计场景。
                   没有策略层时，三个选项只能靠局部爽感取胜，整章方向没人负责。 */}
               {execCtx && execCtx.chapter_strategy && (
-                <div style={{ background: "#151a24", border: "1px solid #3d6ea5", borderRadius: "8px", padding: "14px 16px", marginBottom: "16px" }}>
+                <div style={{ background: "var(--panel)", border: "1px solid var(--accent)", borderRadius: "8px", padding: "14px 16px", marginBottom: "16px" }}>
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "10px" }}>
-                    <span style={{ fontSize: "14px", fontWeight: 600, color: "#7fb3e8" }}>
+                    <span style={{ fontSize: "14px", fontWeight: 600, color: "var(--accent)" }}>
                       🧭 本章策略
                       {execCtx.strategy_source === "derived" ? (
-                        <span style={{ color: "#8b949e", fontWeight: 400 }}>（蓝图派生，尚未选定）</span>
+                        <span style={{ color: "var(--muted)", fontWeight: 400 }}>（蓝图派生，尚未选定）</span>
                       ) : (
-                        <span style={{ color: "#2ecc71", fontWeight: 400 }}>（已选定）</span>
+                        <span style={{ color: "var(--good)", fontWeight: 400 }}>（已选定）</span>
                       )}
                     </span>
                     <div style={{ display: "flex", gap: "8px" }}>
@@ -1293,7 +1293,7 @@ export function DirectorDesk({
                   {execCtx.strategy_pending_selection && (execCtx.strategy_options?.length ?? 0) === 0 ? (
                     // 还没生成过三组策略。这里**不自动生成**——打开导演台只是一次读库，
                     // 三组策略要由作者点按钮才跑（一次调用 3~5 分钟）。
-                    <div style={{ textAlign: "center", padding: "20px 16px", background: "#10141b", borderRadius: "6px", border: "1px dashed #3a4253" }}>
+                    <div style={{ textAlign: "center", padding: "20px 16px", background: "var(--bg)", borderRadius: "6px", border: "1px dashed var(--line)" }}>
                       <p className="muted" style={{ margin: "0 0 12px", fontSize: "12px", lineHeight: 1.8 }}>
                         本章还没定策略。先让导演台出 3 组「这一章怎么论证」的方案
                         （目标 / 冲突 / 锚点 / 场景功能位，不含任何情节），选定之后再逐场构思场景。
@@ -1311,10 +1311,10 @@ export function DirectorDesk({
                       {(execCtx.strategy_options ?? []).map((s) => (
                         <div
                           key={s.strategy_id}
-                          style={{ background: "#10141b", border: "1px solid #2d3340", borderRadius: "6px", padding: "12px" }}
+                          style={{ background: "var(--bg)", border: "1px solid var(--line)", borderRadius: "6px", padding: "12px" }}
                         >
                           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "6px" }}>
-                            <span style={{ fontWeight: 600, color: "#e6c387" }}>
+                            <span style={{ fontWeight: 600, color: "var(--accent)" }}>
                               {s.strategy_id}「{s.title || s.chapter_goal}」
                             </span>
                             <button
@@ -1326,25 +1326,25 @@ export function DirectorDesk({
                               {strategyBusy === s.strategy_id ? <Spinner label="应用中…" /> : "选定这组"}
                             </button>
                           </div>
-                          <div style={{ fontSize: "12px", color: "#c9d1d9", lineHeight: 1.8 }}>
+                          <div style={{ fontSize: "12px", color: "var(--text)", lineHeight: 1.8 }}>
                             <div>🎯 目标：{s.chapter_goal}</div>
                             <div>⚔️ 冲突：{s.central_conflict}</div>
                             <div>
                               🎬 {s.scene_budget} 场：
                               {(s.slot_plan ?? s.scene_slots).map((slot) => (
-                                <span key={slot.index} style={{ marginLeft: "6px", color: "#7fb3e8" }}>
+                                <span key={slot.index} style={{ marginLeft: "6px", color: "var(--accent)" }}>
                                   {slot.index}.{slot.label ?? slot.kind}
                                 </span>
                               ))}
                             </div>
-                            {s.divergence && <div style={{ color: "#8b949e" }}>↳ {s.divergence}</div>}
-                            {s.risk && <div style={{ color: "#e67e22" }}>⚠️ {s.risk}</div>}
+                            {s.divergence && <div style={{ color: "var(--muted)" }}>↳ {s.divergence}</div>}
+                            {s.risk && <div style={{ color: "var(--warn)" }}>⚠️ {s.risk}</div>}
                           </div>
                         </div>
                       ))}
                     </div>
                   ) : (
-                    <div style={{ fontSize: "12px", color: "#c9d1d9", lineHeight: 1.8 }}>
+                    <div style={{ fontSize: "12px", color: "var(--text)", lineHeight: 1.8 }}>
                       <div>
                         🎯 目标：<b>{execCtx.chapter_strategy.chapter_goal}</b>
                       </div>
@@ -1365,8 +1365,8 @@ export function DirectorDesk({
                                 marginLeft: "6px",
                                 padding: "1px 6px",
                                 borderRadius: "4px",
-                                border: `1px solid ${active ? "#d4af37" : "#2d3340"}`,
-                                color: active ? "#d4af37" : "#7d8590",
+                                border: `1px solid ${active ? "var(--accent)" : "var(--line)"}`,
+                                color: active ? "var(--accent)" : "var(--muted)",
                               }}
                             >
                               {slot.index}.{slot.label ?? slot.kind}
@@ -1381,12 +1381,12 @@ export function DirectorDesk({
                           {execCtx.anchor_states!.map((a) => {
                             const tone =
                               a.status === "fulfilled"
-                                ? "#2ecc71"
+                                ? "var(--good)"
                                 : a.status === "due"
-                                  ? "#f1c40f"
+                                  ? "var(--warn)"
                                   : a.status === "missed"
-                                    ? "#e74c3c"
-                                    : "#7d8590";
+                                    ? "var(--bad)"
+                                    : "var(--muted)";
                             const label =
                               a.status === "fulfilled"
                                 ? "已落地"
@@ -1404,7 +1404,7 @@ export function DirectorDesk({
                         </div>
                       )}
                       {execCtx.anchor_closure && !execCtx.anchor_closure.all_must_hit_landed && (
-                        <div style={{ marginTop: "6px", color: "#e67e22" }}>
+                        <div style={{ marginTop: "6px", color: "var(--warn)" }}>
                           🪝 没拿到（转成章末压力）：
                           {execCtx.anchor_closure.carried_to_hook
                             .map((x) => x.label || x.anchor_id)
@@ -1418,8 +1418,8 @@ export function DirectorDesk({
 
               {/* 针对性提示：409 的具体原因（哪一拍重复了 / 版本已过期） */}
               {execHint && (
-                <div style={{ background: "#241d10", border: "1px solid #d29922", borderRadius: "8px", padding: "12px 16px", marginBottom: "16px", display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: "12px" }}>
-                  <div style={{ fontSize: "13px", color: "#f0d5a3", lineHeight: 1.7 }}>{execHint}</div>
+                <div style={{ background: "#241d10", border: "1px solid var(--warn)", borderRadius: "8px", padding: "12px 16px", marginBottom: "16px", display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: "12px" }}>
+                  <div style={{ fontSize: "13px", color: "var(--accent)", lineHeight: 1.7 }}>{execHint}</div>
                   <button type="button" className="ghost small" onClick={() => setExecHint(null)}>
                     知道了
                   </button>
@@ -1438,8 +1438,8 @@ export function DirectorDesk({
 
               {/* 本章节拍账本：让作者一眼看到"已经演过什么"，也是判重的依据 */}
               {execCtx && execCtx.beats && execCtx.beats.length > 0 && (
-                <div style={{ background: "#141820", border: "1px solid #2b313d", borderRadius: "8px", padding: "14px 16px", marginBottom: "16px" }}>
-                  <div style={{ fontSize: "14px", fontWeight: 600, color: "#e6c387", marginBottom: "8px" }}>
+                <div style={{ background: "var(--panel)", border: "1px solid var(--line)", borderRadius: "8px", padding: "14px 16px", marginBottom: "16px" }}>
+                  <div style={{ fontSize: "14px", fontWeight: 600, color: "var(--accent)", marginBottom: "8px" }}>
                     🧭 本章已演过的拍（{execCtx.beats.length}）
                   </div>
                   <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
@@ -1453,19 +1453,19 @@ export function DirectorDesk({
                           gridTemplateColumns: "56px minmax(0, 1fr)",
                           gap: "10px",
                           padding: "8px 10px",
-                          background: "#10141b",
-                          border: "1px solid #232a36",
+                          background: "var(--bg)",
+                          border: "1px solid var(--line)",
                           borderRadius: "6px",
                           fontSize: "12px",
                           lineHeight: 1.75,
                         }}
                       >
-                        <div style={{ textAlign: "center", borderRight: "1px solid #232a36", paddingRight: "8px" }}>
-                          <div style={{ color: "#e6c387", fontWeight: 700 }}>T{b.turn_no}</div>
+                        <div style={{ textAlign: "center", borderRight: "1px solid var(--line)", paddingRight: "8px" }}>
+                          <div style={{ color: "var(--accent)", fontWeight: 700 }}>T{b.turn_no}</div>
                           <div
                             title={b.actor}
                             style={{
-                              color: "#8b949e",
+                              color: "var(--muted)",
                               overflow: "hidden",
                               textOverflow: "ellipsis",
                               whiteSpace: "nowrap",
@@ -1474,10 +1474,10 @@ export function DirectorDesk({
                             {b.actor || "—"}
                           </div>
                         </div>
-                        <div style={{ minWidth: 0, color: "#c9d1d9" }}>
-                          <div style={{ color: "#e6e6e6" }}>{b.action || "（未标注）"}</div>
-                          <div style={{ color: "#8b949e" }}>↳ 结果：{b.result || "（未记录）"}</div>
-                          <div style={{ color: "#e67e22" }}>↳ 代价：{b.cost || "无"}</div>
+                        <div style={{ minWidth: 0, color: "var(--text)" }}>
+                          <div style={{ color: "var(--text)" }}>{b.action || "（未标注）"}</div>
+                          <div style={{ color: "var(--muted)" }}>↳ 结果：{b.result || "（未记录）"}</div>
+                          <div style={{ color: "var(--warn)" }}>↳ 代价：{b.cost || "无"}</div>
                         </div>
                       </div>
                     ))}
@@ -1490,10 +1490,10 @@ export function DirectorDesk({
 
               {/* needs_human：闸门两轮不过，停在这里等作者决策 */}
               {execCtx && execCtx.status === "needs_human" && (
-                <div style={{ background: "#241416", border: "1px solid #e74c3c", borderRadius: "8px", padding: "16px", marginBottom: "16px" }}>
+                <div style={{ background: "rgba(217, 124, 109, 0.10)", border: "1px solid var(--bad)", borderRadius: "8px", padding: "16px", marginBottom: "16px" }}>
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "10px" }}>
                     <div>
-                      <h3 style={{ margin: 0, color: "#ff7b72", fontSize: "15px" }}>
+                      <h3 style={{ margin: 0, color: "var(--bad)", fontSize: "15px" }}>
                         🛑 本章质量闸门未通过，需要你来定夺
                       </h3>
                       <p className="muted small" style={{ margin: "4px 0 0" }}>
@@ -1505,13 +1505,13 @@ export function DirectorDesk({
                       className="ghost"
                       onClick={() => void handleOverrideGate()}
                       disabled={!!execBusy}
-                      style={{ borderColor: "#e74c3c", color: "#ff7b72" }}
+                      style={{ borderColor: "var(--bad)", color: "var(--bad)" }}
                     >
                       {execBusy === "override" ? <Spinner label="放行中…" /> : "🔓 人工放行（需填理由）"}
                     </button>
                   </div>
                   {execCtx.gate_detail?.override && (
-                    <div className="muted small" style={{ color: "#2ecc71" }}>
+                    <div className="muted small" style={{ color: "var(--good)" }}>
                       ✅ 已人工放行：{String(execCtx.gate_detail.override.reason ?? "")}
                     </div>
                   )}
@@ -1520,9 +1520,9 @@ export function DirectorDesk({
 
               {/* 闸门缺项清单：来自 409 details 或视图 gate_detail */}
               {failedChecks.length > 0 && (
-                <div style={{ background: "#1c1414", border: "1px solid #e74c3c", borderRadius: "8px", padding: "16px", marginBottom: "16px" }}>
+                <div style={{ background: "rgba(217, 124, 109, 0.10)", border: "1px solid var(--bad)", borderRadius: "8px", padding: "16px", marginBottom: "16px" }}>
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "10px" }}>
-                    <h3 style={{ margin: 0, color: "#ff7b72", fontSize: "15px" }}>
+                    <h3 style={{ margin: 0, color: "var(--bad)", fontSize: "15px" }}>
                       🚧 未通过的检查项（{failedChecks.length}）
                     </h3>
                     {gateDetail?.route && (
@@ -1531,16 +1531,16 @@ export function DirectorDesk({
                   </div>
                   <ul style={{ margin: 0, paddingLeft: "20px", lineHeight: 1.9, fontSize: "13px" }}>
                     {failedChecks.map((check, idx) => (
-                      <li key={`${check.check_id}-${idx}`} style={{ color: "#ffb3ad" }}>
+                      <li key={`${check.check_id}-${idx}`} style={{ color: "var(--bad)" }}>
                         <b>{check.check_id}</b> —{" "}
                         {CHECK_LABEL[check.check_id] ?? check.question ?? "见审查报告"}
                         {check.evidence && (
-                          <div style={{ color: "#ffb3ad", opacity: 0.85, fontSize: "12px", marginTop: 2 }}>
+                          <div style={{ color: "var(--bad)", opacity: 0.85, fontSize: "12px", marginTop: 2 }}>
                             证据：{check.evidence}
                           </div>
                         )}
                         {check.fix && (
-                          <div style={{ color: "#f0d5a3", fontSize: "12px", marginTop: 2 }}>
+                          <div style={{ color: "var(--accent)", fontSize: "12px", marginTop: 2 }}>
                             怎么改：{check.fix}
                           </div>
                         )}
@@ -1548,7 +1548,7 @@ export function DirectorDesk({
                     ))}
                   </ul>
                   {(gateDetail?.must_add?.length ?? 0) > 0 && (
-                    <div style={{ marginTop: "10px", fontSize: "13px", color: "#f0d5a3" }}>
+                    <div style={{ marginTop: "10px", fontSize: "13px", color: "var(--accent)" }}>
                       <b>必须补上的内容：</b>
                       <ul style={{ margin: "4px 0 0", paddingLeft: "20px", lineHeight: 1.8 }}>
                         {gateDetail!.must_add!.map((m, i) => (
@@ -1567,15 +1567,15 @@ export function DirectorDesk({
 
               {execCtx && execCtx.turn_history && execCtx.turn_history.length > 0 && (
                 <div style={{ display: "flex", flexDirection: "column", gap: "16px", marginBottom: "20px" }}>
-                  <div style={{ fontSize: "14px", fontWeight: 600, color: "#e6c387" }}>
+                  <div style={{ fontSize: "14px", fontWeight: 600, color: "var(--accent)" }}>
                     📖 本章已生成场景流 ({execCtx.turn_history.length} 个回合)
                   </div>
                   {execCtx.turn_history.map((th) => (
-                    <div key={th.turn_no} style={{ background: "#181b22", border: "1px solid #2b313d", borderRadius: "8px", padding: "16px" }}>
-                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", borderBottom: "1px solid #2a2f3a", paddingBottom: "8px", marginBottom: "12px" }}>
+                    <div key={th.turn_no} style={{ background: "var(--panel)", border: "1px solid var(--line)", borderRadius: "8px", padding: "16px" }}>
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", borderBottom: "1px solid var(--line-soft)", paddingBottom: "8px", marginBottom: "12px" }}>
                         <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
                           <Badge tone="accent">第 {th.turn_no} 回合</Badge>
-                          <b style={{ fontSize: "15px", color: "#e6c387" }}>{th.selected_option?.title || `回合 ${th.turn_no}`}</b>
+                          <b style={{ fontSize: "15px", color: "var(--accent)" }}>{th.selected_option?.title || `回合 ${th.turn_no}`}</b>
                           <span className="muted small">📍 {th.selected_option?.scene_location || "现场"}</span>
                         </div>
                         <span className="muted small">{th.word_count} 字</span>
@@ -1587,7 +1587,7 @@ export function DirectorDesk({
                           📖 <b>Canon 事实记录：</b> {th.timeline_summary}
                         </div>
                       )}
-                      <div style={{ lineHeight: 1.8, fontSize: "14px", color: "#cfd3dc", whiteSpace: "pre-wrap" }}>
+                      <div style={{ lineHeight: 1.8, fontSize: "14px", color: "var(--text)", whiteSpace: "pre-wrap" }}>
                         {th.scene_text}
                       </div>
                     </div>
@@ -1597,10 +1597,10 @@ export function DirectorDesk({
 
               {/* 质量闸门报告与终审区 (Quality Gate & Reviewer v3.0) */}
               {execCtx && (execCtx.status === "turns_completed" || execCtx.status === "finalized" || execCtx.status === "needs_human" || execCtx.review_result) && (
-                <div style={{ background: "#161920", border: "1px solid #d4af37", borderRadius: "8px", padding: "18px", marginBottom: "20px" }}>
+                <div style={{ background: "var(--bg-soft)", border: "1px solid var(--accent)", borderRadius: "8px", padding: "18px", marginBottom: "20px" }}>
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "14px" }}>
                     <div>
-                      <h3 style={{ margin: 0, color: "#d4af37" }}>🏆 全章质量闸门报告 (Reviewer v3.0 & ChapterEditor)</h3>
+                      <h3 style={{ margin: 0, color: "var(--accent)" }}>🏆 全章质量闸门报告 (Reviewer v3.0 & ChapterEditor)</h3>
                       <p className="muted small" style={{ margin: "4px 0 0" }}>
                         9 项「是 / 否」二值清单 + 可验证原文证据。不看 0~10 分——分数会漂，证据不会。
                       </p>
@@ -1625,7 +1625,7 @@ export function DirectorDesk({
                     <div
                       style={{
                         background: "#1b1a14",
-                        border: "1px solid #d4af37",
+                        border: "1px solid var(--accent)",
                         borderRadius: "6px",
                         padding: "12px 14px",
                         marginBottom: "14px",
@@ -1641,7 +1641,7 @@ export function DirectorDesk({
                         }}
                       >
                         <div style={{ minWidth: 0 }}>
-                          <b style={{ color: "#e6c387", fontSize: "14px" }}>✨ AI 一键精修</b>
+                          <b style={{ color: "var(--accent)", fontSize: "14px" }}>✨ AI 一键精修</b>
                           <div className="muted small" style={{ marginTop: "2px", lineHeight: 1.65 }}>
                             把下面 {refineTargets.length} 项未过问题一次性交给编辑：
                             先补缺的戏 → 把字数补到目标区间（±10%）→ 再改说明 → 最后删水。
@@ -1662,13 +1662,13 @@ export function DirectorDesk({
                         </button>
                       </div>
                       {gateDetail?.route && gateDetail.route !== "editor" && (
-                        <div className="muted small" style={{ marginTop: "8px", color: "#d29922" }}>
+                        <div className="muted small" style={{ marginTop: "8px", color: "var(--warn)" }}>
                           病灶在{ROUTE_LABEL[gateDetail.route] ?? gateDetail.route}：AI 会在正文里尽力补写，
                           但结构层缺的戏若补不出来，仍应按上面的路由回上游重出。
                         </div>
                       )}
                       {refineError && (
-                        <div style={{ marginTop: "8px", fontSize: "12px", color: "#ff7b72", lineHeight: 1.6 }}>
+                        <div style={{ marginTop: "8px", fontSize: "12px", color: "var(--bad)", lineHeight: 1.6 }}>
                           ⚠️ {refineError}
                         </div>
                       )}
@@ -1681,16 +1681,16 @@ export function DirectorDesk({
                     const ok = r.verdict_after === "PASS";
                     const broken = r.verdict_after === "REVIEW_FAILED";
                     const tone = !r.changed
-                      ? "#d29922"
+                      ? "var(--warn)"
                       : ok
-                        ? "#2ecc71"
+                        ? "var(--good)"
                         : broken
-                          ? "#d29922"
-                          : "#e67e22";
+                          ? "var(--warn)"
+                          : "var(--warn)";
                     return (
                       <div
                         style={{
-                          background: "#1a1e27",
+                          background: "var(--panel)",
                           border: `1px solid ${tone}`,
                           borderRadius: "6px",
                           padding: "10px 12px",
@@ -1718,7 +1718,7 @@ export function DirectorDesk({
                             {r.cold_verdict ? ` · 冷读者 ${r.cold_verdict}` : ""}
                           </span>
                         </div>
-                        <div style={{ color: "#c9d1d9", marginTop: "6px", lineHeight: 1.7 }}>
+                        <div style={{ color: "var(--text)", marginTop: "6px", lineHeight: 1.7 }}>
                           {r.note}
                         </div>
                         {r.targeted_checks.length > 0 && (
@@ -1739,7 +1739,7 @@ export function DirectorDesk({
                               ? `，丢弃 ${r.edits_skipped!.length} 处（锚点在正文里找不到）`
                               : ""}
                             {(r.edits_applied?.length ?? 0) > 0 && (
-                              <span style={{ color: "#7d8590" }}>
+                              <span style={{ color: "var(--muted)" }}>
                                 {" "}
                                 ·{" "}
                                 {r.edits_applied!
@@ -1751,7 +1751,7 @@ export function DirectorDesk({
                           </div>
                         )}
                         {r.mode === "whole_text" && r.changed && (
-                          <div className="small" style={{ marginTop: "4px", color: "#d29922" }}>
+                          <div className="small" style={{ marginTop: "4px", color: "var(--warn)" }}>
                             📝 兜底全文重写
                             {(r.off_target?.length ?? 0) > 0
                               ? ` · 检测到 ${r.off_target!.length} 处病灶外改动（见下）`
@@ -1762,13 +1762,13 @@ export function DirectorDesk({
                           <details style={{ marginTop: "6px" }}>
                             <summary
                               className="small"
-                              style={{ cursor: "pointer", color: "#d29922" }}
+                              style={{ cursor: "pointer", color: "var(--warn)" }}
                             >
                               查看被改到、但没有任何检查项指向的句子
                             </summary>
                             <ul
                               className="small"
-                              style={{ margin: "6px 0 0", paddingLeft: "18px", color: "#9aa4b2" }}
+                              style={{ margin: "6px 0 0", paddingLeft: "18px", color: "var(--muted)" }}
                             >
                               {r.off_target!.map((s, i) => (
                                 <li key={i} style={{ marginBottom: "2px" }}>
@@ -1791,29 +1791,29 @@ export function DirectorDesk({
                             <div
                               key={c.check_id}
                               style={{
-                                background: c.passed ? "#14211a" : "#241416",
-                                border: `1px solid ${c.passed ? "#2ecc71" : "#e74c3c"}`,
+                                background: c.passed ? "rgba(116, 191, 156, 0.10)" : "rgba(217, 124, 109, 0.10)",
+                                border: `1px solid ${c.passed ? "var(--good)" : "var(--bad)"}`,
                                 borderRadius: "6px",
                                 padding: "8px 12px",
                                 fontSize: "13px",
                               }}
                             >
                               <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-                                <span style={{ color: c.passed ? "#2ecc71" : "#e74c3c", fontWeight: 700 }}>
+                                <span style={{ color: c.passed ? "var(--good)" : "var(--bad)", fontWeight: 700 }}>
                                   {c.passed ? "✓" : "✗"}
                                 </span>
-                                <b style={{ color: "#e6edf3" }}>{c.check_id}</b>
+                                <b style={{ color: "var(--text)" }}>{c.check_id}</b>
                                 <span className="muted small">
                                   {CHECK_LABEL[c.check_id] ?? c.question ?? ""}
                                 </span>
                               </div>
                               {!c.passed && c.evidence && (
-                                <div style={{ marginTop: "4px", fontSize: "12px", color: "#ffb3ad" }}>
+                                <div style={{ marginTop: "4px", fontSize: "12px", color: "var(--bad)" }}>
                                   证据：{c.evidence}
                                 </div>
                               )}
                               {!c.passed && c.fix && (
-                                <div style={{ marginTop: "2px", fontSize: "12px", color: "#f0d5a3" }}>
+                                <div style={{ marginTop: "2px", fontSize: "12px", color: "var(--accent)" }}>
                                   怎么改：{c.fix}
                                 </div>
                               )}
@@ -1835,7 +1835,7 @@ export function DirectorDesk({
                           ] as [string, number][]).map(([label, value]) => (
                             <div key={label} style={{ background: "#1c202a", padding: "10px", borderRadius: "6px" }}>
                               <div className="muted small">{label}（仅参考）</div>
-                              <b style={{ fontSize: "18px", color: value >= 7 ? "#2ecc71" : "#e74c3c" }}>
+                              <b style={{ fontSize: "18px", color: value >= 7 ? "var(--good)" : "var(--bad)" }}>
                                 {value} <span style={{ fontSize: "12px", color: "#888" }}>/ 10</span>
                               </b>
                             </div>
@@ -1847,16 +1847,16 @@ export function DirectorDesk({
                       {execCtx.review_result.rewrite_brief && (
                         <div style={{ display: "grid", gap: "8px", marginBottom: "10px" }}>
                           {([
-                            ["must_add", "必须补上", "#2ecc71"],
-                            ["must_change", "必须改写", "#d29922"],
-                            ["must_cut", "必须删掉", "#e74c3c"],
+                            ["must_add", "必须补上", "var(--good)"],
+                            ["must_change", "必须改写", "var(--warn)"],
+                            ["must_cut", "必须删掉", "var(--bad)"],
                           ] as [string, string, string][]).map(([key, label, color]) => {
                             const items = (execCtx.review_result?.rewrite_brief as Record<string, string[] | undefined>)?.[key];
                             if (!items || items.length === 0) return null;
                             return (
-                              <div key={key} style={{ background: "#1a1e27", borderLeft: `3px solid ${color}`, padding: "8px 12px", borderRadius: "4px", fontSize: "12px" }}>
+                              <div key={key} style={{ background: "var(--panel)", borderLeft: `3px solid ${color}`, padding: "8px 12px", borderRadius: "4px", fontSize: "12px" }}>
                                 <b style={{ color }}>{label}：</b>
-                                <ul style={{ margin: "4px 0 0", paddingLeft: "18px", color: "#c9d1d9", lineHeight: 1.7 }}>
+                                <ul style={{ margin: "4px 0 0", paddingLeft: "18px", color: "var(--text)", lineHeight: 1.7 }}>
                                   {items.map((item, i) => (
                                     <li key={i}>{textOf(item)}</li>
                                   ))}
@@ -1868,8 +1868,8 @@ export function DirectorDesk({
                       )}
 
                       {execCtx.editor_result && (
-                        <div style={{ background: "rgba(52, 152, 219, 0.1)", border: "1px solid #3498db", padding: "8px 12px", borderRadius: "6px", marginBottom: "10px" }}>
-                          <b style={{ color: "#3498db" }}>🛠️ ChapterEditor 定向精修闭环生效：</b>
+                        <div style={{ background: "rgba(201, 169, 107, 0.1)", border: "1px solid var(--accent)", padding: "8px 12px", borderRadius: "6px", marginBottom: "10px" }}>
+                          <b style={{ color: "var(--accent)" }}>🛠️ ChapterEditor 定向精修闭环生效：</b>
                           <span className="muted small" style={{ marginLeft: "8px" }}>已针对病灶完成外科手术式改写 ({execCtx.editor_result.word_count} 字)</span>
                         </div>
                       )}
@@ -1878,8 +1878,8 @@ export function DirectorDesk({
                       {execCtx.refine_result?.changed && execCtx.full_prose && (
                         <div
                           style={{
-                            background: "#10141b",
-                            border: "1px solid #2b313d",
+                            background: "var(--bg)",
+                            border: "1px solid var(--line)",
                             borderRadius: "6px",
                             padding: "10px 12px",
                             marginBottom: "12px",
@@ -1894,7 +1894,7 @@ export function DirectorDesk({
                               marginBottom: "8px",
                             }}
                           >
-                            <b style={{ color: "#e6c387", fontSize: "13px" }}>
+                            <b style={{ color: "var(--accent)", fontSize: "13px" }}>
                               📄 精修后的完整文章（{execCtx.current_chars} 字）
                             </b>
                             <button
@@ -1912,7 +1912,7 @@ export function DirectorDesk({
                               whiteSpace: "pre-wrap",
                               lineHeight: 1.9,
                               fontSize: "14px",
-                              color: "#cfd3dc",
+                              color: "var(--text)",
                               background: "#0c0f14",
                               borderRadius: "4px",
                               padding: "12px",
@@ -1931,7 +1931,7 @@ export function DirectorDesk({
                         {gateBlocked && !commitError && (
                           <div
                             className="muted small"
-                            style={{ fontSize: "12px", textAlign: "right", maxWidth: "620px", color: "#f0d5a3", lineHeight: 1.6 }}
+                            style={{ fontSize: "12px", textAlign: "right", maxWidth: "620px", color: "var(--accent)", lineHeight: 1.6 }}
                           >
                             ⚠️ 质量闸门判 {String(gateDetail?.verdict ?? "未通过")}
                             {failedChecks.length > 0 ? `（${failedChecks.length} 项未过）` : ""}：
@@ -1940,7 +1940,7 @@ export function DirectorDesk({
                           </div>
                         )}
                         {commitError && (
-                          <div style={{ fontSize: "12px", textAlign: "right", maxWidth: "620px", color: "#ff7b72", lineHeight: 1.6 }}>
+                          <div style={{ fontSize: "12px", textAlign: "right", maxWidth: "620px", color: "var(--bad)", lineHeight: 1.6 }}>
                             {commitError}
                           </div>
                         )}
@@ -1957,8 +1957,8 @@ export function DirectorDesk({
                               }
                               style={
                                 gateBlocked
-                                  ? { background: "#8b2f2f", borderColor: "#e74c3c" }
-                                  : { background: "#238636", borderColor: "#2ea043" }
+                                  ? { background: "rgba(217, 124, 109, 0.22)", borderColor: "var(--bad)" }
+                                  : { background: "var(--good)", borderColor: "var(--good)" }
                               }
                             >
                               {execBusy === "commit" ? (
@@ -1984,10 +1984,10 @@ export function DirectorDesk({
 
               {/* 终稿状态对账与跨章提交结果报告 (ChapterStateCommitter) */}
               {execCtx && (execCtx.status === "finalized" || execCtx.reconciliation_result) && (
-                <div style={{ background: "#151922", border: "1px solid #3fb950", borderRadius: "8px", padding: "18px", marginBottom: "20px" }}>
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "12px", borderBottom: "1px solid #283141", paddingBottom: "10px" }}>
+                <div style={{ background: "#151922", border: "1px solid var(--good)", borderRadius: "8px", padding: "18px", marginBottom: "20px" }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "12px", borderBottom: "1px solid var(--line-soft)", paddingBottom: "10px" }}>
                     <div>
-                      <h3 style={{ margin: 0, color: "#3fb950", display: "flex", alignItems: "center", gap: "8px" }}>
+                      <h3 style={{ margin: 0, color: "var(--good)", display: "flex", alignItems: "center", gap: "8px" }}>
                         <span>🔒 终稿状态对账与跨章结算（ChapterStateCommitter）</span>
                         {execCtx.is_committed ? (
                           <Badge tone="good">✓ 已合入正典并封印 Canon 快照</Badge>
@@ -2013,38 +2013,38 @@ export function DirectorDesk({
                   {execCtx.reconciliation_result && (
                     <div style={{ display: "grid", gap: "12px" }}>
                       {/* 1. 终稿客观事实摘要 & 物理衔接锚点 */}
-                      <div style={{ background: "#1a212d", padding: "12px", borderRadius: "6px", border: "1px solid #233044" }}>
-                        <div style={{ fontSize: "13px", fontWeight: 600, color: "#58a6ff", marginBottom: "4px" }}>
+                      <div style={{ background: "var(--panel-2)", padding: "12px", borderRadius: "6px", border: "1px solid var(--line-soft)" }}>
+                        <div style={{ fontSize: "13px", fontWeight: 600, color: "var(--accent)", marginBottom: "4px" }}>
                           📖 本章客观正典摘要（Canon Summary · 存入长期记忆库）：
                         </div>
-                        <div style={{ fontSize: "13px", color: "#c9d1d9", lineHeight: 1.6 }}>
+                        <div style={{ fontSize: "13px", color: "var(--text)", lineHeight: 1.6 }}>
                           {execCtx.reconciliation_result.chapter_canon_summary}
                         </div>
-                        <div style={{ marginTop: "8px", fontSize: "12px", color: "#8b949e" }}>
-                          <span style={{ color: "#d29922", fontWeight: 600 }}>⚓ 下一章衔接物理画面锚点：</span>
-                          <span style={{ color: "#f0f6fc", marginLeft: "4px" }}>{execCtx.reconciliation_result.chapter_ending_physical_anchor}</span>
+                        <div style={{ marginTop: "8px", fontSize: "12px", color: "var(--muted)" }}>
+                          <span style={{ color: "var(--warn)", fontWeight: 600 }}>⚓ 下一章衔接物理画面锚点：</span>
+                          <span style={{ color: "var(--text)", marginLeft: "4px" }}>{execCtx.reconciliation_result.chapter_ending_physical_anchor}</span>
                         </div>
-                        <div style={{ marginTop: "4px", fontSize: "12px", color: "#8b949e" }}>
-                          <span style={{ color: "#3fb950", fontWeight: 600 }}>📍 终稿落脚场景：</span>
-                          <span style={{ color: "#f0f6fc", marginLeft: "4px" }}>{execCtx.reconciliation_result.confirmed_final_location_name}</span>
+                        <div style={{ marginTop: "4px", fontSize: "12px", color: "var(--muted)" }}>
+                          <span style={{ color: "var(--good)", fontWeight: 600 }}>📍 终稿落脚场景：</span>
+                          <span style={{ color: "var(--text)", marginLeft: "4px" }}>{execCtx.reconciliation_result.confirmed_final_location_name}</span>
                         </div>
                       </div>
 
                       {/* 2. 角色终局状态与伤势结算 */}
                       {execCtx.reconciliation_result.character_reconciliations?.length > 0 && (
-                        <div style={{ background: "#1a212d", padding: "12px", borderRadius: "6px", border: "1px solid #233044" }}>
-                          <div style={{ fontSize: "13px", fontWeight: 600, color: "#58a6ff", marginBottom: "8px" }}>
+                        <div style={{ background: "var(--panel-2)", padding: "12px", borderRadius: "6px", border: "1px solid var(--line-soft)" }}>
+                          <div style={{ fontSize: "13px", fontWeight: 600, color: "var(--accent)", marginBottom: "8px" }}>
                             👥 角色终局状态与伤势核算：
                           </div>
                           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(260px, 1fr))", gap: "8px" }}>
                             {execCtx.reconciliation_result.character_reconciliations.map((cr) => (
                               <div key={cr.character_id} style={{ background: "#11161f", padding: "8px 10px", borderRadius: "4px", fontSize: "12px" }}>
                                 <div style={{ display: "flex", justifyContent: "space-between", marginBottom: "4px" }}>
-                                  <b style={{ color: "#f0f6fc" }}>{cr.character_id}</b>
+                                  <b style={{ color: "var(--text)" }}>{cr.character_id}</b>
                                   <Badge tone={cr.actual_end_status === "alive" ? "good" : "bad"}>{cr.actual_end_status}</Badge>
                                 </div>
-                                <div style={{ color: "#8b949e" }}>身体: <span style={{ color: "#c9d1d9" }}>{cr.actual_physical_condition || "健康平稳"}</span></div>
-                                <div style={{ color: "#8b949e" }}>情绪: <span style={{ color: "#c9d1d9" }}>{cr.actual_emotional_state}</span></div>
+                                <div style={{ color: "var(--muted)" }}>身体: <span style={{ color: "var(--text)" }}>{cr.actual_physical_condition || "健康平稳"}</span></div>
+                                <div style={{ color: "var(--muted)" }}>情绪: <span style={{ color: "var(--text)" }}>{cr.actual_emotional_state}</span></div>
                               </div>
                             ))}
                           </div>
@@ -2055,14 +2055,14 @@ export function DirectorDesk({
                       {((execCtx.reconciliation_result.emergent_inventory_changes?.length ?? 0) > 0 ||
                         (execCtx.reconciliation_result.emergent_knowledge_gains?.length ?? 0) > 0) && (
                         <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "12px" }}>
-                          <div style={{ background: "#1a212d", padding: "10px", borderRadius: "6px" }}>
-                            <div style={{ fontSize: "12px", fontWeight: 600, color: "#58a6ff", marginBottom: "6px" }}>
+                          <div style={{ background: "var(--panel-2)", padding: "10px", borderRadius: "6px" }}>
+                            <div style={{ fontSize: "12px", fontWeight: 600, color: "var(--accent)", marginBottom: "6px" }}>
                               🎒 正文即兴物资变化：
                             </div>
                             {execCtx.reconciliation_result.emergent_inventory_changes?.length ? (
                               <ul style={{ margin: 0, paddingLeft: "16px", fontSize: "12px" }}>
                                 {execCtx.reconciliation_result.emergent_inventory_changes.map((item, i) => (
-                                  <li key={i} style={{ color: "#c9d1d9" }}>
+                                  <li key={i} style={{ color: "var(--text)" }}>
                                     [{item.action === "gain" ? "获得" : "消耗/失去"}] {item.owner_character_id}: {item.item_name}
                                   </li>
                                 ))}
@@ -2072,14 +2072,14 @@ export function DirectorDesk({
                             )}
                           </div>
 
-                          <div style={{ background: "#1a212d", padding: "10px", borderRadius: "6px" }}>
-                            <div style={{ fontSize: "12px", fontWeight: 600, color: "#58a6ff", marginBottom: "6px" }}>
+                          <div style={{ background: "var(--panel-2)", padding: "10px", borderRadius: "6px" }}>
+                            <div style={{ fontSize: "12px", fontWeight: 600, color: "var(--accent)", marginBottom: "6px" }}>
                               🧠 正文即兴认知事实获取：
                             </div>
                             {execCtx.reconciliation_result.emergent_knowledge_gains?.length ? (
                               <ul style={{ margin: 0, paddingLeft: "16px", fontSize: "12px" }}>
                                 {execCtx.reconciliation_result.emergent_knowledge_gains.map((kg, i) => (
-                                  <li key={i} style={{ color: "#c9d1d9" }}>
+                                  <li key={i} style={{ color: "var(--text)" }}>
                                     {kg.character_id}: {kg.fact}
                                   </li>
                                 ))}
@@ -2093,11 +2093,11 @@ export function DirectorDesk({
 
                       {/* 4. 正文即兴具名重要实体回流提示 */}
                       {execCtx.reconciliation_result.emergent_named_entities?.length > 0 && (
-                        <div style={{ background: "rgba(163, 113, 247, 0.1)", border: "1px solid #a371f766", padding: "10px", borderRadius: "6px", fontSize: "12px" }}>
-                          <b style={{ color: "#a371f7" }}>✨ 正文新诞生具名实体（已生成回流凭证）：</b>
+                        <div style={{ background: "rgba(201, 169, 107, 0.1)", border: "1px solid rgba(201, 169, 107, 0.400)", padding: "10px", borderRadius: "6px", fontSize: "12px" }}>
+                          <b style={{ color: "var(--accent)" }}>✨ 正文新诞生具名实体（已生成回流凭证）：</b>
                           <div style={{ display: "flex", flexWrap: "wrap", gap: "8px", marginTop: "6px" }}>
                             {execCtx.reconciliation_result.emergent_named_entities.map((ent, i) => (
-                              <span key={i} style={{ background: "#211a36", padding: "4px 8px", borderRadius: "4px", border: "1px solid #a371f744", color: "#d2a8ff" }}>
+                              <span key={i} style={{ background: "var(--panel-2)", padding: "4px 8px", borderRadius: "4px", border: "1px solid rgba(201, 169, 107, 0.267)", color: "var(--accent)" }}>
                                 [{ent.entity_type === "character" ? "新角色" : "新地点"}] {ent.name}: {ent.brief_description}
                               </span>
                             ))}
@@ -2113,7 +2113,7 @@ export function DirectorDesk({
               {execCtx && execCtx.status === "in_progress" && (
                 <div className="v3-options-deck" style={{ marginBottom: "20px" }}>
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "12px" }}>
-                    <h4 style={{ margin: 0, color: "#e6c387" }}>
+                    <h4 style={{ margin: 0, color: "var(--accent)" }}>
                       🎯 第 {execCtx.current_turn} 回合场景推进方案 (3选1)
                     </h4>
                     <button
@@ -2136,13 +2136,13 @@ export function DirectorDesk({
                   {execCtx.option_generation_error && (
                     <div
                       style={{
-                        background: "rgba(231, 76, 60, 0.12)",
-                        border: "1px solid #e74c3c",
+                        background: "rgba(217, 124, 109, 0.12)",
+                        border: "1px solid var(--bad)",
                         borderRadius: "8px",
                         padding: "12px 14px",
                         marginBottom: "12px",
                         fontSize: "13px",
-                        color: "#f5b7b1",
+                        color: "var(--bad)",
                       }}
                     >
                       <b>策略已生效，但场景方案没生成出来。</b>
@@ -2162,7 +2162,7 @@ export function DirectorDesk({
                   )}
 
                   {(!execCtx.current_options || execCtx.current_options.length === 0) ? (
-                    <div style={{ textAlign: "center", padding: "24px 16px", background: "#171a22", borderRadius: "8px", border: "1px dashed #3a4253" }}>
+                    <div style={{ textAlign: "center", padding: "24px 16px", background: "var(--panel)", borderRadius: "8px", border: "1px dashed var(--line)" }}>
                       {execCtx.strategy_pending_selection ? (
                         // 策略没定就生成场景，等于让三个方案先于「这一章要论证什么」出现。
                         // 入口只留上方策略卡那一个按钮，避免两处同样的 CTA 打架。
@@ -2183,18 +2183,18 @@ export function DirectorDesk({
                   ) : (
                     <div style={{ display: "flex", flexDirection: "column", gap: "14px" }}>
                       {execCtx.current_options.map((opt) => (
-                      <div key={opt.option_id} style={{ background: "#171a22", border: "1px solid #2d3340", borderRadius: "8px", padding: "16px", transition: "border-color 0.2s" }}>
+                      <div key={opt.option_id} style={{ background: "var(--panel)", border: "1px solid var(--line)", borderRadius: "8px", padding: "16px", transition: "border-color 0.2s" }}>
                         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: "10px" }}>
                           <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-                            <span style={{ background: "#d4af37", color: "#111", padding: "2px 8px", borderRadius: "4px", fontWeight: 700, fontSize: "13px" }}>
+                            <span style={{ background: "var(--accent)", color: "#111", padding: "2px 8px", borderRadius: "4px", fontWeight: 700, fontSize: "13px" }}>
                               {opt.option_id}
                             </span>
                             <Badge tone={TYPE_TONE[opt.strategy_type] || "neutral"}>
                               {TYPE_LABEL[opt.strategy_type] || opt.strategy_type}
                             </Badge>
-                            <b style={{ fontSize: "16px", color: "#fff" }}>{opt.title}</b>
+                            <b style={{ fontSize: "16px", color: "var(--text)" }}>{opt.title}</b>
                           </div>
-                          <span className="muted small" style={{ background: "#212631", padding: "2px 8px", borderRadius: "4px" }}>
+                          <span className="muted small" style={{ background: "var(--panel-2)", padding: "2px 8px", borderRadius: "4px" }}>
                             📍 {opt.scene_location}
                           </span>
                         </div>
@@ -2211,33 +2211,33 @@ export function DirectorDesk({
 
                         {/* 戏剧意图与潜台词 */}
                         <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "8px", fontSize: "12px", marginBottom: "10px" }}>
-                          <div style={{ color: "#d8b273" }}>🎭 <b>冲突焦点：</b>{opt.dramatic_intent?.dramatic_goal}</div>
-                          <div style={{ color: "#95a5a6" }}>🌊 <b>情绪走向：</b>{opt.dramatic_intent?.emotional_shift}</div>
+                          <div style={{ color: "var(--accent)" }}>🎭 <b>冲突焦点：</b>{opt.dramatic_intent?.dramatic_goal}</div>
+                          <div style={{ color: "var(--muted)" }}>🌊 <b>情绪走向：</b>{opt.dramatic_intent?.emotional_shift}</div>
                           {opt.dramatic_intent?.information_gap && (
-                            <div style={{ color: "#3498db" }}>🔍 <b>信息差：</b>{opt.dramatic_intent.information_gap}</div>
+                            <div style={{ color: "var(--accent)" }}>🔍 <b>信息差：</b>{opt.dramatic_intent.information_gap}</div>
                           )}
                           {opt.dramatic_intent?.dialogue_subtext && (
-                            <div style={{ color: "#9b59b6" }}>💬 <b>潜台词：</b>{opt.dramatic_intent.dialogue_subtext}</div>
+                            <div style={{ color: "var(--accent)" }}>💬 <b>潜台词：</b>{opt.dramatic_intent.dialogue_subtext}</div>
                           )}
                         </div>
 
                         {/* 代价与风险 */}
                         {opt.risk_or_cost && (
-                          <div style={{ color: "#e67e22", fontSize: "12px", marginBottom: "10px" }}>
+                          <div style={{ color: "var(--warn)", fontSize: "12px", marginBottom: "10px" }}>
                             ⚠️ <b>代价/隐患：</b>{opt.risk_or_cost}
                           </div>
                         )}
 
                         {/* 强类型状态增量 */}
                         {opt.state_deltas?.fulfills_waypoint_ids && opt.state_deltas.fulfills_waypoint_ids.length > 0 && (
-                          <div style={{ fontSize: "12px", color: "#2ecc71", marginBottom: "10px" }}>
+                          <div style={{ fontSize: "12px", color: "var(--good)", marginBottom: "10px" }}>
                             🎯 <b>将达成路标：</b> {opt.state_deltas.fulfills_waypoint_ids.join(", ")}
                           </div>
                         )}
 
                         {/* Actor 微试演片段 */}
                         {actorPreviews[opt.option_id] && (
-                          <div style={{ background: "rgba(201, 169, 107, 0.08)", border: "1px dashed #c9a96b", borderRadius: "6px", padding: "10px 14px", marginBottom: "12px", fontSize: "13px", lineHeight: 1.6, color: "#f0d5a3" }}>
+                          <div style={{ background: "rgba(201, 169, 107, 0.08)", border: "1px dashed #c9a96b", borderRadius: "6px", padding: "10px 14px", marginBottom: "12px", fontSize: "13px", lineHeight: 1.6, color: "var(--accent)" }}>
                             <div style={{ fontWeight: 600, marginBottom: "4px" }}>🎭 微试演对白片段 (Actor v2.0)：</div>
                             {actorPreviews[opt.option_id]}
                           </div>
@@ -2305,7 +2305,7 @@ export function DirectorDesk({
                 >
                   <div style={{ display: "flex", alignItems: "center", gap: "6px", marginBottom: "4px" }}>
                     <Badge tone="good">路标 {wp.order || idx + 1} · 已达成</Badge>
-                    <span style={{ fontWeight: 600, color: "#2ecc71" }}>{wp.objective}</span>
+                    <span style={{ fontWeight: 600, color: "var(--good)" }}>{wp.objective}</span>
                   </div>
                   {wp.tone_checkpoint && (
                     <div className="muted small" style={{ fontSize: "11px" }}>
@@ -2323,8 +2323,8 @@ export function DirectorDesk({
                 <div
                   key={`pending-${idx}`}
                   style={{
-                    background: "#161920",
-                    border: "1px solid #282f3a",
+                    background: "var(--bg-soft)",
+                    border: "1px solid var(--line)",
                     borderRadius: "6px",
                     padding: "8px 10px",
                     fontSize: "13px",
