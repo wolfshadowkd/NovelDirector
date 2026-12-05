@@ -1729,8 +1729,19 @@ export const api = {
       { method: "POST" },
     ),
 
-  /** 人工放行未过闸的章节。没有这个入口，`needs_human` 就是死胡同。 */
-  overrideChapterGate: (projectId: string, chapterId: string, reason: string) =>
+  /**
+   * 统一编辑器的「AI 精修」：风格审计 → 按问题单精修，返回**建议稿**，不落库。
+   *
+   * 与 `refineChapterWithAI` 的区别：那条会立刻复检并落库；这条只把建议稿放进
+   * `edit_proposal`，作者对比、微调后自己点保存（走 `polishChapter` 的事实对账）。
+   */
+  proposeChapterEdit: (projectId: string, chapterId: string) =>
+    request<import("./types").ChapterExecutionContextView>(
+      `/api/projects/${projectId}/chapters/${chapterId}/execution/edit`,
+      { method: "POST" },
+    ),
+
+  /** 人工放行未过闸的章节。没有这个入口，`needs_human` 就是死胡同。 */  overrideChapterGate: (projectId: string, chapterId: string, reason: string) =>
     request<Record<string, unknown>>(
       `/api/projects/${projectId}/chapters/${chapterId}/execution/override-gate`,
       {

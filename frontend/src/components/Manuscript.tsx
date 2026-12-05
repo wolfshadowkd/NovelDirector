@@ -7,7 +7,9 @@ import type {
   RenderGateReport,
   RenderJob,
   ReviewBundle,
+  StyleEditorView,
 } from "../types";
+import { STYLE_ISSUE_LABEL } from "../types";
 import { BeatStudio } from "./BeatStudio";
 import { ValidationHistoryPanel } from "./ValidationHistory";
 import { Badge, Card, Empty, errorText, formatTime, Progress, Spinner, statusTone } from "./ui";
@@ -165,6 +167,10 @@ export function Manuscript({
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [content, setContent] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
+  /** 编辑框的来源标记：哪一版正文、是不是 AI 建议稿。保存后必须回到「手改」。 */
+  const [editSource, setEditSource] = useState<"manual" | "ai">("manual");
+  /** AI 精修这一轮看到了什么：问题单 + 没给出建议稿的原因。 */
+  const [editProposal, setEditProposal] = useState<StyleEditorView | null>(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   /**
@@ -485,6 +491,8 @@ export function Manuscript({
       setContent(res.chapter_version.content);
       setPolishFactsCheck(res.facts_check);
       setEditing(false);
+      setEditSource("manual");
+      setEditProposal(null);
       const unverifiable =
         res.facts_check.unverifiable_count > 0
           ? `（另有 ${res.facts_check.unverifiable_count} 条事实无可读文本，未参与比对）`
@@ -518,6 +526,42 @@ export function Manuscript({
         setError("本次修改删改了本章拍子预定的事实，未保存。请补回下列事实后重新保存。");
         return;
       }
+      setError(errorText(err));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  /**
+   * 统一编辑器的「AI 精修」：风格审计 → 按问题单精修，产物只进编辑框。
+   *
+   * 不自动保存是刻意的：建议稿要先过作者的眼睛，保存会走事实对账落新版本，
+   * 那是作者的决定，不是模型的。审计干净或产物被判回时，`blocked_reason`
+   * 会说明原因，编辑框保持原样。
+   *
+   * 会先确保执行上下文在：点开「正文与校审」通常不经过导演台，后端缓存往往是
+   * 空的，不先拉一次这里就成了 409「还没有正文」——而正文其实在库里有。
+   */
+  async function runAiEdit() {
+    setBusy("ai_edit");
+    setError("");
+    setNotice("");
+    try {
+      await api.getExecutionContext(projectId, chapter.id).catch(() => null);
+      const res = await api.proposeChapterEdit(projectId, chapter.id);
+      const proposal = res.edit_proposal ?? null;
+      setEditProposal(proposal);
+      const revised = proposal?.edit?.revised_text?.trim();
+      if (revised) {
+        setEditContent(revised);
+        setEditSource("ai");
+        setEditing(true);
+        setPolishFactsCheck(null);
+        setNotice("AI 已按问题单给出建议稿，放在编辑框里。核对后点「保存为新版本并对账」才生效。");
+      } else {
+        setNotice(proposal?.blocked_reason || "AI 没有给出建议稿，正文保持原样。");
+      }
+    } catch (err) {
       setError(errorText(err));
     } finally {
       setBusy(null);
@@ -833,6 +877,7 @@ export function Manuscript({
                       } else {
                         setEditContent(content);
                         setEditing(true);
+                        setEditSource("manual");
                         setPolishFactsCheck(null);
                       }
                     }}
@@ -840,9 +885,54 @@ export function Manuscript({
                     {editing ? "👁️ 退出编辑模式" : "✏️ 润色/直改 (Polish)"}
                   </button>
                 )}
+                {current && !immutable && (
+                  <button
+                    className="ghost small-btn"
+                    onClick={runAiEdit}
+                    disabled={busy !== null}
+                    title="风格审计 → 按问题单精修，产物只放进编辑框，保存仍由你决定"
+                  >
+                    {busy === "ai_edit" ? <Spinner label="AI 精修中…" /> : "✨ AI 精修"}
+                  </button>
+                )}
               </div>
             }
           >
+            {editProposal && editProposal.audit.status !== "clean" && (
+              <div
+                className="check-banner"
+                style={{
+                  marginBottom: "16px",
+                  background: "var(--bg)",
+                  border: "1px solid var(--line)",
+                  padding: "10px 12px",
+                }}
+              >
+                <b>🔍 风格问题单</b>
+                <span className="muted small" style={{ marginLeft: 8 }}>
+                  {editProposal.audit.summary
+                    ? `critical ${editProposal.audit.summary.critical_count} / major ${editProposal.audit.summary.major_count} / minor ${editProposal.audit.summary.minor_count}`
+                    : `${editProposal.audit.issues.length} 项`}
+                  {editProposal.blocked_reason ? ` · ${editProposal.blocked_reason}` : ""}
+                </span>
+                <ul style={{ margin: "6px 0 0 18px", padding: 0, fontSize: "12px" }}>
+                  {editProposal.audit.issues
+                    .filter((i) => i.severity !== "minor")
+                    .map((issue) => (
+                      <li key={issue.issue_id}>
+                        <Badge tone={issue.severity === "critical" ? "bad" : "warn"}>
+                          {STYLE_ISSUE_LABEL[issue.issue_type] ?? issue.issue_type}
+                        </Badge>{" "}
+                        <span className="muted">「{issue.location.start_quote}」</span>
+                        {issue.diagnosis ? ` ${issue.diagnosis}` : ""}
+                        {issue.recommended_action ? (
+                          <span className="muted"> → {issue.recommended_action}</span>
+                        ) : null}
+                      </li>
+                    ))}
+                </ul>
+              </div>
+            )}
             {polishFactsCheck && !polishFactsCheck.passed && (
               <div className="check-banner check-bad" style={{ marginBottom: "16px" }}>
                 <b>⚠️ 修改被拒：删改了本章预定事实（{polishFactsCheck.missing_count} 处）</b>
@@ -867,12 +957,24 @@ export function Manuscript({
                   <span className="muted small">
                     💡 创作者正文直改通道：修改后将自动保存为全新正文版本，并执行第二层事实对账（Facts Check）。已定稿后严格只读。
                   </span>
-                  <span className="muted small">当前字数: <b>{editContent.length}</b> 字</span>
+                  <span className="muted small">
+                    {editSource === "ai" ? (
+                      <Badge tone="accent">AI 建议稿 · 未保存</Badge>
+                    ) : (
+                      "手改"
+                    )}
+                    {" · "}当前字数: <b>{editContent.length}</b> 字
+                  </span>
                 </div>
                 <textarea
                   rows={20}
                   value={editContent}
-                  onChange={(e) => setEditContent(e.target.value)}
+                  onChange={(e) => {
+                    setEditContent(e.target.value);
+                    // 作者一旦动手，「AI 建议稿」这个标签就不再成立：后面保存的
+                    // 是他改过的稿子。标签不跟着变，作者会以为自己存的是 AI 原稿。
+                    setEditSource("manual");
+                  }}
                   style={{
                     width: "100%",
                     padding: "16px",

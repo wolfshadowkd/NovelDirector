@@ -428,6 +428,24 @@ async def finalize_chapter_gate(
     )
 
 
+@router.post("/chapters/{chapter_id}/execution/edit")
+async def propose_chapter_edit(
+    project_id: str,
+    chapter_id: str,
+    session: SessionDep,
+    user: UserDep,
+) -> ChapterExecutionContextView:
+    """统一编辑器的「AI 精修」：风格审计 → 按问题单精修 → 返回建议稿。
+
+    与 `/execution/refine` 的区别：那条会立刻复检并落库；这条只返回建议稿
+    （`edit_proposal`），作者对比、微调后自己点保存（走 `/polish` 的事实对账）。
+    """
+    await project_service.get_project(session, project_id, str(user["id"]))
+    return await chapter_execution_service.propose_style_edit_for_chapter(
+        session, project_id, chapter_id, user_id=str(user["id"])
+    )
+
+
 @router.post("/chapters/{chapter_id}/execution/refine")
 async def refine_chapter_with_ai(
     project_id: str,

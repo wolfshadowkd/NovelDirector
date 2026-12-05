@@ -30,6 +30,7 @@ from app.schemas.style_quality import (
     RejectedIssue,
     StyleAuditReport,
     StyleEditResult,
+    StyleEditorView,
 )
 from app.services.common import count_words
 from app.services.model_gateway import GatewayResponse, model_gateway
@@ -485,9 +486,86 @@ async def run_style_pass(
     return result
 
 
+async def propose_style_edit(
+    session: AsyncSession,
+    *,
+    chapter_text: str,
+    contract: Any = None,
+    bible: dict[str, Any] | None = None,
+    beats: list[dict[str, Any]] | None = None,
+    chapter_type: str = "mixed",
+    user_id: str | None = None,
+) -> StyleEditorView:
+    """独立编辑器入口：审计 → 精修 → 完整性核对，**不落库**。
+
+    与 `run_style_pass` 的区别在于谁做决定：`run_style_pass` 是闸门里的一步，
+    改坏了就退回原文、结论由闸门说了算；这里是作者点「AI 精修」后的**建议稿**，
+    返回给前端放进编辑框，作者看一眼、改一改，再自己点保存走事实对账落新版本。
+
+    所以这里没有 `structure_passed` 这个开关——独立入口没有结构结论可用，
+    只能信「报告点名的引文在正文里找得到」（`StyleIssue` 的定位靠程序逐字检索），
+    以及精修产物的完整性核对。
+    """
+    audit = await run_style_auditor(
+        session,
+        chapter_text=chapter_text,
+        contract=contract,
+        bible=bible,
+        beats=beats,
+        user_id=user_id,
+    )
+    view = StyleEditorView(
+        audit=audit,
+        version_snapshot={"style_audit_report": audit.model_dump(mode="json")},
+    )
+    if audit.status == "blocked":
+        view.blocked_reason = "风格审计没能跑完（模型不可用），这一轮没有可参考的问题单。"
+        return view
+    if audit.status == "clean" or not audit.blocking_issues():
+        view.blocked_reason = "风格审计没有发现需要处理的病灶，正文保持原样。"
+        return view
+
+    edit = await run_style_editor(
+        session,
+        chapter_text=chapter_text,
+        audit=audit,
+        contract=contract,
+        bible=bible,
+        beats=beats,
+        user_id=user_id,
+    )
+    view.edit = edit
+
+    # 程序侧先核对一遍：编辑器说"改好了"，但把某一拍删掉了，这样的建议稿
+    # 摆到作者面前只会误导——他点了保存还会被事实对账拦回来。
+    broken = _integrity_flags(edit, beats)
+    broken += [
+        f"模型自检报告 {name}"
+        for name, flag in (
+            ("plot_changed", edit.integrity_check.plot_changed),
+            ("canon_changed", edit.integrity_check.canon_changed),
+            ("timeline_changed", edit.integrity_check.timeline_changed),
+            ("character_state_changed", edit.integrity_check.character_state_changed),
+            ("beat_coverage_changed", edit.integrity_check.beat_coverage_changed),
+            ("text_truncated", edit.integrity_check.text_truncated),
+        )
+        if flag
+    ]
+    if edit.status != "revised":
+        view.blocked_reason = "编辑器这一轮没有给出可用改稿，正文保持原样。"
+    elif broken:
+        view.blocked_reason = "建议稿破坏了完整性，已丢弃：" + "；".join(broken)
+    elif edit.revised_text.strip() == chapter_text:
+        view.blocked_reason = "编辑器没有改动任何内容，正文保持原样。"
+
+    view.version_snapshot["style_editor_output"] = edit.model_dump(mode="json")
+    return view
+
+
 __all__ = [
     "STYLE_EDITOR_SYSTEM_PROMPT",
     "StylePassResult",
+    "propose_style_edit",
     "run_style_editor",
     "run_style_pass",
 ]

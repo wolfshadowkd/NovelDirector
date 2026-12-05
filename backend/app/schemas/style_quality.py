@@ -132,6 +132,20 @@ class StyleIntegrityCheck(BaseModel):
         )
 
 
+class StyleEditorView(BaseModel):
+    """`POST /editor` 的返回体：编辑器的「问题单 → 建议全文」，不落库。
+
+    与 `StylePassResult` 的区别：那个是闸门内部的流程结果（会自己决定退回原文），
+    这个只回答「这一轮编辑器看到了什么、改成了什么」，保存与否由作者点按钮决定。
+    """
+
+    audit: StyleAuditReport
+    edit: StyleEditResult | None = None
+    #: 编辑器没动笔 / 被程序退回时，这里写人话原因；动笔成功时为空。
+    blocked_reason: str = ""
+    version_snapshot: dict = Field(default_factory=dict)
+
+
 class StyleEditResult(BaseModel):
     status: Literal["revised", "unchanged", "blocked"] = "unchanged"
     revised_text: str = ""
@@ -162,6 +176,7 @@ __all__ = [
     "StyleAuditReport",
     "StyleAuditSummary",
     "StyleEditResult",
+    "StyleEditorView",
     "StyleIntegrityCheck",
     "StyleIssue",
     "StyleIssueType",

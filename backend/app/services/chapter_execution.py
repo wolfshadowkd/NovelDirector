@@ -82,6 +82,7 @@ from app.services.narrator_v3 import (
     summarize_turn_scene_v3,
 )
 from app.services.quality.edits import off_target_changes
+from app.services.style_editor import propose_style_edit
 from app.services.reviewer_v2 import (
     build_editor_context_summary,
     finalize_chapter_with_gate,
@@ -97,8 +98,7 @@ from app.services.style_context import (
     STYLE_AUDITOR_PROMPT_VERSION,
     STYLE_EDITOR_PROMPT_VERSION,
 )
-from app.services.story_pressure import (
-    advance_clock,
+from app.services.story_pressure import (    advance_clock,
     load_or_create_canon,
     parse_chapter_pressure,
     record as record_pressure,
@@ -113,6 +113,9 @@ _EXECUTION_STATE_CACHE: dict[str, dict[str, Any]] = {}
 #: 「AI 一键精修」的在途标记。一次精修 = 编辑 + 复检两次模型调用（数分钟），
 #: 双击或两个标签页同时点会同时改同一份正文，最后写回的那次覆盖前一次的复检结果。
 _IN_FLIGHT_REFINES: set[str] = set()
+#: 统一编辑器出建议稿的在途标记。与 refine 分开：那个会落库，这个不会，
+#: 两者同时进行互不冲突（作者可以一边等建议、一边保存手改稿）。
+_IN_FLIGHT_EDIT_PROPOSALS: set[str] = set()
 
 # 并发任务互斥锁与结果复用缓存：cache_key -> Future
 _IN_FLIGHT_OPTION_GENERATIONS: dict[str, asyncio.Future] = {}
@@ -739,9 +742,28 @@ async def get_or_create_execution_context(
         editor_result=ctx["editor_result"],
         # 作者手动「一键精修」的结果；闸门自动闭环不写它，所以用 .get 兼容旧 ctx。
         refine_result=ctx.get("refine_result"),
-        reconciliation_result=ctx.get("reconciliation_result"),
+        # 统一编辑器的 AI 精修建议；不落库，只在这次请求里返回。
+        edit_proposal=ctx.get("edit_proposal"),        reconciliation_result=ctx.get("reconciliation_result"),
         chapter_snapshot=ctx.get("chapter_snapshot"),
         is_committed=ctx.get("is_committed", False),
+    )
+
+
+async def _execution_view(
+    session: AsyncSession, project_id: str, chapter_id: str
+) -> ChapterExecutionContextView:
+    """纯读地重建一次视图：`is_committed` 与全文长度必须现算。
+
+    精修建议不落库，视图里的 `edit_proposal` 也得是**当时的**——直接拿
+    `contexts` 里缓存的视图会让建议稿跨请求串台，作者看到的是上一章/上一轮的稿子。
+    """
+    view = await get_or_create_execution_context(session, project_id, chapter_id)
+    ctx = _EXECUTION_STATE_CACHE.get(f"{project_id}:{chapter_id}") or {}
+    return view.model_copy(
+        update={
+            "edit_proposal": ctx.get("edit_proposal"),
+            "is_committed": ctx.get("is_committed", view.is_committed),
+        }
     )
 
 
@@ -2121,6 +2143,64 @@ async def finalize_chapter_quality_gate(
         logger.warning("finalize 自动触发对账结算异常: %s", exc)
 
     return await get_or_create_execution_context(session, project_id, chapter_id, user_id=user_id)
+
+
+async def propose_style_edit_for_chapter(
+    session: AsyncSession,
+    project_id: str,
+    chapter_id: str,
+    user_id: str | None = None,
+) -> ChapterExecutionContextView:
+    """统一编辑器的「AI 精修」：风格审计 → 按问题单精修，返回**建议稿**。
+
+    与「AI 一键精修」(refine) 的区别：
+
+    - refine 走 ChapterEditor，按 Reviewer 的未过项（含结构问题）全文重写，
+      然后**立刻复检并落库**，作者看到的是已经变了的正文；
+    - 这里走 Style Editor，只处理风格审计点名的引文，产物不落库，作者先在
+      编辑框里对比、微调，再自己点保存（走 polish 的事实对账）。
+
+    两条路径共用同一个编辑框，作者随时可以手改；「问题单」和「AI 建议稿」只是
+    编辑框内容的两种来源。
+    """
+    cache_key = f"{project_id}:{chapter_id}"
+    ctx = _EXECUTION_STATE_CACHE.get(cache_key)
+    if not ctx:
+        await get_or_create_execution_context(
+            session, project_id, chapter_id, user_id=user_id
+        )
+        ctx = _EXECUTION_STATE_CACHE[cache_key]
+
+    if not str(ctx.get("full_prose") or "").strip():
+        raise Conflict("本章还没有正文，无法精修：请先渲染第 1 版正文。")
+    if not ctx.get("prose_rendered", True):
+        raise Conflict("本章当前只有场景摘要，正文还没渲染：请先渲染正文。")
+
+    # 在途标记只覆盖**这一段模型调用**：落库不再是这里的责任，没必要把
+    # 「正在出建议稿」占住 `_IN_FLIGHT_REFINES`，否则同时点「保存」会被误拦。
+    if cache_key in _IN_FLIGHT_EDIT_PROPOSALS:
+        raise Conflict("本章正在生成 AI 精修建议，请等这一轮跑完再点。")
+    _IN_FLIGHT_EDIT_PROPOSALS.add(cache_key)
+    try:
+        beats = [
+            beat.model_dump(mode="json") if hasattr(beat, "model_dump") else beat
+            for scene in (ctx.get("scene_summaries") or [])
+            for beat in (scene.get("beats") or [])
+        ]
+        proposal = await propose_style_edit(
+            session,
+            chapter_text=str(ctx["full_prose"]),
+            contract=ctx.get("contract"),
+            bible=ctx.get("bible"),
+            beats=beats or None,
+            chapter_type=getattr(ctx.get("blueprint"), "chapter_type", "") or "mixed",
+            user_id=user_id,
+        )
+        ctx["edit_proposal"] = proposal.model_dump(mode="json")
+    finally:
+        _IN_FLIGHT_EDIT_PROPOSALS.discard(cache_key)
+
+    return await _execution_view(session, project_id, chapter_id)
 
 
 async def refine_chapter_with_ai(

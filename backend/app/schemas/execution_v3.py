@@ -14,6 +14,8 @@ import logging
 from typing import Any, Literal, Optional
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from app.schemas.style_quality import StyleEditorView
+
 logger = logging.getLogger("noveldirector.execution_v3")
 
 
@@ -590,6 +592,9 @@ class ChapterExecutionContextView(BaseModel):
     editor_result: Optional[ChapterEditorResult] = None
     #: 作者手动「AI 一键精修」的结果。只有点过按钮才有值，闸门自动闭环不会写它。
     refine_result: Optional[ChapterRefineResult] = None
+    #: 统一编辑器的「AI 精修建议」。只有点过按钮才有值；不落库、不自动保存，
+    #: 作者看过（可再手改）后自己点保存，才走 polish 的事实对账落新版本。
+    edit_proposal: Optional[StyleEditorView] = None
     reconciliation_result: Optional[ChapterReconciliationOutput] = None
     chapter_snapshot: Optional[dict[str, Any]] = None
     is_committed: bool = False

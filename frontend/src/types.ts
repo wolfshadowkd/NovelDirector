@@ -3347,8 +3347,68 @@ export interface PressureEscalation {
   new_cost: string;
 }
 
-export interface ChapterExecutionContextView {
-  project_id: string;
+// ==================== Style Editor（统一编辑器） ====================
+/** 六类风格问题。与后端 `app/schemas/style_quality.py` 的 `StyleIssueType` 一致。 */
+export type StyleIssueType =
+  | "emotion_redundancy"
+  | "rhetorical_overuse"
+  | "dialogue_mechanical"
+  | "over_explanation"
+  | "structural_repetition"
+  | "padding";
+
+export type StyleIssueSeverity = "critical" | "major" | "minor";
+
+export const STYLE_ISSUE_LABEL: Record<StyleIssueType, string> = {
+  emotion_redundancy: "情绪重复",
+  rhetorical_overuse: "修辞堆叠",
+  dialogue_mechanical: "对白机械",
+  over_explanation: "重复解释",
+  structural_repetition: "句式重复",
+  padding: "凑字注水",
+};
+
+export interface StyleIssue {
+  issue_id: string;
+  issue_type: StyleIssueType;
+  severity: StyleIssueSeverity;
+  location: { paragraph_index?: number; start_quote: string; end_quote?: string };
+  evidence?: string[];
+  diagnosis?: string;
+  recommended_action?: string;
+}
+
+export interface StyleAuditReport {
+  status: "clean" | "issues_found" | "blocked";
+  issues: StyleIssue[];
+  summary?: { critical_count: number; major_count: number; minor_count: number };
+}
+
+export interface StyleChangeSummaryItem {
+  change_type: "deletion" | "compression" | "rewrite" | "addition" | "none";
+  description?: string;
+  related_issue_ids?: string[];
+}
+
+export interface StyleEditResult {
+  status: "revised" | "unchanged" | "blocked";
+  revised_text: string;
+  processed_issue_ids?: string[];
+  rejected_issues?: Array<{ issue_id: string; reason?: string }>;
+  change_summary?: StyleChangeSummaryItem[];
+  integrity_check?: Record<string, boolean>;
+}
+
+/** `POST /execution/edit` 的返回体。 */
+export interface StyleEditorView {
+  audit: StyleAuditReport;
+  edit?: StyleEditResult | null;
+  /** 非空 = 这一轮没给出建议稿（审计干净 / 模型没改 / 产物被判回），说人话的原因。 */
+  blocked_reason?: string;
+  version_snapshot?: Record<string, unknown>;
+}
+
+export interface ChapterExecutionContextView {  project_id: string;
   chapter_id: string;
   chapter_no: number;
   working_title: string;
@@ -3412,6 +3472,13 @@ export interface ChapterExecutionContextView {
   editor_result?: ChapterEditorResult | null;
   /** 作者手动「AI 一键精修」的结果。闸门自动闭环不写它，只有点过按钮才有值。 */
   refine_result?: ChapterRefineResult | null;
+  /**
+   * 统一编辑器的「AI 精修建议」：风格审计 → 按问题单精修。
+   *
+   * 不落库、不自动保存。作者在编辑框里对比、微调后自己点保存，才走 `/polish`
+   * 的事实对账落新版本。`blocked_reason` 非空表示这一轮没给出改稿。
+   */
+  edit_proposal?: StyleEditorView | null;
   reconciliation_result?: ChapterReconciliationOutput | null;
   chapter_snapshot?: Record<string, unknown> | null;
   is_committed?: boolean;
