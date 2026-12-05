@@ -137,6 +137,40 @@ async def write_raw_contract_document(
     return {"document": payload, "hash": document_hash(payload)}
 
 
+#: 结构契约 v2 的护栏字段。任一存在就说明这不是 Baseline Contract v0。
+_STRUCTURAL_GUARD_KEYS = (
+    "timeline_guards",
+    "secrecy_guards",
+    "character_voice_guards",
+    "structural_obligations",
+    "style_and_tone_guard",
+)
+
+
+def _is_structural_contract(raw: Any) -> bool:
+    """这份文档是不是结构契约 v2（StoryContractV2）形状。
+
+    判形状不能靠 `ContractDocument.model_validate` 抛不抛错：那个模型的字段
+    全有默认值，v2 文档会被它“校验通过”成空契约。
+    """
+    if not isinstance(raw, dict):
+        return False
+    if str(raw.get("contract_version") or "").strip().lower() == "2.0":
+        return True
+    if str(raw.get("contract_stage") or "").strip():
+        return True
+    return any(key in raw for key in _STRUCTURAL_GUARD_KEYS)
+
+
+def _structural_rule_count(raw: Any) -> int:
+    if not isinstance(raw, dict):
+        return 0
+    return sum(
+        len(raw.get(key) or [])
+        for key in ("timeline_guards", "secrecy_guards", "character_voice_guards")
+    )
+
+
 async def get_contract_document(
     session: AsyncSession, project_id: str
 ) -> ContractDocumentView:
@@ -164,29 +198,25 @@ async def get_contract_document(
     version = int(row.get("version") or 0)
     if not raw:
         return ContractDocumentView(document=None, version=version, confirmed=False, rule_count=0)
-    try:
-        document = ContractDocument.model_validate(raw)
+
+    # 先认形状再校验。`ContractDocument` 的所有字段都有默认值，结构契约 v2
+    # 也能被它「成功」校验成一份空契约（rules=[]）——结构护栏全部丢掉，页面
+    # 于是把一整份 v2 契约显示成「库被手改过」。v2 文档必须原样透传。
+    if _is_structural_contract(raw):
         return ContractDocumentView(
-            document=document,
+            document=raw,
             version=version,
             confirmed=version > 0,
-            rule_count=len(document.rules),
+            rule_count=_structural_rule_count(raw),
         )
-    except Exception:
-        # 兼容 StoryContractV2：若不是老 ContractDocument，直接返回 raw 的 View
-        rule_cnt = 0
-        if isinstance(raw, dict):
-            rule_cnt = (
-                len(raw.get("timeline_guards") or [])
-                + len(raw.get("secrecy_guards") or [])
-                + len(raw.get("character_voice_guards") or [])
-            )
-        return ContractDocumentView(
-            document=raw,  # type: ignore[arg-type]
-            version=version,
-            confirmed=version > 0,
-            rule_count=rule_cnt,
-        )
+
+    document = ContractDocument.model_validate(raw)
+    return ContractDocumentView(
+        document=document,
+        version=version,
+        confirmed=version > 0,
+        rule_count=len(document.rules),
+    )
 
 
 def enforce_compiled(document: ContractDocument) -> None:

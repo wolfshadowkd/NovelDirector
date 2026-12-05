@@ -83,7 +83,10 @@ async def load_contract_document(
     view = await get_contract_document(session, project_id)
     if not view.document:
         return {}
-    return view.document.model_dump(mode="json")
+    # 文档有两种形状：Baseline 是模型，结构契约 v2 是原始 dict（原样透传）。
+    if hasattr(view.document, "model_dump"):
+        return view.document.model_dump(mode="json")
+    return view.document if isinstance(view.document, dict) else {}
 
 
 async def load_recent_canon(

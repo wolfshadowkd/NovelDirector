@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { api } from "../api";
 import type { DeltaSummary, RollbackPreview, StateView } from "../types";
 import { Badge, Card, Empty, errorText, formatTime, Spinner } from "./ui";
+import { RuntimeStatePanel } from "./StateCards";
 
 export function RollbackPanel({
   projectId,
@@ -91,8 +92,9 @@ export function RollbackPanel({
   }
 
   return (
-    <div className="rollback-layout">
-      <div className="rollback-main">
+    <div style={{ display: "grid", gap: 18 }}>
+      <div className="rollback-layout">
+        <div className="rollback-main">
         <Card
           title="回滚与分支"
           subtitle="回滚不会删除历史。它新建一个分支，从目标版本继续，旧分支保留用于审计与重放。"
@@ -203,6 +205,7 @@ export function RollbackPanel({
             </div>
           )}
         </Card>
+
       </div>
 
       <aside className="rollback-side">
@@ -239,6 +242,11 @@ export function RollbackPanel({
           </ol>
         </Card>
       </aside>
+      </div>
+
+      {/* 运行时状态从「圣经与状态」迁来：它和回滚共用同一份 Delta 日志与
+          重放结果，放在一起才能回答「这一版状态怎么来的、能退到哪」。 */}
+      <RuntimeStatePanel projectId={projectId} state={state} deltas={deltas} />
     </div>
   );
 }

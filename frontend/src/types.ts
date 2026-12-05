@@ -1578,7 +1578,11 @@ export interface ContractCompileResult {
  * 两种情况都不能渲染成「契约是空的」——前者是还没做，后者是没记下来。
  */
 export interface ContractDocumentView {
-  document: ContractDocument | null;
+  /**
+   * 两种形状：Baseline Contract v0（`rules`）与结构契约 v2（`timeline_guards`
+   * 等结构护栏）。用 `isContractV2()` 判形状，不要只看 `rules` 是否为空。
+   */
+  document: ContractDocument | StoryContractV2 | null;
   /** 已确认的契约版本，0 = 从没确认过。 */
   version: number;
   confirmed: boolean;

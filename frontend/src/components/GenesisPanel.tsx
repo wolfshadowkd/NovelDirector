@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
-import type { GenesisView } from "../types";
+import type { GenesisView, OpeningConditionsView } from "../types";
 import { GenesisCard } from "./GenesisCard";
+import { OpeningConditionsCard } from "./OpeningConditionsCard";
 import { Badge, Card, Empty, errorText, Spinner } from "./ui";
 
 /**
@@ -10,6 +11,10 @@ import { Badge, Card, Empty, errorText, Spinner } from "./ui";
  * 读的是**已落库**的那一份（`projects.genesis`），不是第 6 步的草案——两者
  * 内容相同，含义不同：草案可以重生成，落库的这份是作者确认过的，所有 Canon
  * Delta 都以它为基准。
+ *
+ * 「开局条件」不再单独一栏：它回答「从哪一刻开始」，Genesis 回答「那一刻是
+ * 什么样」，两者本来就是同一件事的两面。折叠在页尾只读展示，既不会让作者把
+ * 「未来才会发生的事」读成初始状态，也不用为了看一眼锚点再切一栏。
  *
  * 只读：Genesis 一旦冻结就改不了（要改只能开修订版本并重放）。所以这里不提供
  * 「重新生成」按钮——给了按钮却点不动，比没有按钮更让人困惑。
@@ -28,6 +33,7 @@ export function GenesisPanel({
   refreshKey: number;
 }) {
   const [view, setView] = useState<GenesisView | null>(null);
+  const [opening, setOpening] = useState<OpeningConditionsView | null>(null);
   const [characters, setCharacters] = useState<Array<{ id?: string; character_id?: string; name: string }>>([]);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
@@ -40,10 +46,12 @@ export function GenesisPanel({
       api.getGenesis(projectId),
       api.getBible(projectId).catch(() => null),
       api.getState(projectId).catch(() => null),
+      api.getOpeningConditions(projectId).catch(() => null),
     ])
-      .then(([data, bibleData, stateData]) => {
+      .then(([data, bibleData, stateData, openingData]) => {
         if (cancelled) return;
         setView(data);
+        setOpening(openingData);
         const chars: Array<{ id?: string; character_id?: string; name: string }> = [];
         if (stateData && Array.isArray(stateData.characters)) {
           chars.push(...stateData.characters);
@@ -119,6 +127,28 @@ export function GenesisPanel({
           </>
         )}
       </Card>
+
+      {opening?.document && (
+        <details
+          style={{
+            border: "1px solid var(--line)",
+            borderRadius: 8,
+            padding: "10px 14px",
+            backgroundColor: "var(--panel-2)",
+          }}
+        >
+          <summary style={{ cursor: "pointer", fontSize: 13 }}>
+            <b>开局条件（只读）</b>
+            <span className="muted small" style={{ marginLeft: 8 }}>
+              {opening.anchor ? `开局锚点：${opening.anchor}` : "从哪一刻开始"}
+              {opening.anchor_confirmed ? " · 已确认" : " · 未确认"}
+            </span>
+          </summary>
+          <div style={{ marginTop: 12 }}>
+            <OpeningConditionsCard document={opening.document} />
+          </div>
+        </details>
+      )}
     </div>
   );
 }

@@ -16,26 +16,24 @@ import { ExportModal } from "./components/ExportModal";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { ForeshadowBoardModal } from "./components/ForeshadowBoardModal";
 import { ArchitecturePanel } from "./components/ArchitecturePanel";
+import { BiblePanel } from "./components/BiblePanel";
 import { GenesisPanel } from "./components/GenesisPanel";
+import { KernelPanel } from "./components/KernelPanel";
 import { LogViewerModal } from "./components/LogViewerModal";
 import { TaskPanel } from "./components/TaskPanel";
 import { Manuscript } from "./components/Manuscript";
 import { ModelConfigModal } from "./components/ModelConfigModal";
-import { ArchitectureV2Panel, ValidationHistoryPanel } from "./components/ArchitectureV2Panel";
 import { CanonPanel, UnknownPanel, SignalPanel } from "./components/FoundationV2Panels";
 import { OnboardingV2Page } from "./components/OnboardingV2Page";
-import { OpeningPanel } from "./components/OpeningPanel";
 import { RollbackPanel } from "./components/RollbackPanel";
-import { StatePanel } from "./components/StatePanel";
 import { Badge, Empty, errorText, Spinner, statusTone } from "./components/ui";
 
 type Tab =
-  | "state"
-  | "contract"
-  | "opening"
+  | "kernel"
+  | "bible"
   | "genesis"
+  | "contract"
   | "architecture"
-  | "pipeline"
   | "canon"
   | "unknown"
   | "signals"
@@ -44,24 +42,24 @@ type Tab =
   | "rollback";
 type View = "shelf" | "workspace";
 
+/**
+ * 建书后工作区的栏目顺序 = 作者的思考顺序，不是按功能堆叠：
+ *
+ * 身份 → 世界 → 开局那一刻 → 尺子 → 全书结构 → 事实层 → 派生索引 → 写。
+ * 「故事内核 / 故事圣经 / 创作契约」直接对应立项第 2/3/6 步的同一份文档，
+ * 作者回到工作区时看到的是同一套页面，而不是另一套只读投影。
+ */
 const TAB_LABEL: Record<Tab, string> = {
-  state: "圣经与状态",
-  // 契约与圣经分两栏：圣经是「世界长什么样」，契约是「哪些不许违反」。
-  // 合成一栏时，作者会以为契约只是设定的一部分，改设定顺手就把尺子改了。
-  contract: "叙事契约",
-  // 开局条件单独一栏：它回答的是「从哪一刻开始」，既不是设定也不是规则，
-  // 而 Genesis 就按它冻结——藏进圣经里，作者就找不到「这本书为什么这样开局」。
-  opening: "开局条件",
-  // Genesis 与开局条件同样要分开：那一栏是「从哪一刻开始」，这一栏是
-  // 「那一刻是什么样」。合成一栏时，作者会把「未来才会发生的事」读成初始状态。
+  kernel: "故事内核",
+  // 圣经是「世界长什么样」：骨架与扩写是同一份文档的两个阶段，不拆两栏。
+  bible: "故事圣经",
+  // Genesis 回答「开局那一刻世界是什么样」，是状态，确认后冻结。
   genesis: "初始状态",
-  // 架构再单独一栏：它是「故事怎么走完」，是设计而不是状态。
-  // 和 Genesis 合并的话，作者会以为改架构等于改初始状态——两者一个可重做、
-  // 一个冻结，混在一起就分不清哪些改动会波及已经写好的章节。
+  // 契约是「哪些不许违反」，是尺子。它由内核 + 圣经 + 初始状态编译而来，
+  // 所以排在它们之后；放在最前面会让作者以为契约是设定的一部分。
+  contract: "创作契约",
+  // 架构是「故事怎么走完」，是设计而不是状态，可重做、可被契约约束。
   architecture: "叙事架构",
-  // 创作流水线是「这一章现在走到哪」：细纲、事实草案、正文、正典四段。
-  // 它替代的是原来「一键生成」的黑箱，所以单独一栏而不是藏进导演台。
-  pipeline: "创作流水线",
   // 正典与依赖：事实层的只读视图 + 上游改动影响。
   canon: "正典与依赖",
   // 未决与叙事信号都是派生索引：可以重建，永远不阻断提交。
@@ -115,7 +113,7 @@ export default function App() {
   const [chapters, setChapters] = useState<Chapter[]>([]);
   const [state, setState] = useState<StateView | null>(null);
   const [chapterId, setChapterId] = useState<string | null>(null);
-  const [tab, setTab] = useState<Tab>("state");
+  const [tab, setTab] = useState<Tab>("kernel");
   const [refreshKey, setRefreshKey] = useState(0);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -224,7 +222,7 @@ export default function App() {
     if (targetChapterId) setChapterId(targetChapterId);
     setProjectId(id);
     setView("workspace");
-    setTab("state");
+    setTab("kernel");
   }
 
   /** §15.4 主操作：继续写作 / 继续建书. */
@@ -470,20 +468,9 @@ export default function App() {
                   key={key}
                   className={tab === key ? "tab tab-active" : "tab"}
                   onClick={() => setTab(key)}
-                  // 契约、开局、初始状态、架构都属于全书，不挂在某一章上：
-                  // 没有章节时它们照样该能打开。
-                  disabled={
-                    key !== "state" &&
-                    key !== "contract" &&
-                    key !== "opening" &&
-                    key !== "genesis" &&
-                    key !== "architecture" &&
-                    key !== "canon" &&
-                    key !== "unknown" &&
-                    key !== "signals" &&
-                    key !== "rollback" &&
-                    !chapter
-                  }
+                  // 只有「导演台 / 正文与校审」挂在某一章上；其余都是全书级
+                  // 文档与索引，没有章节时也该能打开。
+                  disabled={!chapter && (key === "director" || key === "manuscript")}
                 >
                   {TAB_LABEL[key]}
                 </button>
@@ -499,31 +486,24 @@ export default function App() {
             {/* 按 tab 挂边界：一块面板的渲染异常不该让整个工作区消失，
                 切换 tab 时也会自动重挂，不必刷新整页。 */}
             <ErrorBoundary key={tab} label={TAB_LABEL[tab]}>
-            {tab === "state" && (
-              <StatePanel projectId={detail.project.id} refreshKey={refreshKey} />
+            {tab === "kernel" && (
+              <KernelPanel projectId={detail.project.id} />
             )}
 
-            {tab === "contract" && (
-              <ContractPanel projectId={detail.project.id} refreshKey={refreshKey} />
-            )}
-
-            {tab === "opening" && (
-              <OpeningPanel projectId={detail.project.id} refreshKey={refreshKey} />
+            {tab === "bible" && (
+              <BiblePanel projectId={detail.project.id} />
             )}
 
             {tab === "genesis" && (
               <GenesisPanel projectId={detail.project.id} refreshKey={refreshKey} />
             )}
 
-            {tab === "architecture" && (
-              <ArchitecturePanel projectId={detail.project.id} refreshKey={refreshKey} />
+            {tab === "contract" && (
+              <ContractPanel projectId={detail.project.id} refreshKey={refreshKey} />
             )}
 
-            {tab === "pipeline" && (
-              <div style={{ display: "grid", gap: 12 }}>
-                <ArchitectureV2Panel projectId={detail.project.id} refreshKey={refreshKey} />
-                <ValidationHistoryPanel projectId={detail.project.id} />
-              </div>
+            {tab === "architecture" && (
+              <ArchitecturePanel projectId={detail.project.id} refreshKey={refreshKey} />
             )}
 
             {tab === "canon" && (

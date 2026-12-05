@@ -9,6 +9,7 @@ import type {
   ReviewBundle,
 } from "../types";
 import { BeatStudio } from "./BeatStudio";
+import { ValidationHistoryPanel } from "./ValidationHistory";
 import { Badge, Card, Empty, errorText, formatTime, Progress, Spinner, statusTone } from "./ui";
 
 const DIMENSION_LABEL: Record<string, string> = {
@@ -1467,6 +1468,10 @@ export function Manuscript({
             <li>定稿入库后章节完全冻结；如需调整剧情需执行快照回滚。</li>
           </ul>
         </Card>
+
+        {/* 校验历史从「创作流水线」迁来：那一栏删掉后，blocking 记录不能跟着
+            消失——校审台正是作者找「这一章为什么被拦」的地方。 */}
+        <ValidationHistoryPanel projectId={projectId} />
       </aside>
     </div>
   );

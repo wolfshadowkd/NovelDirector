@@ -3,29 +3,26 @@ import { api } from "../api";
 import type {
   DeltaSummary,
   ForeshadowState,
-  GoalState,
   ReconcileReport,
   StateView,
 } from "../types";
-import { Badge, Card, Empty, errorText, formatTime, Progress, Spinner } from "./ui";
+import { Badge, Card, Empty, errorText, Progress, Spinner } from "./ui";
 
-interface BiblePayload {
-  bible: {
-    current_version: number;
-    rules: Array<{ rule_type?: string; hard?: boolean }>;
-    power_system: Record<string, unknown>;
-    geography: Array<{ name: string; note?: string }>;
-    factions: Array<{ name: string; stance?: string }>;
-    hidden_truth: string | null;
-    loop_policy: Record<string, unknown> | null;
-  };
-  versions: Array<{ id: string; version: number; change_reason: string | null; created_at: string }>;
-}
-
-interface PlanPayload {
-  plan_version: { version: number; kind: string; created_at: string };
-  goals: GoalState[];
-}
+/**
+ * 运行时状态的两个展示面。
+ *
+ * 原来它们和「小说圣经」一起塞在「圣经与状态」一栏里，建书后第一个 tab 既讲
+ * 设定又讲运行时状态，作者分不清「这是世界长什么样」还是「现在世界是什么样」。
+ * 圣经迁到独立的「故事圣经」后，这两块各自找到语义上的归属：
+ *
+ * - `AuthorIntentCard` → 导演台。它是给 Planner / Director 的控制面，下一轮
+ *   导演立刻读，和「本章怎么推」在同一屏才有意义。
+ * - `RuntimeStatePanel` → 回滚与分支。它和回滚看的是同一份 Delta 日志与
+ *   重放状态，放在一起才能回答「这一版状态是怎么来的、能退到哪」。
+ *
+ * 两者都不再读 Bible：圣经有独立的文档信封与审计链路，不能在这里再抄一份
+ * legacy 投影，否则同一份设定会同时出现两种形状、两个版本号。
+ */
 
 const ROLE_LABEL: Record<string, string> = {
   protagonist: "主角",
@@ -51,37 +48,28 @@ const FORESHADOW_STATE_LABEL: Record<string, string> = {
   abandoned: "已放弃",
 };
 
-export function StatePanel({ projectId, refreshKey }: { projectId: string; refreshKey: number }) {
-  const [state, setState] = useState<StateView | null>(null);
-  const [bible, setBible] = useState<BiblePayload | null>(null);
-  const [plan, setPlan] = useState<PlanPayload | null>(null);
-  const [deltas, setDeltas] = useState<DeltaSummary[]>([]);
-  const [reconcile, setReconcile] = useState<ReconcileReport | null>(null);
-  const [busy, setBusy] = useState<string | null>(null);
-  const [error, setError] = useState("");
-  // FR-DIR-13：作者意图控制面（保存即生效，不升版）
+/**
+ * 作者意图控制面（FR-DIR-13）。
+ *
+ * 保存即生效、不升版：它是给导演/规划器的运行时指令，不是世界设定，
+ * 所以不进圣经版本历史。
+ */
+export function AuthorIntentCard({ projectId }: { projectId: string }) {
   const [authorIntent, setAuthorIntent] = useState("");
   const [currentFocus, setCurrentFocus] = useState("");
-  const [intentNotice, setIntentNotice] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
 
   useEffect(() => {
     let cancelled = false;
     setError("");
-    Promise.all([
-      api.getState(projectId),
-      api.getBible(projectId),
-      api.getPlan(projectId),
-      api.getDeltas(projectId),
-      api.getIntent(projectId),
-    ])
-      .then(([stateData, bibleData, planData, deltaData, intentData]) => {
+    api
+      .getIntent(projectId)
+      .then((data) => {
         if (cancelled) return;
-        setState(stateData);
-        setBible(bibleData as unknown as BiblePayload);
-        setPlan(planData as unknown as PlanPayload);
-        setDeltas(deltaData);
-        setAuthorIntent(intentData.author_intent);
-        setCurrentFocus(intentData.current_focus);
+        setAuthorIntent(data.author_intent);
+        setCurrentFocus(data.current_focus);
       })
       .catch((err) => {
         if (!cancelled) setError(errorText(err));
@@ -89,12 +77,12 @@ export function StatePanel({ projectId, refreshKey }: { projectId: string; refre
     return () => {
       cancelled = true;
     };
-  }, [projectId, refreshKey]);
+  }, [projectId]);
 
   async function saveIntent() {
-    setBusy("intent");
+    setBusy(true);
     setError("");
-    setIntentNotice("");
+    setNotice("");
     try {
       const saved = await api.updateIntent(projectId, {
         author_intent: authorIntent,
@@ -102,31 +90,89 @@ export function StatePanel({ projectId, refreshKey }: { projectId: string; refre
       });
       setAuthorIntent(saved.author_intent);
       setCurrentFocus(saved.current_focus);
-      setIntentNotice("已保存。下一轮导演会立刻读到这份意图，不需要升版。");
+      setNotice("已保存。下一轮导演会立刻读到这份意图，不需要升版。");
     } catch (err) {
       setError(errorText(err));
     } finally {
-      setBusy(null);
+      setBusy(false);
     }
   }
 
+  return (
+    <Card
+      title="作者意图"
+      subtitle="全书意图与当前焦点：注入 Planner / Director 上下文。保存即生效，不走圣经升版。"
+      actions={
+        <button className="primary" onClick={saveIntent} disabled={busy}>
+          {busy ? <Spinner label="保存中…" /> : "保存意图"}
+        </button>
+      }
+    >
+      {error && <p className="error-box">{error}</p>}
+      <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
+        <label style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
+          <span className="muted small">全书意图（这本书到底要写成什么样）</span>
+          <textarea
+            rows={2}
+            value={authorIntent}
+            onChange={(event) => setAuthorIntent(event.target.value)}
+            placeholder="例：慢热悬疑，靠信息差推进，不写打脸爽点；主角始终不主动杀人。"
+            style={{ width: "100%" }}
+          />
+        </label>
+        <label style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
+          <span className="muted small">当前焦点（最近这几章要盯住的事）</span>
+          <textarea
+            rows={2}
+            value={currentFocus}
+            onChange={(event) => setCurrentFocus(event.target.value)}
+            placeholder="例：先把钟楼循环的规则交代清楚，别急着开新支线。"
+            style={{ width: "100%" }}
+          />
+        </label>
+        {notice && (
+          <div className="check-banner check-good">
+            <b>已生效</b>
+            <span>{notice}</span>
+          </div>
+        )}
+      </div>
+    </Card>
+  );
+}
+
+/**
+ * 运行时状态视图：由 Delta 日志重放得到的权威状态。
+ *
+ * `deltas` 由调用方传入——回滚页自己已经取过一份，再取一次会让两个列表的
+ * 刷新时机分叉（回滚后状态列表更新了、Delta 计数还是旧的）。
+ */
+export function RuntimeStatePanel({
+  projectId,
+  state,
+  deltas,
+}: {
+  projectId: string;
+  state: StateView;
+  deltas: DeltaSummary[];
+}) {
+  const [reconcile, setReconcile] = useState<ReconcileReport | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
   async function runReconcile() {
-    setBusy("reconcile");
+    setBusy(true);
     setError("");
     try {
       setReconcile(await api.reconcile(projectId));
     } catch (err) {
       setError(errorText(err));
     } finally {
-      setBusy(null);
+      setBusy(false);
     }
   }
 
-  if (!state || !bible || !plan) {
-    return error ? <p className="error-box">{error}</p> : <Empty>正在加载状态视图…</Empty>;
-  }
-
-  const goals = plan.goals.length ? plan.goals : state.goal_progress;
+  const goals = state.goal_progress;
   const characterName = (id: string | null) =>
     state.characters.find((c) => c.id === id)?.name ?? "未指定";
   const holdingName = (id: string | null) =>
@@ -135,55 +181,16 @@ export function StatePanel({ projectId, refreshKey }: { projectId: string; refre
   return (
     <div className="state-layout">
       <div className="state-main">
-        {/* FR-DIR-13：作者意图控制面。圣经页可编辑，保存即生效，不触发升版。 */}
-        <Card
-          title="作者意图"
-          subtitle="全书意图与当前焦点：注入 Planner / Director 上下文，导演台常驻显示。保存即生效，不走圣经升版。"
-          actions={
-            <button className="primary" onClick={saveIntent} disabled={busy !== null}>
-              {busy === "intent" ? <Spinner label="保存中…" /> : "保存意图"}
-            </button>
-          }
-        >
-          <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
-            <label style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
-              <span className="muted small">全书意图（这本书到底要写成什么样）</span>
-              <textarea
-                rows={2}
-                value={authorIntent}
-                onChange={(event) => setAuthorIntent(event.target.value)}
-                placeholder="例：慢热悬疑，靠信息差推进，不写打脸爽点；主角始终不主动杀人。"
-                style={{ width: "100%" }}
-              />
-            </label>
-            <label style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
-              <span className="muted small">当前焦点（最近这几章要盯住的事）</span>
-              <textarea
-                rows={2}
-                value={currentFocus}
-                onChange={(event) => setCurrentFocus(event.target.value)}
-                placeholder="例：先把钟楼循环的规则交代清楚，别急着开新支线。"
-                style={{ width: "100%" }}
-              />
-            </label>
-            {intentNotice && (
-              <div className="check-banner check-good">
-                <b>已生效</b>
-                <span>{intentNotice}</span>
-              </div>
-            )}
-          </div>
-        </Card>
-
         <Card
           title="状态视图"
           subtitle="由 Delta 日志重放得到的权威状态；正文只是它的渲染结果。"
           actions={
-            <button className="ghost" onClick={runReconcile} disabled={busy !== null}>
-              {busy === "reconcile" ? <Spinner label="校验中…" /> : "运行 reconcile"}
+            <button className="ghost" onClick={runReconcile} disabled={busy}>
+              {busy ? <Spinner label="校验中…" /> : "运行 reconcile"}
             </button>
           }
         >
+          {error && <p className="error-box">{error}</p>}
           <div className="stat-row">
             <div className="stat">
               <span className="muted small">state_version</span>
@@ -334,62 +341,9 @@ export function StatePanel({ projectId, refreshKey }: { projectId: string; refre
             </ol>
           )}
         </Card>
-
-        <Card title="Delta 日志" subtitle="append-only；回滚会把分支上的 Delta 标记为 superseded，但保留可重放。">
-          {deltas.length === 0 ? (
-            <Empty>还没有提交过状态变化。</Empty>
-          ) : (
-            <div className="delta-list">
-              {deltas.map((delta) => (
-                <article key={delta.id} className={`delta delta-${delta.status}`}>
-                  <header>
-                    <span>
-                      <b>v{delta.state_version}</b>
-                      <code>{delta.id.slice(0, 8)}</code>
-                      <Badge tone={delta.status === "committed" ? "good" : "bad"}>
-                        {delta.status}
-                      </Badge>
-                    </span>
-                    <span className="muted small">
-                      {formatTime(delta.created_at)} · 分支 #{delta.branch_no} · {delta.source}
-                    </span>
-                  </header>
-                  <p>{delta.changes?.summary || "（无摘要）"}</p>
-                  <span className="muted small">{delta.item_count} 条状态变化</span>
-                </article>
-              ))}
-            </div>
-          )}
-        </Card>
       </div>
 
       <aside className="state-side">
-        <Card title="小说圣经" subtitle={`版本 v${bible.bible.current_version}`}>
-          <dl className="kv small">
-            <dt>力量体系</dt>
-            <dd>{String(bible.bible.power_system?.name ?? "—")}</dd>
-            <dt>隐藏真相</dt>
-            <dd>{bible.bible.hidden_truth || "—"}</dd>
-            <dt>地点</dt>
-            <dd>{bible.bible.geography.map((g) => g.name).join("、") || "—"}</dd>
-            <dt>阵营</dt>
-            <dd>{bible.bible.factions.map((f) => f.name).join("、") || "—"}</dd>
-            <dt>循环策略</dt>
-            <dd>
-              {bible.bible.loop_policy?.enabled ? String(bible.bible.loop_policy.reset_signal ?? "启用") : "未启用"}
-            </dd>
-          </dl>
-          <h5 className="section-title">硬规则</h5>
-          <ul className="plain-list">
-            {bible.bible.rules.map((rule, index) => (
-              <li key={index}>
-                <code>{rule.rule_type ?? "rule"}</code>
-                {rule.hard && <Badge tone="warn">hard</Badge>}
-              </li>
-            ))}
-          </ul>
-        </Card>
-
         <Card title="主线与伏笔">
           <h5 className="section-title">主线</h5>
           {state.threads.map((thread) => (

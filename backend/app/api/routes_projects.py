@@ -551,7 +551,11 @@ async def propose_opening_conditions(
         # 没传就取库里已确认的那份：开局条件必须尊重契约里的禁止揭露项，
         # 拿不到就等于让模型自由发挥悬念边界。
         stored = await contract_document_service.get_contract_document(session, project_id)
-        contract = stored.document.model_dump(mode="json") if stored.document else None
+        contract = (
+            stored.document.model_dump(mode="json")
+            if hasattr(stored.document, "model_dump")
+            else (stored.document if isinstance(stored.document, dict) else None)
+        )
 
     result = await opening_service.compile_opening_conditions(
         kernel=kernel,

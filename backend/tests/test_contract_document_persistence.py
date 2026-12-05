@@ -379,6 +379,49 @@ async def test_complete_without_contract_writes_no_document_row(client, session_
 
 
 @pytest.mark.asyncio
+async def test_structural_v2_document_is_read_back_verbatim(
+    client, session_factory, project_id
+):
+    """结构契约 v2 必须原样读回，不能被 Baseline 模型吃掉结构护栏。
+
+    `ContractDocument` 的字段全有默认值，v2 文档会被它“校验通过”成
+    `rules=[]` 的空契约——页面于是把一份完整的结构契约显示成「库被手改过」。
+    """
+    v2 = {
+        "contract_version": "2.0",
+        "contract_stage": "structural",
+        "timeline_guards": [{"id": "T1"}],
+        "secrecy_guards": [{"id": "S1"}, {"id": "S2"}],
+        "rule_ceilings": [],
+        "must_preserve": ["主角不主动杀人"],
+        "must_avoid": [],
+        "open_undecided_fields": [],
+        "character_voice_guards": [{"id": "V1"}],
+        "style_and_tone_guard": {"pov": "第一人称"},
+    }
+
+    async with session_factory() as session:
+        await service.write_raw_contract_document(session, project_id, v2)
+        await session.commit()
+
+    async with session_factory() as session:
+        view = await service.get_contract_document(session, project_id)
+
+    assert view.document["contract_stage"] == "structural"
+    assert view.document["timeline_guards"] == [{"id": "T1"}]
+    assert view.document["must_preserve"] == ["主角不主动杀人"]
+    # 1 timeline + 2 secrecy + 1 character_voice
+    assert view.rule_count == 4
+
+    response = await client.get(f"/api/projects/{project_id}/contract/document")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["document"]["contract_stage"] == "structural"
+    assert body["document"]["timeline_guards"] == [{"id": "T1"}]
+    assert body["rule_count"] == 4
+
+
+@pytest.mark.asyncio
 async def test_complete_refuses_an_empty_contract_and_writes_nothing(client, session_factory):
     """空契约必须 422，且**什么都不留下**。
 

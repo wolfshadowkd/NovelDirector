@@ -132,9 +132,16 @@ class ContractDocumentView(BaseModel):
 
     `version=0` 表示这本书还没有确认过契约；`document` 为 null 表示
     立项期还没编译（契约存在草稿里，建书时才落库）。
+
+    `document` 故意是 `Any` 而不是 `ContractDocument`：`contract_documents`
+    里存着两种形状——Baseline Contract v0（`rules`）与结构契约 v2
+    （`timeline_guards` / `structural_obligations`）。用 `ContractDocument`
+    校验 v2 会“成功”（字段全有默认值）却把结构护栏全部丢掉，读出来就成了
+    一份空契约。Baseline 形状仍由 `contract_document.validate_document()`
+    在写入/读取路径上校验，这里只负责原样透传。
     """
 
-    document: ContractDocument | None = None
+    document: Any | None = None
     version: int = 0
     confirmed: bool = False
     rule_count: int = 0
