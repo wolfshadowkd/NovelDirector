@@ -346,17 +346,21 @@ function isKernelDocument(value: unknown): value is StoryKernel {
 function isContractDocument(value: unknown): value is ContractDocument {
   if (!value || typeof value !== "object") return false;
   const record = value as Record<string, unknown>;
-  if (typeof record.contract_version !== "string" || !Array.isArray(record.rules)) {
+  const constraints = record.narrative_constraints;
+  if (typeof record.contract_version !== "string" || !constraints || typeof constraints !== "object") {
     return false;
   }
-  // 每条规则都必须已经是**文档形状**（`statement` 是正文）。
-  // 旧编译产物是 `rule_description` + 结构化 `scope`：收下它只会得到一张
+  // 每条规则都必须已经是**文档形状**（`rule` 是正文，`level` 是等级）。
+  // 旧编译产物是 `rule_description` + `rule_type`：收下它只会得到一张
   // 正文全空的契约卡（甚至把整页渲染打崩），不如当作「还没编译」让作者重编。
-  return record.rules.every((rule) => {
-    if (!rule || typeof rule !== "object") return false;
-    const item = rule as Record<string, unknown>;
-    return typeof item.statement === "string" && typeof item.scope === "string";
-  });
+  return Object.values(constraints as Record<string, unknown>).every((entries) =>
+    Array.isArray(entries) &&
+    entries.every((rule) => {
+      if (!rule || typeof rule !== "object") return false;
+      const item = rule as Record<string, unknown>;
+      return typeof item.rule === "string" && typeof item.level === "string";
+    }),
+  );
 }
 
 function isOpeningConditionsDocument(value: unknown): value is OpeningConditionsDocument {
@@ -412,7 +416,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
   const [volumePlan, setVolumePlan] = useState<VolumePlanDocument | null>(null);
   /** 卷结构生成的失败原因，就地显示（与 planError 同理）。 */
   const [volumePlanError, setVolumePlanError] = useState<string | null>(null);
-  const [baselineContract, setBaselineContract] = useState<StoryContractV2 | null>(null);
+  const [baselineContract, setBaselineContract] = useState<ContractDocument | null>(null);
   const [contractProblems, setContractProblems] = useState<string[]>([]);
   const [structuralContract, setStructuralContract] = useState<StoryContractV2 | ContractDocument | null>(null);
   const [syncedBible, setSyncedBible] = useState<Record<string, unknown> | null>(null);
@@ -719,12 +723,10 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
         if (drafts.opening_style) setOpeningStyle(normalizeOpeningStyle(drafts.opening_style));
         if (isKernelDocument(drafts.kernel)) setKernel(drafts.kernel);
         if (drafts.bible) setBible(drafts.bible as NovelBibleV0);
-        if (isContractV2(drafts.contract)) {
+        if (isContractDocument(drafts.contract)) {
           setBaselineContract(drafts.contract);
-          if (drafts.contract.contract_stage === "structural") {
-            setStructuralContract(drafts.contract);
-          }
-        } else if (isContractDocument(drafts.contract)) {
+        } else if (isContractV2(drafts.contract)) {
+          // 历史项目：旧形状只能当只读记录，不能作为可确认的契约。
           setStructuralContract(drafts.contract);
         }
         if (drafts.synced_bible) setSyncedBible(drafts.synced_bible as Record<string, unknown>);
@@ -1543,7 +1545,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
         opening: opening as unknown as Record<string, unknown>,
       });
       setBaselineContract(res.contract);
-      setContractProblems(res.problems ?? []);
+      setContractProblems((res.problems ?? []).map((p) => p.issue));
       await persist({ contract: res.contract }, 6);
     });
 
@@ -1633,7 +1635,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
         // 卷结构没生成也能建书（服务端退回「一卷 + plan.volume_goal」），
         // 但生成了就按它逐卷写 goals，后续每章才有真正的父目标可挂。
         volume_plan: volumePlan,
-        contract: (structuralContract || baselineContract) as unknown as ContractDocument,
+        contract: (structuralContract || baselineContract) as unknown as Record<string, unknown>,
       });
       localStorage.removeItem("noveldirector.active-draft");
       draftIdRef.current = null;
@@ -2841,7 +2843,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                       尚未编译基础创作契约
                     </div>
                     <div style={{ fontSize: 12, color: "var(--muted)", marginBottom: 12 }}>
-                      代码将确定性抽取 Genesis 未发生里程碑、Bible 谜题与能力上限，并生成人物防 OOC 规则。
+                      契约只写后续创作必须遵守的规则：从内核、开局状态与圣经里提炼依据，分成八类，并标注每条规则的等级与改动权限。
                     </div>
                     <button
                       className="primary"
@@ -2858,7 +2860,6 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                   <ContractCard
                     document={baselineContract}
                     problems={contractProblems}
-                    milestones={opening?.story_milestones}
                     onConfirm={gateDone[6] ? undefined : confirmBaselineContract}
                     busy={busy === "confirm-contract"}
                   />

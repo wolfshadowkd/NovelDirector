@@ -262,8 +262,13 @@ async def test_compile_baseline_contract_endpoint_success(client, project, mock_
     assert res.status_code == 200, res.text
     data = res.json()
     assert "contract" in data
-    assert data["contract"]["contract_version"] == "2.0"
-    assert data["contract"]["contract_stage"] == "baseline"
+    # 端点落的是新的 Story Contract（八类约束），不再组装 StoryContractV2：
+    # 后者把开局禁区与章节路标写进了契约，那些属于 Genesis 与规划。
+    contract = data["contract"]
+    assert contract["contract_version"] == "1.0"
+    assert contract["contract_type"] == "baseline"
+    assert isinstance(contract["narrative_constraints"], dict)
+    assert isinstance(contract["conflict_resolution"], dict)
     assert "problems" in data
 
 

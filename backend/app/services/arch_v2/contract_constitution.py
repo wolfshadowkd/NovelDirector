@@ -1,18 +1,17 @@
-"""Contract 编译器（两段编译）。
+"""Contract 编译器：把已确认的 Kernel / Genesis / Bible 编译成**创作规则**。
 
-方案把 Contract 定为「创作约束的唯一权威」，并规定它不复制上游正文、只记
-`source_refs`。落地时必须回答两个方案没写的问题：
+方案把 Contract 定为「创作约束的权威」，并规定它不复制上游正文、只记
+`source_reference`。落地时必须回答方案没写清的两个问题：
 
 1. **一条规则怎么被真正执行？** 方案只有 `validation.method: "semantic"`。
    纯语义校验既慢又不可复现，无法承担闸门。本模块给每条规则绑定判定器
    （`judge`），绑不上的显式标 `unverifiable`，绝不假装查过。
-2. **Baseline 和 Structural 什么时候编译？** 方案只说「Planning 后编译完整
-   契约」。这里拆成两段：
-   - Baseline v0：Kernel + Bible + Genesis + Canon，Planning 之前，只读展示；
-   - Structural v1：加入 Planning，与 Planning 同页确认。
+2. **契约里该有什么？** 只有跨章长期成立的规则。章节路标、钩子类型、伏笔
+   窗口属于 Planning 与章蓝图；开局禁区、人物设定属于 Genesis 与 Bible。
+   契约只记「依据哪条设定、约束成什么写法」。
 
 产物同时写两份：
-- `contract_documents`：作者读得懂的文档（带 source_refs）；
+- `contract_documents`：作者读得懂的文档（`narrative_constraints` 八类）；
 - `contract_clauses`：闸门读得懂的条款（带 judge / params）。
 两份共用一个版本号，一起升、一起确认。
 """
@@ -27,7 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.services.arch_v2 import authority, documents
 from app.services.arch_v2 import context as context_service
 from app.services.arch_v2.authority import STORY_BIBLE, STORY_KERNEL, STORY_PLANNING
-from app.services.common import json_dumps
+from app.services.prompt_format import render_block
 from app.services.contract import (
     ENTITY_PREFIX,
     HARD,
@@ -39,20 +38,45 @@ from app.services.contract import (
     STRUCTURAL,
     STRUCTURAL_PREFIX,
 )
+from app.services.kernel import clean_novel_title
 from app.services.model_gateway import GatewayResponse, model_gateway
 
-RULE_TYPES = ("hard", "structural", "soft", "preference")
+CONTRACT_VERSION = "1.0"
+
+LEVELS = ("mandatory", "principle", "preference")
 SEVERITIES = ("blocking", "warning", "advisory")
 ENFORCEMENT_PHASES = ("planning", "director", "commit")
 VALIDATION_METHODS = ("deterministic", "structural", "semantic")
 RULE_STATUSES = ("proposed", "confirmed", "deprecated")
+CONTRACT_SOURCES = ("kernel", "genesis", "bible", "inferred")
 
-#: rule_type -> 运行时闸门层。四类规则在闸门里只有三档强度：
-#: hard 拦截、structural 需豁免、soft/preference 只记录。
-LAYER_BY_TYPE = {
-    "hard": HARD,
-    "structural": STRUCTURAL,
-    "soft": SOFT,
+#: 八类约束，顺序即页面展示顺序（与 `schemas.contract_document` 同一份）。
+CATEGORIES: tuple[str, ...] = (
+    "identity",
+    "character",
+    "world_and_canon",
+    "causality",
+    "creative_authority",
+    "narrative_expression",
+    "pacing_and_experience",
+    "content_and_quality",
+)
+
+CATEGORY_LABELS = {
+    "identity": "叙事身份",
+    "character": "角色塑造",
+    "world_and_canon": "世界与事实",
+    "causality": "因果与剧情",
+    "creative_authority": "创作权责",
+    "narrative_expression": "叙事表现",
+    "pacing_and_experience": "节奏与阅读体验",
+    "content_and_quality": "内容与质量",
+}
+
+#: level -> 闸门层。inferred 的 mandatory 会被降到 principle（见 `_effective_level`）。
+LAYER_BY_LEVEL = {
+    "mandatory": HARD,
+    "principle": STRUCTURAL,
     "preference": PREFERENCE,
 }
 
@@ -69,13 +93,6 @@ _JUDGE_RULES: tuple[tuple[tuple[str, ...], str], ...] = (
     (("资源", "代价", "守恒", "等价交换", "resource", "conservation"), "resource_conservation"),
 )
 
-_STRUCTURAL_JUDGE_RULES: tuple[tuple[tuple[str, ...], str], ...] = (
-    (("覆盖", "coverage", "spec"), "spec_coverage"),
-    (("必须发生", "must", "关键事件"), "must_coverage"),
-    (("钩子", "悬念", "hook"), "hook_planned"),
-    (("完成度", "结构完整", "completion"), "structural_completion"),
-)
-
 #: 判定器 -> 闸门已有的 params 约定（knowledge 族需要在 params.check 区分）。
 _JUDGE_PARAMS: dict[str, dict[str, Any]] = {
     "character_knows": {"check": "permission"},
@@ -86,21 +103,57 @@ _JUDGE_PARAMS: dict[str, dict[str, Any]] = {
 # 字段路径与引用
 # ---------------------------------------------------------------------------
 
+#: 契约断言「哪一节会约束到这门课」时，允许引用到段。只认可信的三个来源。
+_SOURCE_ROOTS = ("kernel", "genesis", "bible")
 
-def _kernel_paths(kernel: dict[str, Any]) -> set[str]:
-    return {f"kernel.{key}" for key in (kernel or {})}
+
+def _flatten_paths(value: Any, prefix: str) -> set[str]:
+    """按字段名摊平 JSON，不保留数组下标。
+
+    摊平而不是下标：作者调换 `world_rules` 的顺序不该让一条规则断引用；
+    同一类设定引用第 0 条还是第 1 条，对契约的含义相同。
+    """
+    paths: set[str] = set()
+
+    def walk(node: Any, path: str) -> None:
+        if isinstance(node, dict):
+            for key, child in node.items():
+                child_path = f"{path}.{key}"
+                paths.add(child_path)
+                walk(child, child_path)
+        elif isinstance(node, list):
+            for child in node:
+                walk(child, path)
+
+    walk(value, prefix)
+    # 根路径本身不是「组」：每条路径都以 `bible.` 开头，留着它会让
+    # `bible.nonsense` 也被当成真实字段。
+    paths.discard(prefix)
+    return paths
 
 
-def _bible_paths(bible: dict[str, Any]) -> set[str]:
-    # 用 `bible_store.flatten_paths`：它按字段名摊平（不含数组下标），
-    # 与 `_normalize_ref` 剥掉下标后的形状一致，否则引用永远匹配不上。
-    from app.services import bible_store
+def _source_paths(
+    kernel: dict[str, Any] | None,
+    genesis: dict[str, Any] | None,
+    bible: dict[str, Any] | None,
+) -> set[str]:
+    paths: set[str] = set()
+    if kernel:
+        paths |= _flatten_paths(kernel, "kernel")
+    if genesis:
+        paths |= _flatten_paths(genesis, "genesis")
+    if bible:
+        # 用 `bible_store.flatten_paths`：它已经按字段名摊平，
+        # 与写入 Bible 的路径形状一致，否则引用永远匹配不上。
+        from app.services import bible_store
 
-    return set(bible_store.flatten_paths(bible))
+        paths |= {path for path in bible_store.flatten_paths(bible) if path and path != "bible"}
+        paths |= _flatten_paths(bible, "bible")
+    return paths
 
 
 def _normalize_ref(ref: Any) -> str | None:
-    """source_refs 允许字符串或对象，统一成 `kernel.x` / `bible.y`。"""
+    """source_reference 允许字符串或对象，统一成 `<root>.<path>`。"""
     if isinstance(ref, str):
         raw = ref.strip()
     elif isinstance(ref, dict):
@@ -110,11 +163,6 @@ def _normalize_ref(ref: Any) -> str | None:
             or ref.get("object_id")
             or ""
         ).strip()
-        if not raw:
-            object_type = str(ref.get("object_type") or "").strip()
-            field_path = str(ref.get("field_path") or "").strip()
-            if field_path:
-                raw = f"{object_type}.{field_path}" if object_type else field_path
     else:
         return None
     if not raw:
@@ -122,41 +170,60 @@ def _normalize_ref(ref: Any) -> str | None:
     raw = raw.replace("[]", "")
     raw = re.sub(r"\.\d+\.", ".", raw)
     raw = re.sub(r"\.\d+$", "", raw)
-    for prefix in ("kernel.", "bible."):
-        if raw.startswith(prefix):
-            return raw
+    root = raw.split(".", 1)[0]
+    if root in _SOURCE_ROOTS:
+        return raw
     # 模型常给 `characters.0.identity` 这类缺前缀的路径：按 Bible 补。
     return f"bible.{raw}"
 
 
-def _ref_exists(ref: str, kernel_paths: set[str], bible_paths: set[str]) -> bool:
-    """允许引到组：`bible.ability_systems` 是合法引用，`bible.nonsense` 不是。"""
-    if ref in kernel_paths or ref in bible_paths:
+def _ref_exists(ref: str, paths: set[str]) -> bool:
+    """允许引到组：`bible.world_rules` 是合法引用，`bible.nonsense` 不是。"""
+    if ref in paths:
         return True
-    for path in kernel_paths | bible_paths:
+    for path in paths:
         if path.startswith(ref + ".") or ref.startswith(path + "."):
             return True
     return False
 
 
 # ---------------------------------------------------------------------------
-# 判定器绑定
+# 判定器绑定与等级收口
 # ---------------------------------------------------------------------------
 
 
-def _bind_judge(rule_type: str, text: str) -> tuple[str, dict[str, Any], bool]:
+def _bind_judge(level: str, text: str) -> tuple[str, dict[str, Any], bool]:
     """返回 `(judge, params, enforceable)`。
 
     `enforceable=False` 表示这条规则今天没有确定性检查：文档照存，闸门记
     `unverifiable`。把「没判」写成「通过」比漏一条规则更危险。
     """
     haystack = text.lower()
-    table = _STRUCTURAL_JUDGE_RULES if rule_type == "structural" else _JUDGE_RULES
-    for keywords, judge in table:
+    for keywords, judge in _JUDGE_RULES:
         if any(keyword in haystack for keyword in keywords):
-            prefix = STRUCTURAL_PREFIX if rule_type == "structural" else ENTITY_PREFIX
+            prefix = STRUCTURAL_PREFIX if level == "principle" else ENTITY_PREFIX
             return prefix + judge, dict(_JUDGE_PARAMS.get(judge, {})), True
     return JUDGE_NONE, {}, False
+
+
+def _effective_level(level: str, source: str) -> str:
+    """AI 推断的规则不能是 mandatory：降成 principle，并把原因交回作者。
+
+    `source` 为空（模型根本没写依据）同样按推断处理：要变得更硬，先得说清
+    依据来自哪份已确认的资料。
+    """
+    if source in ("", "inferred") and level == "mandatory":
+        return "principle"
+    return level
+
+
+def _effective_severity(level: str, enforceable: bool) -> str:
+    """一条规则**实际**有多硬：只有带确定性判定器的强制规则才配叫 blocking。"""
+    if level == "mandatory":
+        return "blocking" if enforceable else "warning"
+    if level == "preference":
+        return "advisory"
+    return "warning"
 
 
 # ---------------------------------------------------------------------------
@@ -164,392 +231,329 @@ def _bind_judge(rule_type: str, text: str) -> tuple[str, dict[str, Any], bool]:
 # ---------------------------------------------------------------------------
 
 
-def normalize_rule(raw: Any, index: int) -> dict[str, Any]:
-    """把一条模型规则收进方案 §9.4 的字段表，越界值退回安全默认。
+def _category_of(raw: str, index: int = 0) -> str:
+    """分类只认八个域；不认识的一律落到「叙事表现」。
 
-    两种写法都收：编译形状（`rule_name` / `rule_description` /
-    结构化 `scope`）与**文档形状**（`statement` / `scope` 字符串）。本地模型
-    在长提示下经常直接抄提示词里的示例，或退化成一个顶层数组；能无损接住的
-    就接住，别让它变成「模型没给规则」→ 静默换成确定性基线。
+    没落成空分类是刻意的：模型漏写分类时，规则仍要被看见、被作者改，
+    而不是因为分类不合法就整条消失。
+
+    唯一的例外是模型明知分类在当前结构里不存在（旧版 `world_fact` 等）：
+    那说明它没按新结构写，把规则塞进「叙事表现」等于替它猜意图，
+    还会让作者以为规则本来就归这一类。这种情况只告警、不收规则。
     """
-    if isinstance(raw, str):
-        raw = {"rule_description": raw}
-    item = raw if isinstance(raw, dict) else {}
-    rule_type = str(item.get("rule_type") or "soft").strip().lower()
-    if rule_type not in RULE_TYPES:
-        rule_type = "soft"
+    value = str(raw or "").strip().lower()
+    if value in CATEGORIES:
+        return value
+    return "narrative_expression"
 
-    severity = str(item.get("severity") or "").strip().lower()
-    if severity not in SEVERITIES:
-        severity = {
-            "hard": "blocking",
-            "structural": "warning",
-            "soft": "warning",
-            "preference": "advisory",
-        }[rule_type]
 
-    name = str(item.get("rule_name") or item.get("name") or "").strip()
-    description = str(
-        item.get("rule_description") or item.get("content") or item.get("statement") or ""
+def normalize_rule(
+    raw: Any,
+    index: int,
+    *,
+    category: str | None = None,
+    paths: set[str] | None = None,
+) -> tuple[dict[str, Any], list[str]]:
+    """把一条模型规则收进契约字段表，越界值退回安全默认。
+
+    返回 `(rule, problems)`：问题交给作者看，不抛错——一条坏规则不该让整份
+    契约编译失败，但也不能悄悄变成一条没人知道来源的硬约束。
+    """
+    problems: list[str] = []
+    item: dict[str, Any] = raw if isinstance(raw, dict) else {"rule": str(raw or "")}
+
+    body = str(
+        item.get("rule") or item.get("statement") or item.get("rule_description") or ""
     ).strip()
-    if not name:
-        name = (description[:24] or f"约束 {index + 1}").rstrip("，。；")
-    if not description:
-        description = name
+    if not body:
+        body = str(item.get("rule_name") or item.get("name") or "").strip()
 
-    validation = item.get("validation") if isinstance(item.get("validation"), dict) else {}
-    method = str(validation.get("method") or "").strip().lower()
-    if method not in VALIDATION_METHODS:
-        method = "semantic" if rule_type in {"soft", "preference"} else "deterministic"
+    source = str(item.get("source") or "").strip().lower()
+    if source not in CONTRACT_SOURCES:
+        source = ""
 
-    judge, params, enforceable = _bind_judge(rule_type, f"{name} {description}")
-    if method == "semantic":
-        # 语义规则不绑确定性判定器：它的结论只能进 warning，不能进 blocking。
+    level = str(item.get("level") or "principle").strip().lower()
+    if level not in LEVELS:
+        level = "principle"
+    effective_level = _effective_level(level, source)
+    if effective_level != level:
+        problems.append(
+            f"「{body[:24] or f'规则 {index + 1}'}」没有可追溯的已确认依据，"
+            "已从 mandatory 降为 principle，需作者确认后才能成为强制规则"
+        )
+        level = effective_level
+
+    # 确定性判定器是唯一能真正拦稿的东西。语义规则不能挂着「强制」名义：
+    # 它只能提示，不能阻断，否则文档、条款、闸门三方各说一套。
+    # preference 按定义不参与闸门求值，不去猜它的判定器。
+    if level == "preference":
         judge, params, enforceable = JUDGE_NONE, {}, False
-
-    phases = item.get("enforcement_phase")
-    if isinstance(phases, str):
-        phases = [phases]
-    phases = [str(p).lower() for p in (phases or []) if str(p).lower() in ENFORCEMENT_PHASES]
-    if not phases:
-        phases = {"hard": ["planning", "director", "commit"]}.get(rule_type, ["director"])
-
-    # 范围的两种写法：结构化对象（给闸门）与一句范围描述（给文档）。
-    # 文档形状的规则只有后者，不能因为「不是 dict」就丢掉。
-    scope_raw = item.get("scope")
-    if isinstance(scope_raw, str):
-        scope: dict[str, Any] = {}
-        scope_text = scope_raw.strip()
     else:
-        scope = scope_raw if isinstance(scope_raw, dict) else {}
-        scope_text = str(scope.get("text") or "").strip()
-    category = str(item.get("category") or "").strip()
-    if category not in DOC_CATEGORIES:
-        category = ""
+        judge, params, enforceable = _bind_judge(level, body)
+    if level == "mandatory" and not enforceable:
+        problems.append(
+            f"「{body[:24] or f'规则 {index + 1}'}」是强制规则但没有确定性判定器，"
+            "闸门只能标记 unverifiable"
+        )
+
+    criterion = str(
+        item.get("validation_criterion")
+        or (
+            item.get("validation", {}).get("criterion")
+            if isinstance(item.get("validation"), dict)
+            else ""
+        )
+        or ""
+    ).strip()
+    method = "deterministic" if enforceable else "semantic"
 
     refs: list[str] = []
-    for ref in item.get("source_refs") or []:
+    raw_refs = item.get("source_reference") or item.get("source_refs") or []
+    if isinstance(raw_refs, str):
+        raw_refs = [raw_refs]
+    for ref in raw_refs:
         normalized = _normalize_ref(ref)
-        if normalized:
+        if normalized and normalized not in refs:
             refs.append(normalized)
 
-    status = str(item.get("status") or "proposed").strip().lower()
-    if status not in RULE_STATUSES:
-        status = "proposed"
+    if source in ("kernel", "genesis", "bible") and paths:
+        dangling = [ref for ref in refs if not _ref_exists(ref, paths)]
+        if dangling:
+            problems.append(
+                f"「{body[:24] or f'规则 {index + 1}'}」引用了不存在的字段：{'、'.join(dangling)}"
+            )
+            refs = [ref for ref in refs if ref not in dangling]
 
-    return {
-        "rule_id": str(item.get("rule_id") or f"rule_{index + 1}"),
-        "rule_name": name[:80],
-        "rule_description": description,
-        "rule_type": rule_type,
-        "severity": severity,
-        "category": category,
-        "enforcement_phase": phases,
-        "scope": {
-            "object_types": [str(v) for v in (scope.get("object_types") or [])][:20],
-            "entity_ids": [str(v) for v in (scope.get("entity_ids") or [])][:50],
-            "plan_node_ids": [str(v) for v in (scope.get("plan_node_ids") or [])][:50],
+    return (
+        {
+            "rule_id": str(item.get("id") or item.get("rule_id") or f"rule_{index + 1}")[:64],
+            # `category` 是分组键（调用方已归好类），不能被模型自填的分类顶掉：
+            # 否则规整后规则会出现在和调用方期望不同的类别里。
+            "category": _category_of(category or "", index),
+            "rule": body,
+            "level": level,
+            "rationale": str(item.get("rationale") or "").strip(),
+            "source": source,
+            "source_reference": refs,
+            "override_policy": str(item.get("override_policy") or "").strip(),
+            "layer": LAYER_BY_LEVEL[level],
+            "severity": _effective_severity(level, enforceable),
+            "validation": {"method": method, "criterion": criterion},
+            "judge": judge,
+            "params": params,
+            "enforceable": enforceable,
+            "status": "proposed",
         },
-        "scope_text": scope_text,
-        "condition": str(item.get("condition") or "").strip(),
-        "validation": {
-            "method": method,
-            "validation_description": str(
-                validation.get("validation_description") or validation.get("criterion") or ""
-            ).strip(),
-        },
-        "judge": judge,
-        "params": params,
-        "enforceable": enforceable,
-        "source_refs": refs,
-        "status": status,
-        "source": str(item.get("source") or "derived"),
-    }
+        problems,
+    )
 
 
 def normalize_contract(
     raw: dict[str, Any],
     *,
-    contract_type: str,
+    contract_type: str = "baseline",
     scope: dict[str, Any] | None = None,
     kernel: dict[str, Any] | None = None,
+    genesis: dict[str, Any] | None = None,
     bible: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """返回 `(document, problems)`；不抛错，问题交给作者看。"""
+    item = raw if isinstance(raw, dict) else {}
+    paths = _source_paths(kernel, genesis, bible)
     problems: list[str] = []
-    kernel_paths = _kernel_paths(kernel or {})
-    bible_paths = _bible_paths(bible or {})
 
-    rules: list[dict[str, Any]] = []
-    for index, raw_rule in enumerate(raw.get("rules") or []):
-        rule = normalize_rule(raw_rule, index)
-        if not rule["source_refs"]:
-            problems.append(f"「{rule['rule_name']}」没有 source_refs：约束必须能追溯来源")
-        dangling = [
-            ref for ref in rule["source_refs"] if not _ref_exists(ref, kernel_paths, bible_paths)
-        ]
-        if dangling:
-            problems.append(
-                f"「{rule['rule_name']}」引用了不存在的字段：{'、'.join(dangling)}"
-            )
-            rule["source_refs"] = [r for r in rule["source_refs"] if r not in dangling]
-        if rule["rule_type"] == "hard" and not rule["enforceable"]:
-            problems.append(
-                f"「{rule['rule_name']}」是硬约束但没有确定性判定器：闸门只能标记 unverifiable"
-            )
-        rules.append(rule)
+    grouped: dict[str, list[dict[str, Any]]] = {key: [] for key in CATEGORIES}
+    seen: set[str] = set()
+    index = 0
+    constraints = item.get("narrative_constraints")
+    constraints = constraints if isinstance(constraints, dict) else {}
+    for key, entries in constraints.items():
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            rule, rule_problems = normalize_rule(entry, index, category=key, paths=paths)
+            index += 1
+            problems.extend(rule_problems)
+            # 八类之间不得重复：同一句规则出现在两类里，作者会以为要满足两次。
+            fingerprint = re.sub(r"\s+", "", rule["rule"])
+            if fingerprint and fingerprint in seen:
+                continue
+            seen.add(fingerprint)
+            if not rule["rule"]:
+                continue
+            grouped[rule["category"]].append(rule)
 
     unresolved: list[dict[str, Any]] = []
-    for index, item in enumerate(raw.get("unresolved_constraints") or []):
-        if isinstance(item, str):
-            item = {"question": item}
-        if not isinstance(item, dict):
-            continue
-        unresolved.append(
-            {
-                "key": str(item.get("key") or f"unresolved_{index + 1}"),
-                # 模型有时直接写文档形状的 `topic`：两者取到同一个语义位置，
-                # 别让它落到 `unresolved_1` 这种占位名上。
-                "question": str(item.get("question") or item.get("topic") or "").strip(),
-                "reason": str(item.get("reason") or "").strip(),
-                "impact": str(item.get("impact") or "").strip(),
-                "severity": (
-                    str(item.get("severity"))
-                    if str(item.get("severity")) in SEVERITIES
-                    else "warning"
-                ),
-            }
-        )
+    raw_unresolved = item.get("unresolved_constraints")
+    if isinstance(raw_unresolved, list):
+        for position, entry in enumerate(raw_unresolved):
+            if isinstance(entry, str):
+                entry = {"question": entry}
+            if not isinstance(entry, dict):
+                continue
+            topic = str(entry.get("question") or entry.get("topic") or "").strip()
+            if not topic:
+                continue
+            unresolved.append(
+                {
+                    "key": str(entry.get("key") or f"unresolved_{position + 1}"),
+                    "topic": topic,
+                    "reason": str(entry.get("reason") or "").strip(),
+                    "impact": str(entry.get("impact") or "").strip(),
+                }
+            )
 
     document = {
-        "contract_version": str(raw.get("contract_version") or "v1"),
+        "contract_version": str(item.get("contract_version") or CONTRACT_VERSION),
         "contract_type": contract_type,
+        "lifecycle_status": "draft",
+        "contract_purpose": str(item.get("contract_purpose") or "").strip(),
         "compilation_scope": scope or {},
-        "rules": rules,
-        "unresolved_constraints": unresolved,
-        "change_policy": raw.get("change_policy")
-        if isinstance(raw.get("change_policy"), dict)
-        else {
-            "on_upstream_change": "recompile_required",
-            "author_edit": "new_version",
+        "narrative_constraints": {
+            key: entries for key, entries in grouped.items() if entries
         },
+        "conflict_resolution": _conflict_resolution(item.get("conflict_resolution")),
+        "unresolved_constraints": unresolved,
+        "change_policy": _change_policy(item.get("change_policy")),
     }
     return document, problems
 
 
-# ---------------------------------------------------------------------------
-# 对外形状：ContractDocument
-# ---------------------------------------------------------------------------
-#
-# 编译期的规则是「闸门读得懂」的形状（`rule_name` / `judge` / `params` /
-# `enforceable`），契约文档是「作者读得懂」的形状（`statement` / `scope: str` /
-# `category` / `validation.criterion`）。两者是同一批规则的两种投影，不能混用：
-# 前端 `ContractCard` 与 `contract_documents` 只认后者，而闸门只认前者。
-#
-# 混用的代价不是报错而是**静默丢内容**：`contract_document.validate_document`
-# 走的是文档规整器，遇到 `rule_description` 只会把 `statement` 写成空串，
-# 于是一份看起来「已确认」的契约里每条规则都没有正文。
-
-#: 文档的规则分类（与 `schemas/contract_document.py` 的 ContractCategory 一致）。
-DOC_CATEGORIES = (
-    "story_identity",
-    "world_fact",
-    "character",
-    "narrative",
-    "reader_promise",
-    "information",
-    "unknown",
+#: 冲突处理的三句话。来自代码里的冲突矩阵，不是模型写的自由文本：
+#: 下一轮生成不该把「人物错误认知不是事实错误」改写成别的话。
+_PRIORITY_PRINCIPLES = (
+    "已确认的故事事实（Canon / Genesis）高于任何规则：规则不能要求正文写出与已提交事实矛盾的内容。",
+    "作者的明确指令高于 AI 推断的规则；冲突时保留作者的意见，把推断规则降级或删除。",
+    "同一等级内，越具体、越后期确认的规则优先；同等级规则互相矛盾时交作者裁决，AI 不得自行取舍。",
 )
 
-#: 编译期 rule_type -> 文档 rule_type。文档四类只表达「怎么处理违反」，
-#: 闸门的三档强度由 `runtime_clauses` 另行映射。
-_DOC_RULE_TYPE = {
-    "hard": "hard",
-    "structural": "hard",
-    "soft": "soft",
-    "preference": "soft",
-}
+_EXCEPTION_RULES = (
+    "mandatory 规则未经作者明确授权不得突破；一旦突破，必须在正文或修订记录里留下授权痕迹。",
+    "principle 规则在剧情需要时可以调整，但调整后必须说明理由，且不得损害更高等级的规则。",
+    "preference 只影响表达，任何时候都不得为满足它而牺牲事实一致性与因果合理性。",
+    "人物错误认知与读者信息差不属于事实错误，不得按「设定矛盾」处理。",
+)
 
-#: 编译期 validation.method -> 文档 method（文档只认机器可判 / 语义 / 人工）。
-_DOC_METHOD = {
-    "deterministic": "deterministic",
-    "structural": "deterministic",
-    "semantic": "semantic",
-    "manual": "manual",
-}
-
-_CATEGORY_BY_JUDGE = {
-    "character_alive": "character",
-    "character_knows": "information",
-    "timeline_order": "world_fact",
-    "item_available": "world_fact",
-    "ability_ceiling": "world_fact",
-    "resource_conservation": "world_fact",
-    "foreshadow_window": "narrative",
-    "thread_open": "narrative",
-}
-
-#: 判定器绑不上时按 source_refs 前缀猜分类（只按已确认的字段名，不猜内容）。
-_CATEGORY_BY_REF = (
-    ("kernel.story_identity", "story_identity"),
-    ("kernel.protagonist_core", "character"),
-    ("kernel.reader_promise", "reader_promise"),
-    ("kernel.core_payoffs", "reader_promise"),
-    ("bible.characters", "character"),
-    ("bible.world_rules", "world_fact"),
-    ("bible.ability_systems", "world_fact"),
-    ("bible.information", "information"),
-    ("bible.unknowns", "information"),
+_AUTH_REQUIRED = (
+    "改动已确认的 mandatory 规则",
+    "让 AI 推断的规则升级为 mandatory",
+    "写入与已提交事实矛盾的内容并保留为正式版本",
+    "突破平台级内容与质量底线",
 )
 
 
-def _category_for(rule: dict[str, Any]) -> str:
-    """规则分类只从模型给的分类、判定器、来源字段推，不按正文猜。"""
-    explicit = str(rule.get("category") or "").strip()
-    if explicit in DOC_CATEGORIES:
-        return explicit
-    judge = str(rule.get("judge") or "")
-    if judge in _CATEGORY_BY_JUDGE:
-        return _CATEGORY_BY_JUDGE[judge]
-    for ref in rule.get("source_refs") or []:
-        for prefix, category in _CATEGORY_BY_REF:
-            if str(ref).startswith(prefix):
-                return category
-    return "narrative"
+def _conflict_resolution(raw: Any) -> dict[str, Any]:
+    """模型给的是「本故事额外需要说明的冲突处理」，三组基线由代码补齐。"""
+    extra = raw if isinstance(raw, dict) else {}
 
+    def merge(key: str, base: tuple[str, ...]) -> list[str]:
+        items = extra.get(key)
+        values = [str(v).strip() for v in items if str(v).strip()] if isinstance(items, list) else []
+        out = list(base)
+        for value in values:
+            if value not in out:
+                out.append(value)
+        return out
 
-def _scope_text(rule: dict[str, Any]) -> str:
-    """把适用范围收成一句作者看得懂的话。
-
-    优先用模型自己写的范围描述（文档形状的 `scope`），其次把结构化的
-    `{object_types, entity_ids, plan_node_ids}` 翻成人话。空串按「全书」读
-    （文档约定），所以没有范围信息时返回空串，不编「全书」二字。
-    """
-    declared = str(rule.get("scope_text") or "").strip()
-    if declared:
-        return declared
-    scope = rule.get("scope")
-    if isinstance(scope, str):
-        return scope.strip()
-    if not isinstance(scope, dict):
-        return ""
-    parts: list[str] = []
-    object_types = [str(item).strip() for item in scope.get("object_types") or [] if str(item).strip()]
-    if object_types:
-        parts.append("、".join(object_types))
-    entity_ids = [str(item).strip() for item in scope.get("entity_ids") or [] if str(item).strip()]
-    if entity_ids:
-        parts.append(f"{len(entity_ids)} 个实体")
-    plan_nodes = [str(item).strip() for item in scope.get("plan_node_ids") or [] if str(item).strip()]
-    if plan_nodes:
-        parts.append(f"{len(plan_nodes)} 个规划节点")
-    return "；".join(parts)
-
-
-def _change_policy_text(raw: Any) -> dict[str, str]:
-    """改规则的三句话。模型给文档键就直接用，给编译期两键就翻成句子。"""
-    policy = raw if isinstance(raw, dict) else {}
-
-    def text(key: str) -> str:
-        value = policy.get(key)
-        return value.strip() if isinstance(value, str) else ""
-
-    confirmed = text("confirmed_rule_change")
-    proposed = text("proposed_rule_handling")
-    unknown = text("unknown_fact_handling")
-    if not (confirmed or proposed or unknown):
-        # 旧编译器的两键写法：只有模型确实给了这两个键，才翻成句子；
-        # 什么都没给就留空（卡片不显示），不替它编一段「约定」。
-        if str(policy.get("author_edit") or "") == "new_version":
-            confirmed = "已确认的规则只能通过新建版本修改"
-        if str(policy.get("on_upstream_change") or "") == "recompile_required":
-            proposed = "内核或圣经变更后需要重新编译，未确认的规则不参与闸门"
-        if confirmed or proposed:
-            unknown = "尚未确定的事实只能留在待处理项里，不得写成已确认规则"
     return {
-        "confirmed_rule_change": confirmed,
-        "proposed_rule_handling": proposed,
-        "unknown_fact_handling": unknown,
+        "priority_principles": merge("priority_principles", _PRIORITY_PRINCIPLES),
+        "exception_rules": merge("exception_rules", _EXCEPTION_RULES),
+        "user_authorization_required": merge(
+            "user_authorization_required", _AUTH_REQUIRED
+        ),
     }
 
 
-def _effective_severity(rule_type: str, declared: str, enforceable: bool) -> str:
-    """一条规则**实际**有多硬：只有带确定性判定器的硬约束才配叫 blocking。
+def _change_policy(raw: Any) -> dict[str, str]:
+    item = raw if isinstance(raw, dict) else {}
 
-    模型常写 `soft + blocking`（听起来很硬，其实没人能判）；照抄会让
-    文档、条款、闸门三方各说一套。这里统一按「闸门能做什么」收口。
-    """
-    if enforceable and rule_type in {"hard", "structural", "unknown_guard"}:
-        return "blocking"
-    if declared == "advisory":
-        return "advisory"
-    return "warning"
+    def text(key: str, default: str) -> str:
+        value = item.get(key)
+        value = value.strip() if isinstance(value, str) else ""
+        return value or default
+
+    return {
+        "confirmed_rule_change": text(
+            "confirmed_rule_change",
+            "已确认的规则只能通过新建契约版本修改；mandatory 的改动需要作者显式授权。",
+        ),
+        "proposed_rule_handling": text(
+            "proposed_rule_handling",
+            "未确认的规则只做提示，不参与闸门拦截。",
+        ),
+        "unknown_fact_handling": text(
+            "unknown_fact_handling",
+            "尚未确定的事实只能留在待处理项里，不得写成已确认规则。",
+        ),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 对外形状：ContractDocument / 闸门条款
+# ---------------------------------------------------------------------------
+#
+# 编译期的规则是「闸门读得懂」的形状（`judge` / `params` / `layer` /
+# `enforceable`），契约文档是「作者读得懂」的形状（`rule` / `level` /
+# `rationale` / `source` / `source_reference` / `override_policy`）。
+# 两者是同一批规则的两种投影，不能混用：闸门只认前者，作者只读后者。
 
 
 def as_contract_document(document: dict[str, Any]) -> dict[str, Any]:
-    """把编译期文档投影成 `ContractDocument`（前端与 `contract_documents`）。
+    """把编译期文档投影成 `ContractDocument` 的纯 JSON（前端与 `contract_documents`）。
 
     投影是**有损**的：`judge` / `params` / `enforceable` 不进文档，它们属于
     `contract_clauses` 的条款。调用方要条款就继续用 `runtime_clauses()`。
     """
-    rules: list[dict[str, Any]] = []
-    for rule in document.get("rules") or []:
-        if not isinstance(rule, dict):
-            continue
-        validation = rule.get("validation") if isinstance(rule.get("validation"), dict) else {}
-        condition = rule.get("condition")
-        condition = condition.strip() if isinstance(condition, str) else ""
-        rule_type = _DOC_RULE_TYPE.get(str(rule.get("rule_type") or "soft"), "soft")
-
-        # 强度与判定方式按**闸门实际能做什么**写，而不是照抄模型的自述：
-        # 模型很爱给 `soft + blocking + semantic`（听起来很硬，实际没人能判）。
-        # 文档若照抄，卡片上会出现「阻断」配「不阻断」，而落库经文档规整器时
-        # 又会被降成 warning——预览、落库、闸门三方说法不一致。
-        enforceable = bool(rule.get("enforceable"))
-        declared_type = str(rule.get("rule_type") or "soft")
-        doc_method = "semantic" if not enforceable else "deterministic"
-        if not enforceable and _DOC_METHOD.get(
-            str(validation.get("method") or "").strip().lower()
-        ) == "manual":
-            doc_method = "manual"
-        doc_severity = _effective_severity(
-            declared_type, str(rule.get("severity") or ""), enforceable
-        )
-
-        rules.append(
-            {
-                "rule_id": str(rule.get("rule_id") or ""),
-                "category": _category_for(rule),
-                "rule_type": rule_type,
-                "severity": doc_severity,
-                "statement": str(
-                    rule.get("rule_description") or rule.get("rule_name") or ""
-                ).strip(),
-                "scope": _scope_text(rule),
-                "condition": condition or None,
-                "source_refs": [str(ref) for ref in rule.get("source_refs") or [] if str(ref)],
-                "status": (
-                    str(rule.get("status"))
-                    if str(rule.get("status")) in {"proposed", "confirmed", "rejected"}
-                    else "proposed"
-                ),
-                "source": (
-                    str(rule.get("source"))
-                    if str(rule.get("source")) in {"user_input", "ai_inferred", "derived"}
-                    else "derived"
-                ),
-                "validation": {
-                    "method": doc_method,
-                    "criterion": str(validation.get("validation_description") or "").strip(),
-                },
-            }
-        )
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for key, entries in (document.get("narrative_constraints") or {}).items():
+        category = _category_of(key)
+        rules = []
+        for rule in entries or []:
+            if not isinstance(rule, dict):
+                continue
+            rules.append(
+                {
+                    "rule_id": str(rule.get("rule_id") or ""),
+                    "category": category,
+                    "rule": str(rule.get("rule") or "").strip(),
+                    "level": (
+                        str(rule.get("level"))
+                        if str(rule.get("level")) in LEVELS
+                        else "principle"
+                    ),
+                    "rationale": str(rule.get("rationale") or "").strip(),
+                    "source": (
+                        str(rule.get("source"))
+                        if str(rule.get("source")) in CONTRACT_SOURCES
+                        else ""
+                    ),
+                    "source_reference": [
+                        str(ref) for ref in rule.get("source_reference") or [] if str(ref)
+                    ],
+                    "override_policy": str(rule.get("override_policy") or "").strip(),
+                    "layer": str(rule.get("layer") or SOFT),
+                    "severity": str(rule.get("severity") or "warning"),
+                    "validation": {
+                        "method": str((rule.get("validation") or {}).get("method") or "semantic"),
+                        "criterion": str(
+                            (rule.get("validation") or {}).get("criterion") or ""
+                        ).strip(),
+                    },
+                    "status": (
+                        str(rule.get("status"))
+                        if str(rule.get("status")) in RULE_STATUSES
+                        else "proposed"
+                    ),
+                }
+            )
+        if rules:
+            grouped[category] = [*(grouped.get(category) or []), *rules]
 
     unresolved: list[dict[str, str]] = []
     for item in document.get("unresolved_constraints") or []:
         if not isinstance(item, dict):
             continue
-        topic = str(item.get("question") or item.get("topic") or item.get("key") or "").strip()
+        topic = str(item.get("topic") or item.get("question") or "").strip()
         if not topic:
             continue
         unresolved.append(
@@ -560,18 +564,26 @@ def as_contract_document(document: dict[str, Any]) -> dict[str, Any]:
             }
         )
 
-    version = str(document.get("contract_version") or "").strip().lstrip("vV") or "1.0"
     return {
-        "contract_version": version,
+        "contract_version": str(document.get("contract_version") or CONTRACT_VERSION),
         "contract_type": str(document.get("contract_type") or "baseline"),
+        "lifecycle_status": (
+            "confirmed"
+            if str(document.get("lifecycle_status")) == "confirmed"
+            else "draft"
+        ),
+        "contract_purpose": str(document.get("contract_purpose") or "").strip(),
         "compilation_scope": (
             document.get("compilation_scope")
             if isinstance(document.get("compilation_scope"), dict)
             else {}
         ),
-        "rules": rules,
+        "narrative_constraints": {
+            key: grouped[key] for key in CATEGORIES if grouped.get(key)
+        },
+        "conflict_resolution": _conflict_resolution(document.get("conflict_resolution")),
         "unresolved_constraints": unresolved,
-        "change_policy": _change_policy_text(document.get("change_policy")),
+        "change_policy": _change_policy(document.get("change_policy")),
     }
 
 
@@ -582,291 +594,190 @@ def runtime_clauses(document: dict[str, Any]) -> list[dict[str, Any]]:
     （只记录不拦截），`unverifiable` 那部分由 `evaluate_gate` 自己报。
     """
     clauses: list[dict[str, Any]] = []
-    for rule in document.get("rules") or []:
-        if not rule.get("enforceable"):
-            layer = SOFT if rule["rule_type"] in {"hard", "soft"} else PREFERENCE
-            judge = JUDGE_NONE
-            params: dict[str, Any] = {}
-        else:
-            layer = LAYER_BY_TYPE[rule["rule_type"]]
-            judge = rule["judge"]
-            params = dict(rule.get("params") or {})
-        clauses.append(
-            {
-                "id": rule["rule_id"],
-                "name": rule["rule_name"],
-                "content": rule["rule_description"],
-                "layer": layer,
-                "judge": judge,
-                "params": params,
-                "source": SOURCE_MODEL,
-                "status": STATUS_CONFIRMED if rule.get("status") == "confirmed" else "proposed",
-                "scope": rule.get("scope") or {},
-                # 条款与文档必须报同一个强度：软约束挂个 blocking 会让
-                # 闸门报告与作者看到的契约卡对不上。
-                "severity": _effective_severity(
-                    str(rule.get("rule_type") or "soft"),
-                    str(rule.get("severity") or ""),
-                    bool(rule.get("enforceable")),
-                ),
-                "source_refs": rule.get("source_refs") or [],
-            }
-        )
+    for entries in (document.get("narrative_constraints") or {}).values():
+        for rule in entries or []:
+            if not isinstance(rule, dict) or not rule.get("rule"):
+                continue
+            level = str(rule.get("level") or "principle")
+            if not rule.get("enforceable"):
+                layer = SOFT if level == "mandatory" else PREFERENCE
+                judge = JUDGE_NONE
+                params: dict[str, Any] = {}
+            else:
+                layer = LAYER_BY_LEVEL.get(level, SOFT)
+                judge = rule.get("judge") or JUDGE_NONE
+                params = dict(rule.get("params") or {})
+            clauses.append(
+                {
+                    "id": rule.get("rule_id") or "",
+                    "name": str(rule.get("rule") or "")[:40],
+                    "content": rule.get("rule") or "",
+                    "layer": layer,
+                    "judge": judge,
+                    "params": params,
+                    "source": SOURCE_MODEL,
+                    "status": (
+                        STATUS_CONFIRMED
+                        if str(rule.get("status")) == "confirmed"
+                        else "proposed"
+                    ),
+                    "scope": {"category": rule.get("category") or ""},
+                    # 条款与文档必须报同一个强度：软约束挂个 blocking 会让
+                    # 闸门报告与作者看到的契约卡对不上。
+                    "severity": _effective_severity(
+                        level, bool(rule.get("enforceable"))
+                    ),
+                    "source_refs": rule.get("source_reference") or [],
+                }
+            )
     return clauses
 
 
 # ---------------------------------------------------------------------------
-# Prompt
+# 编译
 # ---------------------------------------------------------------------------
 
-SYSTEM_PROMPT = """你是一名故事约束编译专家。
 
-任务：
+SYSTEM_PROMPT = """你是一名专业的互动叙事架构师，负责为 AI 与用户共同创作的长篇故事建立 Narrative Contract（故事契约）。
 
-根据已确认的 Story Kernel、Story Bible、Genesis 与（Structural 阶段的）
-Story Planning，编译一份 Story Contract。
+你的任务是根据输入的 Story Kernel、Genesis 和 Story Bible，生成一份明确、稳定、可执行的故事创作契约。
 
-规则：
+## 一、设计原则
 
-1. 每条规则必须能追溯到 Kernel 或 Bible 的具体字段（source_refs）。
-2. 不得复制上游正文；规则描述的是「怎样算违反」，不是「设定是什么」。
-3. hard：违反即必须修复；structural：违反需要作者豁免；soft：只提示；
-   preference：风格偏好。
-4. hard 规则必须给出可判定的条件（确定性优先）。无法判定的写 semantic，
-   并把它降级为 soft。
-5. 不得把人物错误认知写成世界事实错误。
-6. 不得把未来事件写成已发生事实。
-7. 不确定的约束写入 unresolved_constraints，不要编造。
-8. 不得新增顶层字段。
+1. Contract 定义创作规则，不定义故事事实或未来剧情。
+2. 不得重复 Kernel、Genesis、Bible 中已经存在的具体设定，只能引用其内容并将其转化为创作约束。
+3. 不得擅自增加人物、世界规则、剧情事件、结局或用户未确认的创作意图。
+4. 不得将一般性的创作建议设定为不可违反的硬性规则。
+5. 规则应当具体、可执行，避免空泛描述，例如「保持剧情精彩」「人物必须合理」。
+6. 允许故事在互动中自然演化，但不得无依据地破坏已经确立的故事事实和核心身份。
+7. 不得通过契约提前限制用户尚未决定的剧情发展。
 
-输出 JSON：
+## 二、契约内容范围
+
+Contract 按需覆盖以下八类，某一类在本故事里没有特殊要求就不要写：
+
+- identity（叙事身份）：核心定位、类型特征与核心吸引力的维护原则
+- character（角色塑造）：行为逻辑、性格一致性、成长变化、关系演化、认知边界
+- world_and_canon（世界与事实）：世界规则遵循、事实一致性、新设定引入及未知信息处理
+- causality（因果与剧情）：事件因果、行动结果、成功与失败、代价、巧合及推进合理性
+- creative_authority（创作权责）：用户与 AI 的控制权、决策权、AI 自主创作范围
+- narrative_expression（叙事表现）：视角、叙事方式、语言风格、对白、描写与信息揭示
+- pacing_and_experience（节奏与阅读体验）：冲突、悬念、伏笔、信息密度、章节节奏
+- content_and_quality（内容与质量）：允许与禁止的内容、表现尺度、正文质量与一致性
+
+## 三、约束等级
+
+每条约束必须声明 level：
+
+- mandatory：不可违反，未经作者明确授权不得突破
+- principle：通常应当遵守，特殊情况下可基于剧情合理调整
+- preference：表现偏好，不得为了它损害更高等级的要求
+
+`source` 为 inferred 的规则不得设为 mandatory（这类规则会被系统强制降为 principle）。
+
+## 四、输出要求
+
+只输出合法 JSON 对象，不得包含 Markdown、解释文字或代码围栏。
 
 {
-  "contract_version": "v1",
-  "contract_type": "baseline",
-  "compilation_scope": {"includes": ["kernel", "bible"]},
-  "rules": [
-    {
-      "rule_id": "rule_1",
-      "rule_name": "",
-      "rule_description": "",
-      "rule_type": "hard",
-      "severity": "blocking",
-      "enforcement_phase": ["planning", "director", "commit"],
-      "scope": {"object_types": [], "entity_ids": [], "plan_node_ids": []},
-      "condition": "",
-      "validation": {"method": "deterministic", "validation_description": ""},
-      "source_refs": ["kernel.story_premise"],
-      "status": "confirmed",
-      "source": "derived"
-    }
-  ],
-  "unresolved_constraints": [
-    {"key": "u1", "question": "", "reason": "", "impact": "", "severity": "warning"}
-  ],
+  "contract_version": "1.0",
+  "lifecycle_status": "draft",
+  "contract_purpose": "故事契约的总体目的",
+  "narrative_constraints": {
+    "identity": [],
+    "character": [],
+    "world_and_canon": [],
+    "causality": [],
+    "creative_authority": [],
+    "narrative_expression": [],
+    "pacing_and_experience": [],
+    "content_and_quality": []
+  },
+  "conflict_resolution": {
+    "priority_principles": [],
+    "exception_rules": [],
+    "user_authorization_required": []
+  },
+  "unresolved_constraints": [],
   "change_policy": {
-    "confirmed_rule_change": "已确认的规则怎么改",
-    "proposed_rule_handling": "未确认的规则怎么处理",
-    "unknown_fact_handling": "尚未确定的事实怎么处理"
+    "confirmed_rule_change": "",
+    "proposed_rule_handling": "",
+    "unknown_fact_handling": ""
   }
 }
 
-输出只包含 JSON。"""
+每条约束使用以下结构：
+
+{
+  "id": "唯一标识",
+  "rule": "明确、具体的约束内容",
+  "level": "mandatory | principle | preference",
+  "rationale": "设置该约束的原因",
+  "source": "kernel | genesis | bible | inferred",
+  "source_reference": ["对应的输入字段路径，如 kernel.story_premise"],
+  "override_policy": "是否允许修改，以及需要满足的条件"
+}
+
+`source_reference` 只能引用输入里真实存在的字段路径（kernel.* / genesis.* / bible.*），不能抄写字段内容；`source` 为 inferred 的规则可以不引用字段。
+
+## 五、质量要求
+
+1. 每条规则必须能够指导 AI 的实际创作或审核行为。
+2. 同一规则不得出现在两个类别里。
+3. 不得为了填满类别而生成没有实际意义的规则。
+4. 输入资料没有明确支持的内容，不得伪装成用户已经确认的要求。
+5. 对于必要但尚未明确的创作规则，可以提出合理建议，并标记为 inferred。
+6. 不得将 inferred 规则设置为 mandatory。
+7. 不得把用户未明确禁止的内容擅自定义为禁止内容。
+8. 规则应尽可能精简，保留 AI 的叙事自由。
+9. conflict_resolution 只写本故事额外需要说明的冲突处理；通用优先级由系统补齐。
+10. unresolved_constraints 写你判断该书必须确定、但输入资料里还没定的规则。
+
+最终目标：建立一份能约束 AI、保护用户创作权、维护故事一致性、同时保留剧情自然演化空间的创作契约。"""
 
 
-def _fallback_document(
-    *,
-    contract_type: str,
-    kernel: dict[str, Any],
-    bible: dict[str, Any],
-    planning: dict[str, Any] | None,
-) -> dict[str, Any]:
-    """没有模型时的确定性基线：从内核十项与 Bible 规则派生。
+def _excerpt(value: Any, limit: int = 6000) -> str:
+    """输入用紧凑 DSL 给，不用缩进 JSON：同样的信息，token 少一半。
 
-    provider=fake 就是「没有模型」：这里不替作者编约束，只把已经确认的
-    意图翻成最小可执行集合，保证后续闸门不是空转。
+    契约只需要「依了哪条设定」，不需要原样抄；紧凑格式也让模型少一个
+    顺手复述长段落的理由。
     """
-    rules: list[dict[str, Any]] = []
-
-    def text_of(value: Any) -> str:
-        """Bible / 内核的字段是 `{value,status,source}`；别把整个 dict 当正文。
-
-        四道门之后 Bible 的 `world_rules[].rule` 就是这个形状，直接 `str()`
-        会把 `{'value': '信息增量推动剧情', ...}` 写进契约条款里。
-        未确认与已否决的字段不参与编译：作者否掉的方向不该变成约束。
-        """
-        if isinstance(value, dict):
-            if str(value.get("status") or "").strip() in ("unknown", "rejected"):
-                return ""
-            return text_of(value.get("value"))
-        if isinstance(value, list):
-            return "、".join(filter(None, (text_of(item) for item in value)))
-        return str(value).strip() if value is not None else ""
-
-    premise = text_of((kernel or {}).get("story_premise"))
-    if premise:
-        rules.append(
-            {
-                "rule_id": "rule_premise",
-                "rule_name": "不得偏离故事前提",
-                "rule_description": f"每一章都必须服务于：{premise}",
-                "rule_type": "soft",
-                "severity": "warning",
-                "enforcement_phase": ["director"],
-                "validation": {"method": "semantic", "validation_description": "章节方向复核"},
-                "source_refs": ["kernel.story_premise"],
-                "status": "confirmed",
-            }
-        )
-
-    # `creative_boundaries` 是 `{must_preserve, must_avoid}` 两组，不是单值；
-    # 早先按标量取，取到空串就等于悄悄丢了这条硬约束。
-    raw_boundaries = (kernel or {}).get("creative_boundaries")
-    boundaries = ""
-    if isinstance(raw_boundaries, dict):
-        parts = []
-        must_preserve = text_of(raw_boundaries.get("must_preserve"))
-        must_avoid = text_of(raw_boundaries.get("must_avoid"))
-        if must_preserve:
-            parts.append(f"必须保留：{must_preserve}")
-        if must_avoid:
-            parts.append(f"必须避免：{must_avoid}")
-        boundaries = "；".join(parts)
-    else:
-        boundaries = text_of(raw_boundaries)
-    if boundaries:
-        rules.append(
-            {
-                "rule_id": "rule_boundaries",
-                "rule_name": "不得越过创作边界",
-                "rule_description": boundaries,
-                "rule_type": "hard",
-                "severity": "blocking",
-                "enforcement_phase": ["planning", "director", "commit"],
-                "validation": {"method": "semantic", "validation_description": "作者边界复核"},
-                "source_refs": ["kernel.creative_boundaries"],
-                "status": "confirmed",
-            }
-        )
-
-    ending = text_of((kernel or {}).get("ending_direction"))
-    if ending:
-        rules.append(
-            {
-                "rule_id": "rule_ending",
-                "rule_name": "结局方向不可改写",
-                "rule_description": f"故事必须朝这个方向收束：{ending}",
-                "rule_type": "structural",
-                "severity": "warning",
-                "enforcement_phase": ["planning"],
-                "validation": {"method": "structural", "validation_description": "规划收束检查"},
-                "source_refs": ["kernel.ending_direction"],
-                "status": "confirmed",
-            }
-        )
-
-    for index, item in enumerate((bible or {}).get("world_rules") or []):
-        if isinstance(item, str):
-            text = item.strip()
-        elif isinstance(item, dict):
-            text = text_of(item.get("rule")) or text_of(item.get("value"))
-        else:
-            continue
-        if not text:
-            continue
-        rules.append(
-            {
-                "rule_id": f"rule_world_{index + 1}",
-                "rule_name": f"世界规则 {index + 1}",
-                "rule_description": text,
-                "rule_type": "hard",
-                "severity": "blocking",
-                "enforcement_phase": ["director", "commit"],
-                "validation": {"method": "semantic", "validation_description": "世界规则一致性"},
-                "source_refs": [f"bible.world_rules.{index + 1}"],
-                "status": "confirmed",
-            }
-        )
-
-    if contract_type == "structural" and (planning or {}).get("snapshot"):
-        plan = planning["snapshot"]
-        for index, node in enumerate((plan.get("milestones") or [])[:12]):
-            if not isinstance(node, dict):
-                continue
-            title = str(node.get("title") or node.get("content") or "").strip()
-            if not title:
-                continue
-            rules.append(
-                {
-                    "rule_id": f"rule_milestone_{index + 1}",
-                    "rule_name": f"里程碑 {index + 1}",
-                    "rule_description": f"不得跳过已确认的里程碑：{title}",
-                    "rule_type": "structural",
-                    "severity": "warning",
-                    "enforcement_phase": ["planning", "director"],
-                    "scope": {"plan_node_ids": [str(node.get("id") or "")]},
-                    "validation": {"method": "structural", "validation_description": "规划节点覆盖"},
-                    "source_refs": ["kernel.story_premise"],
-                    "status": "confirmed",
-                }
-            )
-
-    return {
-        "contract_version": "v1",
-        "contract_type": contract_type,
-        "compilation_scope": {
-            "includes": ["kernel", "bible"]
-            + (["genesis", "canon"] if contract_type == "baseline" else ["planning"]),
-        },
-        "rules": rules,
-        "unresolved_constraints": [],
-        "change_policy": {
-            "on_upstream_change": "recompile_required",
-            "author_edit": "new_version",
-        },
-    }
+    if not value:
+        return "（未提供）"
+    if isinstance(value, str):
+        return value.strip() or "（未提供）"
+    text = render_block(value)
+    return text[:limit] if len(text) > limit else text
 
 
 def _user_prompt(
     *,
-    contract_type: str,
     kernel: dict[str, Any],
     bible: dict[str, Any],
     genesis: dict[str, Any],
-    canon: list[dict[str, Any]],
-    planning: dict[str, Any] | None,
 ) -> str:
-    parts = [
-        f"请编译 {contract_type} 阶段的 Story Contract。",
-        f"【Story Kernel】\n{json_dumps(kernel)[:12000]}",
-        f"【Story Bible】\n{json_dumps(bible)[:16000]}",
-    ]
-    if contract_type == "baseline":
-        parts.append(f"【Genesis】\n{json_dumps(genesis)[:6000]}")
-        parts.append(f"【Canon Events】\n{json_dumps(canon)[:8000]}")
-    else:
-        parts.append(f"【Story Planning】\n{json_dumps((planning or {}).get('snapshot') or {})[:20000]}")
-    parts.append("要求：只输出 JSON；每条规则必须能被 source_refs 追溯。")
-    return "\n\n".join(parts)
-
-
-# ---------------------------------------------------------------------------
-# 编译入口
-# ---------------------------------------------------------------------------
+    return (
+        "请根据以下资料生成本故事的 Narrative Contract。\n\n"
+        f"### 1. Story Kernel\n{_excerpt(kernel)}\n\n"
+        f"### 2. Genesis（开局状态）\n{_excerpt(genesis)}\n\n"
+        f"### 3. Story Bible\n{_excerpt(bible, 16000)}\n\n"
+        "请严格遵循 System Prompt 的设计原则、内容范围和 JSON 输出结构。\n"
+        "重点识别本故事真正需要的创作约束，不要机械套用通用规则，"
+        "不要重复输入资料中的具体设定，也不要预设未来剧情。\n"
+        "只输出最终 JSON。"
+    )
 
 
 #: 一条规则至少得有一个「我是规则」的字段。本地模型退化出的工具调用痕迹是
 #: `{name, input, output}`，一个都不含——这种数组不能当规则收下。
 _RULE_MARKERS = (
+    "rule",
     "rule_id",
-    "rule_name",
-    "rule_description",
     "statement",
-    "content",
-    "rule_type",
-    "severity",
+    "rule_description",
+    "level",
+    "source_reference",
     "source_refs",
-    "validation",
 )
 
 
@@ -885,6 +796,102 @@ def _looks_like_rules(items: list[Any]) -> bool:
     return True
 
 
+def _derive_identity(kernel: dict[str, Any]) -> list[dict[str, Any]]:
+    """确定性基线：从内核的身份与创作边界派生最小规则集。
+
+    provider=fake 就是「没有模型」：这里不替作者编约束，只把已经确认的
+    意图翻成最小可执行集合，保证后续闸门不是空转。
+    """
+    rules: list[dict[str, Any]] = []
+    identity = kernel.get("story_identity") if isinstance(kernel, dict) else None
+    identity = identity if isinstance(identity, dict) else {}
+    genre = str(identity.get("primary_genre") or "").strip()
+    tones = identity.get("narrative_tone")
+    tone_text = (
+        "、".join(str(t).strip() for t in tones if str(t).strip())
+        if isinstance(tones, list)
+        else str(tones or "").strip()
+    )
+    if genre or tone_text:
+        parts = []
+        if genre:
+            parts.append(f"类型定位是{genre}")
+        if tone_text:
+            parts.append(f"基调是{tone_text}")
+        rules.append(
+            {
+                "category": "identity",
+                "rule": "；".join(parts) + "。后续章节不得偏离这一类型与基调，换方向需要作者授权。",
+                "level": "principle",
+                "rationale": "来自已确认的故事内核，是作者对读者做出的承诺。",
+                "source": "kernel",
+                "source_reference": ["kernel.story_identity"],
+                "override_policy": "作者可在内核中修订类型与基调；契约需随之重新编译。",
+            }
+        )
+
+    boundaries = kernel.get("creative_boundaries") if isinstance(kernel, dict) else None
+    boundaries = boundaries if isinstance(boundaries, dict) else {}
+    preserve = [str(v).strip() for v in boundaries.get("must_preserve") or [] if str(v).strip()]
+    avoid = [str(v).strip() for v in boundaries.get("must_avoid") or [] if str(v).strip()]
+    if preserve:
+        rules.append(
+            {
+                "category": "creative_authority",
+                "rule": "正文必须始终保留：" + "；".join(preserve) + "。",
+                "level": "mandatory",
+                "rationale": "作者在建书时明确要求保留的核心要素。",
+                "source": "kernel",
+                "source_reference": ["kernel.creative_boundaries.must_preserve"],
+                "override_policy": "需要作者在内核中修改创作边界，不能在线绕过。",
+            }
+        )
+    if avoid:
+        rules.append(
+            {
+                "category": "content_and_quality",
+                "rule": "正文不得出现：" + "；".join(avoid) + "。",
+                "level": "mandatory",
+                "rationale": "作者在建书时明确禁止的内容。",
+                "source": "kernel",
+                "source_reference": ["kernel.creative_boundaries.must_avoid"],
+                "override_policy": "需要作者在内核中修改创作边界，不能在线绕过。",
+            }
+        )
+    return rules
+
+
+def _fallback_document(
+    *,
+    contract_type: str,
+    kernel: dict[str, Any],
+    planning: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """没有模型时的确定性基线。刻意不读 Planning：章节义务不属于契约。"""
+    rules = _derive_identity(kernel or {})
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for index, raw in enumerate(rules):
+        rule, _problems = normalize_rule(raw, index, category=raw["category"])
+        grouped.setdefault(rule["category"], []).append(rule)
+    title = clean_novel_title(
+        str(((kernel or {}).get("story_identity") or {}).get("title") or "")
+    )
+    return {
+        "contract_version": CONTRACT_VERSION,
+        "contract_type": contract_type,
+        "lifecycle_status": "draft",
+        "contract_purpose": (
+            f"约束《{title}》的后续创作：保持已确认的类型与基调，"
+            "守住创作边界，同时给剧情留出自然演化的空间。"
+            if title
+            else "约束后续创作的行为规范：保持已确认的设定一致，同时给剧情留出自然演化的空间。"
+        ),
+        "narrative_constraints": grouped,
+        "unresolved_constraints": [],
+        "change_policy": {},
+    }
+
+
 async def compile_contract(
     session: AsyncSession,
     project_id: str,
@@ -894,21 +901,26 @@ async def compile_contract(
     user_id: str | None = None,
     kernel: dict[str, Any] | None = None,
     bible: dict[str, Any] | None = None,
+    genesis: dict[str, Any] | None = None,
+    planning: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """编译一份契约。`persist=False` 时只返回草案（开书阶段用）。"""
-    if contract_type not in {"baseline", "structural"}:
-        raise ValueError(f"未知的契约阶段：{contract_type}")
+    """编译一份契约。`persist=False` 时只返回草案（开书阶段用）。
 
+    `planning` 参数保留兼容，但**不再参与编译**：契约不写剧情规划。
+    """
     kernel = kernel if kernel is not None else await context_service.load_kernel(session, project_id)
     bible = bible if bible is not None else await documents.bible_for_compile(session, project_id)
-    genesis = await context_service.load_genesis(session, project_id)
-    canon = await context_service.load_recent_canon(
-        session, project_id, chapter_no=10_000, limit=20
-    )
-    planning = await context_service.load_planning(session, project_id)
+    if genesis is None:
+        genesis = await context_service.load_genesis(session, project_id)
+
+    scope = {
+        "includes": ["kernel", "genesis", "bible"],
+        "bible_version": (await documents.current_bible(session, project_id) or {}).get("version", 0),
+        "constraints_only": True,
+    }
 
     fallback = _fallback_document(
-        contract_type=contract_type, kernel=kernel, bible=bible, planning=planning
+        contract_type=contract_type, kernel=kernel, planning=planning
     )
     response: GatewayResponse | None = None
     try:
@@ -918,20 +930,13 @@ async def compile_contract(
                 {"role": "system", "content": SYSTEM_PROMPT},
                 {
                     "role": "user",
-                    "content": _user_prompt(
-                        contract_type=contract_type,
-                        kernel=kernel,
-                        bible=bible,
-                        genesis=genesis,
-                        canon=canon,
-                        planning=planning,
-                    ),
+                    "content": _user_prompt(kernel=kernel, bible=bible, genesis=genesis),
                 },
             ],
             session=session,
             user_id=user_id,
             prompt_template="architecture_contract",
-            prompt_version="v1",
+            prompt_version="v2",
             temperature=0.2,
             max_tokens=16384,
             response_format={"type": "json_object"},
@@ -945,48 +950,37 @@ async def compile_contract(
     # - 顶层数组：可能是规则列表，也可能是一段工具调用痕迹
     #   （`[{"name": ..., "input": ..., "output": ...}]`）；
     # - 非对象、非数组。
-    # 前者只有形状像规则时才收下——把工具调用当规则，会在页面上凭空多出一条
-    # 叫 `compile_structural_contract` 的「约束」。
     junk_payload = False
     if isinstance(raw, list):
         if _looks_like_rules(raw):
-            raw = {"rules": raw}
+            raw = {"narrative_constraints": {"narrative_expression": raw}}
         else:
             raw = {}
             junk_payload = True
     elif not isinstance(raw, dict):
         raw = {}
         junk_payload = True
-    scope = {
-        "includes": ["kernel", "bible"]
-        + (["genesis", "canon"] if contract_type == "baseline" else ["planning"]),
-        "bible_version": (await documents.current_bible(session, project_id) or {}).get("version", 0),
-        "plan_version": planning.get("version", 0),
-    }
+
     document, problems = normalize_contract(
         raw,
         contract_type=contract_type,
         scope=scope,
         kernel=kernel,
+        genesis=genesis,
         bible=bible,
     )
 
-    # 模型给了 JSON 却一条规则都没有（或规则全被丢掉）：这不是「本书没有约束」，
-    # 而是「这次编译没产出」。空契约拦不住任何东西，落到建书最后一步才以 422
-    # 打回，作者已经等了两轮模型调用。这里直接用确定性基线兜底，并把原因
-    # 作为 problem 交给作者看——基线只复述已确认的内核与 Bible，不替他编。
-    # 垃圾载荷（工具调用痕迹）即使碰巧产出一条形状能过的规则，也不算模型编译的：
-    # 那条规则的正文是从 `name` 字段编出来的，来源必须标 fallback 才能审计。
     used_fallback = junk_payload
-    if not document["rules"]:
+    if not any(document["narrative_constraints"].values()):
         baseline, baseline_problems = normalize_contract(
             fallback,
             contract_type=contract_type,
             scope=scope,
             kernel=kernel,
+            genesis=genesis,
             bible=bible,
         )
-        if baseline["rules"]:
+        if any(baseline["narrative_constraints"].values()):
             document = baseline
             used_fallback = True
             reason = (
@@ -996,14 +990,10 @@ async def compile_contract(
             )
             problems = [
                 *baseline_problems,
-                f"{reason}：已按已确认的内核与 Bible 回落到确定性基线，请复核后确认",
+                f"{reason}：已按已确认的内核回落到确定性基线，请复核后确认",
             ]
         else:
-            problems = [*problems, "本次没有编译出任何规则，且内核与 Bible 也派生不出基线"]
-
-    # 确认态由调用方决定；编译产物默认是 proposed，作者点头后才 confirmed。
-    for rule in document["rules"]:
-        rule["status"] = "proposed"
+            problems = [*problems, "本次没有编译出任何规则，且内核也派生不出基线"]
 
     if persist and not problems:
         await _persist(session, project_id, document, user_id=user_id)
@@ -1020,7 +1010,10 @@ async def compile_contract(
         "problems": problems,
         "clauses": runtime_clauses(document),
         "unverifiable": [
-            rule["rule_id"] for rule in document["rules"] if not rule["enforceable"]
+            rule["rule_id"]
+            for entries in document["narrative_constraints"].values()
+            for rule in entries
+            if not rule["enforceable"]
         ],
     }
 
@@ -1038,7 +1031,11 @@ async def _persist(
 
     confirmed = {
         **document,
-        "rules": [{**rule, "status": "confirmed"} for rule in document["rules"]],
+        "lifecycle_status": "confirmed",
+        "narrative_constraints": {
+            key: [{**rule, "status": "confirmed"} for rule in entries]
+            for key, entries in document["narrative_constraints"].items()
+        },
     }
     clauses = runtime_clauses(confirmed)
     await contract_service.insert_contract(

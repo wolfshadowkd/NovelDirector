@@ -654,15 +654,18 @@ async def test_onboarding_finalize_tolerates_blank_genre(client, session_factory
         )
     assert document is not None, "建书必须落一份非空契约"
     contract = document["document"]
-    assert contract["rules"], "建书必须落一份非空契约"
-    assert all(rule["status"] == "confirmed" for rule in contract["rules"])
-    assert all(rule["statement"].strip() for rule in contract["rules"])
-    assert all(isinstance(rule["scope"], str) for rule in contract["rules"])
+    # 契约按八类约束组织：至少有一类里有规则，才算「建书落了一份非空契约」。
+    assert any(contract["narrative_constraints"].values()), "建书必须落一份非空契约"
+    assert contract["lifecycle_status"] == "confirmed"
+    rules = [rule for entries in contract["narrative_constraints"].values() for rule in entries]
+    assert all(rule["status"] == "confirmed" for rule in rules)
+    assert all(rule["rule"].strip() for rule in rules)
+    # 每条规则都得说清依据、等级与改法：这三样是作者复核契约的全部依据。
+    assert all(rule["level"] in {"mandatory", "principle", "preference"} for rule in rules)
+    assert all(rule["override_policy"].strip() for rule in rules)
     # 闸门条款 = 立项时写入的平台不变量 + 这次编译的规则：编译出来的每条
     # 都必须在（文档与条款是同一批规则的两种投影），平台不变量另行保留。
-    assert {rule["rule_id"] for rule in contract["rules"]} <= {
-        clause["id"] for clause in clauses
-    }
+    assert {rule["rule_id"] for rule in rules} <= {clause["id"] for clause in clauses}
 
 
 @pytest.mark.asyncio
@@ -738,7 +741,7 @@ async def test_contract_compile_falls_back_when_model_returns_no_rules(
     from app.services.model_gateway import model_gateway
 
     class _EmptyResponse:
-        parsed_json: ClassVar[dict[str, list[object]]] = {"rules": []}
+        parsed_json: ClassVar[dict[str, object]] = {"narrative_constraints": {}}
         provider = "openai"
 
     async def _empty_chat(**_kwargs):
@@ -757,49 +760,44 @@ async def test_contract_compile_falls_back_when_model_returns_no_rules(
             bible=_bible_document(),
         )
 
-    rules = result["contract"]["rules"]
+    rules = [
+        rule
+        for entries in result["contract"]["narrative_constraints"].values()
+        for rule in entries
+    ]
     assert rules, "空契约必须被确定性基线替换"
     assert any("确定性基线" in problem for problem in result["problems"])
 
 
-def test_fallback_contract_unwraps_bible_field_values():
-    """Bible v2 的 `world_rules[].rule` 是 `{value,status,source}`：条款要取正文。"""
+def test_fallback_contract_derives_identity_from_the_kernel():
+    """没有模型时，基线只把内核已确认的身份与边界翻成规则。"""
     from app.services.arch_v2 import contract_constitution
 
     document = contract_constitution._fallback_document(
         contract_type="structural",
         kernel={
-            "story_premise": {"value": "一个人反复回到同一天。"},
-            "creative_boundaries": {
-                "must_preserve": [{"value": "时间循环"}],
-                "must_avoid": [{"value": "机械降神"}],
+            "story_identity": {
+                "title": "停摆怀表",
+                "primary_genre": "末世",
+                "narrative_tone": ["冷峻"],
             },
-            "ending_direction": {"value": "接受不可逆"},
-        },
-        bible={
-            "world_rules": [
-                {"rule": {"value": "信息增量推动剧情", "status": "proposed", "source": None}}
-            ]
+            "creative_boundaries": {"must_preserve": ["时间循环"], "must_avoid": ["机械降神"]},
         },
         planning=None,
     )
-
-    descriptions = {rule["rule_id"]: rule["rule_description"] for rule in document["rules"]}
-    assert descriptions["rule_world_1"] == "信息增量推动剧情"
-    assert "{" not in descriptions["rule_world_1"]
-    assert "时间循环" in descriptions["rule_boundaries"]
-    assert "{" not in descriptions["rule_boundaries"]
+    rules = [rule for entries in document["narrative_constraints"].values() for rule in entries]
+    assert {rule["category"] for rule in rules} == {"identity", "creative_authority", "content_and_quality"}
+    merged = " ".join(rule["rule"] for rule in rules)
+    assert "末世" in merged and "时间循环" in merged and "机械降神" in merged
+    # 基线不写剧情规划：章节义务不属于契约。
+    assert all(rule["source"] != "genesis" for rule in rules)
 
 
 def test_compiled_contract_is_projected_to_document_shape():
-    """编译产物必须能原样被 `ContractDocument` 收下。
+    """编译产物必须能原样被 `ContractDocument` 收下，且只留作者该看的字段。
 
-    回归两件事：
-    - 编译期规则用 `rule_description` + 结构化 `scope`，直接交给
-      `contract_document.validate_document` 只会把 `statement` 写成空串，
-      落库后就是一份「已确认但每条都没有正文」的契约；
-    - 前端按文档形状渲染，`scope` 是对象时会抛
-      “Objects are not valid as a React child”，整页黑屏。
+    落库后就是一份「已确认但每条都没有正文」的契约，或者把判定器字段也
+    给了前端 —— 两种都等于作者复核了一个空壳。
     """
     from app.services import contract_document as document_service
     from app.services.arch_v2 import contract_constitution
@@ -808,38 +806,35 @@ def test_compiled_contract_is_projected_to_document_shape():
         contract_constitution._fallback_document(
             contract_type="structural",
             kernel=_kernel(),
-            bible=_bible_document(),
             planning=None,
         ),
         contract_type="structural",
         kernel=_kernel(),
-        bible=_bible_document(),
     )
     document = contract_constitution.as_contract_document(compiled)
 
-    assert document["rules"], "基线必须产出规则"
-    for rule in document["rules"]:
-        assert isinstance(rule["scope"], str), "文档的 scope 是一句范围描述，不是对象"
-        assert rule["statement"].strip(), "文档的正文在 statement 里"
-        assert "rule_description" not in rule
+    rules = [rule for entries in document["narrative_constraints"].values() for rule in entries]
+    assert rules, "基线必须产出规则"
+    for rule in rules:
+        assert rule["rule"].strip(), "文档的正文在 rule 里"
+        assert rule["level"] in {"mandatory", "principle", "preference"}
+        assert rule["override_policy"].strip()
         assert "judge" not in rule
+        assert "enforceable" not in rule
 
     model, problems = document_service.validate_document(document)
     assert problems == []
-    assert [rule.statement for rule in model.rules] == [
-        rule["statement"] for rule in document["rules"]
-    ]
-    assert all(rule.statement.strip() for rule in model.rules)
+    assert [rule.rule for rule in model.all_rules()] == [rule["rule"] for rule in rules]
     assert model.change_policy.confirmed_rule_change
 
 
 def test_contract_document_strength_matches_what_the_gate_can_do():
     """预览的强度/判定方式必须等于闸门的能力，也等于落库后的结果。
 
-    模型爱写 `hard + blocking + semantic`（听起来很硬，其实没人能判）。
+    模型爱写 `mandatory + blocking`（听起来很硬，其实没人能判）。
     文档若照抄，会出现三种说法：
-    - 卡片上「阻断」配「不阻断」；
-    - 落库经文档规整器时被降成 `warning`；
+    - 卡片上「强制」配「不阻断」；
+    - 落库经文档规整器时被改成 warning；
     - 闸门实际只把它记成 unverifiable。
     """
     from app.services import contract_document as document_service
@@ -847,49 +842,53 @@ def test_contract_document_strength_matches_what_the_gate_can_do():
 
     compiled, _ = contract_constitution.normalize_contract(
         {
-            "rules": [
-                {
-                    "rule_id": "rule_unchecked",
-                    "rule_name": "角色不能背叛",
-                    "rule_description": "角色的立场转变必须有前置事件",
-                    "rule_type": "hard",
-                    "severity": "blocking",
-                    "validation": {"method": "semantic", "validation_description": "语义复核"},
-                    "source_refs": ["kernel.story_premise"],
-                    "status": "confirmed",
-                },
-                {
-                    "rule_id": "rule_checked",
-                    "rule_name": "死者不能复生",
-                    "rule_description": "角色死亡状态不得回退",
-                    "rule_type": "hard",
-                    "severity": "warning",
-                    "validation": {"method": "deterministic", "validation_description": "人物状态"},
-                    "source_refs": ["kernel.story_premise"],
-                    "status": "confirmed",
-                },
-            ]
+            "narrative_constraints": {
+                "character": [
+                    {
+                        "rule": "角色的立场转变必须有前置事件",
+                        "level": "mandatory",
+                        "source": "kernel",
+                        "source_reference": ["kernel.story_premise"],
+                        "override_policy": "需作者授权",
+                        "severity": "blocking",
+                    },
+                    {
+                        "rule": "角色死亡状态不得回退",
+                        "level": "mandatory",
+                        "source": "kernel",
+                        "source_reference": ["kernel.story_premise"],
+                        "override_policy": "需作者授权",
+                    },
+                ]
+            }
         },
         contract_type="structural",
         kernel=_kernel(),
-        bible=_bible_document(),
     )
     document = contract_constitution.as_contract_document(compiled)
-    rules = {rule["rule_id"]: rule for rule in document["rules"]}
+    rules = {
+        rule["rule"]: rule for rule in document["narrative_constraints"]["character"]
+    }
 
-    # 没有判定器的硬约束不能自称阻断，也不能自称机器可判。
-    assert rules["rule_unchecked"]["severity"] == "warning"
-    assert rules["rule_unchecked"]["validation"]["method"] == "semantic"
+    # 判不了的那条不能自称阻断。
+    unchecked = rules["角色的立场转变必须有前置事件"]
+    assert unchecked["severity"] == "warning"
+    assert unchecked["validation"]["method"] == "semantic"
     # 绑上判定器的（「死亡」→ character_alive）才是真阻断。
-    assert rules["rule_checked"]["severity"] == "blocking"
-    assert rules["rule_checked"]["validation"]["method"] == "deterministic"
+    checked = rules["角色死亡状态不得回退"]
+    assert checked["severity"] == "blocking"
+    assert checked["validation"]["method"] == "deterministic"
 
     # 文档规整器不该再改动这些值：预览、落库、闸门三方一致。
+    # 唯一会重复出现的提示是「强制规则没有判定器」，那是事实，不是回归。
     persisted, problems = document_service.validate_document(document)
-    assert problems == []
-    assert {rule.rule_id: rule.severity for rule in persisted.rules} == {
-        "rule_unchecked": "warning",
-        "rule_checked": "blocking",
+    assert [p["issue"] for p in problems] == [
+        "「角色的立场转变必须有前置事件」是强制规则但没有确定性判定器，"
+        "闸门只能标记 unverifiable"
+    ]
+    assert {r.rule: r.severity for r in persisted.all_rules()} == {
+        "角色的立场转变必须有前置事件": "warning",
+        "角色死亡状态不得回退": "blocking",
     }
 
 
@@ -907,26 +906,19 @@ async def test_contract_compile_endpoint_returns_document_shape(
 
     class _Response:
         parsed_json: ClassVar[dict[str, object]] = {
-            "rules": [
-                {
-                    "rule_id": "rule_state",
-                    "rule_name": "死者不能复生",
-                    "rule_description": "角色的死亡状态一经确认不得回退",
-                    "rule_type": "hard",
-                    "severity": "blocking",
-                    "scope": {
-                        "object_types": ["character"],
-                        "entity_ids": ["a", "b"],
-                        "plan_node_ids": [],
-                    },
-                    "validation": {
-                        "method": "semantic",
-                        "validation_description": "人物状态复核",
-                    },
-                    "source_refs": ["kernel.story_premise"],
-                    "status": "confirmed",
-                }
-            ]
+            "narrative_constraints": {
+                "world_and_canon": [
+                    {
+                        "id": "rule_state",
+                        "rule": "角色的死亡状态一经确认不得回退",
+                        "level": "mandatory",
+                        "source": "kernel",
+                        "source_reference": ["kernel.story_premise"],
+                        "override_policy": "死而复生需要作者授权",
+                        "validation_criterion": "人物状态",
+                    }
+                ]
+            }
         }
         provider = "openai"
 
@@ -944,12 +936,15 @@ async def test_contract_compile_endpoint_returns_document_shape(
     body = response.json()
 
     contract = body["contract"]
-    assert [rule["rule_id"] for rule in contract["rules"]] == ["rule_state"]
-    rule = contract["rules"][0]
-    assert rule["statement"] == "角色的死亡状态一经确认不得回退"
-    # 文档的 scope 是一句范围描述，不是对象——这正是黑屏的直接原因。
-    assert rule["scope"] == "character；2 个实体"
-    assert rule["validation"]["method"] == "semantic"
+    # 文档按八类分组，模型给的 category 不参与分组：分类由编译方决定。
+    assert list(contract["narrative_constraints"]) == ["world_and_canon"]
+    rule = contract["narrative_constraints"]["world_and_canon"][0]
+    assert rule["rule"] == "角色的死亡状态一经确认不得回退"
+    assert rule["level"] == "mandatory"
+    # 规则正文是一句纯文本，不是对象——放置对象正是黑屏的直接原因。
+    assert isinstance(rule["rule"], str)
+    # 「死亡」命中人物存活判定器：机器可判，所以是 deterministic。
+    assert rule["validation"]["method"] == "deterministic"
     assert "judge" not in rule and "enforceable" not in rule
     assert contract["change_policy"]["confirmed_rule_change"]
 
@@ -996,10 +991,15 @@ async def test_contract_compile_rejects_tool_call_artifact_as_rules(
     body = response.json()
 
     # 不能把工具调用读成规则：一条都不该来自那段痕迹。
-    rule_ids = {rule["rule_id"] for rule in body["contract"]["rules"]}
+    rules = [
+        rule
+        for entries in body["contract"]["narrative_constraints"].values()
+        for rule in entries
+    ]
+    rule_ids = {rule["rule_id"] for rule in rules}
     assert "rule_1" not in rule_ids
-    assert all("compile_structural_contract" not in rule["statement"] for rule in body["contract"]["rules"])
-    assert all("name" not in rule for rule in body["contract"]["rules"])
+    assert all("compile_structural_contract" not in rule["rule"] for rule in rules)
+    assert all("name" not in rule for rule in rules)
 
     # 回落时来源必须是 fallback，且要在 problems 里说明。
     assert body["source"] == "fallback"

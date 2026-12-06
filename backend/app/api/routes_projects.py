@@ -44,6 +44,7 @@ from app.schemas.opening_conditions import (
 )
 from app.services import architecture as architecture_service
 from app.services import contract_constitution, craft
+from app.services.arch_v2 import contract_constitution as arch_contract_constitution
 from app.services import contract_document as contract_document_service
 from app.services import genesis as genesis_service
 from app.services import kernel as kernel_service
@@ -1000,60 +1001,69 @@ async def compile_baseline_contract_v2(
     session: SessionDep,
     user: UserDep,
 ) -> dict[str, Any]:
-    """Contract v2.0 基础契约编译：确定性代码组装 + 轻量 LLM 语义护栏。"""
+    """第 6 步：把已确认的 Kernel + Genesis + Bible 编译成创作契约。
+
+    契约只写**后续创作必须遵守的规则**（八类约束 + 等级 + 依据），不写故事
+    设定、也不写剧情规划：人物与规则属于圣经，开局事实属于 Genesis，章节
+    路标属于规划。这些东西各有唯一权威，契约只引用它们的字段路径。
+    """
     await project_service.get_project(session, project_id, str(user["id"]))
 
+    # 没有内核就不能立约：契约的每一条都必须能指回已确认的意图，
+    # 否则就是一整页 AI 自己编的规则。
     kernel = payload.kernel
     if not kernel:
         current_k = await kernel_service.current_kernel(session, project_id)
-        kernel = current_k.get("confirmed") or current_k.get("kernel")
+        kernel = current_k.get("confirmed")
+    if not kernel:
+        raise Conflict(
+            "故事内核还没有确认，不能编译创作契约（契约的每条规则都必须能追溯回已确认的内核）",
+            details={"project_id": project_id},
+        )
 
     bible = payload.bible
     if not bible:
         stored = await project_service.get_bible(session, project_id)
         bible = (stored or {}).get("bible") or stored
+    if not bible:
+        raise Conflict(
+            "故事圣经还没有确认，不能编译创作契约",
+            details={"project_id": project_id},
+        )
 
     genesis = payload.genesis
     if not genesis:
         g_view = await genesis_service.get_genesis_view(session, project_id)
         genesis = g_view.document.model_dump(mode="json") if g_view.document else None
 
-    opening = payload.opening
-    if not opening:
-        stored_opening = await opening_service.get_opening_conditions(session, project_id)
-        opening = (
-            stored_opening.document.model_dump(mode="json")
-            if stored_opening.document
-            else None
-        )
-
-    llm_guards = await contract_v2_service.extract_semantic_guardrails(
-        session=session,
-        user_id=str(user["id"]),
+    # `opening` 只保留给旧调用方：新契约不写开局禁区，禁区属于 Genesis。
+    result = await arch_contract_constitution.compile_contract(
+        session,
+        project_id,
+        contract_type="baseline",
         kernel=kernel,
         bible=bible,
-        genesis=genesis,
+        genesis=genesis or {},
     )
 
-    contract = contract_v2_service.compile_baseline_contract(
-        kernel=kernel,
-        bible=bible,
-        genesis=genesis,
-        llm_guards=llm_guards,
-        opening=opening,
-    )
-
-    c_dump = contract.model_dump(mode="json")
     try:
-        await contract_document_service.write_raw_contract_document(
-            session, project_id, c_dump
+        saved = await contract_document_service.write_contract_document(
+            session, project_id, result["contract"]
         )
-    except Exception as exc:
+        await session.commit()
+        logger.info(
+            "contract: 编译落库 %s 版，%s 条规则",
+            project_id,
+            len(saved.get("document", {}).get("narrative_constraints") or {}),
+        )
+    except Exception as exc:  # noqa: BLE001
         logger.warning("Failed to auto-persist baseline contract: %s", exc)
 
     return {
-        "contract": c_dump,
-        "problems": llm_guards.baseline_conflict_warnings,
+        "contract": result["contract"],
+        "problems": [
+            {"rule_id": "", "issue": problem} for problem in result["problems"]
+        ],
     }
 
 

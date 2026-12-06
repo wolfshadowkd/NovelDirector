@@ -1586,7 +1586,7 @@ export const api = {
       opening?: Record<string, unknown> | null;
     } = {},
   ) =>
-    request<{ contract: import("./types").StoryContractV2; problems: string[] }>(
+    request<import("./types").ContractCompileResult>(
       `/api/projects/${projectId}/contract/v2/compile-baseline`,
       { method: "POST", body: JSON.stringify(payload) },
     ),

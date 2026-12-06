@@ -1,9 +1,13 @@
 import React from "react";
 import type {
+  ContractCategory,
   ContractDocument,
+  ContractLevel,
+  ContractRule,
   StoryContractV2,
 } from "../types";
-import { Badge, PANEL_STYLE } from "./ui";
+import { CONTRACT_CATEGORY_LABELS } from "../types";
+import { Badge, Card, Empty, PANEL_STYLE } from "./ui";
 
 export function isContractV2(value: unknown): value is StoryContractV2 {
   if (!value || typeof value !== "object") return false;
@@ -11,15 +15,69 @@ export function isContractV2(value: unknown): value is StoryContractV2 {
   return v.contract_version === "2.0" && Array.isArray(v.timeline_guards);
 }
 
-const CARD: React.CSSProperties = PANEL_STYLE;
+/** 八类的展示顺序，与后端 `CONTRACT_CATEGORIES` 同一份。 */
+const CATEGORY_ORDER: ContractCategory[] = [
+  "identity",
+  "character",
+  "world_and_canon",
+  "causality",
+  "creative_authority",
+  "narrative_expression",
+  "pacing_and_experience",
+  "content_and_quality",
+];
+
+const LEVEL_LABEL: Record<ContractLevel, string> = {
+  mandatory: "强制",
+  principle: "原则",
+  preference: "偏好",
+};
+
+const LEVEL_TONE: Record<ContractLevel, "bad" | "warn" | "neutral"> = {
+  mandatory: "bad",
+  principle: "warn",
+  preference: "neutral",
+};
+
+const SOURCE_LABEL: Record<string, string> = {
+  kernel: "故事内核",
+  genesis: "开局状态",
+  bible: "故事圣经",
+  inferred: "AI 推断",
+};
 
 const MUTED: React.CSSProperties = { color: "var(--muted)", fontSize: 12, lineHeight: 1.6 };
-const BODY: React.CSSProperties = { color: "var(--text)", fontSize: 13, lineHeight: 1.6 };
+
+/** 一条规则：正文在上，依据 / 原因 / 改法在下，信息量全给但不抢正文视线。 */
+const RuleRow: React.FC<{ rule: ContractRule }> = ({ rule }) => (
+  <div className="contract-rule">
+    <div className="contract-rule-head">
+      <Badge tone={LEVEL_TONE[rule.level]}>{LEVEL_LABEL[rule.level]}</Badge>
+      <span className="contract-rule-body">{rule.rule}</span>
+      {rule.status === "proposed" && <Badge tone="neutral">待确认</Badge>}
+    </div>
+    {(rule.source || rule.rationale || rule.source_reference.length > 0 || rule.override_policy) && (
+      <div className="contract-rule-meta">
+        {rule.source && (
+          <span>
+            依据：{SOURCE_LABEL[rule.source] ?? rule.source}
+            {rule.source_reference.length > 0 && (
+              <span className="contract-refs">{rule.source_reference.join("、")}</span>
+            )}
+          </span>
+        )}
+        {rule.rationale && <span>原因：{rule.rationale}</span>}
+        {rule.override_policy && <span>改动：{rule.override_policy}</span>}
+      </div>
+    )}
+  </div>
+);
 
 export const ContractCard: React.FC<{
   document?: StoryContractV2 | ContractDocument;
   contract?: StoryContractV2 | ContractDocument;
   problems?: Array<{ rule_id?: string; issue: string } | string>;
+  /** 历史调用方仍在传：新契约不写开局禁区，已不再需要它。 */
   milestones?: Array<{ milestone_id: string; summary: string }>;
   onConfirm?: () => void;
   busy?: boolean;
@@ -27,427 +85,215 @@ export const ContractCard: React.FC<{
   document: docProp,
   contract: contractProp,
   problems = [],
-  milestones = [],
   onConfirm,
   busy = false,
 }) => {
   const document = docProp ?? contractProp;
   if (!document) return null;
 
-  const milestoneMap = React.useMemo(() => {
-    const map: Record<string, string> = {};
-    for (const m of milestones) {
-      if (m.milestone_id && m.summary) {
-        map[m.milestone_id.trim()] = m.summary.trim();
-      }
-    }
-    return map;
-  }, [milestones]);
-
-  const resolveEventText = (raw: string) => {
-    const trimmed = raw.trim();
-    if (milestoneMap[trimmed]) {
-      return `${trimmed}：${milestoneMap[trimmed]}`;
-    }
-    return raw;
-  };
-
   if (isContractV2(document)) {
-    const isStructural = document.contract_stage === "structural";
-    const so = document.structural_obligations;
+    return <LegacyContract contract={document} problems={problems} />;
+  }
 
-    return (
-      <div style={{ display: "grid", gap: 16 }}>
-        {problems.length > 0 && (
-          <div
-            style={{
-              backgroundColor: "#2d1b00",
-              border: "1px solid var(--warn)",
-              borderRadius: 8,
-              padding: "10px 14px",
-              color: "#f0b72f",
-              fontSize: 12,
-            }}
-          >
-            <strong>契约检查提示：</strong>
-            <ul style={{ margin: "4px 0 0 16px", padding: 0 }}>
-              {problems.map((p, idx) => (
-                <li key={idx}>{typeof p === "string" ? p : `${p.rule_id ? `[${p.rule_id}] ` : ""}${p.issue}`}</li>
+  const doc = document as ContractDocument;
+  const constraints = doc.narrative_constraints ?? {};
+  const total = CATEGORY_ORDER.reduce((sum, key) => sum + (constraints[key]?.length ?? 0), 0);
+
+  return (
+    <div style={{ display: "grid", gap: 12 }}>
+      {problems.length > 0 && (
+        <div className="check-banner check-warn">
+          <b>契约自检提示</b>
+          <span>
+            {problems
+              .map((p) => (typeof p === "string" ? p : p.issue))
+              .filter(Boolean)
+              .join("；")}
+          </span>
+        </div>
+      )}
+
+      <Card
+        title="创作契约"
+        subtitle="约束 AI 之后怎么写，不规定剧情会怎么走。每条都写明依据、等级和改动权限。"
+        actions={
+          <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+            <Badge tone={doc.lifecycle_status === "confirmed" ? "good" : "accent"}>
+              {doc.lifecycle_status === "confirmed" ? "已确认" : "草案"}
+            </Badge>
+            <Badge tone="neutral">{total} 条规则</Badge>
+          </div>
+        }
+      >
+        {doc.contract_purpose && (
+          <p style={{ ...MUTED, marginBottom: 12, color: "var(--text-soft)" }}>{doc.contract_purpose}</p>
+        )}
+
+        {total === 0 ? (
+          <Empty>这份契约还没有规则。</Empty>
+        ) : (
+          <div style={{ display: "grid", gap: 14 }}>
+            {CATEGORY_ORDER.filter((key) => (constraints[key]?.length ?? 0) > 0).map((key) => (
+              <section key={key}>
+                <h4 className="section-title" style={{ marginTop: 0 }}>
+                  {CONTRACT_CATEGORY_LABELS[key]}
+                </h4>
+                <div className="contract-rules">
+                  {(constraints[key] ?? []).map((rule) => (
+                    <RuleRow key={rule.rule_id || rule.rule} rule={rule} />
+                  ))}
+                </div>
+              </section>
+            ))}
+          </div>
+        )}
+      </Card>
+
+      <div className="contract-two-col">
+        <div style={PANEL_STYLE}>
+          <h4 className="section-title" style={{ marginTop: 0 }}>
+            冲突处理
+          </h4>
+          <div className="contract-list">
+            <div className="contract-list-label">优先级</div>
+            <ul>
+              {doc.conflict_resolution?.priority_principles?.map((item) => (
+                <li key={item}>{item}</li>
               ))}
             </ul>
           </div>
-        )}
-
-        {/* 顶部标题栏 */}
-        <div style={CARD}>
-          <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 8, flexWrap: "wrap" }}>
-            <span style={{ fontSize: 16, fontWeight: 700, color: "var(--text)" }}>
-              ⚖️ 创作契约（Story Contract v2.0）
-            </span>
-            <Badge tone={isStructural ? "good" : "accent"}>
-              {isStructural ? "Phase 2: 结构性契约 (Structural)" : "Phase 1: 基础创作契约 (Baseline)"}
-            </Badge>
-            {/* 契约由代码从圣经 + 初始基线确定性编译，页面上没有可改字段。 */}
-            <Badge tone="neutral">🔒 只读</Badge>
-          </div>
-          <p style={{ ...MUTED, margin: 0 }}>
-            硬约束 100% 由代码确定性编译自小说圣经与初始基线，LLM 提炼角色防 OOC 红线与文风防线。
-          </p>
-        </div>
-
-        {/* 1. 时间线禁区 (Timeline Guards) */}
-        <div style={CARD}>
-          <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 10 }}>
-            <span style={{ fontSize: 14, fontWeight: 600, color: "var(--bad)" }}>
-              ⏳ 时间线禁区（Timeline Guards · 编译自 Genesis 排除事件）
-            </span>
-            <Badge tone="bad">{document.timeline_guards.length} 条硬门禁</Badge>
-          </div>
-          <p style={{ ...MUTED, marginBottom: 12 }}>
-            开局时刻尚未发生的关键剧情事件。在正文或状态中正式提交之前，严格禁止下游节点提前剧透或将其作为已知事实。
-          </p>
-          <div style={{ display: "grid", gap: 8 }}>
-            {document.timeline_guards.map((tg) => (
-              <div
-                key={tg.guard_id}
-                style={{
-                  backgroundColor: "var(--panel)",
-                  padding: "10px 12px",
-                  borderRadius: 6,
-                  border: "1px solid rgba(217, 124, 109, 0.27)",
-                }}
-              >
-                <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 4 }}>
-                  <span
-                    style={{
-                      backgroundColor: "rgba(217, 124, 109, 0.13)",
-                      color: "var(--bad)",
-                      fontSize: 11,
-                      fontWeight: 700,
-                      padding: "1px 6px",
-                      borderRadius: 3,
-                    }}
-                  >
-                    {tg.guard_id}
-                  </span>
-                  <strong style={{ color: "var(--text)", fontSize: 13 }}>
-                    事件：「{resolveEventText(tg.event_description)}」
-                  </strong>
-                  <span
-                    style={{
-                      marginLeft: "auto",
-                      fontSize: 11,
-                      color: tg.unlocked ? "var(--good)" : "var(--bad)",
-                      fontWeight: 600,
-                    }}
-                  >
-                    {tg.unlocked ? "🔓 已解锁" : "🔒 门禁生效中（禁止提前写入）"}
-                  </span>
-                </div>
-                <div style={{ fontSize: 12, color: "var(--muted)" }}>
-                  {milestoneMap[tg.event_description.trim()]
-                    ? tg.blocking_rule.replace(
-                        `「${tg.event_description}」`,
-                        `「${resolveEventText(tg.event_description)}」`,
-                      )
-                    : tg.blocking_rule}
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-
-        {/* 2. 剧透保密锁 (Secrecy Guards) */}
-        {document.secrecy_guards.length > 0 && (
-          <div style={CARD}>
-            <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 10 }}>
-              <span style={{ fontSize: 14, fontWeight: 600, color: "var(--accent)" }}>
-                🔒 剧透保密锁（Secrecy Guards · 编译自 Bible 核心谜题）
-              </span>
-              <Badge tone="neutral">{document.secrecy_guards.length} 项秘密保护</Badge>
-            </div>
-            <div style={{ display: "grid", gap: 8 }}>
-              {document.secrecy_guards.map((sg) => (
-                <div
-                  key={sg.mystery_id}
-                  style={{
-                    backgroundColor: "var(--panel)",
-                    padding: "10px 12px",
-                    borderRadius: 6,
-                    border: "1px solid var(--line)",
-                  }}
-                >
-                  <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 4 }}>
-                    <span style={{ color: "var(--accent)", fontSize: 11, fontWeight: 700 }}>
-                      谜题：{sg.mystery_id}
-                    </span>
-                    <Badge tone="neutral">揭秘阶段: {sg.reveal_stage}</Badge>
-                  </div>
-                  <div style={{ fontSize: 12, color: "var(--text)" }}>
-                    <span style={{ color: "var(--muted)" }}>揭秘前严禁泄漏事实：</span>
-                    {sg.must_hide_items.join("；")}
-                  </div>
-                </div>
+          <div className="contract-list">
+            <div className="contract-list-label">例外</div>
+            <ul>
+              {doc.conflict_resolution?.exception_rules?.map((item) => (
+                <li key={item}>{item}</li>
               ))}
-            </div>
+            </ul>
           </div>
-        )}
-
-        {/* 3. 规则与能力上限 (Rule Ceilings) */}
-        {document.rule_ceilings.length > 0 && (
-          <div style={CARD}>
-            <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 10 }}>
-              <span style={{ fontSize: 14, fontWeight: 600, color: "var(--accent)" }}>
-                ⚡ 规则与能力上限（Rule Ceilings · 编译自 World Rules & Power Systems）
-              </span>
-              <Badge tone="neutral">{document.rule_ceilings.length} 条边界</Badge>
-            </div>
-            <div style={{ display: "grid", gap: 8 }}>
-              {document.rule_ceilings.map((rc) => (
-                <div
-                  key={rc.source_id}
-                  style={{
-                    backgroundColor: "var(--panel)",
-                    padding: "8px 12px",
-                    borderRadius: 6,
-                    border: "1px solid var(--line-soft)",
-                    fontSize: 12,
-                  }}
-                >
-                  <strong style={{ color: "var(--accent)", marginRight: 8 }}>[{rc.name}]</strong>
-                  <span style={{ color: "var(--text)" }}>{rc.constraint}</span>
-                </div>
+          <div className="contract-list">
+            <div className="contract-list-label">需要作者授权</div>
+            <ul>
+              {doc.conflict_resolution?.user_authorization_required?.map((item) => (
+                <li key={item}>{item}</li>
               ))}
-            </div>
-          </div>
-        )}
-
-        {/* 4. 角色防 OOC 红线 (Character Voice Guards) */}
-        <div style={CARD}>
-          <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 10 }}>
-            <span style={{ fontSize: 14, fontWeight: 600, color: "var(--good)" }}>
-              🎭 角色防 OOC 红线（Character Voice Guards · 语言指纹与性格防线）
-            </span>
-            <Badge tone="good">{document.character_voice_guards.length} 位角色</Badge>
-          </div>
-          <div style={{ display: "grid", gap: 10 }}>
-            {document.character_voice_guards.map((cg) => (
-              <div
-                key={cg.character_id}
-                style={{
-                  backgroundColor: "var(--panel)",
-                  padding: "10px 14px",
-                  borderRadius: 6,
-                  border: "1px solid rgba(116, 191, 156, 0.267)",
-                }}
-              >
-                <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 6 }}>
-                  <strong style={{ color: "var(--text)", fontSize: 13 }}>
-                    {cg.character_name}
-                  </strong>
-                  <span style={{ color: "var(--muted)", fontSize: 11 }}>({cg.character_id})</span>
-                </div>
-                <div style={{ display: "grid", gap: 4, fontSize: 12 }}>
-                  <div style={{ display: "flex", gap: 6, alignItems: "flex-start" }}>
-                    <span style={{ color: "var(--good)", whiteSpace: "nowrap" }}>✓ 必须体现：</span>
-                    <span style={{ color: "var(--text)" }}>{cg.must_reflect.join("； ")}</span>
-                  </div>
-                  <div style={{ display: "flex", gap: 6, alignItems: "flex-start" }}>
-                    <span style={{ color: "var(--bad)", whiteSpace: "nowrap" }}>✕ 严禁违背：</span>
-                    <span style={{ color: "var(--bad)" }}>{cg.forbidden_ooc.join("； ")}</span>
-                  </div>
-                </div>
-              </div>
-            ))}
+            </ul>
           </div>
         </div>
 
-        {/* 5. 全书文风与基调护栏 (Style & Tone Guard) */}
-        <div style={CARD}>
-          <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 10 }}>
-            <span style={{ fontSize: 14, fontWeight: 600, color: "var(--warn)" }}>
-              🖋️ 全书文风与基调护栏（Style & Tone Guard）
-            </span>
+        <div style={PANEL_STYLE}>
+          <h4 className="section-title" style={{ marginTop: 0 }}>
+            改动约定
+          </h4>
+          <div className="contract-list">
+            <div className="contract-list-label">已确认的规则</div>
+            <p>{doc.change_policy?.confirmed_rule_change || "—"}</p>
           </div>
-          <div style={{ display: "grid", gap: 8 }}>
-            <div style={{ backgroundColor: "var(--panel)", padding: "10px 12px", borderRadius: 6 }}>
-              <div style={{ fontSize: 12, color: "var(--muted)", marginBottom: 4 }}>可执行写法动作约束：</div>
-              <ul style={{ margin: 0, paddingLeft: 18, color: "var(--text)", fontSize: 12 }}>
-                {document.style_and_tone_guard.tone_rules.map((rule, idx) => (
-                  <li key={idx}>{rule}</li>
+          <div className="contract-list">
+            <div className="contract-list-label">待确认的规则</div>
+            <p>{doc.change_policy?.proposed_rule_handling || "—"}</p>
+          </div>
+          <div className="contract-list">
+            <div className="contract-list-label">未确定的事实</div>
+            <p>{doc.change_policy?.unknown_fact_handling || "—"}</p>
+          </div>
+          {doc.unresolved_constraints?.length > 0 && (
+            <div className="contract-list">
+              <div className="contract-list-label">还没定的规则</div>
+              <ul>
+                {doc.unresolved_constraints.map((item) => (
+                  <li key={item.topic}>
+                    {item.topic}
+                    {item.reason && <span className="muted small">（{item.reason}）</span>}
+                  </li>
                 ))}
               </ul>
             </div>
-            {document.style_and_tone_guard.banned_jargon_or_cliches.length > 0 && (
-              <div style={{ backgroundColor: "var(--panel)", padding: "10px 12px", borderRadius: 6 }}>
-                <div style={{ fontSize: 12, color: "var(--bad)", marginBottom: 4 }}>🚫 破坏基调的禁词/套话表：</div>
-                <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-                  {document.style_and_tone_guard.banned_jargon_or_cliches.map((word, idx) => (
-                    <span
-                      key={idx}
-                      style={{
-                        backgroundColor: "rgba(217, 124, 109, 0.13)",
-                        color: "var(--bad)",
-                        border: "1px solid rgba(217, 124, 109, 0.27)",
-                        padding: "1px 6px",
-                        borderRadius: 3,
-                        fontSize: 11,
-                      }}
-                    >
-                      {word}
-                    </span>
-                  ))}
-                </div>
-              </div>
-            )}
-          </div>
+          )}
         </div>
-
-        {/* 6. 创作边界与未决字段 */}
-        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
-          <div style={CARD}>
-            <div style={{ fontSize: 13, fontWeight: 600, color: "var(--good)", marginBottom: 6 }}>
-              🛡️ 必须保留 (Must Preserve)
-            </div>
-            <ul style={{ margin: 0, paddingLeft: 16, fontSize: 12, color: "var(--text)" }}>
-              {document.must_preserve.map((item, idx) => (
-                <li key={idx}>{item}</li>
-              ))}
-            </ul>
-          </div>
-          <div style={CARD}>
-            <div style={{ fontSize: 13, fontWeight: 600, color: "var(--bad)", marginBottom: 6 }}>
-              ⛔ 严格避免 (Must Avoid)
-            </div>
-            <ul style={{ margin: 0, paddingLeft: 16, fontSize: 12, color: "var(--bad)" }}>
-              {document.must_avoid.map((item, idx) => (
-                <li key={idx}>{item}</li>
-              ))}
-            </ul>
-          </div>
-        </div>
-
-        {/* 7. Phase 2 结构性义务（若已升级为 structural） */}
-        {isStructural && so && (
-          <div style={{ ...CARD, borderColor: "rgba(201, 169, 107, 0.53)", backgroundColor: "var(--bg)" }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 12 }}>
-              <span style={{ fontSize: 15, fontWeight: 700, color: "var(--accent)" }}>
-                🏗️ 结构性履约责任（Phase 2: Structural Obligations）
-              </span>
-              <Badge tone="accent">{so.chapter_obligations.length} 章细纲硬约束</Badge>
-            </div>
-
-            <div style={{ display: "grid", gap: 10 }}>
-              {so.required_resolutions.length > 0 && (
-                <div>
-                  <div style={{ fontSize: 12, color: "var(--muted)", marginBottom: 4 }}>结局必须解答：</div>
-                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-                    {so.required_resolutions.map((res, idx) => (
-                      <span key={idx} style={{ backgroundColor: "var(--panel)", padding: "2px 8px", borderRadius: 4, fontSize: 12, color: "var(--text)", border: "1px solid var(--line)" }}>
-                        ❓ {res}
-                      </span>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {so.prohibited_endings.length > 0 && (
-                <div>
-                  <div style={{ fontSize: 12, color: "var(--bad)", marginBottom: 4 }}>严禁结局走向：</div>
-                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-                    {so.prohibited_endings.map((p, idx) => (
-                      <span key={idx} style={{ backgroundColor: "rgba(217, 124, 109, 0.13)", color: "var(--bad)", padding: "2px 8px", borderRadius: 4, fontSize: 12, border: "1px solid rgba(217, 124, 109, 0.27)" }}>
-                        🚫 {p}
-                      </span>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {so.foreshadow_windows.length > 0 && (
-                <div>
-                  <div style={{ fontSize: 12, color: "var(--muted)", marginBottom: 4 }}>伏笔履约窗口：</div>
-                  <div style={{ display: "grid", gap: 4 }}>
-                    {so.foreshadow_windows.map((fw) => (
-                      <div key={fw.foreshadow_id} style={{ backgroundColor: "var(--panel)", padding: "6px 10px", borderRadius: 4, fontSize: 12, color: "var(--text)" }}>
-                        <span style={{ color: "var(--accent)", marginRight: 6 }}>[{fw.foreshadow_id}]</span>
-                        <span>{fw.description}</span>
-                        <span style={{ color: "var(--muted)", marginLeft: 8 }}>
-                          (第 {fw.plant_by_chapter} 章铺设，第 {fw.no_reveal_before_chapter} 章前不解密{fw.close_by_chapter ? `，第 ${fw.close_by_chapter} 章前回收` : ""})
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              <div>
-                <div style={{ fontSize: 12, color: "var(--muted)", marginBottom: 6 }}>单章必达路标 (Waypoints)：</div>
-                <div style={{ display: "grid", gap: 6 }}>
-                  {so.chapter_obligations.map((co) => {
-                    const points = co.waypoints?.length ? co.waypoints : (co.must_happen || []);
-                    return (
-                      <div key={co.chapter_no} style={{ backgroundColor: "var(--panel)", padding: "8px 10px", borderRadius: 4, fontSize: 12 }}>
-                        <strong style={{ color: "var(--accent)", marginRight: 8 }}>第 {co.chapter_no} 章：</strong>
-                        <span style={{ color: "var(--text)" }}>{points.join("； ")}</span>
-                        {co.turn_count_range && (
-                          <span style={{ color: "#79c0ff", marginLeft: 8 }}>[{co.turn_count_range[0]}~{co.turn_count_range[1]} 回合]</span>
-                        )}
-                        <span style={{ color: "var(--warn)", marginLeft: 8 }}>[钩子: {co.hook_type}]</span>
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* 底部确认操作按钮 */}
-        {onConfirm && (
-          <div style={{ marginTop: 12, display: "flex", alignItems: "center", gap: 12 }}>
-            <button
-              className="primary"
-              onClick={onConfirm}
-              disabled={busy}
-              style={{ padding: "8px 24px", fontSize: 14 }}
-            >
-              {busy ? "处理中..." : "✓ 确认创作契约并进入规划（下一步）"}
-            </button>
-            <span style={MUTED}>
-              确认后将锁定硬约束与防 OOC 护栏，进入第 5 步架构与细纲规划。
-            </span>
-          </div>
-        )}
       </div>
-    );
-  }
 
-  // 兜底渲染（如果依然接收到旧版 ContractDocument）
-  const rules = (document as ContractDocument).rules ?? [];
-  return (
-    <div style={CARD}>
-      <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 12 }}>
-        <span style={{ fontSize: 15, fontWeight: 600, color: "var(--text)" }}>
-          📜 创作契约（Baseline Contract v0 兼容视图）
-        </span>
-        <Badge tone="neutral">{rules.length} 条规则</Badge>
-      </div>
-      <div style={{ display: "grid", gap: 8 }}>
-        {rules.map((r, idx) => (
-          <div key={idx} style={{ backgroundColor: "var(--panel)", padding: "8px 12px", borderRadius: 4, ...BODY }}>
-            <strong style={{ color: "var(--accent)", marginRight: 6 }}>[{r.rule_id || `CR-${idx + 1}`}]</strong>
-            <span>{r.statement}</span>
-          </div>
-        ))}
-      </div>
       {onConfirm && (
-        <div style={{ marginTop: 12 }}>
-          <button className="primary" onClick={onConfirm} disabled={busy} style={{ padding: "8px 20px" }}>
-            确认契约
+        <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+          <button className="primary" onClick={onConfirm} disabled={busy}>
+            {busy ? "处理中…" : "✓ 确认创作契约，进入规划"}
           </button>
+          <span className="muted small">
+            确认只锁定规则，不改动内核、开局与圣经：它们仍是各自事实的唯一来源。
+          </span>
         </div>
       )}
+    </div>
+  );
+};
+
+/**
+ * 历史结构契约 v2（`timeline_guards` / `structural_obligations`）。
+ *
+ * 新契约不再生成这个形状：它把章节路标和开局禁区都写进了契约。历史项目
+ * 仍要把当时确认过的东西显示出来，原样只读，不再参与闸门以外的判断。
+ */
+const LegacyContract: React.FC<{
+  contract: StoryContractV2;
+  problems: Array<{ rule_id?: string; issue: string } | string>;
+}> = ({ contract, problems }) => {
+  const so = contract.structural_obligations;
+  return (
+    <div style={{ display: "grid", gap: 12 }}>
+      {problems.length > 0 && (
+        <div className="check-banner check-warn">
+          <b>契约自检提示</b>
+          <span>
+            {problems
+              .map((p) => (typeof p === "string" ? p : p.issue))
+              .filter(Boolean)
+              .join("；")}
+          </span>
+        </div>
+      )}
+      <Card
+        title="创作契约（历史结构契约）"
+        subtitle="这份契约生成于旧版编译器：包含章节路标与开局禁区，只读保留，供追溯当时确认过什么。"
+        actions={<Badge tone="neutral">v{contract.contract_version} · 只读</Badge>}
+      >
+        <div style={{ display: "grid", gap: 10 }}>
+          {contract.timeline_guards.length > 0 && (
+            <div className="contract-rules">
+              {contract.timeline_guards.map((guard) => (
+                <div className="contract-rule" key={guard.guard_id}>
+                  <div className="contract-rule-head">
+                    <Badge tone="bad">{guard.guard_id}</Badge>
+                    <span className="contract-rule-body">{guard.event_description}</span>
+                  </div>
+                  <div className="contract-rule-meta">
+                    <span>{guard.blocking_rule}</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+          {contract.character_voice_guards.length > 0 && (
+            <div className="contract-rules">
+              {contract.character_voice_guards.map((guard) => (
+                <div className="contract-rule" key={guard.character_id}>
+                  <div className="contract-rule-head">
+                    <span className="contract-rule-body">{guard.character_name}</span>
+                  </div>
+                  <div className="contract-rule-meta">
+                    <span>必须体现：{guard.must_reflect.join("；")}</span>
+                    <span>禁止 OOC：{guard.forbidden_ooc.join("；")}</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+          {so && so.chapter_obligations.length > 0 && (
+            <div className="muted small">
+              另含 {so.chapter_obligations.length} 章路标与 {so.foreshadow_windows.length} 条伏笔窗口：
+              它们属于规划，已不在新契约里，这里不再展开。
+            </div>
+          )}
+        </div>
+      </Card>
     </div>
   );
 };

@@ -88,17 +88,18 @@ def _kernel() -> dict:
 def _raw_rule(**overrides) -> dict:
     """一份**模型会写出来**的规则（未规整）。字段故意不全、类型故意偏。"""
     rule = {
-        "rule_id": "CR-001",
-        "category": "world_fact",
-        "rule_type": "hard",
-        "severity": "blocking",
-        "statement": "每次回溯不得超过一小时。",
-        "scope": "全书",
-        "condition": None,
-        "source_refs": ["bible.loop_policy"],
-        "status": "confirmed",
-        "source": "derived",
-        "validation": {"method": "deterministic", "criterion": "回溯时长 ≤ 1h"},
+        "id": "CR-001",
+        "rule": "每次回溯不得超过一小时。",
+        "level": "mandatory",
+        "rationale": "循环规则一旦松动，推理链全部失效。",
+        "source": "bible",
+        "source_reference": ["bible.world_rules"],
+        "override_policy": "只能在圣经里修订，契约随之重编译。",
+        "validation_criterion": "回溯时长 ≤ 1h",
+        # 模型误填的编译期字段：规整时一律不认。
+        "layer": "soft",
+        "severity": "warning",
+        "category": "world_and_canon",
     }
     rule.update(overrides)
     return rule
@@ -106,10 +107,13 @@ def _raw_rule(**overrides) -> dict:
 
 def _raw_document(rules: list[dict] | None = None, **overrides) -> dict:
     document = {
-        "contract_version": "0.1",
-        "contract_type": "baseline",
-        "compilation_scope": {"kernel": True, "bible": True},
-        "rules": [_raw_rule()] if rules is None else rules,
+        "contract_version": "1.0",
+        "lifecycle_status": "draft",
+        "contract_purpose": "守住循环规则与创作边界。",
+        "compilation_scope": {"kernel": True, "genesis": True, "bible": True},
+        "narrative_constraints": {
+            "world_and_canon": [_raw_rule()] if rules is None else rules,
+        },
         "unresolved_constraints": [],
         "change_policy": {},
     }
@@ -124,14 +128,22 @@ def _raw_document(rules: list[dict] | None = None, **overrides) -> dict:
 
 def test_hash_ignores_key_order():
     """键顺序不是内容：重新序列化一次不该看起来像改了契约。"""
-    first = {"contract_version": "0.1", "rules": [], "contract_type": "baseline"}
-    second = {"contract_type": "baseline", "rules": [], "contract_version": "0.1"}
+    first = {
+        "contract_version": "1.0",
+        "narrative_constraints": {},
+        "contract_type": "baseline",
+    }
+    second = {
+        "contract_type": "baseline",
+        "narrative_constraints": {},
+        "contract_version": "1.0",
+    }
     assert service.document_hash(first) == service.document_hash(second)
 
 
 def test_hash_changes_when_a_rule_changes():
     base = _raw_document()
-    changed = _raw_document(rules=[_raw_rule(statement="每次回溯不得超过两小时。")])
+    changed = _raw_document(rules=[_raw_rule(rule="每次回溯不得超过两小时。")])
     assert service.document_hash(base) != service.document_hash(changed)
 
 
@@ -151,23 +163,29 @@ def test_hash_of_a_validated_model_matches_its_payload():
 # ---------------------------------------------------------------------------
 
 
-def test_soft_rule_claiming_blocking_is_downgraded():
-    """`soft` + `semantic` 声明 blocking 是自欺：机器判不了，闸门拦不住。
-
-    降级发生在规整阶段，所以作者在页面上看到的是「警告」——与真实行为一致。
-    """
-    document, _ = service.validate_document(
+def test_inferred_rule_cannot_be_mandatory():
+    """AI 推断的规则不能靠一句 mandatory 变成硬红线：规整时降为 principle。"""
+    document, problems = service.validate_document(
         _raw_document(
-            rules=[
-                _raw_rule(
-                    rule_type="soft",
-                    severity="blocking",
-                    validation={"method": "semantic", "criterion": "读起来不别扭"},
-                )
-            ]
+            rules=[_raw_rule(source="inferred", source_reference=[], level="mandatory")]
         )
     )
-    assert document.rules[0].severity == "warning"
+    rule = document.narrative_constraints["world_and_canon"][0]
+    assert rule.level == "principle"
+    assert rule.layer == "structural"
+    assert any("已从 mandatory 降为 principle" in p["issue"] for p in problems)
+
+
+def test_model_cannot_declare_its_own_severity():
+    """`layer` / `severity` / `validation` 由编译器绑定，模型自填的一律不认。
+
+    一条判不了的规则挂着 blocking，会让文档、条款、闸门三方各说一套。
+    """
+    document, _ = service.validate_document(_raw_document())
+    rule = document.narrative_constraints["world_and_canon"][0]
+    assert rule.severity == "warning"
+    assert rule.layer == "hard"
+    assert rule.validation.method == "semantic"
 
 
 def test_enforce_compiled_refuses_an_empty_document():
@@ -232,7 +250,10 @@ async def test_write_then_read_roundtrips(client, session_factory, project_id):
 
     assert view.document is not None
     assert view.rule_count == 1
-    assert view.document.rules[0].statement == "每次回溯不得超过一小时。"
+    assert (
+        view.document.narrative_constraints["world_and_canon"][0].rule
+        == "每次回溯不得超过一小时。"
+    )
     # 写入本身**不升版本**：版本归 `contract_service.insert_contract`。
     # 两边各升一次就会出现「条款第 1 版、文档第 2 版」这种对不上的记录。
     assert after == before
@@ -270,7 +291,10 @@ async def test_route_returns_the_confirmed_document(client, session_factory, pro
     assert response.status_code == 200, response.text
     body = response.json()
     assert body["rule_count"] == 1
-    assert body["document"]["rules"][0]["rule_id"] == "CR-001"
+    assert (
+        body["document"]["narrative_constraints"]["world_and_canon"][0]["rule_id"]
+        == "CR-001"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -348,8 +372,11 @@ async def test_complete_persists_the_contract_the_author_confirmed(client, sessi
             )
         ).mappings().one()
     assert row["contract"] is not None
-    assert len(row["contract"]["rules"]) == 1
-    assert row["contract"]["rules"][0]["rule_id"] == "CR-001"
+    assert row["contract"]["lifecycle_status"] == "confirmed"
+    rules = row["contract"]["narrative_constraints"]["world_and_canon"]
+    assert len(rules) == 1
+    assert rules[0]["rule_id"] == "CR-001"
+    assert rules[0]["status"] == "confirmed"
 
 
 @pytest.mark.asyncio

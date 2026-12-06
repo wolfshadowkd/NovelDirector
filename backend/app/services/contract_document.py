@@ -1,8 +1,9 @@
 """契约文档的读写：一份 JSONB，两个读者（作者 / 建书）。
 
 为什么不复用 `contract_service`：那一层管的是**条款**（clause）——每条必须绑一个
-判定器键，闸门靠它拦人。契约文档（Contract v0）是另一件事：它描述「这本书必须
-遵守什么」，带 `source_refs` 与 `validation.method`，大多数规则机器判不了。
+判定器键，闸门靠它拦人。契约文档是另一件事：它描述「这本书后续必须怎么写」，
+按八类约束组织，每条带 `level` / `source_reference` / `override_policy`，
+大多数规则机器判不了。
 
 两者各占一张表（`contract_documents` / `contract_clauses`），共用 `projects.contract_version`：
 改规则两边一起改，确认时一起升版，谁也离不开谁，但谁也不冒充谁。
@@ -19,7 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.errors import HardValidationFailed, NotFound
 from app.db.session import fetch_one
 from app.schemas.contract_document import ContractDocument, ContractDocumentView
-from app.services import contract_constitution as constitution
+from app.services.arch_v2 import contract_constitution as constitution
 
 
 def document_hash(document: dict[str, Any] | ContractDocument) -> str:
@@ -45,7 +46,12 @@ def validate_document(raw: Any) -> tuple[ContractDocument, list[dict[str, str]]]
     normalized, problems = constitution.normalize_contract(
         raw if isinstance(raw, dict) else {}
     )
-    return ContractDocument.model_validate(normalized), problems
+    document = ContractDocument.model_validate(normalized)
+    # `problems` 是作者要看的文字，`ContractProblem` 是接口的形状。
+    return document, [
+        {"rule_id": "", "issue": problem} if isinstance(problem, str) else problem
+        for problem in problems
+    ]
 
 
 async def write_contract_document(
@@ -215,7 +221,7 @@ async def get_contract_document(
         document=document,
         version=version,
         confirmed=version > 0,
-        rule_count=len(document.rules),
+        rule_count=len(document.all_rules()),
     )
 
 
@@ -225,7 +231,7 @@ def enforce_compiled(document: ContractDocument) -> None:
     空契约写进库，作者会以为这一步做过了；而它既拦不住任何东西，
     也没有给后续章节任何方向。
     """
-    if not document.rules:
+    if not document.all_rules():
         raise HardValidationFailed(
             "这份契约一条规则都没有，不能作为已确认的契约落库。"
             "请回第 4 步重新编译，或确认是否漏了内核/设定。",

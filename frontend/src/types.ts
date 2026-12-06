@@ -1505,25 +1505,42 @@ export interface KernelProposal extends KernelDerivation {
 }
 
 // ---------------------------------------------------------------------------
-// Baseline Contract v0（Stage 4 方案）
+// Story Contract：创作规则（不是剧情规划）
 // ---------------------------------------------------------------------------
-// 字段名与后端 `contract_constitution.normalize_contract()` 一一对应。
-// 不要在这里另起别名（`tier`/`text`/`rule_key` 那种）——别名一旦和真实字段
-// 分家，渲染期就是 `undefined.tier` 整页崩，而且看起来像「契约没生成」。
+// 字段名与后端 `schemas/contract_document.py` 一一对应。不要在这里另起别名
+// （`tier`/`text`/`rule_key` 那种）——别名一旦和真实字段分家，渲染期就是
+// `undefined.tier` 整页崩，而且看起来像「契约没生成」。
 
-/** 约束类型：只有 hard / unknown_guard + deterministic 能真的阻断。 */
-export type ContractRuleType = "hard" | "soft" | "conditional" | "unknown_guard";
+/** 约束等级：作者可声明。冲突优先级 mandatory > principle > preference。 */
+export type ContractLevel = "mandatory" | "principle" | "preference";
+/** 闸门强度：由编译器绑定，模型填不了。 */
+export type ContractLayer = "hard" | "structural" | "soft" | "preference";
 export type ContractSeverity = "blocking" | "warning" | "advisory";
 export type ContractStatus = "proposed" | "confirmed" | "rejected";
-export type ContractSource = "user_input" | "ai_inferred" | "derived";
+/** 规则依据来自哪份上游文档；空串 = 模型没写依据（会被降为 principle）。 */
+export type ContractRuleSource = "kernel" | "genesis" | "bible" | "inferred" | "";
+
+/** 八类约束，顺序即展示顺序（与后端 `CONTRACT_CATEGORIES` 同一份）。 */
 export type ContractCategory =
-  | "story_identity"
-  | "world_fact"
+  | "identity"
   | "character"
-  | "narrative"
-  | "reader_promise"
-  | "information"
-  | "unknown";
+  | "world_and_canon"
+  | "causality"
+  | "creative_authority"
+  | "narrative_expression"
+  | "pacing_and_experience"
+  | "content_and_quality";
+
+export const CONTRACT_CATEGORY_LABELS: Record<ContractCategory, string> = {
+  identity: "叙事身份",
+  character: "角色塑造",
+  world_and_canon: "世界与事实",
+  causality: "因果与剧情",
+  creative_authority: "创作权责",
+  narrative_expression: "叙事表现",
+  pacing_and_experience: "节奏与阅读体验",
+  content_and_quality: "内容与质量",
+};
 
 export interface ContractValidation {
   /** deterministic = 机器可判；semantic = 要模型判；manual = 要作者看。 */
@@ -1534,16 +1551,26 @@ export interface ContractValidation {
 export interface ContractRule {
   rule_id: string;
   category: ContractCategory;
-  rule_type: ContractRuleType;
+  /** 规则正文：怎么算违反，不是设定是什么。 */
+  rule: string;
+  level: ContractLevel;
+  /** 为什么有这条约束——作者改契约时要靠它判断能不能删。 */
+  rationale: string;
+  source: ContractRuleSource;
+  /** 指向 `kernel.*` / `genesis.*` / `bible.*` 的字段路径，只记路径不抄正文。 */
+  source_reference: string[];
+  /** 允许怎么改、要满足什么条件。 */
+  override_policy: string;
+  layer: ContractLayer;
   severity: ContractSeverity;
-  statement: string;
-  scope: string;
-  condition: string | null;
-  /** 指向 `kernel.*` / `bible.*` 的字段路径——规则的可追溯来源。 */
-  source_refs: string[];
-  status: ContractStatus;
-  source: ContractSource;
   validation: ContractValidation;
+  status: ContractStatus;
+}
+
+export interface ContractConflictResolution {
+  priority_principles: string[];
+  exception_rules: string[];
+  user_authorization_required: string[];
 }
 
 export interface ContractUnresolved {
@@ -1555,13 +1582,17 @@ export interface ContractUnresolved {
 export interface ContractDocument {
   contract_version: string;
   contract_type: string;
+  lifecycle_status: "draft" | "confirmed";
+  contract_purpose: string;
   compilation_scope: Record<string, unknown>;
-  rules: ContractRule[];
+  /** 只出现有规则的分类；空分类不占位。 */
+  narrative_constraints: Partial<Record<ContractCategory, ContractRule[]>>;
+  conflict_resolution: ContractConflictResolution;
   unresolved_constraints: ContractUnresolved[];
   change_policy: Record<string, string>;
 }
 
-/** 编译结果。`source=fallback` 表示模型没给可用结果，用的是空契约。 */
+/** 编译结果。`source=fallback` 表示模型没给可用结果，用的是确定性基线。 */
 export interface ContractCompileResult {
   contract: ContractDocument;
   source: "model" | "fallback";
@@ -1574,13 +1605,12 @@ export interface ContractCompileResult {
  *
  * `document === null` 有**两种**含义，靠 `version` 分开，别混：
  * - `version === 0`：立项期，契约还在草稿里，库里本来就没有；
- * - `version > 0`：老项目，建书时还没有 `contract` 这一列。
- * 两种情况都不能渲染成「契约是空的」——前者是还没做，后者是没记下来。
+ * - `version > 0`：有版本但没有文档（历史遗留），读不到正文不等于契约是空的。
  */
 export interface ContractDocumentView {
   /**
-   * 两种形状：Baseline Contract v0（`rules`）与结构契约 v2（`timeline_guards`
-   * 等结构护栏）。用 `isContractV2()` 判形状，不要只看 `rules` 是否为空。
+   * 两种形状：Story Contract（`narrative_constraints`）与历史结构契约 v2
+   * （`timeline_guards` 等）。用 `isContractV2()` 判形状，不要只看规则数。
    */
   document: ContractDocument | StoryContractV2 | null;
   /** 已确认的契约版本，0 = 从没确认过。 */

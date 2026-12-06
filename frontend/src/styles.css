@@ -4862,3 +4862,90 @@ button.gate-action.is-audit:hover:not(:disabled) {
     white-space: normal;
   }
 }
+
+/* ── 创作契约 ──────────────────────────────────────────────────────────────
+   规则按八类分组，类别间用标题分隔；每条规则一行正文 + 一行依据，
+   不再为每条规则画一张卡。 */
+
+.contract-rules {
+  border: 1px solid var(--line-soft);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.012);
+}
+
+.contract-rule {
+  padding: 10px 12px;
+}
+
+.contract-rule + .contract-rule {
+  border-top: 1px solid var(--line-soft);
+}
+
+.contract-rule-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.contract-rule-body {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  line-height: 1.7;
+  color: var(--text);
+}
+
+.contract-rule-meta {
+  display: grid;
+  gap: 2px;
+  margin-top: 4px;
+  padding-left: 2px;
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.65;
+}
+
+.contract-refs {
+  margin-left: 6px;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-soft);
+}
+
+.contract-two-col {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  align-items: start;
+}
+
+.contract-list + .contract-list {
+  margin-top: 10px;
+}
+
+.contract-list-label {
+  color: var(--muted);
+  font-size: 11.5px;
+  margin-bottom: 2px;
+}
+
+.contract-list ul {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding-left: 16px;
+  font-size: 12.5px;
+  line-height: 1.65;
+}
+
+.contract-list p {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.65;
+}
+
+@media (max-width: 860px) {
+  .contract-two-col {
+    grid-template-columns: 1fr;
+  }
+}

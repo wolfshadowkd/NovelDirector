@@ -2192,10 +2192,14 @@ async def complete_onboarding(
                     # 标成「待确认」——同一份文档自相矛盾。
                     document = document.model_copy(
                         update={
-                            "rules": [
-                                rule.model_copy(update={"status": "confirmed"})
-                                for rule in document.rules
-                            ]
+                            "lifecycle_status": "confirmed",
+                            "narrative_constraints": {
+                                key: [
+                                    rule.model_copy(update={"status": "confirmed"})
+                                    for rule in entries
+                                ]
+                                for key, entries in document.narrative_constraints.items()
+                            },
                         }
                     )
                     await contract_document_service.write_contract_document(
