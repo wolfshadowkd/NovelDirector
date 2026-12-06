@@ -202,6 +202,9 @@ export function BiblePanel({ projectId }: { projectId: string }) {
         "建书后作者修订",
         false,
       );
+      // 确认即接受这份审计结论：旧警告不再属于待办（服务端随确认清掉缓存）。
+      setAudit(null);
+      setFix(null);
       setNotice("故事圣经已确认：新版本已生效，下游被标记为需要复核。");
       await load();
     } catch (err) {
@@ -220,6 +223,8 @@ export function BiblePanel({ projectId }: { projectId: string }) {
               "建书后作者修订（带缺口确认）",
               true,
             );
+            setAudit(null);
+            setFix(null);
             setNotice("故事圣经已带缺口确认。缺口会在下游写入时暴露，建议尽快补齐。");
             await load();
             return;

@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from typing import ClassVar
 
@@ -122,6 +123,36 @@ async def test_bible_writes_new_version_and_confirms(project, session_factory):
 
     row = await _project_row(session_factory, project_id)
     assert row["bible_version"] == base_version + 2
+
+
+@pytest.mark.asyncio
+async def test_bible_confirmation_clears_cached_audit(project, session_factory):
+    """确认即接受审计结论：已确认的 Bible 不再挂着审计警告缓存。"""
+    project_id = project["project"]["id"]
+    async with session_factory() as session:
+        written = await documents.write_bible_document(
+            session, project_id, _bible_document(), change_reason="audit cache"
+        )
+        cache = {
+            "content_hash": "stale",
+            "passed": False,
+            "blocking_conflicts": [],
+            "warnings": [{"field_paths": ["world"], "issue": "示例警告"}],
+            "phase": "skeleton",
+        }
+        await session.execute(
+            text("UPDATE bibles SET audit_cache = CAST(:cache AS jsonb) WHERE id = :bid"),
+            {"cache": json.dumps(cache), "bid": written["id"]},
+        )
+        await session.commit()
+
+        await documents.confirm_bible_document(session, project_id)
+        row = await fetch_one(
+            session,
+            "SELECT audit_cache FROM bibles WHERE id = :bid",
+            bid=written["id"],
+        )
+        assert row["audit_cache"] is None
 
 
 @pytest.mark.asyncio

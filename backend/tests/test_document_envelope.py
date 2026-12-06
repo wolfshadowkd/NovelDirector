@@ -68,6 +68,34 @@ def test_report_from_cache_drops_a_stale_audit():
     assert doc_service.report_from_cache(envelope) is None
 
 
+def test_report_from_cache_ignores_a_confirmed_document():
+    """已确认的版本不再展示审计警告：确认就是对这份结论的回答。
+
+    历史数据里可能还留着确认时的旧缓存，所以读侧也按版本状态兜一层，不能只靠
+    `confirm_document` 写库时清空。
+    """
+    data = {"story_premise": "前提"}
+    envelope = DocumentVersionEnvelope(
+        project_id="p1",
+        doc_type="kernel",
+        lifecycle_status="confirmed",
+        data=data,
+        audit_cache=AuditCacheRecord(
+            content_hash=doc_service.compute_content_hash(data),
+            passed=False,
+            warnings=[
+                AuditIssue(
+                    field_paths=["story_premise"],
+                    issue="建议微调",
+                    suggested_fix="把前提写得更具体。",
+                )
+            ],
+        ),
+    )
+
+    assert doc_service.report_from_cache(envelope) is None
+
+
 def test_path_navigation():
     data = {
         "story_premise": "原前提",
@@ -189,6 +217,36 @@ async def test_patch_field_and_version_forking(session_factory, sample_project):
         ptr = await doc_service.get_or_create_pointer(session, sample_project, "kernel")
         assert ptr.working_version == 1
         assert ptr.confirmed_version == 1
+
+
+@pytest.mark.asyncio
+async def test_confirming_a_document_clears_its_audit_cache(session_factory, sample_project):
+    """确认即接受审计结论：已确认的版本不该继续挂着一份「当前有效」的警告。
+
+    页面刷新靠 `report_from_cache` 恢复审计提示区。如果确认后缓存还在，作者
+    会在一份已经生效的版本上看到「建议微调」的黄条，误以为确认没生效。
+    """
+    async with session_factory() as session:
+        await doc_service.initialize_document_envelope(
+            session,
+            sample_project,
+            "kernel",
+            {"story_premise": "初始前提", "protagonist_core": {"primary_goal": "主线目标"}},
+        )
+        await session.commit()
+
+        confirmed = await doc_service.confirm_document(
+            session,
+            sample_project,
+            "kernel",
+            ConfirmDocRequest(expected_working_version=1, ignore_warnings=True),
+        )
+        await session.commit()
+
+        assert confirmed.audit_cache is None
+        fresh = await doc_service.get_working_envelope(session, sample_project, "kernel")
+        assert fresh.audit_cache is None
+        assert doc_service.report_from_cache(fresh) is None
 
 
 @pytest.mark.asyncio

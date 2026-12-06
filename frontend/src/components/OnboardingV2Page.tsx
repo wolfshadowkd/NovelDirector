@@ -1113,6 +1113,10 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
       // 否则界面还挂着「待确认」，作者会以为确认没生效。
       const confirmed = (res as { kernel?: StoryKernel }).kernel;
       if (confirmed) setKernel(confirmed);
+      // 确认即接受这份审计结论：旧警告不再属于待办。服务端随确认清掉缓存，
+      // 这里同步清掉本地那份，回到这一步时不会再看到已经处理过的黄条。
+      setKernelAudit(null);
+      setKernelFix(null);
       setGateDone((prev) => ({ ...prev, 2: true }));
       setGate(3);
       await persist({ kernel: confirmed ?? current }, 3);
@@ -1177,6 +1181,10 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
         setIsAuditingBible(false);
       }
       await persist({ bible, bible_blueprint_ready: true }, 4);
+      // 骨架这一步已经确认完毕：审计警告属于「确认前」的参考，跟进下一步后
+      // 不该再挂在这一步上。骨架本身没换版本，服务端缓存留给下次重新审计。
+      setBibleAudit(null);
+      setBibleFix(null);
       setGateDone((prev) => ({ ...prev, 3: true }));
       setGate(4);
     });
@@ -1304,6 +1312,9 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
         if (!proceed) return;
         await api.confirmArchitectureBible(id, payload, changeReason, true);
       }
+      // 确认即接受这份审计结论；旧警告不再属于待办（服务端随确认清掉缓存）。
+      setBibleAudit(null);
+      setBibleFix(null);
       setGateDone((prev) => ({ ...prev, 5: true }));
       setGate(6);
       await persist({ bible: current }, 6);

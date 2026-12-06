@@ -191,6 +191,11 @@ export function KernelPanel({ projectId }: { projectId: string }) {
       await api.confirmArchitectureKernel(projectId, {
         kernel: data as unknown as Record<string, unknown>,
       });
+      // 确认即接受这份审计结论：旧警告不再属于待办。服务端也会随确认清掉审计
+      // 缓存（下一次 `load` 读到的就是空的），这里先本地清一遍，避免刷新请求
+      // 失败时页面上还挂着已经处理过的黄条。
+      setAudit(null);
+      setFix(null);
       setNotice(
         "内核修订已应用：内核升版，契约条款已按新身份重新派生。请到「创作契约」重新编译并确认那一版文档。",
       );

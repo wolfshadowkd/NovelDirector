@@ -1203,6 +1203,11 @@ def report_from_cache(
     已确认的 Genesis 传进来，否则会被判成过期、页面上的审计面板凭空消失。骨架期
     不传，指纹与审计输入保持一致。
     """
+    # 已确认的版本不再恢复审计结论：确认动作本身已经回答了这份报告（带
+    # `ignore_warnings` 确认 = 明确忽略）。新确认的版本会在 `confirm_document`
+    # 里清掉缓存，但历史数据可能还带着旧缓存，所以读侧也按版本状态兜一层。
+    if envelope.lifecycle_status == "confirmed":
+        return None
     cache = envelope.audit_cache
     if cache is None:
         return None
@@ -1476,6 +1481,13 @@ async def confirm_document(
     envelope = await get_working_envelope(session, project_id, doc_type)
     envelope.lifecycle_status = "confirmed"
     envelope.outdated_reason = None
+    # 确认即接受这份审计结论：缓存随确认一起清掉。
+    #
+    # 留着它，页面刷新时 `report_from_cache` 会认为「当前内容仍然有一份有效的
+    # 警告」，于是一份已经确认生效的版本继续顶着「建议微调」的黄条。确认动作
+    # 本身就是作者对警告的回答（带 `ignore_warnings` 确认 = 明确忽略），结论
+    # 已经消费掉了；下次再审计会重新跑一遍，而不是复用这份旧结论。
+    envelope.audit_cache = None
     saved = await save_envelope(session, envelope)
 
     new_confirmed_version = envelope.version

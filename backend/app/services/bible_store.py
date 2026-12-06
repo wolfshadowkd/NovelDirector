@@ -773,12 +773,15 @@ async def confirm_bible(
             ),
             {"pid": project_id},
         )
+        # 确认即接受这份审计结论：与 `document_envelope.confirm_document` 一致地
+        # 清掉缓存，否则已确认版本在界面上仍挂着「建议微调」的警告。
         await session.execute(
             text(
                 """
                 UPDATE bibles
                    SET lifecycle_status = 'confirmed',
                        snapshot_json = CAST(:snap AS jsonb),
+                       audit_cache = NULL,
                        confirmed_at = now(),
                        updated_at = now()
                  WHERE id = :bid
