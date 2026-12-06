@@ -209,25 +209,18 @@ function LiveStateBody({ view }: { view: CurrentStateView }) {
   const knowledge = Object.entries(world.knowledge_states ?? {});
   const events = tracker.committed_events ?? [];
 
-  const headline =
-    view.source === "initial"
-      ? "T=0 开局快照"
-      : view.source === "genesis_fallback"
-        ? "旧项目的兼容视图"
-        : `截至第 ${view.chapter_no} 章定稿`;
-
   const note =
     view.source === "initial"
       ? "还没有章节定稿。这是本书的起跑线；第 1 章会从这份快照继续。"
       : view.source === "genesis_fallback"
-        ? "v0 快照还没有运行时载荷，这里由 Genesis 确定性重建；只用于展示，不写库。"
+        ? "旧项目的 v0 快照还没有运行时载荷：这里由 Genesis 确定性重建，只用于展示，不写库。"
         : "每章定稿都会追加一份完整快照；本页显示当前分支最新版本。";
 
   return (
-    <div style={{ display: "grid", gap: 12 }}>
-      <div className={`check-banner ${view.source === "genesis_fallback" ? "check-warn" : "check-good"}`}>
-        <b>{headline}</b>
-        <span>{note}</span>
+    <div style={{ display: "grid", gap: 4 }}>
+      <div className="live-note">
+        {view.source === "genesis_fallback" && <Badge tone="warn">兼容视图</Badge>}
+        <span className="muted small">{note}</span>
       </div>
 
       <div className="stat-row">
@@ -244,31 +237,49 @@ function LiveStateBody({ view }: { view: CurrentStateView }) {
           <b>#{view.branch_no}</b>
         </div>
         <div className="stat">
-          <span className="muted small">角色 / 主线</span>
+          <span className="muted small">角色 / 主线 / 伏笔</span>
           <b>
-            {characters.length} / {threads.length}
+            {characters.length} · {threads.length} · {foreshadows.length}
           </b>
         </div>
       </div>
 
       <div>
         <h4 className="section-title">世界快照</h4>
-        <div className="kv small" style={{ display: "grid", gap: 6 }}>
-          <div>
-            <span className="muted">当前地点：</span>
-            {world.active_location_env || world.active_location_id || "—"}
+        <div className="live-facts">
+          <div className="live-fact">
+            <span className="live-fact-label">当前地点</span>
+            <div className="live-fact-body">
+              {world.active_location_env || world.active_location_id || "—"}
+            </div>
           </div>
-          <div>
-            <span className="muted">世界条件：</span>
-            {(world.world_conditions ?? []).length > 0
-              ? (world.world_conditions ?? []).join("；")
-              : "—"}
+          <div className="live-fact">
+            <span className="live-fact-label">世界条件</span>
+            <div className="live-fact-body">
+              {(world.world_conditions ?? []).length > 0 ? (
+                <ul className="live-bullets">
+                  {(world.world_conditions ?? []).map((condition) => (
+                    <li key={condition}>{condition}</li>
+                  ))}
+                </ul>
+              ) : (
+                <span className="muted">（无）</span>
+              )}
+            </div>
           </div>
-          <div>
-            <span className="muted">持续压力：</span>
-            {(world.active_pressures ?? []).length > 0
-              ? (world.active_pressures ?? []).join("；")
-              : "—"}
+          <div className="live-fact">
+            <span className="live-fact-label">持续压力</span>
+            <div className="live-fact-body">
+              {(world.active_pressures ?? []).length > 0 ? (
+                <ul className="live-bullets">
+                  {(world.active_pressures ?? []).map((pressure) => (
+                    <li key={pressure}>{pressure}</li>
+                  ))}
+                </ul>
+              ) : (
+                <span className="muted">（无）</span>
+              )}
+            </div>
           </div>
         </div>
       </div>
@@ -278,7 +289,7 @@ function LiveStateBody({ view }: { view: CurrentStateView }) {
         {characters.length === 0 ? (
           <Empty>暂无角色运行时状态。</Empty>
         ) : (
-          <div className="character-grid">
+          <div className="character-grid live-characters">
             {characters.map((character) => (
               <article key={character.character_id} className="character">
                 <header>
@@ -313,139 +324,147 @@ function LiveStateBody({ view }: { view: CurrentStateView }) {
         {(world.relationship_states ?? []).length === 0 ? (
           <Empty>暂无关系状态。</Empty>
         ) : (
-          <div className="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>关系</th>
-                  <th>类型</th>
-                  <th>好感</th>
-                  <th>信任</th>
-                  <th>当前动态</th>
-                </tr>
-              </thead>
-              <tbody>
-                {(world.relationship_states ?? []).map((relation, index) => (
-                  <tr key={`${relation.character_ids.join("-")}-${index}`}>
-                    <td>{relation.character_ids.map((id) => nameOf(id)).join(" / ")}</td>
-                    <td>{relation.relation_type}</td>
-                    <td>{relation.affinity}</td>
-                    <td>{relation.trust}</td>
-                    <td className="muted">{relation.current_dynamic || "—"}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+          <div className="live-panel">
+            <div className="live-items">
+              {(world.relationship_states ?? []).map((relation, index) => (
+                <div
+                  className="live-item"
+                  key={`${relation.character_ids.join("-")}-${index}`}
+                >
+                  <div className="live-item-main">
+                    <b>{relation.character_ids.map((id) => nameOf(id)).join(" ↔ ")}</b>
+                    <span className="muted small"> · {relation.relation_type}</span>
+                    <div className="live-item-note muted small">
+                      {relation.current_dynamic || "—"}
+                    </div>
+                  </div>
+                  <div className="live-item-meta">
+                    好感 {relation.affinity} · 信任 {relation.trust}
+                  </div>
+                </div>
+              ))}
+            </div>
           </div>
         )}
       </div>
 
       <div>
         <h4 className="section-title">物品与认知</h4>
-        <div style={{ display: "grid", gap: 10, gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))" }}>
-          <div>
-            <div className="muted small" style={{ marginBottom: 4 }}>
-              持有物
-            </div>
-            {(world.inventory_states ?? []).length === 0 ? (
-              <div className="muted small">（无）</div>
-            ) : (
-              <ul className="plain-list">
-                {(world.inventory_states ?? []).map((item, index) => (
-                  <li key={`${item.owner_character_id}-${item.item_id ?? item.item_name}-${index}`}>
-                    <b>{item.item_name}</b>
-                    <span className="muted small">
-                      {nameOf(item.owner_character_id)} · {item.quantity_or_state}
+        <div className="live-facts">
+          <div className="live-fact">
+            <span className="live-fact-label">持有物</span>
+            <div className="live-fact-body">
+              {(world.inventory_states ?? []).length === 0 ? (
+                <span className="muted">（无）</span>
+              ) : (
+                <div className="live-chips">
+                  {(world.inventory_states ?? []).map((item, index) => (
+                    <span
+                      className="live-chip"
+                      key={`${item.owner_character_id}-${item.item_id ?? item.item_name}-${index}`}
+                    >
+                      <b>{item.item_name}</b>
+                      <span>
+                        {nameOf(item.owner_character_id)} · {item.quantity_or_state}
+                      </span>
                     </span>
-                  </li>
-                ))}
-              </ul>
-            )}
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
-          <div>
-            <div className="muted small" style={{ marginBottom: 4 }}>
-              已知事实
+          <div className="live-fact">
+            <span className="live-fact-label">已知事实</span>
+            <div className="live-fact-body">
+              {knowledge.length === 0 ? (
+                <span className="muted">（无）</span>
+              ) : (
+                <div className="live-knowledge-grid">
+                  {knowledge.map(([characterId, entry]) => (
+                    <article className="live-knowledge" key={characterId}>
+                      <h6>{nameOf(characterId)}</h6>
+                      <ul>
+                        {(entry.facts ?? []).map((fact, index) => (
+                          <li key={`${fact.fact_key ?? "fact"}-${index}`}>{fact.fact}</li>
+                        ))}
+                      </ul>
+                    </article>
+                  ))}
+                </div>
+              )}
             </div>
-            {knowledge.length === 0 ? (
-              <div className="muted small">（无）</div>
-            ) : (
-              <ul className="plain-list">
-                {knowledge.map(([characterId, entry]) => (
-                  <li key={characterId}>
-                    <b>{nameOf(characterId)}</b>
-                    <span className="muted small">
-                      {(entry.facts ?? []).map((fact) => fact.fact).join("；") || "—"}
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            )}
           </div>
         </div>
       </div>
 
       <div>
         <h4 className="section-title">叙事推进</h4>
-        <div style={{ display: "grid", gap: 10, gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))" }}>
-          <div>
-            <div className="muted small" style={{ marginBottom: 4 }}>
-              主线
+        <div className="live-facts">
+          <div className="live-fact">
+            <span className="live-fact-label">主线</span>
+            <div className="live-fact-body">
+              {threads.length === 0 ? (
+                <span className="muted">（无）</span>
+              ) : (
+                <div className="live-items">
+                  {threads.map((thread) => (
+                    <div className="live-item" key={thread.thread_id}>
+                      <div className="live-item-main">
+                        <b>{thread.name}</b>
+                      </div>
+                      <div className="live-item-meta">
+                        {THREAD_STATE_LABEL[thread.state] ?? thread.state} ·{" "}
+                        {Math.round(Number(thread.progress) * 100)}%
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
-            {threads.length === 0 ? (
-              <div className="muted small">（无）</div>
-            ) : (
-              <ul className="plain-list">
-                {threads.map((thread) => (
-                  <li key={thread.thread_id}>
-                    <b>{thread.name}</b>
-                    <span className="muted small">
-                      {THREAD_STATE_LABEL[thread.state] ?? thread.state} ·{" "}
-                      {Math.round(Number(thread.progress) * 100)}%
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            )}
           </div>
-          <div>
-            <div className="muted small" style={{ marginBottom: 4 }}>
-              伏笔
+          <div className="live-fact">
+            <span className="live-fact-label">伏笔</span>
+            <div className="live-fact-body">
+              {foreshadows.length === 0 ? (
+                <span className="muted">（无）</span>
+              ) : (
+                <div className="live-items">
+                  {foreshadows.map((item) => (
+                    <div className="live-item" key={item.foreshadow_id}>
+                      <div className="live-item-main">
+                        <b>{item.summary || item.foreshadow_id}</b>
+                      </div>
+                      <div className="live-item-meta">
+                        {FORESHADOW_STATE_LABEL[item.status] ?? item.status} · 重要度{" "}
+                        {item.importance}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
-            {foreshadows.length === 0 ? (
-              <div className="muted small">（无）</div>
-            ) : (
-              <ul className="plain-list">
-                {foreshadows.map((item) => (
-                  <li key={item.foreshadow_id}>
-                    <b>{item.summary || item.foreshadow_id}</b>
-                    <span className="muted small">
-                      {FORESHADOW_STATE_LABEL[item.status] ?? item.status} · 重要度{" "}
-                      {item.importance}
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            )}
           </div>
-          <div>
-            <div className="muted small" style={{ marginBottom: 4 }}>
-              谜题
+          <div className="live-fact">
+            <span className="live-fact-label">谜题</span>
+            <div className="live-fact-body">
+              {mysteries.length === 0 ? (
+                <span className="muted">（无）</span>
+              ) : (
+                <div className="live-items">
+                  {mysteries.map((mystery) => (
+                    <div className="live-item" key={mystery.mystery_id}>
+                      <div className="live-item-main">
+                        <b>{mystery.question || mystery.mystery_id}</b>
+                      </div>
+                      <div className="live-item-meta">
+                        主角层 {mystery.protagonist_unlocked_layer} · 读者层{" "}
+                        {mystery.reader_revealed_layer}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
-            {mysteries.length === 0 ? (
-              <div className="muted small">（无）</div>
-            ) : (
-              <ul className="plain-list">
-                {mysteries.map((mystery) => (
-                  <li key={mystery.mystery_id}>
-                    <b>{mystery.question || mystery.mystery_id}</b>
-                    <span className="muted small">
-                      主角层 {mystery.protagonist_unlocked_layer} · 读者层{" "}
-                      {mystery.reader_revealed_layer}
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            )}
           </div>
         </div>
       </div>
@@ -469,20 +488,24 @@ function LiveStateBody({ view }: { view: CurrentStateView }) {
         )}
       </div>
 
-      <details>
+      <details style={{ marginTop: 6 }}>
         <summary className="muted small" style={{ cursor: "pointer" }}>
           编辑上下文（内部追踪，默认折叠）
         </summary>
-        <div className="kv small" style={{ display: "grid", gap: 6, marginTop: 8 }}>
-          <div>
-            <span className="muted">上一拍结尾：</span>
-            {state.editorial_context?.last_beat_ending_state || "—"}
+        <div className="live-facts" style={{ marginTop: 8 }}>
+          <div className="live-fact">
+            <span className="live-fact-label">上一拍结尾</span>
+            <div className="live-fact-body">
+              {state.editorial_context?.last_beat_ending_state || "—"}
+            </div>
           </div>
-          <div>
-            <span className="muted">下一拍禁用重复：</span>
-            {(state.editorial_context?.banned_repetitions_next_beat ?? []).length > 0
-              ? (state.editorial_context?.banned_repetitions_next_beat ?? []).join("、")
-              : "—"}
+          <div className="live-fact">
+            <span className="live-fact-label">下一拍禁用重复</span>
+            <div className="live-fact-body">
+              {(state.editorial_context?.banned_repetitions_next_beat ?? []).length > 0
+                ? (state.editorial_context?.banned_repetitions_next_beat ?? []).join("、")
+                : "—"}
+            </div>
           </div>
         </div>
       </details>

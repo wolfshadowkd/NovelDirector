@@ -4658,3 +4658,207 @@ button.gate-action.is-audit:hover:not(:disabled) {
   font-size: 11px;
   line-height: 1.5;
 }
+
+/* ── 实时状态 ──────────────────────────────────────────────────────────────
+   一屏回答「现在推进到哪了」。字段多、句子长，所以用「标签 + 正文」的行式
+   版式：每段一行铺满，不让某一列被长文本拉高后留下整块空白。人物和已知
+   事实各两列，其余全宽；关系与叙事用薄面板里的分隔行，不再一条一张卡。 */
+
+.live-note {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  margin-bottom: 8px;
+}
+
+.live-note .muted {
+  line-height: 1.6;
+}
+
+.live-facts {
+  border: 1px solid var(--line-soft);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.012);
+}
+
+.live-fact {
+  display: grid;
+  grid-template-columns: 96px minmax(0, 1fr);
+  gap: 4px 14px;
+  align-items: start;
+  padding: 10px 12px;
+}
+
+.live-fact + .live-fact {
+  border-top: 1px solid var(--line-soft);
+}
+
+.live-fact-label {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.7;
+  white-space: nowrap;
+}
+
+.live-fact-body {
+  min-width: 0;
+  font-size: 13px;
+  line-height: 1.7;
+}
+
+.live-bullets {
+  list-style: none;
+  display: grid;
+  gap: 5px;
+  margin: 0;
+  padding: 0;
+}
+
+.live-bullets li {
+  position: relative;
+  padding-left: 13px;
+}
+
+.live-bullets li::before {
+  content: "";
+  position: absolute;
+  left: 2px;
+  top: 0.72em;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: var(--accent);
+  opacity: 0.6;
+}
+
+.live-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.live-chip {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 3px 9px;
+  border: 1px solid var(--line-soft);
+  border-radius: 999px;
+  background: var(--bg-soft);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.live-chip span {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.live-knowledge-grid {
+  columns: 2;
+  column-gap: 8px;
+}
+
+.live-knowledge {
+  break-inside: avoid;
+  margin-bottom: 8px;
+  min-width: 0;
+  padding: 9px 11px;
+  border: 1px solid var(--line-soft);
+  border-radius: 7px;
+  background: var(--bg-soft);
+}
+
+.live-knowledge:last-child {
+  margin-bottom: 0;
+}
+
+.live-knowledge h6 {
+  margin: 0 0 4px;
+  font-family: var(--sans);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.live-knowledge ul {
+  display: grid;
+  gap: 3px;
+  margin: 0;
+  padding-left: 15px;
+  color: var(--text-soft);
+  font-size: 12px;
+  line-height: 1.65;
+}
+
+.live-panel {
+  padding: 0 12px;
+  border: 1px solid var(--line-soft);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.012);
+}
+
+.live-items {
+  display: grid;
+}
+
+.live-item {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 0;
+}
+
+.live-item + .live-item {
+  border-top: 1px dashed var(--line-soft);
+}
+
+.live-item-main {
+  min-width: 0;
+}
+
+.live-item-main b {
+  font-weight: 600;
+}
+
+.live-item-note {
+  margin-top: 1px;
+}
+
+.live-item-meta {
+  flex: none;
+  color: var(--muted);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.character-grid.live-characters {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+}
+
+.live-panel .live-item {
+  padding: 9px 0;
+}
+
+@media (max-width: 860px) {
+  .character-grid.live-characters {
+    grid-template-columns: 1fr;
+  }
+
+  .live-knowledge-grid {
+    columns: 1;
+  }
+}
+
+@media (max-width: 720px) {
+  .live-fact {
+    grid-template-columns: 1fr;
+    gap: 2px;
+  }
+
+  .live-fact-label {
+    white-space: normal;
+  }
+}
