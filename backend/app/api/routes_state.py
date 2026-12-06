@@ -7,6 +7,7 @@ from app.schemas.contracts import DriftIgnoreRequest, RollbackRequest
 from app.services import projects as project_service
 from app.services.drift import ignore_drift
 from app.services.state.replay import reconcile, replay_as_of
+from app.services.state.current import load_current_state
 from app.services.state.rollback import execute_rollback, preview_rollback
 from app.services.state.service import get_delta, list_deltas
 from app.services.state.state_view import load_state
@@ -18,6 +19,15 @@ router = APIRouter(prefix="/api/projects/{project_id}", tags=["state"])
 async def get_state(project_id: str, session: SessionDep, user: UserDep) -> dict:
     await project_service.get_project(session, project_id, str(user["id"]))
     return await load_state(session, project_id)
+
+
+@router.get("/state/current")
+async def get_current_state(
+    project_id: str, session: SessionDep, user: UserDep
+) -> dict:
+    """当前分支最新一份可还原快照（T=0 为 v0）。"""
+    await project_service.get_project(session, project_id, str(user["id"]))
+    return await load_current_state(session, project_id)
 
 
 @router.get("/state/replay")

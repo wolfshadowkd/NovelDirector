@@ -271,7 +271,7 @@ async def _restore_previous_chapter_state(
     project_id: str,
     chapter_no: int | None,
 ) -> RuntimeStateV2 | None:
-    """从上一章的定稿快照恢复运行时状态；恢复不了返回 None。
+    """从当前分支最近一份可还原快照恢复运行时状态；恢复不了返回 None。
 
     ## 为什么需要
 
@@ -283,12 +283,22 @@ async def _restore_previous_chapter_state(
     （`commit_chapter_and_rollover` 第 4 步写入，早于 rollover，所以拿到的是
     「第 N 章收尾那一刻」而不是「第 N+1 章起跑线」——正是我们要的起点）。
 
-    ## 顺带修掉的唯一键撞车
+    ## T=0 也是快照
+
+    `state_version=0 / kind='initial'` 现在与章节快照同构，也带
+    `snapshot_state`。所以第 1 章不再重新读 Genesis 初始化，而是从 v0 快照
+    起跑：Genesis 是 T=0 的来源文档，v0 才是运行时的权威状态。Bible / 契约
+    在建书后即使再改，也不会悄悄改写这本书的起跑线。
+
+    ## 唯一键与分支
 
     `state_snapshots` 的唯一键是 `(project_id, branch_no, state_version, kind)`。
     以前每章都从 `state_version=0` 起算，写完变 1，于是**每一章的定稿快照
     state_version 都是 1**，`ON CONFLICT DO UPDATE` 让第 2 章的快照直接覆盖
     第 1 章——历史只剩一条。恢复之后 state_version 跨章单调递增，撞车自然消失。
+
+    读取必须按 `projects.current_branch` 过滤：回滚到新分支后，不能把主分支的
+    上一章状态带过去。
 
     ## 为什么不写 state_deltas
 
@@ -296,45 +306,50 @@ async def _restore_previous_chapter_state(
     完整的 delta 校验与幂等键链路（`app/services/state/service.py`），属于独立
     的一件事；这里先用快照把「状态连续性」修好，不顺手把账本做半套。
     """
-    if chapter_no is None or int(chapter_no) <= 1:
-        # 第 1 章没有「上一章」——从 Genesis 起跑是正确行为，不是降级。
+    if chapter_no is None:
+        # 没有章号就没有「上一份」的判定依据，交给调用方从 Genesis 初始化。
         return None
 
     try:
         row = await fetch_one(
             session,
             """
-            SELECT s.snapshot, c.chapter_no AS snap_chapter_no
-              FROM state_snapshots s
-              JOIN chapters c ON c.id = s.chapter_id
-             WHERE s.project_id = :pid
-               AND s.kind = 'chapter_finalize'
-               AND c.chapter_no < :cur
-               -- 同一个 kind 有两种载荷：V3 写 snapshot_state（可还原），
+            SELECT s.snapshot, s.kind, s.state_version,
+                   c.chapter_no AS snap_chapter_no
+              FROM projects p
+              JOIN state_snapshots s
+                ON s.project_id = p.id
+               AND s.branch_no = COALESCE(p.current_branch, 1)
+              LEFT JOIN chapters c ON c.id = s.chapter_id
+             WHERE p.id = :pid
+               -- 两种载荷：V3 / 统一后的 v0 写 snapshot_state（可还原），
                -- render.py 的旧定稿路径写 working-state（不可还原）。
                -- 旧路径的 created_at 更晚、state_version 恒为 0，不过滤就会
                -- 每章都命中坏行、每章都退回 Genesis —— 修复等于没做。
                AND s.snapshot ? 'snapshot_state'
-             ORDER BY c.chapter_no DESC, s.created_at DESC
+               AND (
+                    s.kind = 'initial'
+                    OR (s.kind = 'chapter_finalize' AND c.chapter_no < :cur)
+               )
+             ORDER BY COALESCE(c.chapter_no, 0) DESC, s.created_at DESC
              LIMIT 1
             """,
             pid=project_id,
             cur=int(chapter_no),
         )
     except Exception as exc:  # noqa: BLE001
-        logger.warning("跨章状态：查询上一章快照失败，回退到 Genesis 初始化：%s", exc)
+        logger.warning("跨章状态：查询上一份快照失败，回退到 Genesis 初始化：%s", exc)
         return None
 
     if not row:
         logger.info(
-            "跨章状态：第 %s 章找不到更早的定稿快照，从 Genesis 初始化", chapter_no
+            "跨章状态：第 %s 章找不到可还原快照，从 Genesis 初始化", chapter_no
         )
         return None
 
     payload = (row.get("snapshot") or {}).get("snapshot_state")
     if not isinstance(payload, dict):
-        # `kind='initial'` 的快照是另一套结构（没有 snapshot_state），
-        # 以及历史遗留的坏数据都会走到这里。宁可重来，也不要拿半个状态起跑。
+        # 历史遗留的坏数据会走到这里。宁可重来，也不要拿半个状态起跑。
         logger.warning(
             "跨章状态：第 %s 章沿用的快照缺少 snapshot_state（来源章 %s），回退到 Genesis 初始化",
             chapter_no,
@@ -352,7 +367,7 @@ async def _restore_previous_chapter_state(
         )
         return None
 
-    # 快照里的 chapter_no 是「上一章」，本章要改回自己；beat_no 归零重开。
+    # 快照里的 chapter_no 是「上一章 / T=0」，本章要改回自己；beat_no 归零重开。
     restored.chapter_no = int(chapter_no)
     restored.beat_no = 0
 
@@ -363,14 +378,20 @@ async def _restore_previous_chapter_state(
     inherited_waypoints = len(restored.narrative_tracker.current_chapter_waypoints)
     restored.narrative_tracker.current_chapter_waypoints = []
 
+    source = (
+        "T=0 快照"
+        if str(row.get("kind")) == "initial"
+        else f"第 {row.get('snap_chapter_no')} 章"
+    )
     logger.info(
-        "跨章状态：第 %s 章继承第 %s 章收尾状态（state_version=%s，丢弃 %s 条上章路标）",
+        "跨章状态：第 %s 章继承%s收尾状态（state_version=%s，丢弃 %s 条上章路标）",
         chapter_no,
-        row.get("snap_chapter_no"),
+        source,
         restored.state_version,
         inherited_waypoints,
     )
     return restored
+
 
 
 async def _load_previous_chapter_tail(
@@ -420,8 +441,9 @@ async def _load_or_init_runtime_state(
 ) -> tuple[RuntimeStateV2, dict[str, Any], dict[str, Any], dict[str, Any] | None]:
     """加载或初始化项目的 RuntimeStateV2。
 
-    第 2 章起优先继承上一章的定稿快照；只有第 1 章、或上一章快照不可用时，
-    才从 Genesis 重新初始化（见 `_restore_previous_chapter_state`）。
+    优先从当前分支最近一份可还原快照恢复（含 T=0 的 v0 快照）；只有快照缺失、
+    结构不兼容、或旧项目的 v0 还没有 `snapshot_state` 时，才从 Genesis 重新
+    初始化（见 `_restore_previous_chapter_state`）。
     """
     project = await fetch_one(
         session,
@@ -454,7 +476,8 @@ async def _load_or_init_runtime_state(
     genesis_doc = project.get("genesis") or {}
     arch_doc = project.get("narrative_architecture")
 
-    # 第 2 章起继承上一章收尾状态；拿不到就回退 Genesis（不是错误，是保底）。
+    # 第 2 章起继承上一章收尾状态；第 1 章优先用 T=0 的 v0 快照。
+    # 都拿不到才回退 Genesis（老项目 / 快照不可用，是保底不是常态）。
     rs = await _restore_previous_chapter_state(session, project_id, chapter_no)
     if rs is None:
         rs = init_runtime_state_v2(
@@ -462,6 +485,7 @@ async def _load_or_init_runtime_state(
             genesis=genesis_doc,
             bible=bible_doc,
             contract=contract_doc,
+            architecture=arch_doc,
         )
     return rs, bible_doc, contract_doc, arch_doc
 
@@ -3233,13 +3257,22 @@ async def reconcile_and_commit_chapter(
     try:
         import json
 
+        # 分支号必须跟 projects.current_branch 走：写死 1 会让回滚到新分支后
+        # 的章节快照仍然落在主分支，实时状态与恢复都会读到错的状态。
+        branch_row = await fetch_one(
+            session,
+            "SELECT current_branch FROM projects WHERE id = :pid",
+            pid=project_id,
+        )
+        branch_no = int((branch_row or {}).get("current_branch") or 1)
+
         await session.execute(
             text(
                 """
                 INSERT INTO state_snapshots
                     (project_id, chapter_id, state_version, branch_no, snapshot, kind)
                 VALUES
-                    (:pid, :cid, :ver, 1, CAST(:snap AS JSONB), 'chapter_finalize')
+                    (:pid, :cid, :ver, :branch, CAST(:snap AS JSONB), 'chapter_finalize')
                 ON CONFLICT (project_id, branch_no, state_version, kind)
                 DO UPDATE SET snapshot = CAST(:snap AS JSONB)
                 """
@@ -3248,6 +3281,7 @@ async def reconcile_and_commit_chapter(
                 "pid": project_id,
                 "cid": chapter_id,
                 "ver": committed_state.state_version,
+                "branch": branch_no,
                 "snap": json.dumps(snapshot_record, ensure_ascii=False),
             },
         )

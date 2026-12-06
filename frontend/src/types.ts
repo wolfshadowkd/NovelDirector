@@ -2876,6 +2876,24 @@ export interface RuntimeStateV2 {
   editorial_context: ChapterEditorialContext;
 }
 
+/**
+ * 「实时状态」读模型：当前分支最新一份可还原快照。
+ *
+ * `source` 为 `initial` 时是 T=0（chapter_no=0）；为 `chapter_finalize` 时
+ * 是截至该章定稿的权威状态。`genesis_fallback` 只出现在旧项目：v0 还没有
+ * `snapshot_state`，服务端用 Genesis 确定性重建了一份展示态。
+ */
+export interface CurrentStateView {
+  project_id: string;
+  branch_no: number;
+  state_version: number;
+  chapter_no: number;
+  source: "initial" | "chapter_finalize" | "genesis_fallback" | string;
+  chapter_id?: string | null;
+  updated_at?: string | null;
+  state: RuntimeStateV2;
+}
+
 // ==================== Arc & Chapter Blueprint v3.0 ====================
 export type BlueprintHookType =
   | "cliffhanger"

@@ -354,6 +354,9 @@ export const api = {
     }),
 
   getState: (id: string) => request<import("./types").StateView>(`/api/projects/${id}/state`),
+  /** 当前分支最新一份可还原快照（T=0 为 v0，之后每章定稿推进）。 */
+  getCurrentState: (id: string) =>
+    request<import("./types").CurrentStateView>(`/api/projects/${id}/state/current`),
   getDeltas: (id: string) =>
     request<import("./types").DeltaSummary[]>(`/api/projects/${id}/deltas`),
   getChapters: (id: string) =>

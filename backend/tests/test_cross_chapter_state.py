@@ -84,11 +84,27 @@ def _minimal_state(chapter_no: int = 1, state_version: int = 0) -> RuntimeStateV
 
 class TestRestorePreviousChapterState:
     @pytest.mark.asyncio
-    async def test_chapter_one_starts_from_genesis_without_querying(self):
-        """第 1 章没有「上一章」，从 Genesis 起跑是正确行为，不该白查一次库。"""
-        with patch.object(ce, "fetch_one", AsyncMock()) as fetch:
+    async def test_chapter_one_starts_from_initial_snapshot(self):
+        """第 1 章从 T=0 的 v0 快照起跑，不再重新读 Genesis 初始化。"""
+        state = _minimal_state(chapter_no=0, state_version=0)
+        row = {
+            "snapshot": {"snapshot_state": state.model_dump(mode="json")},
+            "kind": "initial",
+            "state_version": 0,
+            "snap_chapter_no": None,
+        }
+        with patch.object(ce, "fetch_one", AsyncMock(return_value=row)):
+            restored = await ce._restore_previous_chapter_state(None, "p", 1)
+
+        assert restored is not None
+        assert restored.chapter_no == 1
+        assert restored.beat_no == 0
+        assert restored.state_version == 0
+
+    @pytest.mark.asyncio
+    async def test_chapter_one_without_snapshot_falls_back(self):
+        with patch.object(ce, "fetch_one", AsyncMock(return_value=None)):
             assert await ce._restore_previous_chapter_state(None, "p", 1) is None
-        fetch.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_none_chapter_no_does_not_restore(self):

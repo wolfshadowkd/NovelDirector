@@ -21,6 +21,7 @@ Narrative State 只吸收确定性事实与已记录的评审测量；Beat 依�
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any
 
 from sqlalchemy import text
@@ -30,6 +31,8 @@ from app.core.errors import Conflict, HardValidationFailed, NotFound
 from app.db.session import fetch_all, fetch_one
 from app.services.common import checksum, json_dumps, transaction
 from app.services.state.state_view import load_state, snapshot_state
+
+logger = logging.getLogger("noveldirector.runtime")
 
 SCHEMA_VERSION = 1
 REDUCER_VERSION = 1
@@ -392,7 +395,8 @@ async def insert_baseline(
     """
     project = await fetch_one(
         session,
-        "SELECT id, current_branch, current_plan_version_id, plugin_versions "
+        "SELECT id, current_branch, current_plan_version_id, plugin_versions, "
+        "genesis, narrative_architecture "
         "FROM projects WHERE id = :pid",
         pid=project_id,
     )
@@ -412,6 +416,50 @@ async def insert_baseline(
     narrative = build_narrative_projection(
         state, last_finalized_chapter=finalized, review_rows=reviews
     )
+
+    # T=0 快照与章节快照同构：都存一份完整的 RuntimeStateV2。
+    #
+    # 以前 kind='initial' 只有 reducer 的旧投影（state）和整份 Genesis 文档，
+    # 章节快照却是 snapshot_state。同一个 state_snapshots 表有两种载荷，读取器
+    # 只能按 kind 分支，跨章恢复也拿不到 v0。现在 v0 也写 snapshot_state，
+    # 「当前状态」「上一章状态」可以共用一条读取路径。
+    #
+    # Genesis 文档本身仍以 projects.genesis 为唯一权威：快照只记引用与指纹，
+    # 不再复制整份文档。两份 20 KB 的副本迟早会在某次迁移里静默分叉。
+    snapshot_state: dict[str, Any] | None = None
+    try:
+        from app.services import bible_store
+        from app.services import contract_document as contract_document_service
+        from app.services.runtime_state import init_runtime_state_v2
+
+        bible_doc = await bible_store.load_document(session, project_id) or {}
+        contract_doc: dict[str, Any] = {}
+        contract_view = await contract_document_service.get_contract_document(
+            session, project_id
+        )
+        document = getattr(contract_view, "document", None)
+        if hasattr(document, "model_dump"):
+            contract_doc = document.model_dump(mode="json")
+        elif isinstance(document, dict):
+            contract_doc = document
+        genesis_doc = genesis if isinstance(genesis, dict) else project.get("genesis")
+        t0 = init_runtime_state_v2(
+            story_id=project_id,
+            genesis=genesis_doc or {},
+            bible=bible_doc,
+            contract=contract_doc,
+            architecture=project.get("narrative_architecture"),
+        )
+        snapshot_state = t0.model_dump(mode="json")
+        # T=0 = 「还没有任何章节定稿」：章号与节拍归零，state_version 固定 0。
+        # 第 1 章恢复时会把 chapter_no 改回 1（见 chapter_execution）。
+        snapshot_state["chapter_no"] = 0
+        snapshot_state["beat_no"] = 0
+    except Exception as exc:  # noqa: BLE001
+        # 初始化失败不该让建书失败：Genesis 与旧投影仍然可用，实时状态读模型
+        # 会在缺少 snapshot_state 时回退到 Genesis 确定性初始化。
+        logger.warning("T=0 快照初始化失败，只写 Genesis 投影：%s", exc)
+
     safe_status = status if status in {"confirmed", "reconstructed"} else "confirmed"
     digest = checksum(
         {
@@ -438,10 +486,18 @@ async def insert_baseline(
             "narrative_reducer_version": NARRATIVE_REDUCER_VERSION,
         },
     }
+    if snapshot_state is not None:
+        # T=0 的运行时权威载荷。和章节快照同构，读取器不必再按 kind 分支。
+        body["snapshot_state"] = snapshot_state
     if genesis:
-        # 作者确认过的初始状态随快照冻结。不写进 `state`：那是 reducer 的
-        # 产物，塞进去会在下一次重算时被抹掉。
-        body["genesis"] = genesis
+        # Genesis 文档不再复制进快照：唯一权威是 projects.genesis。这里只留
+        # 引用与指纹，让「这份快照按哪份 Genesis 生成」可追溯，又不会出现
+        # 两份内容各自演化。
+        body["genesis_ref"] = {
+            "source": "projects.genesis",
+            "genesis_version": genesis.get("genesis_version"),
+            "checksum": checksum(genesis),
+        }
     await session.execute(
         text(
             """

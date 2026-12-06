@@ -17,7 +17,7 @@ import { ErrorBoundary } from "./components/ErrorBoundary";
 import { ForeshadowBoardModal } from "./components/ForeshadowBoardModal";
 import { ArchitecturePanel } from "./components/ArchitecturePanel";
 import { BiblePanel } from "./components/BiblePanel";
-import { GenesisPanel } from "./components/GenesisPanel";
+import { LiveStatePanel } from "./components/LiveStatePanel";
 import { KernelPanel } from "./components/KernelPanel";
 import { LogViewerModal } from "./components/LogViewerModal";
 import { TaskPanel } from "./components/TaskPanel";
@@ -31,7 +31,7 @@ import { Badge, Empty, errorText, Spinner, statusTone } from "./components/ui";
 type Tab =
   | "kernel"
   | "bible"
-  | "genesis"
+  | "live"
   | "contract"
   | "architecture"
   | "canon"
@@ -53,8 +53,8 @@ const TAB_LABEL: Record<Tab, string> = {
   kernel: "故事内核",
   // 圣经是「世界长什么样」：骨架与扩写是同一份文档的两个阶段，不拆两栏。
   bible: "故事圣经",
-  // Genesis 回答「开局那一刻世界是什么样」，是状态，确认后冻结。
-  genesis: "初始状态",
+  // 实时状态回答「当前分支推进到哪了」；T=0 只是它的第一份快照。
+  live: "实时状态",
   // 契约是「哪些不许违反」，是尺子。它由内核 + 圣经 + 初始状态编译而来，
   // 所以排在它们之后；放在最前面会让作者以为契约是设定的一部分。
   contract: "创作契约",
@@ -494,8 +494,8 @@ export default function App() {
               <BiblePanel projectId={detail.project.id} />
             )}
 
-            {tab === "genesis" && (
-              <GenesisPanel projectId={detail.project.id} refreshKey={refreshKey} />
+            {tab === "live" && (
+              <LiveStatePanel projectId={detail.project.id} refreshKey={refreshKey} />
             )}
 
             {tab === "contract" && (

@@ -100,6 +100,14 @@ export function RollbackPanel({
           subtitle="回滚不会删除历史。它新建一个分支，从目标版本继续，旧分支保留用于审计与重放。"
           actions={<Badge tone="accent">当前分支 #{state.branch_no}</Badge>}
         >
+          <div className="check-banner check-warn">
+            <b>本页仍按旧 Delta 账本计算</b>
+            <span>
+              V3 章节定稿只写 state_snapshots，不写 state_deltas；「实时状态」读取的是
+              最新快照。因此这里的检查点暂不包含这些章节，两个页面的版本号可能不同。
+            </span>
+          </div>
+
           <div className="stat-row">
             <div className="stat">
               <span className="muted small">当前状态版本</span>
