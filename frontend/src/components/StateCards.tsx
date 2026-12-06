@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { api } from "../api";
 import type {
   DeltaSummary,
@@ -9,19 +9,15 @@ import type {
 import { Badge, Card, Empty, errorText, Progress, Spinner } from "./ui";
 
 /**
- * 运行时状态的两个展示面。
+ * 运行时状态视图。
  *
- * 原来它们和「小说圣经」一起塞在「圣经与状态」一栏里，建书后第一个 tab 既讲
+ * 原来它和「小说圣经」一起塞在「圣经与状态」一栏里，建书后第一个 tab 既讲
  * 设定又讲运行时状态，作者分不清「这是世界长什么样」还是「现在世界是什么样」。
- * 圣经迁到独立的「故事圣经」后，这两块各自找到语义上的归属：
+ * 圣经迁到独立的「故事圣经」后，它跟着回滚与分支走：看的是同一份 Delta 日志
+ * 与重放状态，放在一起才能回答「这一版状态是怎么来的、能退到哪」。
  *
- * - `AuthorIntentCard` → 导演台。它是给 Planner / Director 的控制面，下一轮
- *   导演立刻读，和「本章怎么推」在同一屏才有意义。
- * - `RuntimeStatePanel` → 回滚与分支。它和回滚看的是同一份 Delta 日志与
- *   重放状态，放在一起才能回答「这一版状态是怎么来的、能退到哪」。
- *
- * 两者都不再读 Bible：圣经有独立的文档信封与审计链路，不能在这里再抄一份
- * legacy 投影，否则同一份设定会同时出现两种形状、两个版本号。
+ * 不读 Bible：圣经有独立的文档信封与审计链路，不能在这里再抄一份 legacy
+ * 投影，否则同一份设定会同时出现两种形状、两个版本号。
  */
 
 const ROLE_LABEL: Record<string, string> = {
@@ -47,99 +43,6 @@ const FORESHADOW_STATE_LABEL: Record<string, string> = {
   closed: "已关闭",
   abandoned: "已放弃",
 };
-
-/**
- * 作者意图控制面（FR-DIR-13）。
- *
- * 保存即生效、不升版：它是给导演/规划器的运行时指令，不是世界设定，
- * 所以不进圣经版本历史。
- */
-export function AuthorIntentCard({ projectId }: { projectId: string }) {
-  const [authorIntent, setAuthorIntent] = useState("");
-  const [currentFocus, setCurrentFocus] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const [notice, setNotice] = useState("");
-
-  useEffect(() => {
-    let cancelled = false;
-    setError("");
-    api
-      .getIntent(projectId)
-      .then((data) => {
-        if (cancelled) return;
-        setAuthorIntent(data.author_intent);
-        setCurrentFocus(data.current_focus);
-      })
-      .catch((err) => {
-        if (!cancelled) setError(errorText(err));
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [projectId]);
-
-  async function saveIntent() {
-    setBusy(true);
-    setError("");
-    setNotice("");
-    try {
-      const saved = await api.updateIntent(projectId, {
-        author_intent: authorIntent,
-        current_focus: currentFocus,
-      });
-      setAuthorIntent(saved.author_intent);
-      setCurrentFocus(saved.current_focus);
-      setNotice("已保存。下一轮导演会立刻读到这份意图，不需要升版。");
-    } catch (err) {
-      setError(errorText(err));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  return (
-    <Card
-      title="作者意图"
-      subtitle="全书意图与当前焦点：注入 Planner / Director 上下文。保存即生效，不走圣经升版。"
-      actions={
-        <button className="primary" onClick={saveIntent} disabled={busy}>
-          {busy ? <Spinner label="保存中…" /> : "保存意图"}
-        </button>
-      }
-    >
-      {error && <p className="error-box">{error}</p>}
-      <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
-        <label style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
-          <span className="muted small">全书意图（这本书到底要写成什么样）</span>
-          <textarea
-            rows={2}
-            value={authorIntent}
-            onChange={(event) => setAuthorIntent(event.target.value)}
-            placeholder="例：慢热悬疑，靠信息差推进，不写打脸爽点；主角始终不主动杀人。"
-            style={{ width: "100%" }}
-          />
-        </label>
-        <label style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
-          <span className="muted small">当前焦点（最近这几章要盯住的事）</span>
-          <textarea
-            rows={2}
-            value={currentFocus}
-            onChange={(event) => setCurrentFocus(event.target.value)}
-            placeholder="例：先把钟楼循环的规则交代清楚，别急着开新支线。"
-            style={{ width: "100%" }}
-          />
-        </label>
-        {notice && (
-          <div className="check-banner check-good">
-            <b>已生效</b>
-            <span>{notice}</span>
-          </div>
-        )}
-      </div>
-    </Card>
-  );
-}
 
 /**
  * 运行时状态视图：由 Delta 日志重放得到的权威状态。

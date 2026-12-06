@@ -12,7 +12,6 @@ import type {
   WorkingStateResponse,
 } from "../types";
 import { Badge, Card, Empty, errorText, Spinner } from "./ui";
-import { AuthorIntentCard } from "./StateCards";
 
 /** 闸门失败时 `details.failed_checks` 里的人话标签。
  *
@@ -943,10 +942,6 @@ export function DirectorDesk({
     <div className="desk-grid desk-grid-3">
       {/* ------------------------------------------------ 左栏：目标树 + 伏笔 */}
       <aside className="desk-col desk-left">
-        {/* 作者意图从「圣经与状态」迁来：它是导演/规划器的运行时控制面，
-            和「本章怎么推」放在同一屏才读得懂。保存即生效，不升版。 */}
-        <AuthorIntentCard projectId={projectId} />
-
         <Card title="🎯 本章目标树" subtitle="must_happen 全覆盖 + 场景结构 + 钩子 = 结构完成度">
           <div className="goal-title">{chapter.goal_title || chapter.title}</div>
           {chapter.goal_description && (
