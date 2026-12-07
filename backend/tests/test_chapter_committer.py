@@ -164,11 +164,14 @@ def test_commit_chapter_and_rollover():
     reconcile = _sample_reconciliation()
     next_bp = _sample_next_blueprint()
 
-    committed, snapshot = commit_chapter_and_rollover(
+    committed, snapshot, sandbox_record = commit_chapter_and_rollover(
         working_state=working,
         reconcile=reconcile,
         next_chapter_blueprint=next_bp,
     )
+
+    # 没有舞台（旧章节）时不该凭空写一份沙盒结算。
+    assert sandbox_record is None
 
     # 1. 版本号递增
     assert committed.state_version == 11
@@ -243,3 +246,59 @@ def test_fallback_reconciliation():
     assert len(fallback.character_reconciliations) == 2
     assert "wp_1_1" in fallback.verified_fulfilled_waypoint_ids
     assert len(fallback.chapter_canon_summary) > 0
+
+
+def test_commit_settles_the_sandbox_for_the_chapter():
+    """有舞台时，章定稿要结算：线索是否被正文写到、时钟是否到期、触发器是否满足。"""
+    from app.schemas.sandbox import Sandbox, SandboxClock, SandboxClue, SandboxTrigger
+
+    working = _sample_working_state()
+    reconcile = _sample_reconciliation()
+    reconcile.chapter_canon_summary = "他触摸了扶手，也又一次在原地犹豫了很久。"
+
+    sandbox = Sandbox(
+        name="一层大厅",
+        boundary="出口被封",
+        exit_condition="离开大厅（flag:left_hall）",
+        clocks=[
+            SandboxClock(
+                clock_id="clk_01",
+                name="大厅封锁",
+                kind="countdown",
+                total_steps=2,
+                on_expire="家具开始猎杀",
+                ticks_on=["犹豫"],
+            )
+        ],
+        clue_pool=[
+            SandboxClue(
+                clue_id="clue_01",
+                surface="扶手上有一道编号",
+                reveals="宅子被编号管理",
+                discoverable_by=["触摸"],
+            )
+        ],
+        triggers=[
+            SandboxTrigger(
+                trigger_id="trg_01",
+                name="知道编号",
+                when=[{"kind": "clue", "key": "clue_01", "op": "has"}],
+                then="主角意识到有管理者",
+            )
+        ],
+    )
+
+    committed, snapshot, record = commit_chapter_and_rollover(
+        working_state=working,
+        reconcile=reconcile,
+        next_chapter_blueprint=_sample_next_blueprint(),
+        sandbox=sandbox,
+    )
+
+    assert record is not None
+    assert record["found_clues"] == ["clue_01"]
+    assert record["clock_events"] == ["大厅封锁到期：家具开始猎杀"]
+    assert record["trigger_events"] == ["知道编号：主角意识到有管理者"]
+    assert record["exit_ready"] is False
+    # 结算写回的是同一个舞台对象：下一章接着用它。
+    assert sandbox.clock("clk_01").spent is True

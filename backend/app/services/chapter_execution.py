@@ -66,6 +66,7 @@ from app.services.chapter_strategy import (
     summarize_strategy,
 )
 from app.services.cold_reader import run_cold_reader
+from app.services import chapter_draft, sandbox_store
 from app.services.chapter_committer import (
     commit_chapter_and_rollover,
     run_chapter_state_committer,
@@ -540,6 +541,17 @@ async def get_or_create_execution_context(
     chapter_dict, blueprint = await _load_chapter_and_blueprint(
         session, project_id, chapter_id
     )
+    # 章节所属的舞台。旧章节没有沙盒：`None` 时导演台退回按章节目标推演，
+    # 而不是凭空给一份空的边界。
+    try:
+        stage = await sandbox_store.chapter_sandbox(session, chapter_id)
+        # 章节还没有挂上舞台时，接当前分支正在进行的那个：舞台是项目级的，
+        # 新开的章节本来就发生在同一个局里，不该因为还没绑定就退回旧逻辑。
+        if stage is None:
+            stage = await sandbox_store.current_sandbox(session, project_id)
+    except Exception as exc:  # noqa: BLE001 - 老库还没有 sandboxes 表
+        logger.warning("sandbox: 读取当前舞台失败，本章按章节目标推演：%s", exc)
+        stage = None
 
     if ctx is None:
         runtime_state, bible_doc, contract_doc, arch_doc = await _load_or_init_runtime_state(
@@ -617,10 +629,15 @@ async def get_or_create_execution_context(
             "reconciliation_result": None,
             "chapter_snapshot": None,
             "is_committed": is_chapter_finalized,
+            "sandbox": stage,
         }
         _EXECUTION_STATE_CACHE[cache_key] = ctx
         # L2 断点：进程重启后从这里恢复，而不是从 Turn 1 重来
         await _restore_checkpoint(session, ctx)
+        # L3 草稿检查点：候选稿（选项 / 正文 / 账本）也要跨进程存活。
+        # 只补空位，不会盖掉刚按定稿快照恢复出来的状态。
+        await chapter_draft.load(ctx, session, chapter_id)
+        ctx.setdefault("sandbox", stage)
 
     # 节拍账本：从 turn_history 派生，不单独持久化——两处存必然漂移。
     # 断点恢复后 turn_history 已回填，这里重建出的账本与断点前一致。
@@ -715,6 +732,7 @@ async def get_or_create_execution_context(
         await _pressure_canon_for(ctx, session, project_id, user_id),
     )
 
+    stage = ctx.get("sandbox")
     return ChapterExecutionContextView(
         project_id=ctx["project_id"],
         chapter_id=ctx["chapter_id"],
@@ -770,6 +788,7 @@ async def get_or_create_execution_context(
         edit_proposal=ctx.get("edit_proposal"),        reconciliation_result=ctx.get("reconciliation_result"),
         chapter_snapshot=ctx.get("chapter_snapshot"),
         is_committed=ctx.get("is_committed", False),
+        sandbox=stage.model_dump(mode="json") if hasattr(stage, "model_dump") else stage,
     )
 
 
@@ -1405,6 +1424,7 @@ async def generate_director_turn_options(
             played_beats=_beat_ledger_for(ctx).as_prompt() if _beat_ledger_for(ctx).beats else "",
             strategy_block=strategy_block,
             convergence=convergence,
+            sandbox=ctx.get("sandbox"),
         )
 
         options = options_out.options
@@ -1580,6 +1600,36 @@ async def execute_turn_select_and_render(
         bible=ctx.get("bible"),
         chapter_no=int(ctx["chapter_no"]),
     )
+    # 0.5 沙盒回合结算：这一拍的行动是否碰到线索、是否让时钟走格、是否满足触发器。
+    #     必须在上面的倒计时记账之后、正文渲染之前：结果要作为本拍的既成事实
+    #     写进事件摘要，Narrator 才能把它写成「时钟又走了一格」而不是凭空冒出。
+    stage = ctx.get("sandbox")
+    if stage is not None:
+        from app.services import sandbox as sandbox_engine
+
+        settlement = sandbox_engine.evaluate_persisted_turn(
+            stage,
+            updated_state.model_dump(mode="json") if hasattr(updated_state, "model_dump") else updated_state,
+            selected_opt.turn_beat_outline and "；".join(selected_opt.turn_beat_outline) or "",
+            selected_opt.scene_location or "",
+        )
+        extra_events = [
+            *[f"发现线索：{clue['surface']}（{clue['reveals']}）" for clue in settlement["found_clues"]],
+            *settlement["clock_events"],
+            *settlement["trigger_events"],
+        ]
+        if settlement["found_clues"] or settlement["clock_events"] or settlement["trigger_events"]:
+            summary = selected_opt.state_deltas.timeline_event_summary or ""
+            merged = "；".join([part for part in [summary, *extra_events] if part])
+            selected_opt.state_deltas.timeline_event_summary = merged
+            try:
+                await sandbox_store.save_sandbox(session, stage)
+                await session.commit()
+            except Exception as exc:  # noqa: BLE001
+                await session.rollback()
+                logger.warning("沙盒回合结算落库失败（本拍仍按结算结果继续）：%s", exc)
+        ctx["sandbox_settlement"] = settlement
+
     # 同步路标达成状态进 narrative_tracker
     fulfilled_ids = set(selected_opt.state_deltas.fulfills_waypoint_ids)
     if isinstance(updated_state, RuntimeStateV2):
@@ -2585,6 +2635,14 @@ async def _persist_checkpoint(
                 else ctx.get("runtime_state")
             ),
         }
+        # 草稿区检查点：同一份状态也落进 `chapters.annotations.checkpoint`。
+        #
+        # 为什么两处都要：`chapter_execution_checkpoints` 按回合存历史（只保留
+        # 本回合的恢复点），`annotations` 存**最新**一份，且与章节一起被读取——
+        # 打开章节时只要一次查询就能知道「那一拍到哪了」，不必再按回合号去猜。
+        await chapter_draft.persist(
+            session, project_id, chapter_id, payload, commit=False
+        )
         await session.execute(
             text(
                 """
@@ -3247,10 +3305,11 @@ async def reconcile_and_commit_chapter(
     next_bp = await _find_next_chapter_blueprint(session, project_id, ctx["chapter_no"])
 
     # 3. 确定性 Commit 与 Rollover
-    committed_state, snapshot_record = commit_chapter_and_rollover(
+    committed_state, snapshot_record, sandbox_record = commit_chapter_and_rollover(
         working_state=working_state,
         reconcile=reconciliation,
         next_chapter_blueprint=next_bp,
+        sandbox=ctx.get("sandbox"),
     )
 
     # 4. 落库 snapshot_record 到 state_snapshots
@@ -3362,11 +3421,49 @@ async def reconcile_and_commit_chapter(
         await session.rollback()
         logger.warning("回写 chapters.status='finalized' 异常: %s", exc)
 
+    # 4.3 沙盒结算：线索 / 时钟 / 触发器写回沙盒行。
+    #
+    # 结算结果也写进 `chapters.annotations`：换舞台与回滚都要能回答「这一章
+    # 在舞台上留下了什么」，只活在内存里等于丢。
+    if sandbox_record is not None:
+        sandbox = ctx.get("sandbox")
+        if sandbox is not None:
+            try:
+                import asyncio as _asyncio
+
+                await sandbox_store.save_sandbox(session, sandbox)
+                await session.execute(
+                    text(
+                        "UPDATE chapters SET annotations = jsonb_set("
+                        "COALESCE(annotations, '{}'::jsonb), '{sandbox_settlement}', "
+                        "CAST(:rec AS jsonb), true) WHERE id = :cid"
+                    ),
+                    {
+                        "cid": chapter_id,
+                        "rec": json.dumps(sandbox_record, ensure_ascii=False),
+                    },
+                )
+                await session.commit()
+            except Exception as exc:  # noqa: BLE001
+                await session.rollback()
+                logger.warning("沙盒结算落库失败（正文已定稿，不影响章节状态）：%s", exc)
+
     # 5. 更新上下文
     ctx["runtime_state"] = committed_state
     ctx["reconciliation_result"] = reconciliation
     ctx["chapter_snapshot"] = snapshot_record
     ctx["is_committed"] = True
+    ctx["sandbox_settlement"] = sandbox_record
+
+    # 6. 草稿区收尾：把定稿现场写进 `annotations.final`，清掉候选稿检查点。
+    #
+    #    不清的话，重新打开这一章会把「定稿前最后一拍的候选选项」灌回 ctx，
+    #    作者在已完成的章节里看到三个可以再选的方案。
+    if session is not None:
+        try:
+            await chapter_draft.save(session, project_id, chapter_id, ctx)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("定稿现场落库失败（不影响章节状态）：%s", exc)
 
     return await get_or_create_execution_context(session, project_id, chapter_id, user_id=user_id)
 

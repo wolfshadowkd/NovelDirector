@@ -4949,3 +4949,51 @@ button.gate-action.is-audit:hover:not(:disabled) {
     grid-template-columns: 1fr;
   }
 }
+
+/* ── 沙盒舞台 ──────────────────────────────────────────────────────────────
+   舞台回答「这一关是什么局势」：边界、出口、时钟、势力、线索、触发器。
+   时钟用几格方块表示，比一根进度条更能看出「还剩几下」。 */
+
+.sandbox-clock-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.sandbox-clock-bar {
+  display: inline-flex;
+  gap: 3px;
+}
+
+.sandbox-clock-pip {
+  width: 12px;
+  height: 8px;
+  border-radius: 2px;
+  border: 1px solid;
+}
+
+.sandbox-danger {
+  color: var(--bad);
+}
+
+.sandbox-forces {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 10px;
+}
+
+.sandbox-force {
+  border: 1px solid var(--line-soft);
+  border-radius: 8px;
+  padding: 10px 12px;
+  background: var(--bg-soft);
+}
+
+.sandbox-force header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}

@@ -587,6 +587,10 @@ CREATE TABLE chapters (
     -- 最近一次质量闸门结果（v4.0 P0-4）：
     -- {verdict, route, failed_checks:[...], must_add:[...], override:{by,at,reason}}
     gate_detail          JSONB,
+    -- 所属沙盒舞台（v5.0）。NULL = 旧章节，按旧的章节目标推演。
+    sandbox_id           UUID,
+    -- 草稿区检查点（v5.0）：候选稿与定稿现场的持久化备份。
+    annotations          JSONB NOT NULL DEFAULT '{}',
     CONSTRAINT fk_chapter_plan FOREIGN KEY (project_id, plan_version_id) REFERENCES plan_versions(project_id, id) ON DELETE SET NULL (plan_version_id),
     UNIQUE (project_id, chapter_no),
     UNIQUE (project_id, id),
@@ -2008,3 +2012,31 @@ CREATE TABLE world_runtime_state (
     CONSTRAINT fk_world_runtime_state_projects FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
 );
 
+-- ---------------------------------------------------------------------------
+-- 沙盒舞台（v5.0，0039）
+-- ---------------------------------------------------------------------------
+-- 交互式共创不规划「第几章发生什么」，只规划「现在场上有什么局势」：
+--   边界（走不出去） + 出口条件（可判定） + 在场势力的欲望与反制
+--   + 跨章存活的时钟 + 可被发现的线索 + 状态阈值触发器。
+-- 挂在项目上而不是章上：时钟、线索、已触发条件必须跨章存活。
+CREATE TABLE sandboxes (
+    id                         UUID NOT NULL PRIMARY KEY,
+    project_id                 UUID NOT NULL,
+    branch_no                  INTEGER NOT NULL DEFAULT 1,
+    seq_no                     INTEGER NOT NULL DEFAULT 1,
+    name                       TEXT NOT NULL DEFAULT '',
+    boundary                   TEXT NOT NULL DEFAULT '',
+    exit_condition             TEXT NOT NULL DEFAULT '',
+    exit_state                 JSONB NOT NULL DEFAULT '{}',
+    status                     TEXT NOT NULL DEFAULT 'active',
+    active_forces              JSONB NOT NULL DEFAULT '[]',
+    clocks                     JSONB NOT NULL DEFAULT '[]',
+    clue_pool                  JSONB NOT NULL DEFAULT '[]',
+    triggers                   JSONB NOT NULL DEFAULT '[]',
+    entered_at                 TIMESTAMPTZ,
+    exited_at                  TIMESTAMPTZ,
+    created_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT fk_sandboxes_projects FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
+    UNIQUE (project_id, branch_no, seq_no)
+);

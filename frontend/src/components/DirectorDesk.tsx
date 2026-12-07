@@ -4,6 +4,7 @@ import { ApiError, api } from "../api";
 import type {
   Chapter,
   ChapterExecutionContextView,
+  Sandbox,
   ChapterGateDetail,
   ForeshadowState,
   NarrativeArc,
@@ -170,6 +171,56 @@ function foreshadowAlerts(state: StateView | null, chapterNo: number) {
       f.reveal_window_end <= chapterNo + 1,
   );
   return { overdue, soon };
+}
+
+/**
+ * 当前舞台卡片：这一关的边界、出口、时钟与已发现的线索。
+ *
+ * 导演台的三个方案现在是「岔路口」而不是「走到同一个路标的不同姿势」。
+ * 作者要先看见自己站在哪一块舞台上，才读得懂三个方向各自在赌什么。
+ * 没有舞台（旧章节）时整张卡不出现——不显示一张空壳，也不假装有边界。
+ */
+function SandboxCard({ sandbox }: { sandbox: Sandbox }) {
+  const running = sandbox.clocks.filter((clock) => !clock.spent);
+  const found = sandbox.clue_pool.filter((clue) => clue.found);
+  const shell: React.CSSProperties = {
+    background: "#161a22",
+    border: "1px solid var(--line)",
+    borderRadius: "8px",
+    padding: "14px 16px",
+    marginBottom: "16px",
+  };
+  return (
+    <div style={shell}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "10px", gap: 8, flexWrap: "wrap" }}>
+        <span style={{ fontSize: "14px", fontWeight: 600, color: "var(--accent)" }}>
+          🎭 当前舞台 · {sandbox.name}
+        </span>
+        <Badge tone="neutral">
+          {sandbox.seq_no > 0 ? `第 ${sandbox.seq_no} 关` : "本关"}
+        </Badge>
+      </div>
+      <div className="kv small" style={{ gap: "4px 12px", marginBottom: 10 }}>
+        <span style={{ color: "var(--muted)" }}>边界</span>
+        <span>{sandbox.boundary || "—"}</span>
+        <span style={{ color: "var(--muted)" }}>出口</span>
+        <span>{sandbox.exit_condition || "由作者决定"}</span>
+      </div>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: "6px 14px", fontSize: 12 }}>
+        {running.map((clock) => (
+          <span key={clock.clock_id} style={{ color: clock.kind === "countdown" ? "var(--warn)" : "var(--good)" }}>
+            {clock.kind === "countdown" ? "⏳" : "▸"} {clock.name} {clock.step}/{clock.total_steps}
+          </span>
+        ))}
+        {running.length === 0 && <span className="muted">（没有在走的钟）</span>}
+      </div>
+      {found.length > 0 && (
+        <div className="muted small" style={{ marginTop: 6, lineHeight: 1.7 }}>
+          已发现的线索：{found.map((clue) => clue.surface).join("；")}
+        </div>
+      )}
+    </div>
+  );
 }
 
 /**
@@ -1425,6 +1476,9 @@ export function DirectorDesk({
                   </button>
                 </div>
               )}
+
+              {/* 当前舞台：三个方案是在这一关里挑路，不是在往同一个路标上赶 */}
+              {execCtx?.sandbox && <SandboxCard sandbox={execCtx.sandbox} />}
 
               {/* 压力包（L1）：本章的对抗者 / 手段 / 代价 / 倒计时 / 已打过的牌 */}
               {execCtx && (

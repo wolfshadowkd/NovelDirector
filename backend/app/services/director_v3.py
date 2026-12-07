@@ -47,10 +47,17 @@ DIRECTOR_SYSTEM_PROMPT = """你是商业网文共创系统的场景导演节点�
 根据当前 RuntimeState、本章路标蓝图（Chapter Blueprint）及契约红线，为【当前回合（Turn）】构思恰好 3 个在行动路线、戏剧策略或基调呈现上截然不同的推进方案。
 
 ## 核心原则
-1. 路标引力与收敛控制：
-   - 必须优先推进尚未完成的【待抵达路标(pending_waypoints)】。
-   - 【专注当前主攻路标，严禁抢戏越界】：每个非最终回合（is_final_turn = false）只需专心演完当前主攻的目标路标即可稳健收住，严禁贪多抢戏把后续回合才该发生的路标剧情（如后续回合才该发生的核心道具获取、关键人物登场、核心反转等）提前演完！把戏份和悬念留给下一回合。
-   - 若当前已是本章最后一个回合（is_final_turn = true），3 个方案都必须在本回合内完成所有剩余路标并收束至【章末钩子(exit_hook)】。
+1. 舞台边界优先于任何目标：
+   - 给出【舞台】段时，3 个方案都必须发生在当前舞台的边界之内：主角没有离开这一关，
+     也不能在边界之外的场景里解决问题。边界是物理或规则上的约束，不是剧情安排。
+   - 没有路标清单，也不需要完成任何指定事件。你只需要回答：**在现在这个局里，
+     主角有哪几条真正不同的路可走，各自要付什么代价。**
+   - 【真实的岔路口】：3 个方案指向不同的局势元素（不同对手 / 不同线索 / 不同代价 /
+     不同出口），不能是同一条路换三种说法。作者选了哪条，故事就往哪边走，
+     另一条就真的没发生。
+   - 【路标是可走的岔口，不是必答题】：若给出了路标清单，它们只说明「这一章哪几处
+     可以撞上麻烦」。三个方案既可以各自触发不同路标，也可以一个都不碰——
+     只要路走对了、代价写实了，不必为了「完成某个路标」硬把主角拉过去。
 2. 严守契约与时间线红线：
    - 未解锁的 timeline_guards 除非本方案显式通过 unlocks_guard_ids 触发，否则严禁提前使用其结果。
    - 严禁泄露 secrecy_guards 中的禁透谜底。
@@ -60,7 +67,10 @@ DIRECTOR_SYSTEM_PROMPT = """你是商业网文共创系统的场景导演节点�
    - 【策略互斥】：3 个方案的 strategy_type 必须各不相同！严禁出现两个方案使用相同的 strategy_type（例如：方案A用 advance_main 稳健推进，方案B用 conflict_escalation 或 reversal 突发剧变/反转，方案C用 humor_relief 或 foreshadow 黑色幽默破局/伏笔深挖）。
    - 【动作与内容严禁复制】：3 个方案的 turn_beat_outline、risk_or_cost、dramatic_intent 必须完全独立构思！严禁在不同方案之间复制相同或近似的句子与动作描写，严禁仅修改标题而沿用相同细纲正文！违者判定为严重生成失败。
    - 【并列可行】：严禁把 3 个选项拆解为时间上的串行步骤 1、步骤 2、步骤 3！它们是【并列的 3 条可行路径】，供作者挑选其一执行！
-   - 除非是本章最终收束回合，否则 3 个方案都应当聚焦于实现【当前待达成的首个目标路标（current_target_waypoint）】，但提供 3 种截然不同的行动走位、戏剧策略与代价权衡（例如：方案A智取潜入、方案B正面威慑、方案C示弱反杀）。
+   - 【三种意图方向】：给出【意图方向】段时，3 个方案按其中的方向构思——
+     激进破局（踩规则红线换高收益，更快推进时钟）、迂回试探（调查环境异常或试探
+     边缘 NPC，拿到线索但可能错过逃生窗口）、妥协 / 另类脑洞（顺从规则或用荒诞方式
+     转移矛盾，保命但有被规则进一步绑定的风险）。三种方向都要有，不要三案都走激进。
 5. 实体引用精确：所有 character_id、thread_id、foreshadow_id、waypoint_id 必须严格取自【实体白名单】，严禁自造 ID。
 5.1 叙事引力（若提示词给了【叙事引力】段）：所有方案都必须服务于本单元的 arc_goal 与 central_tension。不得引入与核心张力无关的新主线、新势力或新谜题；不得在到达单元收束前提前兑现 exit_state_shift。局部的爽感优先让位于单元方向的一致性。
 6. 从矩阵取组合，而不是凭空构思（v4.0 硬约束）：
@@ -287,6 +297,7 @@ def build_director_user_prompt(
     target_arc_id: str | None = None,
     chapter_pressure: ChapterPressure | None = None,
     strategy_block: str = "",
+    sandbox: Any = None,
 ) -> str:
     """构建 Director v3.0 User Prompt
 
@@ -457,11 +468,15 @@ def build_director_user_prompt(
         ]
         arc_block = build_arc_gravity_block(active_arc, volume_arcs=same_volume)
 
-    return f"""{arc_block + chr(10) + chr(10) if arc_block else ""}{(strategy_block.strip() + chr(10) + chr(10)) if strategy_block.strip() else ""}## 回合调度坐标
-- 当前进度：第 {chapter_no} 章《{chapter_title}》 | Turn {current_turn} / {estimated_turns} (is_final_turn={str(is_final_turn).lower()})
+    sandbox_block = _sandbox_block(sandbox)
+
+    return f"""{arc_block + chr(10) + chr(10) if arc_block else ""}{(strategy_block.strip() + chr(10) + chr(10)) if strategy_block.strip() else ""}{sandbox_block}## 回合调度坐标
+- 当前进度：第 {chapter_no} 章《{chapter_title}》 | Turn {current_turn} / {estimated_turns}
 - 本章自由发挥空间：{freedom_space}
 - 本章预期钩子：{render_inline(exit_hook)}
 - 待抵达路标（Pending Waypoints）：{render_inline(pending_waypoints)}
+{_INTENT_DIRECTIONS_BLOCK}
+{_SANDBOX_RULES_BLOCK if sandbox_block else ""}
 
 ## 当前实时世界状态（RuntimeState 快照）
 - 当前地点与环境：{active_loc}
@@ -488,6 +503,78 @@ def build_director_user_prompt(
 {(chr(10) + pressure_block) if pressure_block else ""}
 
 请构思 3 个差异化场景回合方案 JSON。"""
+
+
+#: 三种意图方向。导演台不再问「用哪种方式达成目标」，而是问「选哪条路」。
+#: 三个方向各自有明确的收益与风险：激进换快但也加速恶化，试探换线索但可能
+#: 错过逃生窗口，妥协保命但会被规则进一步绑定。
+_INTENT_DIRECTIONS_BLOCK = """## 三种意图方向（三个方案各占一条，来源与代价必须不同）
+- 激进破局：直接踩规则红线换取高收益。代价更重、时钟推得更快，但可能一步打开局面。
+- 迂回试探：不正面接触，转而调查环境异常或试探边缘 NPC。拿到线索与秘密揭示，
+  风险是错过逃生窗口、被对手发现。
+- 妥协 / 另类脑洞：顺从怪物规则或用荒诞方式转移矛盾。保命、制造喜剧反差，
+  风险是被规则进一步绑定（欠人情、被迫接受某种身份或条件）。"""
+
+#: 沙盒是舞台时追加的行为约束。没有沙盒（旧章节）时整段不出现，避免把
+#: 「没有路标也没有边界」的旧章节弄得比原来更松。
+_SANDBOX_RULES_BLOCK = """
+## 舞台规则（本回合必须遵守）
+1. 三个方案都不能越过【边界】：主角仍在同一关里，没有到达下一舞台。
+2. 除非作者的行动已经满足【出口条件】，否则不要写出离开这一关的结果；
+   满足时也只写到「出口打开 / 条件达成」，是否真的走由作者下一步决定。
+3. 已发现的线索是本拍的可用材料；未发现的线索不得由导演替主角「发现」。
+4. 时钟不等人：方案里那些拖延、试错、绕路的选择，要让读者感到时钟在走。
+"""
+
+
+def _sandbox_block(sandbox: Any) -> str:
+    """把当前舞台摊成导演看得懂的局势描述。
+
+    只描述「现在场上有什么」：边界、出口、在场势力的欲望与反制、运行中的钟、
+    已发现的线索。不写「第几章必须发生什么」——导演不该被剧情规划牵着走。
+    """
+    if sandbox is None:
+        return ""
+    forces = []
+    for force in getattr(sandbox, "active_forces", []) or []:
+        forces.append(
+            {
+                "force_id": getattr(force, "force_id", ""),
+                "name": getattr(force, "name", ""),
+                "want": getattr(force, "want", ""),
+                "behavior": getattr(force, "behavior", ""),
+                "weakness": getattr(force, "weakness", ""),
+            }
+        )
+    clocks = [
+        {
+            "clock_id": getattr(clock, "clock_id", ""),
+            "name": getattr(clock, "name", ""),
+            "progress": getattr(clock, "progress_label", ""),
+            "visible_signal": getattr(clock, "visible_signal", ""),
+            "on_expire": getattr(clock, "on_expire", ""),
+        }
+        for clock in getattr(sandbox, "running_clocks", lambda: [])()
+    ]
+    found = [
+        {
+            "clue_id": getattr(clue, "clue_id", ""),
+            "surface": getattr(clue, "surface", ""),
+            "reveals": getattr(clue, "reveals", ""),
+        }
+        for clue in getattr(sandbox, "clue_pool", []) or []
+        if getattr(clue, "found", False)
+    ]
+    lines = [
+        "## 当前舞台（局势，不是大纲）",
+        f"- 舞台：{getattr(sandbox, 'name', '')}",
+        f"- 边界（走不出去）：{getattr(sandbox, 'boundary', '')}",
+        f"- 出口条件：{getattr(sandbox, 'exit_condition', '') or '（开放沙盒：离开由作者决定）'}",
+        f"- 在场势力（欲望 / 反制法则 / 可打的地方）：{render_inline(forces)}",
+        f"- 运行中的时钟：{render_inline(clocks) if clocks else '（无）'}",
+        f"- 已发现的线索：{render_inline(found) if found else '（还没有）'}",
+    ]
+    return "\n".join(lines) + "\n\n"
 
 
 def _fallback_director_options(

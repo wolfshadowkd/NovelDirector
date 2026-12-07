@@ -331,11 +331,16 @@ def commit_chapter_and_rollover(
     working_state: RuntimeStateV2,
     reconcile: ChapterReconciliationOutput,
     next_chapter_blueprint: Optional[ChapterBlueprint] = None,
-) -> tuple[RuntimeStateV2, dict[str, Any]]:
+    sandbox: Any = None,
+) -> tuple[RuntimeStateV2, dict[str, Any], dict[str, Any] | None]:
     """
     1. 将对账修正合入正式 RuntimeState
     2. 封印当前章不可变 Canon 快照与摘要
     3. 确定性滚动初始化下一章起跑线状态
+    4. 沙盒结算：线索是否被发现、时钟是否到期、触发器是否满足（有沙盒时）
+
+    返回 `(committed, snapshot_record, sandbox_record)`。`sandbox_record` 为 None
+    表示这本书没有舞台（旧章节），调用方不该去写沙盒行。
     """
     committed = working_state.model_copy(deep=True)
 
@@ -436,7 +441,35 @@ def commit_chapter_and_rollover(
         committed.editorial_context.recent_phrase_frequency = {}
         committed.editorial_context.banned_repetitions_next_beat = []
 
-    return committed, chapter_snapshot_record
+    # 6. 沙盒结算：这一章实际写出了什么，就记录什么。
+    #
+    # 线索按本章正文命中 `discoverable_by` 判定；时钟按本章那些拖延/踩线的行动
+    # 推进；触发器按结算后的真实状态求值。全部写回沙盒行，下一章接着用。
+    sandbox_record: dict[str, Any] | None = None
+    if sandbox is not None:
+        from app.services import sandbox as sandbox_engine
+
+        chapter_text = reconcile.chapter_canon_summary or ""
+        ctx_turn = sandbox_engine.TurnContext(
+            action_text=chapter_text,
+            scene_location=reconcile.confirmed_final_location_name or "",
+            state=committed.model_dump(mode="json"),
+        )
+        found = [clue.clue_id for clue in sandbox_engine.find_clues(sandbox, ctx_turn)]
+        # 整章定稿是一段很长的时间：每推进一次该类行动，钟走一格。
+        # 与回合级结算（每一拍走一格）区别开来，否则一章 4 拍只算一次犹豫。
+        clock_events = sandbox_engine.tick_clocks_for_chapter(sandbox, ctx_turn)
+        trigger_events = sandbox_engine.fire_triggers(
+            sandbox, ctx_turn, turn_no=committed.chapter_no
+        )
+        sandbox_record = {
+            "found_clues": found,
+            "clock_events": clock_events,
+            "trigger_events": trigger_events,
+            "exit_ready": sandbox_engine.exit_condition_met(sandbox, ctx_turn),
+        }
+
+    return committed, chapter_snapshot_record, sandbox_record
 
 
 def _finish_reconciliation(

@@ -598,6 +598,10 @@ class ChapterExecutionContextView(BaseModel):
     reconciliation_result: Optional[ChapterReconciliationOutput] = None
     chapter_snapshot: Optional[dict[str, Any]] = None
     is_committed: bool = False
+    #: 本章所在的沙盒舞台（v5.0）。`None` = 旧章节，导演台按章节目标推演。
+    #: 导演台要能显示「这一关的边界 / 出口 / 时钟 / 已发现的线索」，
+    #: 作者才知道自己不是在走一条被写死的路。
+    sandbox: Optional[dict[str, Any]] = None
 
 
 class SelectAndRenderTurnRequest(BaseModel):

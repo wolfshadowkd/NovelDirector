@@ -1,0 +1,324 @@
+"""沙盒舞台：设计、落库与跨章存活的时钟 / 线索 / 触发器。"""
+
+from __future__ import annotations
+
+import uuid
+from typing import Any
+
+import pytest
+from sqlalchemy import text
+
+from app.schemas.sandbox import Sandbox, SandboxClock, SandboxClue, SandboxTrigger
+from app.services import sandbox as engine
+from app.services import sandbox_planner, sandbox_store
+
+USER = "00000000-0000-0000-0000-000000000001"
+
+
+def _clock(**over) -> SandboxClock:
+    base = {
+        "clock_id": "clk_01",
+        "name": "大厅封锁",
+        "kind": "countdown",
+        "total_steps": 4,
+        "visible_signal": "壁灯每暗一格，脚步声近一截",
+        "on_expire": "大厅封锁，家具开始猎杀",
+        "ticks_on": ["犹豫", "浪费时间"],
+    }
+    base.update(over)
+    return SandboxClock(**base)
+
+
+def _clue(**over) -> SandboxClue:
+    base = {
+        "clue_id": "clue_01",
+        "surface": "扶手上有一道不属于任何家具的编号",
+        "reveals": "这栋宅子被人编号管理",
+        "discoverable_by": ["观察", "触摸"],
+    }
+    base.update(over)
+    return SandboxClue(**base)
+
+
+def test_countdown_clock_starts_full():
+    """没填 step 的倒计时从满格开始：0 不该被读成「已经到期」。"""
+    assert _clock().step == 4
+
+
+def test_tick_only_when_the_action_matches():
+    """玩家找人聊天不该推进钟；犹豫与浪费时间才走。"""
+    box = Sandbox(name="大厅", boundary="出口被封", clocks=[_clock()])
+
+    engine.tick_clocks(box, engine.TurnContext(action_text="他靠在墙边聊了两句家常"))
+    assert box.clock("clk_01").step == 4
+
+    events = engine.tick_clocks(box, engine.TurnContext(action_text="他在门口犹豫，又退了半步"))
+    assert box.clock("clk_01").step == 3
+    assert events == []
+
+
+def test_countdown_expiry_reports_the_consequence():
+    box = Sandbox(
+        name="大厅",
+        boundary="出口被封",
+        clocks=[_clock(step=1)],
+    )
+    events = engine.tick_clocks(box, engine.TurnContext(action_text="他继续浪费时间"))
+    clock = box.clock("clk_01")
+    assert clock.step == 0 and clock.spent is True
+    assert events == ["大厅封锁到期：大厅封锁，家具开始猎杀"]
+
+
+def test_progress_clock_fills_up():
+    box = Sandbox(
+        name="大厅",
+        boundary="出口被封",
+        clocks=[
+            _clock(
+                clock_id="clk_02",
+                name="恐惧循环",
+                kind="progress",
+                total_steps=2,
+                on_expire="循环被打破",
+                ticks_on=["解说到位"],
+            )
+        ],
+    )
+    engine.tick_clocks(box, engine.TurnContext(action_text="他抓住节奏来了一段解说到位"))
+    assert box.clock("clk_02").step == 1
+    events = engine.tick_clocks(box, engine.TurnContext(action_text="又是一段解说到位"))
+    assert box.clock("clk_02").spent is True
+    assert events == ["恐惧循环满格：循环被打破"]
+
+
+def test_clue_matches_by_observable_action():
+    box = Sandbox(name="大厅", boundary="出口被封", clue_pool=[_clue()])
+    assert engine.find_clues(box, engine.TurnContext(action_text="他伸手触摸扶手")) != []
+    assert box.clue("clue_01").found is True
+    # 已经发现的不再重复计入。
+    assert engine.find_clues(box, engine.TurnContext(action_text="触摸扶手")) == []
+
+
+def test_trigger_fires_on_state_threshold_not_on_chapter():
+    box = Sandbox(
+        name="大厅",
+        boundary="出口被封",
+        triggers=[
+            SandboxTrigger(
+                trigger_id="trg_01",
+                name="解锁 2 级面板",
+                when=[{"kind": "counter", "key": "explanations", "op": "gte", "value": 3}],
+                then="面板升到 2 级",
+            )
+        ],
+    )
+    ctx = engine.TurnContext(
+        action_text="他继续解说",
+        state={"world_snapshot": {"world_flags": {"counters": {"explanations": 2}}}},
+    )
+    assert engine.fire_triggers(box, ctx) == []
+
+    ctx.state["world_snapshot"]["world_flags"]["counters"]["explanations"] = 3
+    fired = engine.fire_triggers(box, ctx, turn_no=4)
+    assert fired == ["解锁 2 级面板：面板升到 2 级"]
+    assert box.triggers[0].fired_at_turn == 4
+    # once=True：再满足也不重复解锁。
+    assert engine.fire_triggers(box, ctx, turn_no=5) == []
+
+
+def test_trigger_can_depend_on_a_found_clue():
+    box = Sandbox(
+        name="大厅",
+        boundary="出口被封",
+        clue_pool=[_clue(found=True)],
+        triggers=[
+            SandboxTrigger(
+                trigger_id="trg_02",
+                when=[{"kind": "clue", "key": "clue_01", "op": "has"}],
+                then="主角知道宅子被编号",
+            )
+        ],
+    )
+    assert engine.fire_triggers(box, engine.TurnContext()) == ["trg_02：主角知道宅子被编号"]
+
+
+def test_missed_clues_are_converted_not_reported():
+    """作者没去查的线索：换舞台时转成新压力，而不是报「伏笔未回收」。"""
+    box = Sandbox(name="大厅", boundary="出口被封", clue_pool=[_clue()])
+    converted = engine.convert_missed_clues(box)
+    assert box.clue("clue_01").converted_to == "unresolved_pressure"
+    assert converted and "更危险" in converted[0]
+
+
+def test_exit_condition_needs_a_judgeable_flag():
+    box = Sandbox(
+        name="大厅",
+        boundary="出口被封",
+        exit_condition="拿到住户证的瞬间离开（flag:has_residence_permit）",
+    )
+    assert engine.exit_condition_met(box, engine.TurnContext(state={})) is False
+    state = {"world_snapshot": {"world_flags": {"has_residence_permit": True}}}
+    assert engine.exit_condition_met(box, engine.TurnContext(state=state)) is True
+
+
+def test_sandbox_without_flag_does_not_auto_exit():
+    """没有可判定依据就不自动换舞台：宁可由作者手动触发。"""
+    box = Sandbox(name="大厅", boundary="出口被封", exit_condition="变得足够强的时候")
+    state = {"world_snapshot": {"world_flags": {"anything": True}}}
+    assert engine.exit_condition_met(box, engine.TurnContext(state=state)) is False
+
+
+def test_normalizer_drops_chapter_promises():
+    """含「第 3 章」的边界是剧情规划，不是局势：丢掉并报告。"""
+    sandbox, problems = sandbox_planner.normalize_sandbox(
+        {
+            "name": "大厅",
+            "boundary": "第 3 章之前主角走不出大厅",
+            "exit_condition": "第 3 章拿到住户证",
+            "clocks": [{"clock_id": "clk_01", "ticks_on": ["犹豫"], "on_expire": "第 4 章猎杀"}],
+        }
+    )
+    assert sandbox.boundary == ""
+    assert sandbox.exit_condition == ""
+    assert sandbox.clocks[0].on_expire == ""
+    assert any("章号承诺" in p for p in problems)
+
+
+def test_normalizer_drops_a_clock_nobody_ticks():
+    """没有推进条件的钟是装饰：丢掉而不是留着显示。"""
+    sandbox, problems = sandbox_planner.normalize_sandbox(
+        {
+            "name": "大厅",
+            "boundary": "出口被封",
+            "exit_condition": "离开大厅（flag:left_hall）",
+            "clocks": [{"clock_id": "clk_01", "name": "会自己走的钟"}],
+        }
+    )
+    assert sandbox.clocks == []
+    assert any("不动" in p for p in problems)
+
+
+@pytest.mark.asyncio
+async def test_sandbox_survives_across_chapters(client, project, session_factory):
+    """沙盒挂在项目上而不是章上：换章之后时钟与线索都还在。"""
+    pid = project["project"]["id"]
+    chapter_id = project["chapter_id"]
+
+    box = Sandbox(
+        project_id=pid,
+        branch_no=1,
+        seq_no=1,
+        name="大厅",
+        boundary="出口被封",
+        exit_condition="离开大厅（flag:left_hall）",
+        clocks=[_clock()],
+        clue_pool=[_clue()],
+    )
+    async with session_factory() as session:
+        saved = await sandbox_store.save_sandbox(session, box)
+        await sandbox_store.bind_chapter(session, pid, chapter_id, saved.id)
+        await session.commit()
+
+    async with session_factory() as session:
+        current = await sandbox_store.current_sandbox(session, pid)
+        assert current is not None
+        current.clock("clk_01").step = 2
+        current.clue("clue_01").found = True
+        await sandbox_store.save_sandbox(session, current)
+        await session.commit()
+
+    async with session_factory() as session:
+        reloaded = await sandbox_store.current_sandbox(session, pid)
+        assert reloaded.clock("clk_01").step == 2
+        assert reloaded.clue("clue_01").found is True
+        # 章节可以反查自己的沙盒。
+        bound = await sandbox_store.chapter_sandbox(session, chapter_id)
+        assert bound is not None and bound.id == reloaded.id
+
+
+@pytest.mark.asyncio
+async def test_only_one_active_sandbox_per_branch(client, project, session_factory):
+    pid = project["project"]["id"]
+    async with session_factory() as session:
+        first = await sandbox_store.save_sandbox(
+            session,
+            Sandbox(project_id=pid, branch_no=1, seq_no=1, name="一层大厅", boundary="门被封"),
+        )
+        await sandbox_store.exit_current_sandbox(session, pid, first.id)
+        await sandbox_store.save_sandbox(
+            session, Sandbox(project_id=pid, branch_no=1, seq_no=2, name="灰雾街", boundary="雾里有东西")
+        )
+        await session.commit()
+
+    response = await client.get(f"/api/projects/{pid}/sandbox/current")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["sandbox"]["name"] == "灰雾街"
+    assert [row["name"] for row in body["history"]] == ["一层大厅", "灰雾街"]
+    assert body["history"][0]["status"] == "exited"
+
+
+def test_director_prompt_describes_the_stage_not_a_chapter_plan():
+    """导演台拿到的是局势：边界 / 出口 / 时钟 / 已发现线索，而不是「必须完成的路标」。"""
+    from app.services.director_v3 import build_director_user_prompt
+
+    box = Sandbox(
+        name="一层大厅",
+        boundary="只要离开大厅，家具就会把你做成家具",
+        exit_condition="拿到住户证（flag:has_permit）",
+        active_forces=[
+            {"force_id": "char_antagonist_01", "name": "笑面先生", "want": "把主角变成家具"}
+        ],
+        clocks=[_clock(step=3)],
+        clue_pool=[_clue(found=True), _clue(clue_id="clue_02", found=False)],
+    )
+    prompt = build_director_user_prompt(
+        chapter_no=2,
+        chapter_title="评分31",
+        current_turn=1,
+        estimated_turns=3,
+        chapter_blueprint={
+            "chapter_no": 2,
+            "working_title": "评分31",
+            "chapter_goal": "让主角在大厅里被规则逼到必须选一边",
+            "entry_premise": "承接第 1 章",
+            "waypoints": [],
+            "exit_hook": {"hook_type": "cliffhanger", "hook_target": "评分归零"},
+        },
+        runtime_state={},
+        contract={},
+        sandbox=box,
+    )
+
+    assert "当前舞台（局势，不是大纲）" in prompt
+    assert "只要离开大厅" in prompt
+    assert "笑面先生" in prompt
+    assert "大厅封锁 剩 3/4" in prompt or "大厅封锁" in prompt
+    # 已发现的线索进提示词，没发现的不能替主角「发现」。
+    assert "扶手上有一道不属于任何家具的编号" in prompt
+    assert "clue_02" not in prompt
+    # 三个意图方向必须写清楚：以前导演只会「用 A/B/C 达成同一个目标」。
+    assert "激进破局" in prompt and "迂回试探" in prompt and "妥协 / 另类脑洞" in prompt
+
+
+def test_director_prompt_without_sandbox_keeps_old_behaviour():
+    """旧章节没有舞台：不能凭空出现一段空的「边界」，也不该出现意图方向硬约束。"""
+    from app.services.director_v3 import build_director_user_prompt
+
+    prompt = build_director_user_prompt(
+        chapter_no=1,
+        chapter_title="一章",
+        current_turn=1,
+        estimated_turns=3,
+        chapter_blueprint={
+            "chapter_no": 1,
+            "working_title": "一章",
+            "waypoints": [],
+            "exit_hook": {"hook_type": "cliffhanger", "hook_target": "门外有人"},
+        },
+        runtime_state={},
+        contract={},
+        sandbox=None,
+    )
+    assert "当前舞台（局势，不是大纲）" not in prompt
+    assert "舞台规则（本回合必须遵守）" not in prompt

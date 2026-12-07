@@ -26,6 +26,7 @@ import { ModelConfigModal } from "./components/ModelConfigModal";
 import { CanonPanel, UnknownPanel, SignalPanel } from "./components/FoundationV2Panels";
 import { OnboardingV2Page } from "./components/OnboardingV2Page";
 import { RollbackPanel } from "./components/RollbackPanel";
+import { SandboxPanel } from "./components/SandboxPanel";
 import { Badge, Empty, errorText, Spinner, statusTone } from "./components/ui";
 
 type Tab =
@@ -34,6 +35,7 @@ type Tab =
   | "live"
   | "contract"
   | "architecture"
+  | "sandbox"
   | "canon"
   | "unknown"
   | "signals"
@@ -60,6 +62,9 @@ const TAB_LABEL: Record<Tab, string> = {
   contract: "创作契约",
   // 架构是「故事怎么走完」，是设计而不是状态，可重做、可被契约约束。
   architecture: "叙事架构",
+  // 舞台是「现在这一关是什么局势」：边界、出口、在场势力、时钟与线索。
+  // 它排在大纲之后、导演台之前：先有局，才有每回合的岔路口。
+  sandbox: "沙盒舞台",
   // 正典与依赖：事实层的只读视图 + 上游改动影响。
   canon: "正典与依赖",
   // 未决与叙事信号都是派生索引：可以重建，永远不阻断提交。
@@ -504,6 +509,10 @@ export default function App() {
 
             {tab === "architecture" && (
               <ArchitecturePanel projectId={detail.project.id} refreshKey={refreshKey} />
+            )}
+
+            {tab === "sandbox" && (
+              <SandboxPanel projectId={detail.project.id} refreshKey={refreshKey} />
             )}
 
             {tab === "canon" && (

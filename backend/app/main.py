@@ -21,6 +21,7 @@ from app.api.routes_foreshadow import router as foreshadow_router
 from app.api.routes_kernel import router as kernel_router
 from app.api.routes_onboarding import router as onboarding_router
 from app.api.routes_projects import router as projects_router
+from app.api.routes_sandbox import router as sandbox_router
 from app.api.routes_render import router as render_router
 from app.api.routes_state import router as state_router
 from app.api.routes_system import router as system_router
@@ -177,6 +178,7 @@ app.include_router(contract_router)
 app.include_router(architecture_router)
 app.include_router(documents_router)
 app.include_router(decision_router)
+app.include_router(sandbox_router)
 
 
 

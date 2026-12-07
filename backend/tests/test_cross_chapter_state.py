@@ -293,7 +293,9 @@ class TestFinalizeWritesChapterStatus:
             # 结算的前置条件：正文已经入库（否则 409，见 test_commit_refuses_without_prose）。
             patch.object(ce, "fetch_one", AsyncMock(return_value={"id": "ver_1"})),
             patch.object(
-                ce, "commit_chapter_and_rollover", return_value=(committed, snapshot_record)
+                ce,
+                "commit_chapter_and_rollover",
+                return_value=(committed, snapshot_record, None),
             ),
             patch("app.services.arch_v2.canon.record_event", AsyncMock()),
             patch.object(ce, "get_or_create_execution_context", AsyncMock(return_value="view")),

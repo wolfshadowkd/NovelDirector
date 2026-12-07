@@ -1620,6 +1620,112 @@ export interface ContractDocumentView {
 }
 
 // ---------------------------------------------------------------------------
+// 沙盒舞台（v5.0）：现在场上有什么局势
+// ---------------------------------------------------------------------------
+// 交互式共创不规划「第几章发生什么」，只规划「现在场上有什么局势」：
+// 边界、出口条件、在场势力的欲望与反制、跨章存活的时钟、可被发现的线索，
+// 以及状态阈值触发器。字段与后端 `app/schemas/sandbox.py` 一一对应。
+
+export type SandboxClockKind = "countdown" | "progress";
+
+export interface SandboxForce {
+  force_id: string;
+  name: string;
+  /** 它要什么（与主角目标冲突的那一份）。 */
+  want: string;
+  /** 遇到偏离常规的行动会怎么反应。 */
+  behavior: string;
+  weakness: string;
+  antagonist_ref: string;
+}
+
+export interface SandboxClock {
+  clock_id: string;
+  name: string;
+  kind: SandboxClockKind;
+  total_steps: number;
+  /** countdown 是剩余格数，progress 是已填格数。 */
+  step: number;
+  /** 读者怎么看到它在走。 */
+  visible_signal: string;
+  /** 到期 / 填满时发生什么。 */
+  on_expire: string;
+  /** 哪些行为推进它：犹豫、回避、浪费时间、踩红线。 */
+  ticks_on: string[];
+  tick_amount: number;
+  spent: boolean;
+}
+
+export interface SandboxClue {
+  clue_id: string;
+  /** 看起来是什么：一个能写进正文的可见异常。 */
+  surface: string;
+  /** 查到它会知道什么。 */
+  reveals: string;
+  /** 什么行动能碰到它。 */
+  discoverable_by: string[];
+  found: boolean;
+  /** 没被发现时在换舞台时转化成的压力。 */
+  converted_to: string;
+}
+
+export interface SandboxTriggerCondition {
+  kind: "flag" | "counter" | "clue" | "clock";
+  key: string;
+  op: "eq" | "gte" | "lte" | "has";
+  value: unknown;
+}
+
+export interface SandboxTrigger {
+  trigger_id: string;
+  name: string;
+  when: SandboxTriggerCondition[];
+  then: string;
+  once: boolean;
+  fired: boolean;
+  fired_at_turn: number;
+}
+
+export interface Sandbox {
+  sandbox_version: string;
+  id: string;
+  project_id: string;
+  branch_no: number;
+  seq_no: number;
+  name: string;
+  /** 走不出去的物理 / 规则边界。 */
+  boundary: string;
+  /** 客观可判定的通关条件。 */
+  exit_condition: string;
+  status: "active" | "exited" | "retired";
+  active_forces: SandboxForce[];
+  clocks: SandboxClock[];
+  clue_pool: SandboxClue[];
+  triggers: SandboxTrigger[];
+}
+
+export interface SandboxHistoryItem {
+  id: string;
+  seq_no: number;
+  name: string;
+  status: Sandbox["status"];
+  exit_condition: string;
+}
+
+/** `GET /sandbox/current`：当前舞台 + 走过的舞台历史。 */
+export interface SandboxView {
+  sandbox: Sandbox | null;
+  history: SandboxHistoryItem[];
+}
+
+/** `POST /sandbox/design`：草案，不落库。 */
+export interface SandboxDesignResult {
+  sandbox: Sandbox;
+  source: "model" | "fallback";
+  problems: string[];
+}
+
+// ---------------------------------------------------------------------------
 // OpeningConditions（Stage 5 方案）：故事从哪一刻开始
 // ---------------------------------------------------------------------------
 // 字段名与后端 `app/schemas/opening_conditions.py`（提示词 §4 JSON Schema）
@@ -3530,6 +3636,11 @@ export interface ChapterExecutionContextView {  project_id: string;
   reconciliation_result?: ChapterReconciliationOutput | null;
   chapter_snapshot?: Record<string, unknown> | null;
   is_committed?: boolean;
+  /**
+   * 本章所在的沙盒舞台（v5.0）。`null` = 旧章节：导演台按章节目标推演，
+   * 没有「这一关走不出去」的边界，也没有不等人的钟。
+   */
+  sandbox?: Sandbox | null;
 }
 
 export interface CharReconciliation {

@@ -1182,6 +1182,24 @@ export const api = {
     ),
 
   /** 读这本书已落库的叙事架构（成书后的只读页）。 */
+  /** 当前分支正在进行的舞台；`sandbox=null` 表示旧项目，按章节目标推演。 */
+  getSandbox: (projectId: string) =>
+    request<import("./types").SandboxView>(`/api/projects/${projectId}/sandbox/current`),
+  /** 设计一个舞台草案。**不落库**：作者确认后走 `confirmSandbox`。 */
+  designSandbox: (projectId: string, payload: Record<string, unknown> = {}) =>
+    request<import("./types").SandboxDesignResult>(
+      `/api/projects/${projectId}/sandbox/design`,
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+  /** 确认舞台：换舞台时旧舞台标 exited，历史保留。 */
+  confirmSandbox: (
+    projectId: string,
+    payload: { sandbox: import("./types").Sandbox; replace_current?: boolean },
+  ) =>
+    request<{ sandbox: import("./types").Sandbox; source: string }>(
+      `/api/projects/${projectId}/sandbox/confirm`,
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
   getArchitecture: (projectId: string) =>
     request<import("./types").ArchitectureView>(`/api/projects/${projectId}/architecture`),
 
