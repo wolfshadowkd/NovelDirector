@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import logging
 import os
+import uuid as uuid_module
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, ValidationError
@@ -1306,6 +1307,160 @@ async def _run_background_render(
         )
 
 
+async def start_scene_render_job(
+    session: AsyncSession,
+    project_id: str,
+    chapter_id: str,
+    *,
+    beats_total: int,
+    target_word_count: int | None = None,
+) -> str:
+    """给 V3 章节排一个「场景摘要 → 整章正文」的后台任务，返回任务 id。
+
+    复用 `render_jobs` 与同一个轮询 / 终止接口，前端不用多一套进度状态；
+    `job_type='render_from_scenes'` 让渲染器知道正文从场景摘要来，而不是逐 beat 生成。
+    """
+    async with transaction(session):
+        await session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext(:pid))"), {"pid": project_id}
+        )
+        active = await fetch_one(
+            session,
+            """
+            SELECT id, status FROM render_jobs
+            WHERE project_id = :pid AND chapter_id = :cid
+              AND beat_id IS NULL AND status IN ('queued', 'running')
+            LIMIT 1
+            """,
+            pid=project_id,
+            cid=chapter_id,
+        )
+        if active and not await _reap_stale_job(session, active, commit=False):
+            raise Conflict(
+                "a render is already in progress for this chapter",
+                details={
+                    "chapter_id": chapter_id,
+                    "render_job_id": str(active["id"]),
+                    "status": active["status"],
+                },
+            )
+        job = await fetch_one(
+            session,
+            """
+            INSERT INTO render_jobs
+                (project_id, chapter_id, job_type, status, attempt,
+                 idempotency_key, payload)
+            VALUES (:pid, :cid, 'render_from_scenes', 'queued', 1, :key,
+                    CAST(:payload AS JSONB))
+            RETURNING id
+            """,
+            pid=project_id,
+            cid=chapter_id,
+            # 这一条没有幂等键语义（成稿的输入是导演台推演出来的场景摘要，不是
+            # beat 规格）：每次点击就是想让作者再写一版，和「重出正文层」同义。
+            key=f"render_from_scenes:{uuid_module.uuid4()}",
+            payload=json_dumps(
+                {
+                    "beats_total": beats_total,
+                    "beats_done": 0,
+                    "target_word_count": target_word_count,
+                }
+            ),
+        )
+
+    job_id = str(job["id"])
+    task = asyncio.create_task(
+        _run_background_scene_render(project_id, chapter_id, job_id, target_word_count)
+    )
+    _BACKGROUND_RENDERS[job_id] = task
+    task.add_done_callback(lambda _t: _BACKGROUND_RENDERS.pop(job_id, None))
+    return job_id
+
+
+async def _run_background_scene_render(
+    project_id: str,
+    chapter_id: str,
+    job_id: str,
+    target_word_count: int | None = None,
+) -> None:
+    from app.db.session import SessionLocal
+
+    try:
+        async with SessionLocal() as background_session:
+            await _execute_scene_render(
+                background_session, project_id, chapter_id, job_id, target_word_count
+            )
+    except Exception:
+        logger.exception(
+            "scene render failed project=%s chapter=%s job=%s",
+            project_id, chapter_id, job_id,
+        )
+
+
+async def _execute_scene_render(
+    session: AsyncSession,
+    project_id: str,
+    chapter_id: str,
+    job_id: str,
+    target_word_count: int | None = None,
+) -> None:
+    """后台任务体：整章成稿 → 写当前版本 → 任务收尾（成功或失败都落库）。"""
+    from app.services import chapter_execution
+
+    async with transaction(session):
+        running = await fetch_one(
+            session,
+            "UPDATE render_jobs SET status = 'running', updated_at = now() "
+            "WHERE id = :jid AND status = 'queued' RETURNING id",
+            jid=job_id,
+        )
+    if not running:
+        return
+
+    try:
+        outcome = await chapter_execution._render_and_store_chapter_prose(
+            session, project_id, chapter_id
+        )
+    except asyncio.CancelledError:
+        # 作者点「终止」：`cancel_render_job` 已经把行写成 cancelled 并取消了
+        # 这个 task。这里只把半截状态回滚，不再改任务行——否则会盖掉终止记录。
+        await session.rollback()
+        raise
+    except BaseException as exc:  # noqa: BLE001 - 失败必须落到任务行上
+        await session.rollback()
+        await _mark_render_job_failed(session, project_id, job_id, f"scene_render_failed: {exc}")
+        raise
+
+    async with transaction(session):
+        # 用 `RETURNING` 判断有没有写成：作业被终止时行已是 cancelled，
+        # 这里不能把它改回 succeeded。
+        finished = await fetch_one(
+            session,
+            """
+            UPDATE render_jobs
+            SET status = 'succeeded', finished_at = now(), updated_at = now(),
+                payload = payload || CAST(:payload AS JSONB)
+            WHERE id = :jid AND status = 'running'
+            RETURNING id
+            """,
+            jid=job_id,
+            payload=json_dumps(
+                {
+                    "chapter_version_id": outcome["chapter_version_id"],
+                    "word_count": outcome["word_count"],
+                    "beats_done": outcome["beats_total"],
+                    "beats_total": outcome["beats_total"],
+                    "degraded": False,
+                }
+            ),
+        )
+    if finished is None:
+        logger.warning(
+            "scene render finished after the job was cancelled job=%s chapter=%s",
+            job_id, chapter_id,
+        )
+
+
 async def start_render_background(
     session: AsyncSession,
     project_id: str,
@@ -1461,6 +1616,12 @@ async def cancel_render_job(
     task = _BACKGROUND_RENDERS.pop(job_id, None)
     if task and not task.done():
         task.cancel()
+    # 场景成稿的取消要等被取消的那个 task 自己 `await` 到取消点（模型调用）
+    # 并把事务回滚掉，再放开时间：否则下一轮渲染会在同一个缓存 ctx 上
+    # 与还没退出的旧任务并发跑。源渲染的代码跑在无 await 的持久化段里，
+    # 取消是立即生效的，没有这个问题。
+    if cancelled.get("job_type") == "render_from_scenes" and task is not None:
+        await asyncio.wait({task}, timeout=5)
     return _job_view(cancelled)
 
 

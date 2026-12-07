@@ -427,12 +427,13 @@ export function Manuscript({
       // 这类章节的正文来自导演台的场景摘要，走「整章成稿」那一条出口。
       if (await usesTurnScenes()) {
         setNotice("正在把导演台推演出的场景一次渲染成整章正文……");
-        const done = await api.renderFromScenes(projectId, chapter.id);
-        await showRenderedVersion(done.chapter_version_id);
+        const started = await api.renderFromScenes(projectId, chapter.id);
+        const job = await waitForRender(started.render_job_id);
+        const target = await showRenderedVersion(job?.chapter_version_id ?? null);
         setNotice(
           mode === "rerender"
-            ? `已按 ${done.beats_total} 个场景重写出第 ${done.version ?? "新"} 版正文（${done.word_count} 字），旧版本保留为历史。`
-            : `已按 ${done.beats_total} 个场景成稿：第 ${done.version ?? "新"} 版，${done.word_count} 字。`,
+            ? `已按 ${started.beats_total} 个场景重写出第 ${target?.version ?? "新"} 版正文，旧版本保留为历史。`
+            : `已按 ${started.beats_total} 个场景成稿：第 ${target?.version ?? "新"} 版，${job?.word_count ?? target?.word_count ?? 0} 字。`,
         );
         onChanged();
         return;
@@ -1530,6 +1531,31 @@ export function Manuscript({
                   {latestReview.report.hard_passed ? "✅ 全部达标" : "❌ 存在违背"}
                 </b>
               </div>
+
+              {/* 把「被什么卡住」写出来。只说「存在违背」时，作者只能去翻长报告，
+                  而最常见的两种卡点（字数额度、模型故障降级）其实一句话就能点明。 */}
+              {(() => {
+                const checks = (latestReview.report.hard_checks ?? {}) as Record<string, any>;
+                const notes: string[] = [];
+                if (checks.model_degraded) {
+                  notes.push("本次审稿模型调用失败，用的是兜底分数——判定不可信，请重新校审");
+                }
+                const lengthCheck = checks.chapter_length;
+                if (lengthCheck && lengthCheck.in_range === false) {
+                  notes.push(
+                    `正文字数 ${lengthCheck.words} 字，不在 ${lengthCheck.accept_min}~${lengthCheck.accept_max} 字区间` +
+                      `（目标 ${lengthCheck.target_words ?? "—"} 字）`
+                  );
+                }
+                if (notes.length === 0) return null;
+                return (
+                  <ul className="plain-list small" style={{ margin: "2px 0 0", color: "var(--warn)" }}>
+                    {notes.map((note) => (
+                      <li key={note}>⚠️ {note}</li>
+                    ))}
+                  </ul>
+                );
+              })()}
 
               <div className="review-gate-metric">
                 <span className="muted">待修病灶项</span>

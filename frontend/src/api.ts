@@ -597,15 +597,15 @@ export const api = {
       `/api/projects/${projectId}/chapters/${chapterId}/render-jobs/${jobId}`,
     ),
   /**
-   * V3 章节的整章成稿：把导演台的场景摘要一次渲染成正文，写进当前版本。
-   * 这类章节在 `beats` 表里没有行，旧的分拍渲染无从下手。
+   * V3 章节的整章成稿：排一个任务，再把旧链路的轮询接口用起来。
+   *
+   * 这类章节在 `beats` 表里没有行，逐拍渲染无从下手；成稿本身要跑 30~60 秒，
+   * 所以走同一个 `render_jobs` 队列，进度、失败原因、终止都不用另做一套。
    */
   renderFromScenes: (projectId: string, chapterId: string) =>
     request<{
-      chapter_id: string;
-      chapter_version_id: string;
-      version: number | null;
-      word_count: number;
+      queued: boolean;
+      render_job_id: string;
       beats_total: number;
     }>(`/api/projects/${projectId}/chapters/${chapterId}/execution/render-from-scenes`, {
       method: "POST",

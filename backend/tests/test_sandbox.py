@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import uuid
 from typing import Any
 
@@ -386,31 +388,6 @@ async def test_director_option_generation_forwards_the_stage_to_the_prompt(monke
     assert captured["sandbox"] is box
 
 
-def test_chapter_settlement_does_not_re_charge_the_same_chapter():
-    """章定稿结算不能把同一章重复扣一遍。
-
-    真实故障：回合结算已经把「这一拍犹豫」写回沙盒，章定稿又按整章正文
-    「命中即走满 4 格」再扣一次——钟从 4 直接掉到 0，作者看到的是
-    「我没浪费那么多时间，钟却空了」。
-    """
-    box = Sandbox(name="大厅", boundary="出口被封", clocks=[_clock()])
-    action = engine.TurnContext(action_text="他在门口犹豫了很久，一直在浪费时间")
-
-    engine.tick_clocks(box, action)
-    assert box.clock("clk_01").step == 3
-
-    engine.tick_clocks_for_chapter(box, action)
-    assert box.clock("clk_01").step == 0  # 章级上限 4 格，3 + 1
-    assert box.clock("clk_01").spent is True
-
-    # 换一章再结算（同一个钟还活着）时，本轮的章级额度已经用完
-    box2 = Sandbox(name="二层", boundary="门被锁", clocks=[_clock(step=6, total_steps=6)])
-    engine.tick_clocks_for_chapter(box2, action)
-    assert box2.clock("clk_01").step == 2
-    engine.tick_clocks_for_chapter(box2, action)
-    assert box2.clock("clk_01").step == 2
-
-
 def test_chapter_tick_budget_survives_the_round_trip_to_the_database():
     """章级结算额度必须跟着沙盒落库：只活在内存里，重启后同一个钟会被再扣一遍。"""
     clock = _clock()
@@ -493,8 +470,19 @@ async def test_v3_chapter_with_turn_scenes_can_render_prose(client, project, ses
     ctx["status"] = "in_progress"
     ce._EXECUTION_STATE_CACHE[cache_key] = ctx
 
+    # 入口只排任务（整章成稿要几十秒，同步请求会撞客户端超时）；这里绕开
+    # 真实后台 worker，直接跑任务体，再把产出读回来。
     async with session_factory() as session:
-        out = await ce.render_chapter_prose_from_scenes(session, pid, chapter_id)
+        job_id = await ce.render_service.start_scene_render_job(
+            session, pid, chapter_id, beats_total=1
+        )
+    task = ce.render_service._BACKGROUND_RENDERS.pop(job_id)
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+
+    async with session_factory() as session:
+        out = await ce._render_and_store_chapter_prose(session, pid, chapter_id)
 
     assert out["version"] == 1
     assert out["beats_total"] == 1

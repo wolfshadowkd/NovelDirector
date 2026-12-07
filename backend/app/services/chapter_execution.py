@@ -66,7 +66,7 @@ from app.services.chapter_strategy import (
     summarize_strategy,
 )
 from app.services.cold_reader import run_cold_reader
-from app.services import chapter_draft, sandbox_store
+from app.services import chapter_draft, render as render_service, sandbox_store
 from app.services.chapter_committer import (
     commit_chapter_and_rollover,
     run_chapter_state_committer,
@@ -2117,15 +2117,17 @@ async def render_chapter_prose_from_scenes(
     user_id: str | None = None,
     target_word_count: int | None = None,
 ) -> dict[str, Any]:
-    """V3 章节的整章成稿：把导演台的场景摘要渲染成正文，写进当前版本。
+    """V3 章节的整章成稿：排一个渲染任务，渲染器把场景摘要写成正文。
 
     `finalize_chapter_quality_gate` 早就这么做（摘要一次渲染成整章），但它把
     渲染、Reviewer、Editor、冷读者、定稿全串在一条请求里。作者想在「正文与
     校审」页先看一眼稿子再决定改哪里时，唯一的按钮是旧 beat 链路的渲染，
     而 V3 章节没有 beats 行，它只会回 `chapter has no Beats to render`。
 
-    这里只做"成稿"这一段：渲染 + 落 `chapter_versions`（不判闸门、不定稿）。
-    之后照常点「触发全章校审」「定稿并入库」。
+    和旧渲染走同一个 `render_jobs` 队列与轮询接口（`job_type` 区分），原因：
+    整章成稿一次要 30~60 秒，同步 HTTP 请求在慢模型上会撞客户端超时；作者刷新
+    页面后也要能接回进度、能终止假死的任务。差别只在正文怎么生成——这里是
+    导演台的场景摘要一次成稿，旧渲染是逐 beat 生成。
     """
     cache_key = f"{project_id}:{chapter_id}"
     ctx = _EXECUTION_STATE_CACHE.get(cache_key)
@@ -2148,10 +2150,37 @@ async def render_chapter_prose_from_scenes(
         or 2500
     )
     ctx["target_word_count"] = word_target
+    job_id = await render_service.start_scene_render_job(
+        session,
+        project_id,
+        chapter_id,
+        beats_total=len(ctx["scene_summaries"]),
+        target_word_count=word_target,
+    )
+    return {
+        "queued": True,
+        "render_job_id": job_id,
+        "beats_total": len(ctx["scene_summaries"]),
+    }
+
+
+async def _render_and_store_chapter_prose(
+    session: AsyncSession,
+    project_id: str,
+    chapter_id: str,
+    user_id: str | None = None,
+    target_word_count: int | None = None,
+) -> dict[str, Any]:
+    """场景摘要 → 整章正文 → 当前版本。后台任务与同步路径共用。"""
+    cache_key = f"{project_id}:{chapter_id}"
+    ctx = _EXECUTION_STATE_CACHE.get(cache_key)
+    if not ctx:
+        await get_or_create_execution_context(session, project_id, chapter_id, user_id=user_id)
+        ctx = _EXECUTION_STATE_CACHE[cache_key]
+    if target_word_count:
+        ctx["target_word_count"] = int(target_word_count)
     ctx["prose_rendered"] = False
     prose = await _render_chapter_prose(session, ctx, user_id=user_id)
-
-    # 同一套落库路径：校审台、定稿读的都是 `is_current` 那一版。
     # 这一版还没过闸：与「一键精修」的中间稿同一个标记（`gate_status='draft'`），
     # 不能被下游当成已过闸的定稿版本。
     version = await _write_current_version(
@@ -3501,7 +3530,12 @@ async def reconcile_and_commit_chapter(
     #
     # 结算结果也写进 `chapters.annotations`：换舞台与回滚都要能回答「这一章
     # 在舞台上留下了什么」，只活在内存里等于丢。
-    if sandbox_record is not None:
+    if sandbox_record is not None and any(
+        sandbox_record.get(key) for key in ("found_clues", "clock_events", "trigger_events")
+    ):
+        # 只有真的留下了痕迹才落库。空结算每次定稿都会写一遍同一份 `{}`，
+        # 回滚读它时会把「什么都没发生」当成「回滚到这个点」，覆盖掉真正的
+        # 权威状态——一份空记录比没有记录更糟。
         sandbox = ctx.get("sandbox")
         if sandbox is not None:
             try:

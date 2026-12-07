@@ -9,6 +9,7 @@ from app.services import director as director_service
 from app.services import projects as project_service
 from app.services import working_state as working_state_service
 from app.services import chapter_execution as chapter_execution_service
+from app.services import render as render_service
 from app.schemas.execution_v3 import (
     ActorPreviewRequest,
     ActorPreviewResponse,
@@ -538,6 +539,19 @@ async def render_chapter_from_turn_scenes(
         user_id=str(user["id"]),
         target_word_count=(payload.target_word_count if payload else None),
     )
+
+
+@router.get("/chapters/{chapter_id}/execution/render-from-scenes/{job_id}")
+async def get_scene_render_job(
+    project_id: str,
+    chapter_id: str,
+    job_id: str,
+    session: SessionDep,
+    user: UserDep,
+) -> dict:
+    """轮询整章成稿任务：状态、进度、失败原因、产出的正文版本。"""
+    await project_service.get_project(session, project_id, str(user["id"]))
+    return await render_service.render_job_status(session, project_id, chapter_id, job_id)
 
 
 @router.post("/chapters/{chapter_id}/execution/commit-rollover")
