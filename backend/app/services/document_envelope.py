@@ -707,6 +707,16 @@ def run_layer1_validation(doc_type: DocType, data: dict[str, Any], is_patch: boo
     elif doc_type == "bible":
         chars = data.get("characters") or []
         char_ids = {c.get("character_id") for c in chars if isinstance(c, dict) and c.get("character_id")}
+        # 关系两端可以是人物，也可以是势力（「许安是规则司的人」）。只认角色
+        # 档案会让这四种合法关系被判成硬冲突，下游还被告知去「修」它——
+        # 修法只有两种：把势力 ID 改成某个角色 ID（凭空造出一段关系），
+        # 或整条关系删掉（丢掉角色与组织的关系）。这两种都是把对的改错。
+        faction_ids = {
+            f.get("faction_id")
+            for f in (data.get("factions") or [])
+            if isinstance(f, dict) and f.get("faction_id")
+        }
+        known_ids = char_ids | faction_ids
         rels = data.get("relationships") or []
         for idx, r in enumerate(rels):
             if isinstance(r, dict):
@@ -715,11 +725,11 @@ def run_layer1_validation(doc_type: DocType, data: dict[str, Any], is_patch: boo
                 cids = r.get("character_ids") or []
                 check_ids = cids if cids else ([pa, pb] if pa and pb else [])
                 for cid in check_ids:
-                    if cid and cid not in char_ids:
+                    if cid and cid not in known_ids:
                         issues.append(
                             AuditIssue(
                                 field_paths=[f"relationships.{r.get('relationship_id', f'rel_{idx}')}"],
-                                issue=f"人物关系引用的角色ID '{cid}' 不存在于角色档案列表中",
+                                issue=f"人物关系引用的角色/势力ID '{cid}' 不存在于角色档案与势力列表中",
                             )
                         )
     return issues

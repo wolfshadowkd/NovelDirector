@@ -38,6 +38,7 @@ from app.services.model_gateway import GatewayResponse, model_gateway
 from app.services.story_pressure import build_l2_block, next_available, validate_matrix
 from app.services.chapter_strategy import validate_convergence, validate_option_divergence
 from app.services.prompt_format import render_inline
+from app.services.relationship_views import resolve_relationship_parties
 
 logger = logging.getLogger("noveldirector.director_v3")
 
@@ -430,6 +431,9 @@ def build_director_user_prompt(
 
     # 5. 白名单
     char_whitelist = {c["character_id"]: c["name"] for c in characters_status}
+    # 静态关系里可能是「人物 ↔ 势力」：`character_ids` 里带势力 ID 会让导演
+    # 把它当成搭档角色，并照着填进 relationship_updates。喂给提示词前先收成人名。
+    rel_view = resolve_relationship_parties(relationships, bible)
     thread_whitelist = {
         (t.get("thread_id") or t.get("local_key")): t.get("name")
         for t in (architecture or {}).get("narrative_threads", [])
@@ -481,7 +485,7 @@ def build_director_user_prompt(
 ## 当前实时世界状态（RuntimeState 快照）
 - 当前地点与环境：{active_loc}
 - 出场及关联人物状态（含当前弧光阶段）：{render_inline(characters_status)}
-- 现有关系与道具：{render_inline({"relationships": relationships, "inventories": inventories})}
+- 现有关系与道具：{render_inline({"relationships": rel_view, "inventories": inventories})}
 - 各角色当前已知事实（fact_key）：{render_inline(knowledge_keys)}
 - 外部时钟压力：{render_inline(clock_pressure)}
 

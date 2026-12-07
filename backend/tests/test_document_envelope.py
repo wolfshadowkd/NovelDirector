@@ -445,3 +445,88 @@ async def test_apply_revision_timezone_and_flow(session_factory, sample_project,
         assert applied.data["story_premise"] == "修订后的新前提"
         assert applied.field_sources["story_premise"] == "user_edited"
 
+
+
+def test_relationship_between_a_character_and_a_faction_is_not_a_hard_conflict():
+    """「许安是规则司的人」是合法关系：势力 ID 不能让 Layer 1 判成硬冲突。
+
+    真实故障：Bible 里 `relationships.rel_09.party_b_id = "fac_01"`，而 `fac_01`
+    是规则司的 `faction_id`。校验只看角色档案，于是报「角色ID 不存在」，
+    修复节点被告知去改这个字段——只能改成某个角色 ID（凭空造一段关系）
+    或整条删掉（丢掉角色与组织的关系），两种都是把对的改错。
+    """
+    data = {
+        "characters": [
+            {"character_id": "char_xu_an", "name": "许安"},
+            {"character_id": "char_old_zhou", "name": "老周"},
+        ],
+        "factions": [{"faction_id": "fac_01", "name": "规则司"}],
+        "relationships": [
+            {
+                "relationship_id": "rel_09",
+                "party_a_id": "char_xu_an",
+                "party_b_id": "fac_01",
+                "relation_label": "隶属",
+            },
+            {
+                "relationship_id": "rel_10",
+                "party_a_id": "fac_01",
+                "party_b_id": "char_old_zhou",
+                "relation_label": "敌对",
+            },
+            {
+                "relationship_id": "rel_11",
+                "character_ids": ["char_xu_an", "char_old_zhou"],
+                "relation_label": "师徒",
+            },
+        ],
+    }
+    assert doc_service.run_layer1_validation("bible", data) == []
+
+
+def test_relationship_to_an_undeclared_entity_is_still_flagged():
+    """放宽到势力，不等于放宽到「谁都能写」：真不存在的 ID 仍然要报。"""
+    data = {
+        "characters": [{"character_id": "char_xu_an", "name": "许安"}],
+        "factions": [{"faction_id": "fac_01", "name": "规则司"}],
+        "relationships": [
+            {
+                "relationship_id": "rel_01",
+                "party_a_id": "char_xu_an",
+                "party_b_id": "fac_99",
+                "relation_label": "隶属",
+            }
+        ],
+    }
+    issues = doc_service.run_layer1_validation("bible", data)
+    assert len(issues) == 1
+    assert "fac_99" in issues[0].issue
+    assert issues[0].field_paths == ["relationships.rel_01"]
+
+
+def test_director_relationships_resolve_faction_parties_by_name():
+    """导演台的关系双人组要是人物：势力一方换成它的名字。
+
+    不换的话，含势力的静态关系（「许安隶属规则司」）会被当成两个 `char_*`
+    摆到导演面前，导演照着写 `relationship_updates.character_ids` 时会填内存主键，
+    渲染器把 `fac_01` 当成专有名词抄进正文。
+    """
+    from app.services.relationship_views import resolve_relationship_parties
+
+    bible = {
+        "characters": [
+            {"character_id": "char_xu_an", "name": "许安"},
+            {"character_id": "char_old_zhou", "name": "老周"},
+        ],
+        "factions": [{"faction_id": "fac_01", "name": "规则司"}],
+    }
+    rels = [
+        {"character_ids": ["char_xu_an", "fac_01"], "relation_type": "member"},
+        {"character_ids": ["char_xu_an", "char_old_zhou"], "relation_type": "mentor"},
+    ]
+    out = resolve_relationship_parties(rels, bible)
+    # 人际关系原样保留，作者与导演看到的仍是两个角色。
+    assert out[1] == rels[1]
+    # 人物 + 势力：`character_ids` 只留真正的人，势力换成它的中文名放进 `party`。
+    assert out[0]["character_ids"] == ["char_xu_an"]
+    assert out[0]["party"] == "许安 — 规则司（member）"
