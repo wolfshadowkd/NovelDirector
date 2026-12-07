@@ -33,10 +33,41 @@ class ForeshadowOp(BaseModel):
         return v
 
 
+#: 槽位的中文说法。模型经常不写 W1~W4 代号，而是把原则 8 里的描述抄进
+#: contract_slots（实测："机制使用"、"代价兑现"、"再来一次的欲望"），Literal
+#: 校验直接整份报废。这里按语义归一到代号——闸门本来也只关心"覆盖了哪个槽位"。
+_SLOT_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("W2", ("机制", "金手指", "能力显形", "异象")),
+    ("W3", ("代价", "选择", "付出", "失去")),
+    ("W4", ("钩子", "倒计时", "悬念", "时间压力")),
+    ("W1", ("威胁", "首屏", "坏结果", "危机")),
+)
+
+
+def _coerce_contract_slots(raw: Any) -> list[str]:
+    """把模型给的槽位标注归一成 W1~W4；认不出的丢弃，而不是整份蓝图报废。"""
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        token = item.strip()
+        if not token:
+            continue
+        code = next((c for c in ("W1", "W2", "W3", "W4") if token.upper().startswith(c)), None)
+        if code is None:
+            code = next((c for c, words in _SLOT_ALIASES if any(w in token for w in words)), None)
+        if code and code not in out:
+            out.append(code)
+    return out
+
+
 class ChapterWaypoint(BaseModel):
     waypoint_id: str
     order: int = Field(ge=1)
-    objective: str = Field(min_length=4, max_length=150)
+    #: 路标要写「一处岔口 + 它迫使人做的选择」，150 字经常装不下这句选择。
+    objective: str = Field(min_length=4, max_length=200)
     tone_checkpoint: Optional[str] = None
     unlocks_timeline_guard: Optional[str] = None
     foreshadow_op: Optional[ForeshadowOp] = None
@@ -58,6 +89,8 @@ class ChapterWaypoint(BaseModel):
                         "note": fop.strip(),
                     },
                 }
+            if "contract_slots" in v:
+                v = {**v, "contract_slots": _coerce_contract_slots(v.get("contract_slots"))}
         return v
 
 

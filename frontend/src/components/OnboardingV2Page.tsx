@@ -171,7 +171,7 @@ const STEPS: {
     title: "规划与建书",
     hint: "战略架构与章节路标",
     heading: "6. 战略架构、章节路标与建书",
-    desc: "推演全书因果链、单元剧情弧与章节必达路标（Blueprint v3.0）。规划完成后自动受控增量同步圣经，并确定性初始化运行时状态机进入导演台。",
+    desc: "推演全书因果链、单元剧情弧，以及每章里真实存在的岔口（Blueprint v3.0）。规划完成后自动受控增量同步圣经，并确定性初始化运行时状态机进入导演台。",
   },
 ];
 
@@ -1569,27 +1569,15 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
       });
       setBiblePatch(syncRes.patch);
       setSyncedBible(syncRes.updated_bible);
-
-      // 升级为结构性契约
-      const baseToUpgrade = baselineContract;
-      if (baseToUpgrade) {
-        const upgradeRes = await api.upgradeStructuralContractV2(id, {
-          baseline_contract: baseToUpgrade as unknown as Record<string, unknown>,
-          architecture: arch as unknown as Record<string, unknown>,
-          plan: currentPlan as unknown as Record<string, unknown>,
-          bible: syncRes.updated_bible,
-          new_character_guards: syncRes.new_character_guards,
-        });
-        setStructuralContract(upgradeRes.contract);
-        await persist(
-          {
-            contract: upgradeRes.contract,
-            synced_bible: syncRes.updated_bible,
-            bible_patch: syncRes.patch,
-          },
-          5,
-        );
-      }
+      // 契约不再做「基础 → 结构性」二次升级：新契约是八类行为规则，
+      // 圣经增量只能改圣经，不能顺手重写规则。同步结果单独落盘即可。
+      await persist(
+        {
+          synced_bible: syncRes.updated_bible,
+          bible_patch: syncRes.patch,
+        },
+        5,
+      );
     } catch (e) {
       console.warn("Bible sync or structural contract upgrade failed:", e);
     }
@@ -2964,9 +2952,9 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                   status={plan ? "done" : archConfirmed ? "active" : "locked"}
                   summary={
                     plan
-                      ? `${plan.volume_title} · ${plan.chapters.length} 章 · 每章 2~4 个必达路标`
+                      ? `${plan.volume_title} · ${plan.chapters.length} 章 · 每章 2~4 处可撞上的岔口`
                       : archConfirmed
-                        ? "围绕开篇单元规划前三章的必达路标、回合预算与章末钩子"
+                        ? "围绕开篇单元规划前三章的岔口、回合预算与章末钩子"
                         : "需先在 6A 确认战略架构"
                   }
                   open={stage6 === "plan"}
@@ -2981,8 +2969,8 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                   {!plan && archConfirmed && (
                     <div style={{ display: "grid", gap: 12, justifyItems: "start" }}>
                       <div className="ob-empty-hint">
-                        废除固定 7 Beat 微剧本：围绕开篇单元规划 2~4 个必达路标、动态回合预算、
-                        导演自由发挥空间与章末收敛钩子。
+                        废除固定 7 Beat 微剧本：围绕开篇单元规划 2~4 处可撞上的岔口、动态回合预算、
+                        导演自由发挥空间与章末收敛钩子。路标不是必答题——作者可以一条都不走。
                       </div>
                       <button
                         className="primary"
@@ -3117,7 +3105,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
 
                                 {Array.isArray(ch.waypoints) && ch.waypoints.length > 0 && (
                                   <>
-                                    <h5>📍 必达路标（取代固定 Beat）</h5>
+                                    <h5>📍 可撞上的岔口（不是必答题）</h5>
                                     <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                                       {ch.waypoints.map((wp: any, wIdx: number) => (
                                         <div
@@ -3464,7 +3452,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                           {busy === "finalize" ? "正在同步设定并建书..." : "确认并建书 →"}
                         </button>
                         <span className="ob-note">
-                          {structuralContract ? "结构性契约已增量升级" : "基础契约就绪"}
+                          {structuralContract ? "历史契约（旧结构，只读）" : "基础契约就绪"}
                           {" · 运行时状态机版本 0 待初始化"}
                         </span>
                       </div>

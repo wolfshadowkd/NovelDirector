@@ -34,8 +34,6 @@ from app.schemas.contracts import (
     SetupStateUpdate,
 )
 from app.schemas.genesis import GenesisGenerateResponse, GenesisProblem, GenesisView
-from app.schemas.contract_v2 import CharacterVoiceGuard, StoryContractV2
-from app.services import contract_v2 as contract_v2_service
 from app.services import bible_sync as bible_sync_service
 from app.services import runtime_state as runtime_state_service
 from app.schemas.opening_conditions import (
@@ -1105,52 +1103,6 @@ async def sync_bible_patch(
         "patch": patch.model_dump(mode="json"),
         "updated_bible": updated_bible.model_dump(mode="json"),
         "new_character_guards": [g.model_dump(mode="json") for g in new_char_guards],
-    }
-
-
-class UpgradeStructuralContractRequest(BaseModel):
-    baseline_contract: dict[str, Any]
-    architecture: dict[str, Any]
-    plan: dict[str, Any]
-    bible: dict[str, Any] | None = None
-    new_character_guards: list[dict[str, Any]] | None = None
-
-
-@router.post("/projects/{project_id}/contract/v2/upgrade-structural")
-async def upgrade_structural_contract_v2(
-    project_id: str,
-    payload: UpgradeStructuralContractRequest,
-    session: SessionDep,
-    user: UserDep,
-) -> dict[str, Any]:
-    """Contract v2.0 升级为结构性契约。"""
-    await project_service.get_project(session, project_id, str(user["id"]))
-
-    baseline = StoryContractV2.model_validate(payload.baseline_contract)
-    new_guards = (
-        [CharacterVoiceGuard.model_validate(g) for g in payload.new_character_guards]
-        if payload.new_character_guards
-        else []
-    )
-
-    structural = contract_v2_service.upgrade_to_structural_contract(
-        baseline=baseline,
-        bible_v1=payload.bible,
-        architecture=payload.architecture,
-        plan=payload.plan,
-        new_char_guards=new_guards,
-    )
-
-    s_dump = structural.model_dump(mode="json")
-    try:
-        await contract_document_service.write_raw_contract_document(
-            session, project_id, s_dump
-        )
-    except Exception as exc:
-        logger.warning("Failed to auto-persist structural contract: %s", exc)
-
-    return {
-        "contract": s_dump,
     }
 
 

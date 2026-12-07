@@ -772,6 +772,7 @@ async def generate_director_options_v3(
     target_arc_id: str | None = None,
     strategy_block: str = "",
     convergence: ConvergenceState | None = None,
+    sandbox: Any = None,
 ) -> DirectorOptionsOutputV3:
     """生成 Director v3.0 三大差异化推进方案。
 
@@ -798,6 +799,7 @@ async def generate_director_options_v3(
         target_arc_id=target_arc_id,
         chapter_pressure=chapter_pressure,
         strategy_block=strategy_block,
+        sandbox=sandbox,
     )
 
     # `response` 必须在 try 之外初始化：`chat_completion` 抛异常时它从未赋值，

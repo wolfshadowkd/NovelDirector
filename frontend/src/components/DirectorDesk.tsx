@@ -17,7 +17,7 @@ import { Badge, Card, Empty, errorText, Spinner } from "./ui";
 /** 闸门失败时 `details.failed_checks` 里的人话标签。
  *
  * 必须与后端 `quality/gate.py` 的 `CHECKLIST` 一一对应：标签写错不会报错，
- * 只会让作者对着「必达路标必须全部兑现」去找一个根本不存在的路标问题。
+ * 只会让作者对着「路标必须全部兑现」去找一个根本不存在的路标问题。
  */
 const CHECK_LABEL: Record<string, string> = {
   C1_hook: "章末要知道「下一步有什么危险、还有多久」",
@@ -31,7 +31,7 @@ const CHECK_LABEL: Record<string, string> = {
   C9_leak: "没有提前透露禁区的真相",
   C10_length: "字数落在目标区间内（目标 ±10%，代码数出来的）",
   // 旧报告里的历史 check_id，保留以免老数据渲染成空白
-  C2_waypoints: "必达路标必须全部兑现",
+  C2_waypoints: "（旧报告）路标必须全部兑现",
   C3_exit_hook: "章末钩子必须落地",
   C6_no_repeat: "不得重演已演过的拍",
   C7_metrics: "字数与事件密度达标",
@@ -2285,7 +2285,7 @@ export function DirectorDesk({
                         {/* 强类型状态增量 */}
                         {opt.state_deltas?.fulfills_waypoint_ids && opt.state_deltas.fulfills_waypoint_ids.length > 0 && (
                           <div style={{ fontSize: "12px", color: "var(--good)", marginBottom: "10px" }}>
-                            🎯 <b>将达成路标：</b> {opt.state_deltas.fulfills_waypoint_ids.join(", ")}
+                            🎯 <b>可能撞上的岔口：</b> {opt.state_deltas.fulfills_waypoint_ids.join(", ")}
                           </div>
                         )}
 
@@ -2331,11 +2331,11 @@ export function DirectorDesk({
         </Card>
       </div>
 
-      {/* ------------------------------------------------ 右栏：必达路标与推进状态 */}
+      {/* ------------------------------------------------ 右栏：本章的岔口与推进状态 */}
       <aside className="desk-col desk-right">
         <Card
-          title="本章必达路标清单"
-          subtitle="大纲规划的核心航标与达成状态"
+          title="本章的岔口"
+          subtitle="这一章里真实存在、可以被撞上的麻烦；没走到不是缺陷"
           actions={
             <button className="ghost small" onClick={loadExecutionContext} disabled={execLoading}>
               刷新
@@ -2343,7 +2343,7 @@ export function DirectorDesk({
           }
         >
           {(!execCtx || (!execCtx.completed_waypoints?.length && !execCtx.pending_waypoints?.length)) ? (
-            <Empty>暂无路标数据，章节蓝图加载完成后将展示必达航标。</Empty>
+            <Empty>暂无岔口数据，章节蓝图加载完成后将展示这一章可以撞上的麻烦。</Empty>
           ) : (
             <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
               {execCtx.completed_waypoints?.map((wp, idx) => (
@@ -2358,7 +2358,7 @@ export function DirectorDesk({
                   }}
                 >
                   <div style={{ display: "flex", alignItems: "center", gap: "6px", marginBottom: "4px" }}>
-                    <Badge tone="good">路标 {wp.order || idx + 1} · 已达成</Badge>
+                    <Badge tone="good">岔口 {wp.order || idx + 1} · 已撞上</Badge>
                     <span style={{ fontWeight: 600, color: "var(--good)" }}>{wp.objective}</span>
                   </div>
                   {wp.tone_checkpoint && (
@@ -2385,7 +2385,7 @@ export function DirectorDesk({
                   }}
                 >
                   <div style={{ display: "flex", alignItems: "center", gap: "6px", marginBottom: "4px" }}>
-                    <Badge tone="neutral">路标 {wp.order || idx + 1} · 推进中</Badge>
+                    <Badge tone="neutral">岔口 {wp.order || idx + 1} · 还没撞上</Badge>
                     <span style={{ fontWeight: 600 }}>{wp.objective}</span>
                   </div>
                   {wp.tone_checkpoint && (

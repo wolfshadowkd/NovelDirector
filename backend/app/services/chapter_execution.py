@@ -372,7 +372,7 @@ async def _restore_previous_chapter_state(
     restored.chapter_no = int(chapter_no)
     restored.beat_no = 0
 
-    # `current_chapter_waypoints` 是**本章**的必达清单，不是全书进度。
+    # `current_chapter_waypoints` 是**本章**的岔口清单（可撞上也可错过），不是全书进度。
     # 不清掉的话，第 2 章会继承第 1 章那几条（真实库里是 fulfilled=False 的
     # `ch1_wp_*`），于是 Director 会把「上一章该做的事」当成这一章的任务再写一遍。
     # 这里只清空，真正的清单由 `get_or_create_execution_context` 按本章蓝图重新播种。
@@ -523,6 +523,17 @@ def _dedupe_waypoints(ctx: dict[str, Any]) -> None:
         ctx["pending_waypoints"] = kept
 
 
+def _sync_sandbox(ctx: dict[str, Any], stage: Any) -> None:
+    """把刚读到的舞台同步进缓存。
+
+    `stage is None` 只表示「这一刻没有读到舞台」（旧项目 / 暂时读不到），
+    不能拿它擦掉缓存里已经确认过的舞台——否则一次读库抖动就会让导演台
+    退回按章节目标推演。
+    """
+    if stage is not None:
+        ctx["sandbox"] = stage
+
+
 async def get_or_create_execution_context(
     session: AsyncSession,
     project_id: str,
@@ -637,7 +648,7 @@ async def get_or_create_execution_context(
         # L3 草稿检查点：候选稿（选项 / 正文 / 账本）也要跨进程存活。
         # 只补空位，不会盖掉刚按定稿快照恢复出来的状态。
         await chapter_draft.load(ctx, session, chapter_id)
-        ctx.setdefault("sandbox", stage)
+        _sync_sandbox(ctx, stage)
 
     # 节拍账本：从 turn_history 派生，不单独持久化——两处存必然漂移。
     # 断点恢复后 turn_history 已回填，这里重建出的账本与断点前一致。
@@ -646,6 +657,10 @@ async def get_or_create_execution_context(
     # 界面就会显示 `char_protagonist` 和 300 字的整段摘要。
     _beat_ledger_for(ctx)
     ctx.setdefault("state_version", 0)
+    # 舞台可能在章节打开之后才被确认（作者在另一个 tab 里点了「确认舞台」）。
+    # 缓存里的 `sandbox=None` 只代表「当时还没有」，不是结论——不刷新的话，
+    # 导演台会一直说这本书没有舞台，直到进程重启。
+    _sync_sandbox(ctx, stage)
     # 策略与锚点池是上下文的不变量：任何入口打开章节都先保证它们存在。
     ensure_chapter_strategy(ctx)
 
@@ -1431,6 +1446,10 @@ async def generate_director_turn_options(
         ctx["current_options"] = [opt.model_dump(mode="json") for opt in options]
         # 这一批成功了，上一次失败的提示必须清掉，否则界面会一直挂着旧错误。
         ctx["option_generation_error"] = ""
+        # 方案本身也要跨重启存活：一次构思要花几分钟模型调用，刷新一下页面
+        # 就丢掉整批方案，比丢一拍更亏。断点里本来就有 `current_options`，
+        # 生成成功就写一次（失败只告警，不影响这次请求返回）。
+        await _persist_checkpoint(session, project_id, chapter_id, ctx)
         if not fut.done():
             fut.set_result(True)
         return options

@@ -104,6 +104,38 @@ def test_chapter_waypoint_coerces_string_foreshadow_op_and_short_objective():
     assert wp.foreshadow_op.action == "plant"
 
 
+def test_chapter_waypoint_normalises_slot_labels_the_model_writes_in_chinese():
+    """模型会把原则 8 的描述抄进 contract_slots（实测：「机制使用」「代价兑现」）。
+
+    这些不是 W1~W4 代号，旧的 Literal 校验会让整份蓝图报废，作者只能重新生成。
+    现在按语义归一；认不出的丢掉，但不影响其余字段。
+    """
+    wp = ChapterWaypoint.model_validate({
+        "waypoint_id": "wp_01",
+        "order": 1,
+        # 岔口 + 它迫使人做的选择，经常超过旧上限 150 字
+        "objective": "石碑归零后陆鸣必须在原地接受标记和转身跑向回廊之间选，代价是撞翻传单桌" * 5,
+        "contract_slots": ["机制使用", "代价兑现", "W4（带倒计时的钩子）", "再来一次的欲望"],
+    })
+    assert wp.contract_slots == ["W2", "W3", "W4"]
+    assert len(wp.objective) > 150
+
+
+def test_books_without_a_mechanism_are_not_forced_to_show_one():
+    """没有力量体系、没有关键道具的书，不该被要求第一章「机制显形」。"""
+    from app.services.arc_blueprint import build_arc_blueprint_prompt
+
+    system, user = build_arc_blueprint_prompt(
+        kernel={},
+        bible={"characters": [{"character_id": "c1", "name": "张三"}]},
+        genesis={},
+        contract={},
+        architecture={},
+    )
+    assert "W2 也必填" not in user
+    assert "W2" in system  # 槽位定义还在，只是本书不要求
+
+
 def test_narrative_architecture_v2_1_validation():
     char_arcs = [
         CharacterArcPlan(

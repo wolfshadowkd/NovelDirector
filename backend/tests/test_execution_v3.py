@@ -734,3 +734,64 @@ async def test_generate_director_turn_options_concurrent_lock(sample_chapter_blu
         assert call_count == 1
 
 
+
+
+@pytest.mark.asyncio
+async def test_generated_options_are_written_to_the_checkpoint(
+    sample_chapter_blueprint, sample_runtime_state
+):
+    """一次构思要花几分钟模型调用：刷新页面不该把整批方案丢掉。
+
+    真实故障：方案生成成功后只写进了进程内缓存，进程一重启（后端 --reload、
+    崩溃、重启服务）就什么都不剩，作者要再等一次完整的模型调用。
+    """
+    from unittest.mock import AsyncMock, patch
+
+    from app.services.chapter_execution import (
+        _EXECUTION_STATE_CACHE,
+        _IN_FLIGHT_OPTION_GENERATIONS,
+        generate_director_turn_options,
+    )
+    from app.services.director_v3 import _fallback_director_options
+
+    project_id, chapter_id = "test_p_persist", "test_c_persist"
+    cache_key = f"{project_id}:{chapter_id}"
+    _EXECUTION_STATE_CACHE[cache_key] = {
+        "project_id": project_id,
+        "chapter_id": chapter_id,
+        "chapter_no": 1,
+        "working_title": "第一章",
+        "blueprint": sample_chapter_blueprint,
+        "runtime_state": sample_runtime_state,
+        "contract": {},
+        "bible": {},
+        "architecture": {},
+        "current_turn": 1,
+        "estimated_turns": 3,
+        "target_word_count": 2500,
+        "current_chars": 0,
+        "pending_waypoints": [],
+        "completed_waypoints": [],
+        "freedom_space": "自由设计",
+        "exit_hook": {},
+        "current_options": [],
+        "turn_history": [],
+        "full_prose": "",
+        "status": "in_progress",
+    }
+    _IN_FLIGHT_OPTION_GENERATIONS.clear()
+
+    fake_persist = AsyncMock()
+    with patch("app.services.chapter_execution._persist_checkpoint", fake_persist):
+        with patch(
+            "app.services.chapter_execution.generate_director_options_v3",
+            AsyncMock(return_value=_fallback_director_options(sample_chapter_blueprint, current_turn=1)),
+        ):
+            options = await generate_director_turn_options(AsyncMock(), project_id, chapter_id)
+
+    assert len(options) == 3
+    fake_persist.assert_awaited_once()
+    saved_ctx = fake_persist.await_args.args[3]
+    assert len(saved_ctx["current_options"]) == 3
+
+    _EXECUTION_STATE_CACHE.pop(cache_key, None)

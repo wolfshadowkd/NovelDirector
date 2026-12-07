@@ -1626,21 +1626,6 @@ export const api = {
       { method: "POST", body: JSON.stringify(payload) },
     ),
 
-  upgradeStructuralContractV2: (
-    projectId: string,
-    payload: {
-      baseline_contract: Record<string, unknown>;
-      architecture: Record<string, unknown>;
-      plan: Record<string, unknown>;
-      bible?: Record<string, unknown> | null;
-      new_character_guards?: import("./types").CharacterVoiceGuard[] | null;
-    },
-  ) =>
-    request<{ contract: import("./types").StoryContractV2 }>(
-      `/api/projects/${projectId}/contract/v2/upgrade-structural`,
-      { method: "POST", body: JSON.stringify(payload) },
-    ),
-
   confirmContractStep: (
     projectId: string,
     contract: Record<string, unknown>,

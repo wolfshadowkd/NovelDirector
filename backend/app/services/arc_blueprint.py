@@ -65,6 +65,8 @@ ARC_PLANNER_SYSTEM_PROMPT = """你是商业网络小说系统的单元剧情弧�
    - 聚焦路标与钩子设计：思考过程紧扣各章核心战略目标、章末钩子与推进边界，上限控制在 2000~3500 字以内，严禁脑内大段复述上游架构背景。
    - 严禁提前起草完整 JSON：严禁在思考过程中提前编写完整 JSON 蓝图草稿或伪代码；路标清晰即定案收敛并结束思考（输出 </think>），直接全力输出合法规范 JSON。
 8. 开篇三章契约（arc_01 专属，必须用 waypoint.contract_slots 标注，缺项即作废）：
+   - contract_slots 只能填 W1 / W2 / W3 / W4 这四个英文代号（一个路标可填多个），
+     不许写「机制使用」「代价兑现」这类中文描述。
    - 第 1 章（留存章），estimated_turns 必须 ≥3：
      W1 首屏 300 字内出现"已发生的坏结果"或"正在倒计时的威胁"，必须是具体可感物，
         不得是"气氛不对""隐隐不安"。
@@ -113,11 +115,11 @@ ARC_PLANNER_SYSTEM_PROMPT = """你是商业网络小说系统的单元剧情弧�
         {
           "waypoint_id": "wp_1_1",
           "order": 1,
-          "objective": "string（25~50字，写这一章里的一处岔口或可触发事件与它迫使人做的选择，不写「必须达成」；作者可以完全不走这条）",
+          "objective": "string（≤80字，写这一章里的一处岔口或可触发事件与它迫使人做的选择，不写「必须达成」；作者可以完全不走这条）",
           "tone_checkpoint": "string | null（本路标需体现的风格/幽默反差/情绪张力提示）",
           "unlocks_timeline_guard": null,
           "foreshadow_op": null,
-          "contract_slots": ["W1（仅第 1~3 章需要；W1/W2/W3/W4 见原则 8）"]
+          "contract_slots": ["W1"]
         }
       ],
       "pressure": {
@@ -237,6 +239,7 @@ def build_arc_blueprint_prompt(
     # 2026-11-24 实测：模型连着两次在第 1 章规划 W2，闸门拒收，14.7 分钟白跑
     # 一次 422。闸门用的就是这套关键词匹配，那就把同一个结论直接写进提示词。
     mechanism_words = _mechanism_keywords(bible)
+    mechanism_present = bool(mechanism_words)
     locked_guards = _locking_guards(contract, mechanism_words)
     lock_note = ""
     if locked_guards:
@@ -265,7 +268,9 @@ def build_arc_blueprint_prompt(
     # 闸门判据直接抄给模型。这些规则原本只存在于 `check_opening_contract()` 里，
     # 模型看不到，只能靠系统提示词的抽象描述去猜「钩子里要有时间压力」到底算不算。
     # 2026-11-24 的实测输出就是「危险即将爆发」——读起来像有压力，正则匹配不上。
-    slots = "W1、W3、W4" + ("（机制已解锁，W2 也必填）" if not locked_guards else "")
+    slots = "W1、W3、W4" + (
+        "（机制已解锁，W2 也必填）" if mechanism_present and not locked_guards else ""
+    )
     gate_checklist = (
         "\n\n## 开篇契约自检清单（任一条不满足，整份蓝图会被拒收）\n"
         f"- 第 1 章 waypoints 的 contract_slots 必须覆盖 {slots}。\n"
@@ -547,7 +552,10 @@ def _opening_gate_errors(
 ) -> list[str]:
     """开篇三章契约的违规清单；空列表表示可以进 Director。"""
     keywords = _mechanism_keywords(bible)
-    visible = _mechanism_visible(contract, keywords)
+    # 书里根本没有核心机制（无力量体系、无关键道具）时 W2 不适用：
+    # `_mechanism_visible` 在没有关键词时返回 True，直接拿它当判据会要求
+    # 一本纯现实向的书在第一章「机制显形」。
+    visible = bool(keywords) and _mechanism_visible(contract, keywords)
     return check_opening_contract(
         bp_obj,
         mechanism_visible=visible,

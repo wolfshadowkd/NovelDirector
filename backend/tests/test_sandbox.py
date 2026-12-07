@@ -322,3 +322,64 @@ def test_director_prompt_without_sandbox_keeps_old_behaviour():
     )
     assert "当前舞台（局势，不是大纲）" not in prompt
     assert "舞台规则（本回合必须遵守）" not in prompt
+
+
+def test_cached_chapter_context_picks_up_a_sandbox_confirmed_later():
+    """舞台在章节打开之后才确认时，缓存里的 None 不能把它挡住。
+
+    真实故障：作者先打开导演台（缓存 ctx.sandbox=None），再去沙盒页确认舞台，
+    回到导演台仍然显示「这本书还没有舞台」——只有重启进程才恢复。
+    """
+    from app.services.chapter_execution import _sync_sandbox
+
+    box = Sandbox(name="一层大厅", boundary="离开大厅就会被做成家具")
+    ctx: dict[str, Any] = {"sandbox": None}
+
+    _sync_sandbox(ctx, box)
+    assert ctx["sandbox"] is box
+
+    # 一次读库抖动 / 旧项目读到 None，不能擦掉已经确认过的舞台。
+    _sync_sandbox(ctx, None)
+    assert ctx["sandbox"] is box
+
+
+@pytest.mark.asyncio
+async def test_director_option_generation_forwards_the_stage_to_the_prompt(monkeypatch):
+    """真实故障：导演台把 sandbox 传给 generate_director_options_v3，函数签名里没有，
+    整批方案直接 TypeError，页面只剩「方案没生成出来」。
+
+    这里只验一条：舞台一路传到提示词构建函数。提示词内容本身由
+    `test_director_prompt_describes_the_stage_not_a_chapter_plan` 覆盖。
+    """
+    from unittest.mock import AsyncMock
+
+    from app.services import director_v3
+
+    captured: dict[str, Any] = {}
+
+    class _Stop(Exception):
+        pass
+
+    def fake_build(**kwargs: Any) -> str:
+        captured.update(kwargs)
+        raise _Stop("stop after prompt build")
+
+    monkeypatch.setattr(director_v3, "build_director_user_prompt", fake_build)
+    monkeypatch.setattr(
+        director_v3.model_gateway, "chat_completion", AsyncMock(return_value=None)
+    )
+
+    box = Sandbox(name="一层大厅", boundary="离开大厅就会被做成家具")
+    with pytest.raises(_Stop):
+        await director_v3.generate_director_options_v3(
+            session=AsyncMock(),
+            chapter_no=1,
+            chapter_title="一章",
+            current_turn=1,
+            estimated_turns=3,
+            chapter_blueprint={"chapter_no": 1, "waypoints": [], "exit_hook": {}},
+            runtime_state={},
+            contract={},
+            sandbox=box,
+        )
+    assert captured["sandbox"] is box

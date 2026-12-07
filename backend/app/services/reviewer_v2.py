@@ -71,7 +71,7 @@ REVIEWER_SYSTEM_PROMPT = """你是商业网络小说资深主编（Chief Reviewe
 4. payoff_and_tension：本章节的冲突张力、爽点/反转或羁绊推进是否扎实。
 5. character_voice_and_ooc：各角色台词与行为是否符合其语言指纹，有无千人一面或叫出内部代号（如C1/C2）。
 6. pov_consistency：视角是否稳定在主视角人物身上，无上帝视角跳切。
-7. contract_and_waypoint_check：是否完整踩中本章所有路标（waypoints），有无提前剧透禁区或违背时间线禁区。
+7. contract_and_waypoint_check：正文是否落在本章的局势与契约里。路标是可走的岔口，作者一条都没走不算失败；但正文不能与已声明的岔口互相矛盾（例如岔口写的是「没接传单」，正文却写了接）。有无提前剧透禁区或违背时间线禁区。
 
 ## 思考收敛硬约束（Thinking Discipline）
 在输出诊断前，请在思考阶段聚焦核心病灶，严格执行以下收敛约束：
@@ -91,7 +91,7 @@ REVIEWER_SYSTEM_PROMPT = """你是商业网络小说资深主编（Chief Reviewe
     "character_voice_and_ooc": "integer (0~10)",
     "pov_consistency": "integer (0~10)"
   },
-  "contract_violations": ["string（违背时间线、剧透禁区、出现内部代号或遗漏路标的问题，无则 []）"],
+  "contract_violations": ["string（违背时间线、剧透禁区、出现内部代号，或正文与已声明的岔口矛盾，无则 []）"],
   "repeated_cliches_detected": ["string（文中出现次数过多导致审美疲劳的词句，如“惊疑x6”）"],
   "actionable_fix_instructions": ["string（给修稿编辑的明确、可执行修改指令；若 overall_pass 为 true 则 []）"]
 }"""
@@ -183,7 +183,7 @@ async def run_reviewer_v2(
     user_prompt = f"""## 本章规划与契约基准
 - 章节目标：{bp_dict.get('chapter_goal', '')}
 - 预期章末钩子：{render_inline(exit_hook)}
-- 本章必达路标清单：
+- 本章可以撞上的岔口（作者可能一条都没走；没走到不算失败，只作为「这段戏有没有落在局势里」的参照）：
 {chr(10).join(wp_list)}
 - 文风要求：{'; '.join(tone_rules)}
 - 禁用八股与套话：{', '.join(banned_jargon)}
@@ -416,7 +416,7 @@ async def run_reviewer_v3(
     user_prompt = f"""## 本章规划
 - 章节目标：{bp_dict.get('chapter_goal', '')}
 - 预期章末钩子：{render_inline(exit_hook)}
-- 本章必达路标：
+- 本章可以撞上的岔口（不是必答题；作者可能一条都没走，没走到不算失败）：
 {wp_list or "- （无）"}
 - 人称视角要求：{pov_check}
 
