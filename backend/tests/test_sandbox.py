@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import uuid
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 import sqlalchemy as sa
@@ -504,3 +505,46 @@ async def test_v3_chapter_with_turn_scenes_can_render_prose(client, project, ses
         assert "传单" in row["content"]
 
     ce._EXECUTION_STATE_CACHE.pop(cache_key, None)
+
+
+def test_draft_load_restores_where_the_author_stopped():
+    """草稿恢复要带回「演到第几拍」与场景摘要、策略、锚点。
+
+    真实故障：`load()` 的恢复清单漏了 `current_turn` / `scene_summaries` /
+    `anchor_pool`——断点里明明存着，重启后导演台却回到第 1 回合，作者已经
+    推演过的几场在界面上全部消失。
+    """
+    import asyncio
+
+    from app.services import chapter_draft
+
+    checkpoint = {
+        "current_turn": 3,
+        "completed_turn": 2,
+        "scene_summaries": [{"turn_no": 1, "summary": "他醒来"}, {"turn_no": 2, "summary": "他跑了"}],
+        "declared_style": [{"turn_no": 1}],
+        "chapter_strategy": {"strategy_id": "S1", "scene_budget": 3},
+        "anchor_pool": [{"anchor_id": "wp_1", "must_hit": True}],
+        "strategy_options": [{"strategy_id": "S1"}],
+        "strategy_source": "user",
+        "prose_rendered": False,
+    }
+
+    async def run():
+        # fetch_one 走 SQL；这里只换掉它，验的是「存了的东西回得来」。
+        from unittest.mock import patch
+
+        with patch.object(
+            chapter_draft, "fetch_one", AsyncMock(return_value={"annotations": {"checkpoint": checkpoint}})
+        ):
+            ctx: dict[str, Any] = {}
+            await chapter_draft.load(ctx, AsyncMock(), "ch1")
+        return ctx
+
+    ctx = asyncio.run(run())
+    assert ctx["current_turn"] == 3
+    assert len(ctx["scene_summaries"]) == 2
+    assert ctx["anchor_pool"][0]["anchor_id"] == "wp_1"
+    assert ctx["strategy_source"] == "user"
+    # 断点里是「只有摘要、正文还没渲染」：重启后不能把它读成已有正文。
+    assert ctx["prose_rendered"] is False
