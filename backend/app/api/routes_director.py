@@ -507,6 +507,39 @@ async def rerender_chapter_prose(
     )
 
 
+class RenderFromScenesRequest(BaseModel):
+    """V3 章节的整章成稿：可选覆盖目标字数，不传就用本章字数规划。"""
+
+    target_word_count: int | None = None
+
+
+@router.post("/chapters/{chapter_id}/execution/render-from-scenes")
+async def render_chapter_from_turn_scenes(
+    project_id: str,
+    chapter_id: str,
+    session: SessionDep,
+    user: UserDep,
+    payload: RenderFromScenesRequest | None = None,
+) -> dict:
+    """把导演台推演出的场景摘要一次渲染成整章正文，并写进正文版本。
+
+    「正文与校审」页的渲染按钮走的是旧的 beat 链路（`render.py`），它要求章节
+    在 `beats` 表里有行；V3 的章节只有导演台的场景摘要，于是那一页永远回
+    「chapter has no Beats to render」。这里补齐 V3 的出口：产物与那一页读的是
+    同一个 `chapter_versions` 当前版本，作者写到一半可以直接去校审。
+
+    返回 `{chapter_version_id, word_count, beats_total}`。
+    """
+    await project_service.get_project(session, project_id, str(user["id"]))
+    return await chapter_execution_service.render_chapter_prose_from_scenes(
+        session,
+        project_id,
+        chapter_id,
+        user_id=str(user["id"]),
+        target_word_count=(payload.target_word_count if payload else None),
+    )
+
+
 @router.post("/chapters/{chapter_id}/execution/commit-rollover")
 async def commit_chapter_state_and_rollover(
     project_id: str,

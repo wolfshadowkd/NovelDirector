@@ -596,6 +596,20 @@ export const api = {
     request<import("./types").RenderJob>(
       `/api/projects/${projectId}/chapters/${chapterId}/render-jobs/${jobId}`,
     ),
+  /**
+   * V3 章节的整章成稿：把导演台的场景摘要一次渲染成正文，写进当前版本。
+   * 这类章节在 `beats` 表里没有行，旧的分拍渲染无从下手。
+   */
+  renderFromScenes: (projectId: string, chapterId: string) =>
+    request<{
+      chapter_id: string;
+      chapter_version_id: string;
+      version: number | null;
+      word_count: number;
+      beats_total: number;
+    }>(`/api/projects/${projectId}/chapters/${chapterId}/execution/render-from-scenes`, {
+      method: "POST",
+    }),
   /** 本章最近一次渲染任务：刷新页面后靠它把进度/失败原因找回来。 */
   latestRenderJob: (projectId: string, chapterId: string) =>
     request<{ job: import("./types").RenderJob | null }>(

@@ -402,11 +402,41 @@ export function Manuscript({
     }
   }
 
+  /**
+   * 本章的正文来源是不是导演台的场景摘要。
+   *
+   * 判据是执行上下文里的 `scene_summaries`：V3 章节的正文由它一次成稿，
+   * 章节本身在 `beats` 表里没有行。读失败就按旧链路走——那一条至少有明确的
+   * 报错文案，比在这里静默选错路径好。
+   */
+  async function usesTurnScenes(): Promise<boolean> {
+    try {
+      const ctx = await api.getExecutionContext(projectId, chapter.id);
+      return (ctx.scene_summaries?.length ?? 0) > 0;
+    } catch {
+      return false;
+    }
+  }
+
   async function runRender(mode: "first" | "rerender") {
     setBusy("render");
     setError("");
     setNotice("");
     try {
+      // V3 章节没有 beats 行：旧的逐拍渲染只会回「chapter has no Beats to render」。
+      // 这类章节的正文来自导演台的场景摘要，走「整章成稿」那一条出口。
+      if (await usesTurnScenes()) {
+        setNotice("正在把导演台推演出的场景一次渲染成整章正文……");
+        const done = await api.renderFromScenes(projectId, chapter.id);
+        await showRenderedVersion(done.chapter_version_id);
+        setNotice(
+          mode === "rerender"
+            ? `已按 ${done.beats_total} 个场景重写出第 ${done.version ?? "新"} 版正文（${done.word_count} 字），旧版本保留为历史。`
+            : `已按 ${done.beats_total} 个场景成稿：第 ${done.version ?? "新"} 版，${done.word_count} 字。`,
+        );
+        onChanged();
+        return;
+      }
       const started = await api.renderInBackground(projectId, chapter.id);
       if (!started.queued) {
         // 命中幂等键：服务端直接回了已有版本，不必再轮询。

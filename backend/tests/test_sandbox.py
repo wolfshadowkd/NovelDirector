@@ -6,6 +6,7 @@ import uuid
 from typing import Any
 
 import pytest
+import sqlalchemy as sa
 from sqlalchemy import text
 
 from app.schemas.sandbox import Sandbox, SandboxClock, SandboxClue, SandboxTrigger
@@ -457,3 +458,61 @@ def test_chapter_tick_budget_survives_the_round_trip_to_the_database():
     assert dumped["chapter_ticks"] == 4
     restored = SandboxClock.model_validate(dumped)
     assert restored.chapter_ticks == 4
+
+
+@pytest.mark.asyncio
+async def test_v3_chapter_with_turn_scenes_can_render_prose(client, project, session_factory, monkeypatch):
+    """V3 章节没有 beats 行，但导演台推演出了场景摘要：正文必须能渲染出来。
+
+    真实故障：「正文与校审」的渲染按钮只认旧 beat 链路，新章节一路回
+    `chapter has no Beats to render`，作者推演完三拍之后没有任何地方能出稿。
+    """
+    from app.services import chapter_execution as ce
+
+    pid = project["project"]["id"]
+    chapter_id = project["chapter_id"]
+    cache_key = f"{pid}:{chapter_id}"
+
+    async with session_factory() as session:
+        await ce.get_or_create_execution_context(session, pid, chapter_id)
+    ctx = ce._EXECUTION_STATE_CACHE[cache_key]
+
+    prose = "他把传单翻过来，背面那行字是灰的。" * 20
+
+    async def fake_render(session, ctx_in, *, user_id=None):
+        # 真实实现会在 `ctx_in` 上写回正文与字数；这里至少写回正文，
+        # 字数由生产代码自己从渲染结果里数。
+        ctx_in["full_prose"] = prose
+        ctx_in["prose_rendered"] = True
+        return prose
+
+    monkeypatch.setattr(ce, "_render_chapter_prose", fake_render)
+    ctx["scene_summaries"] = [
+        {"turn_no": 1, "summary": "他在大厅醒来", "beats": [{"beat_no": 1, "action": "爬起来"}]}
+    ]
+    ctx["status"] = "in_progress"
+    ce._EXECUTION_STATE_CACHE[cache_key] = ctx
+
+    async with session_factory() as session:
+        out = await ce.render_chapter_prose_from_scenes(session, pid, chapter_id)
+
+    assert out["version"] == 1
+    assert out["beats_total"] == 1
+    assert out["word_count"] == len(prose)
+
+    async with session_factory() as session:
+        row = (
+            await session.execute(
+                text(
+                    "SELECT content, is_current, gate_status FROM chapter_versions "
+                    "WHERE chapter_id = :cid"
+                ),
+                {"cid": chapter_id},
+            )
+        ).mappings().first()
+        assert row["is_current"] is True
+        # 还没过闸：这一版不能被下游当成已过闸的定稿。
+        assert row["gate_status"] == "draft"
+        assert "传单" in row["content"]
+
+    ce._EXECUTION_STATE_CACHE.pop(cache_key, None)

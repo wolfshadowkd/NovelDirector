@@ -1924,16 +1924,16 @@ async def _write_current_version(
     session: AsyncSession,
     project_id: str,
     chapter_id: str,
-    text: str,
+    prose: str,
     *,
     gate_status: str = "passed",
     chapter_status: str = "ready_to_render",
-) -> bool:
-    """把正文写成唯一的 `is_current=TRUE` 版本。
+) -> dict[str, Any] | None:
+    """把正文写成唯一的 `is_current=TRUE` 版本。返回写入的版本行；失败返回 None。
 
     抽出来是因为「闸门通过后交付」与「一键精修复检通过」必须是同一段写库逻辑：
-    两个入口各写一份，迟早漂移成"一个写 gate_status、一个不写"。返回是否写成功；
-    失败只告警不抛出——写库失败不该把一次已经通过的评审变成异常。
+    两个入口各写一份，迟早漂移成"一个写 gate_status、一个不写"。失败只告警不抛出
+    ——写库失败不该把一次已经通过的评审变成异常。
     """
     try:
         ver_row = await fetch_one(
@@ -1968,25 +1968,23 @@ async def _write_current_version(
             {"cid": chapter_id},
         )
 
-        await session.execute(
-            text(
-                """
-                INSERT INTO chapter_versions
-                    (chapter_id, project_id, version, content, word_count, state_version,
-                     is_current, gate_status)
-                VALUES
-                    (:cid, :pid, :ver, :content, :cnt, :sv, TRUE, :gate_status)
-                """
-            ),
-            {
-                "cid": chapter_id,
-                "pid": project_id,
-                "ver": next_ver,
-                "content": text,
-                "cnt": count_words(text),
-                "sv": current_state_ver,
-                "gate_status": gate_status,
-            },
+        version_row = await fetch_one(
+            session,
+            """
+            INSERT INTO chapter_versions
+                (chapter_id, project_id, version, content, word_count, state_version,
+                 is_current, gate_status)
+            VALUES
+                (:cid, :pid, :ver, :content, :cnt, :sv, TRUE, :gate_status)
+            RETURNING *
+            """,
+            cid=chapter_id,
+            pid=project_id,
+            ver=next_ver,
+            content=prose,
+            cnt=count_words(prose),
+            sv=current_state_ver,
+            gate_status=gate_status,
         )
 
         await session.execute(
@@ -1997,14 +1995,14 @@ async def _write_current_version(
                 WHERE id = :cid
                 """
             ),
-            {"cid": chapter_id, "cnt": count_words(text), "status": chapter_status},
+            {"cid": chapter_id, "cnt": count_words(prose), "status": chapter_status},
         )
         await session.commit()
-        return True
+        return version_row
     except Exception as exc:  # noqa: BLE001
         await session.rollback()
         logger.warning("落库 chapter_versions 异常: %s", exc)
-        return False
+        return None
 
 
 async def _length_plan_for(
@@ -2110,6 +2108,65 @@ async def rerender_chapter_prose(
     return await get_or_create_execution_context(
         session, project_id, chapter_id, user_id=user_id
     )
+
+
+async def render_chapter_prose_from_scenes(
+    session: AsyncSession,
+    project_id: str,
+    chapter_id: str,
+    user_id: str | None = None,
+    target_word_count: int | None = None,
+) -> dict[str, Any]:
+    """V3 章节的整章成稿：把导演台的场景摘要渲染成正文，写进当前版本。
+
+    `finalize_chapter_quality_gate` 早就这么做（摘要一次渲染成整章），但它把
+    渲染、Reviewer、Editor、冷读者、定稿全串在一条请求里。作者想在「正文与
+    校审」页先看一眼稿子再决定改哪里时，唯一的按钮是旧 beat 链路的渲染，
+    而 V3 章节没有 beats 行，它只会回 `chapter has no Beats to render`。
+
+    这里只做"成稿"这一段：渲染 + 落 `chapter_versions`（不判闸门、不定稿）。
+    之后照常点「触发全章校审」「定稿并入库」。
+    """
+    cache_key = f"{project_id}:{chapter_id}"
+    ctx = _EXECUTION_STATE_CACHE.get(cache_key)
+    if not ctx:
+        await get_or_create_execution_context(session, project_id, chapter_id, user_id=user_id)
+        ctx = _EXECUTION_STATE_CACHE[cache_key]
+
+    if not (ctx.get("scene_summaries") or []):
+        raise Conflict(
+            "本章还没有场景摘要：请先在导演台推演完本章的几拍，再来渲染正文。"
+        )
+    if ctx.get("status") in ("finalized", "published"):
+        raise Conflict("本章已定稿：要重写正文请先回滚，不要覆盖已封存的正文。")
+
+    blueprint = ctx.get("blueprint")
+    word_target = int(
+        target_word_count
+        or getattr(blueprint, "target_word_count", 0)
+        or ctx.get("target_word_count")
+        or 2500
+    )
+    ctx["target_word_count"] = word_target
+    ctx["prose_rendered"] = False
+    prose = await _render_chapter_prose(session, ctx, user_id=user_id)
+
+    # 同一套落库路径：校审台、定稿读的都是 `is_current` 那一版。
+    # 这一版还没过闸：与「一键精修」的中间稿同一个标记（`gate_status='draft'`），
+    # 不能被下游当成已过闸的定稿版本。
+    version = await _write_current_version(
+        session, project_id, chapter_id, prose, gate_status="draft"
+    )
+    if version is None:
+        raise Conflict("正文已渲染，但写入版本失败：请稍后重试，或直接点「定稿并入库」重试一次。")
+    await _persist_checkpoint(session, project_id, chapter_id, ctx)
+    return {
+        "chapter_id": chapter_id,
+        "chapter_version_id": str(version["id"]),
+        "version": int(version["version"]),
+        "word_count": int(version["word_count"] or count_words(prose)),
+        "beats_total": len(ctx.get("scene_summaries") or []),
+    }
 
 
 async def finalize_chapter_quality_gate(
