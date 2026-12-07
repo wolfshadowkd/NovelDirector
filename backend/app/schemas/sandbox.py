@@ -75,6 +75,9 @@ class SandboxClock(BaseModel):
     #: 一次推进几格：犹豫一格，踩红线两格
     tick_amount: int = Field(default=1, ge=1, le=5)
     spent: bool = False
+    #: 章定稿结算在这一章里已经走过几格（回合结算每拍已经走过了，不能重复扣）。
+    #: 回合级结算不动它；章级结算走完累加，后面的章节由于它已满而不再扣。
+    chapter_ticks: int = Field(default=0, ge=0)
 
     @model_validator(mode="after")
     def _default_step(self) -> "SandboxClock":

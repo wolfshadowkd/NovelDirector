@@ -106,7 +106,24 @@ def tick_clocks(sandbox: Sandbox, ctx: TurnContext) -> list[str]:
 
 
 #: 整章结算时，一次行动最多算几格。一章写满 4 拍，每拍犹豫一次 = 4 格。
+#: 章级结算累计最多也给 4 格，后面的章节不会把同一个钟重复扣光。
 _CHAPTER_TICK_CAP = 4
+
+
+def _record_chapter_ticks(clock: SandboxClock, before: int) -> None:
+    moved = abs(int(getattr(clock, "step", 0)) - int(before))
+    if moved <= 0:
+        return
+    applied = _chapter_ticks(clock)
+    # 沙盒时钟迟早要带「这一章章级结算已走几格」这类模块私有状态，干脆把它
+    # 变成一个正式字段；旧沙盒行里没有这个键，默认 0。
+    clock.chapter_ticks = min(
+        _CHAPTER_TICK_CAP, max(_chapter_ticks(clock), applied + moved)
+    )
+
+
+def _chapter_ticks(clock: SandboxClock) -> int:
+    return int(getattr(clock, "chapter_ticks", 0) or 0)
 
 
 def tick_clocks_for_chapter(sandbox: Sandbox, ctx: TurnContext) -> list[str]:
@@ -114,12 +131,19 @@ def tick_clocks_for_chapter(sandbox: Sandbox, ctx: TurnContext) -> list[str]:
 
     章级结算不能复用「命中一次走一格」：一整章正文里「犹豫」可能出现五六次，
     而回合级结算每一拍本来就只走一格。这里按命中次数走格，上限 4 格。
+
+    回合级结算已经把走过的那几格写回沙盒了，这里只补「本章章级额度里还没走的部分」
+    （每章累计上限 4 格）：否则同一章会被重复扣一遍，钟在作者看不到的时候被扣空。
     """
     events: list[str] = []
     for clock in sandbox.running_clocks():
-        if not _matches(clock.ticks_on, ctx.haystack()):
+        # 这一章在章级结算里已经走过几格（上一章结算时记下的）
+        applied = _chapter_ticks(clock)
+        remaining = max(0, _CHAPTER_TICK_CAP - applied)
+        if remaining == 0 or not _matches(clock.ticks_on, ctx.haystack()):
             continue
-        amount = min(clock.tick_amount * _CHAPTER_TICK_CAP, clock.total_steps)
+        before = clock.step
+        amount = min(clock.tick_amount * remaining, clock.total_steps)
         if clock.kind == "countdown":
             clock.step = max(0, clock.step - amount)
             if clock.step == 0:
@@ -132,6 +156,7 @@ def tick_clocks_for_chapter(sandbox: Sandbox, ctx: TurnContext) -> list[str]:
                 clock.spent = True
                 if clock.on_expire:
                     events.append(f"{clock.name}满格：{clock.on_expire}")
+        _record_chapter_ticks(clock, before)
     return events
 
 
