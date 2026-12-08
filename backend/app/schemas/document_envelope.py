@@ -135,6 +135,10 @@ class AuditReport(BaseModel):
     #: 本次审计对应的内容指纹。与当前内容不一致就说明审计已过期，必须重跑
     #: （见 `document_envelope.audit_is_current`）。
     content_hash: Optional[str] = None
+    #: 这份结论是什么时候跑出来的。命中缓存时是那一次的时间——作者点「运行语义
+    #: 审计」拿到 0ms 的相同结论时，界面至少能说清「沿用的是 12:42 那次」，而不是
+    #: 看起来什么都没发生。
+    audited_at: Optional[datetime] = None
 
 
 class DecisionOption(BaseModel):

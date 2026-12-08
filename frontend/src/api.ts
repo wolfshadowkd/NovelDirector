@@ -1875,9 +1875,22 @@ export const api = {
       }),
     }),
 
-  auditDocument: (projectId: string, docType: import("./types").DocType) =>
+  /**
+   * 跑一次语义审计。
+   *
+   * `force: true` 跳过服务端审计缓存——作者手点「运行语义审计」时必须用它，
+   * 否则内容没变时后端 0ms 返回同一份缓存结论，界面上看起来就是按钮没反应。
+   * 页面加载与「确认下一步」走缓存，那里不需要为同一份内容再等一次模型。
+   */
+  auditDocument: (
+    projectId: string,
+    docType: import("./types").DocType,
+    options?: { force?: boolean },
+  ) =>
     request<import("./types").AuditReport>(
-      `/api/projects/${projectId}/docs/${docType}/audit`,
+      `/api/projects/${projectId}/docs/${docType}/audit${
+        options?.force ? "?force=true" : ""
+      }`,
       {
         method: "POST",
       },

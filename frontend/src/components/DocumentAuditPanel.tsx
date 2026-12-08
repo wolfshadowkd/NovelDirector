@@ -149,7 +149,7 @@ function FixResultBlock({ fix, data }: { fix: WarningFixResult; data?: unknown }
           <ul style={{ margin: "2px 0 0", paddingLeft: 18 }}>
             {fix.blocking_after.map((b, i) => (
               <li key={i}>
-                <FieldLabel fieldPaths={b.field_paths} data={data} /> {b.issue}
+                <FieldLabel fieldPaths={b.field_paths} data={data} /> {issueText(b.issue)}
               </li>
             ))}
           </ul>
@@ -254,6 +254,33 @@ function SuggestionRow({ suggestedFix }: { suggestedFix?: string | null }): Reac
   );
 }
 
+function issueText(issue?: string | null): string {
+  const text = (issue ?? "").trim();
+  return text || "（模型没给出问题描述，建议人工复核该字段）";
+}
+
+/**
+ * 审计结论的时间戳与来源。
+ *
+ * 明细本身可能与上一次完全相同（内容没改，或者模型给了同样的结论），此时页面上
+ * 唯一能证明「这次点击确实跑了」的就是这一行。命中缓存时也必须写清是沿用的哪一次，
+ * 否则「运行语义审计」按下去 0ms 返回同样的东西，作者只会以为按钮坏了。
+ */
+function auditStamp(report: AuditReport): string {
+  const when = report.audited_at
+    ? new Date(report.audited_at).toLocaleTimeString("zh-CN", {
+        hour12: false,
+        hour: "2-digit",
+        minute: "2-digit",
+      })
+    : "";
+  const counts = `硬冲突 ${report.blocking_conflicts.length} · 软警告 ${report.warnings.length}`;
+  if (report.cached) {
+    return `沿用${when ? ` ${when} ` : "上次"}的审计结论（内容未变）· ${counts}`;
+  }
+  return `本轮审计完成${when ? ` · ${when}` : ""} · ${counts}`;
+}
+
 export function DocumentAuditPanel({
   auditReport,
   onFixWarnings,
@@ -274,6 +301,9 @@ export function DocumentAuditPanel({
 
   return (
     <div style={{ display: "grid", gap: 6 }}>
+      {auditReport && (
+        <div style={{ fontSize: 11, color: "var(--muted)" }}>🕒 {auditStamp(auditReport)}</div>
+      )}
       {auditReport?.phase === "skeleton" && (
         <div style={{ fontSize: 11, color: "var(--muted)", lineHeight: 1.6 }}>
           本轮按<b>骨架</b>审计：外貌、声线、道具外观、揭示路径等扩写字段此刻本来就不该有内容，
@@ -330,7 +360,7 @@ export function DocumentAuditPanel({
             <ul style={{ margin: 0, paddingLeft: 18 }}>
               {blocking.map((b, i) => (
                 <li key={i}>
-                  <FieldLabel fieldPaths={b.field_paths} data={data} /> {b.issue}
+                  <FieldLabel fieldPaths={b.field_paths} data={data} /> {issueText(b.issue)}
                   <SuggestionRow suggestedFix={b.suggested_fix} />
                 </li>
               ))}
@@ -412,7 +442,7 @@ export function DocumentAuditPanel({
               <ul style={{ margin: 0, paddingLeft: 18 }}>
                 {warnings.map((w, i) => (
                   <li key={i}>
-                    <FieldLabel fieldPaths={w.field_paths} data={data} /> {w.issue}
+                    <FieldLabel fieldPaths={w.field_paths} data={data} /> {issueText(w.issue)}
                     <SuggestionRow suggestedFix={w.suggested_fix} />
                   </li>
                 ))}
@@ -437,9 +467,6 @@ export function DocumentAuditPanel({
             }}
           >
             <span>✓ 双层一致性审计已通过，本设定与原文及上游完全自洽</span>
-            {auditReport.cached && (
-              <span style={{ color: "var(--muted)", fontSize: 11 }}>（命中缓存）</span>
-            )}
           </div>
         )}
     </div>

@@ -1141,6 +1141,7 @@ PROMPT_B_SYSTEM = """你是商业网络小说设定一致性审计专家（Seman
    - 一条问题牵连多个字段时，就在同一段里分别说明，不要硬凑一个单字段的值；
    - 无法给出具体方案时填 null，不要写空话。
 4. 只输出合法 JSON 对象，纯简体中文，禁止 Markdown 围栏或解释。
+   字符串内部不要使用英文双引号（"）：需要引述原文或术语时用「」。裸引号会被 JSON 语法当成字符串结束，`issue` 会只剩半句。
 
 （这里刻意不再写"思考收敛指令"：那类段落本身就在提示模型"先想一大堆再收敛"，
 在小参数模型上反而把预算烧在思考里。思考在网关层关——`no_think=True` 下发
@@ -1236,12 +1237,24 @@ def report_from_cache(
         cached=True,
         phase=cache.phase,
         content_hash=content_hash,
+        audited_at=cache.audited_at,
     )
 
 
 async def audit_document(
-    session: AsyncSession, project_id: str, doc_type: DocType
+    session: AsyncSession,
+    project_id: str,
+    doc_type: DocType,
+    *,
+    force: bool = False,
 ) -> AuditReport:
+    """审计当前工作版本文档。
+
+    `force=True` 跳过缓存，真的重跑一次。作者点「运行语义审计」时应该走这条路：
+    内容没变时缓存会 0ms 返回同一份结论，界面上看起来就是「点了没反应」——
+    而作者点这个按钮的意思本来就是「再查一遍」。页面加载/确认流程仍走缓存，
+    那些地方不需要为同一份内容再付一次几分钟的模型调用。
+    """
     envelope = await get_working_envelope(session, project_id, doc_type)
     # 阶段先定：它同时决定骨架投影、审计口径，以及 Genesis 是否属于本次输入。
     phase: str | None = None
@@ -1263,7 +1276,7 @@ async def audit_document(
     content_hash = compute_audit_hash(doc_type, envelope.data, genesis_document)
 
     # 缓存命中 0ms
-    if envelope.audit_cache and envelope.audit_cache.content_hash == content_hash:
+    if not force and envelope.audit_cache and envelope.audit_cache.content_hash == content_hash:
         return AuditReport(
             passed=envelope.audit_cache.passed,
             blocking_conflicts=envelope.audit_cache.blocking_conflicts,
@@ -1271,6 +1284,7 @@ async def audit_document(
             cached=True,
             phase=envelope.audit_cache.phase or phase,
             content_hash=content_hash,
+            audited_at=envelope.audit_cache.audited_at,
         )
 
     # Layer 1
@@ -1439,6 +1453,7 @@ async def audit_document(
         cached=False,
         phase=phase,
         content_hash=content_hash,
+        audited_at=cache_record.audited_at,
     )
 
 

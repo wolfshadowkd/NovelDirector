@@ -105,7 +105,8 @@ export function BiblePanel({ projectId }: { projectId: string }) {
     setBusy("audit");
     setError("");
     try {
-      setAudit(await api.auditDocument(projectId, "bible"));
+      // 手点按钮 = 「再查一遍」：跳过缓存，别让 0ms 的相同结论看起来像没点。
+      setAudit(await api.auditDocument(projectId, "bible", { force: true }));
     } catch (err) {
       setError(errorText(err));
     } finally {

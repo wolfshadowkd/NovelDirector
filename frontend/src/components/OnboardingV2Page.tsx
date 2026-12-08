@@ -525,7 +525,9 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
     if (!id) return;
     setIsAuditingKernel(true);
     try {
-      const rep = await api.auditDocument(id, "kernel");
+      // 手点按钮 = 「再查一遍」：跳过缓存，否则内容没变时会 0ms 返回旧结论，
+      // 按钮看上去毫无反应。
+      const rep = await api.auditDocument(id, "kernel", { force: true });
       setKernelAudit(rep);
       setKernelFix(null);
     } catch (e) {
@@ -608,7 +610,8 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
     if (!id) return;
     setIsAuditingBible(true);
     try {
-      const rep = await api.auditDocument(id, "bible");
+      // 同内核：看得见的按钮永远真的重跑一次。
+      const rep = await api.auditDocument(id, "bible", { force: true });
       setBibleAudit(rep);
       setBibleFix(null);
     } catch (e) {

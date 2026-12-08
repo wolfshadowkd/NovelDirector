@@ -206,3 +206,95 @@ async def test_audit_keeps_the_generic_prompt_for_other_documents():
     user_prompt = captured["messages"][1]["content"]
     assert "受保护字段路径" not in user_prompt
     assert captured["no_think"] is True
+
+
+def _envelope_with_cache(stamp):
+    """一份内容没变、已经审过一次的 Kernel 文档。"""
+    from app.schemas.document_envelope import AuditCacheRecord
+
+    return SimpleNamespace(
+        data=KERNEL,
+        field_sources={},
+        version=1,
+        lifecycle_status="draft",
+        audit_cache=AuditCacheRecord(
+            content_hash=doc_service.compute_audit_hash("kernel", KERNEL, None),
+            passed=True,
+            blocking_conflicts=[],
+            warnings=[],
+            phase=None,
+            audited_at=stamp,
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_cached_audit_reports_when_that_verdict_was_produced():
+    """缓存命中不是「没反应」：界面要能说出沿用的是哪一次的结论。"""
+    from datetime import UTC, datetime
+
+    stamp = datetime(2026, 12, 8, 11, 42, 44, tzinfo=UTC)
+    envelope = _envelope_with_cache(stamp)
+    called = False
+
+    async def fake_completion(**kwargs):
+        nonlocal called
+        called = True
+        return SimpleNamespace(content="{}", parsed_json=None, provider="stub")
+
+    with (
+        patch.object(doc_service, "get_working_envelope", AsyncMock(return_value=envelope)),
+        patch.object(doc_service.model_gateway, "chat_completion", fake_completion),
+    ):
+        report = await doc_service.audit_document(AsyncMock(), "proj_x", "kernel")
+
+    assert report.cached is True
+    assert report.audited_at == stamp
+    assert called is False, "内容没变时不该再付一次模型调用"
+
+
+@pytest.mark.asyncio
+async def test_force_audit_actually_reruns_even_when_the_document_is_unchanged():
+    """作者手点「运行语义审计」= 再查一遍，不能 0ms 返回同一份缓存。"""
+    from datetime import UTC, datetime
+
+    stamp = datetime(2026, 12, 8, 11, 42, 44, tzinfo=UTC)
+    envelope = _envelope_with_cache(stamp)
+    called = False
+
+    async def fake_completion(**kwargs):
+        nonlocal called
+        called = True
+        return SimpleNamespace(
+            content=json.dumps({"passed": True, "blocking_conflicts": [], "warnings": []}),
+            parsed_json=None,
+            provider="stub",
+        )
+
+    with (
+        patch.object(doc_service, "get_working_envelope", AsyncMock(return_value=envelope)),
+        patch.object(doc_service, "run_layer1_validation", lambda *a, **k: []),
+        patch.object(doc_service, "fetch_one", AsyncMock(return_value={"seed_idea": "脑洞", "setup_state": {}})),
+        patch.object(doc_service, "save_envelope", AsyncMock(return_value=envelope)),
+        patch.object(doc_service.model_gateway, "chat_completion", fake_completion),
+    ):
+        report = await doc_service.audit_document(
+            AsyncMock(), "proj_x", "kernel", force=True
+        )
+
+    assert called is True
+    assert report.cached is False
+    assert report.audited_at is not None
+    assert report.audited_at > stamp, "重跑之后时间戳必须前移，界面才看得出这次真的跑了"
+
+
+def test_audit_prompts_forbid_bare_double_quotes_inside_strings():
+    """模型在 `issue` 里写英文双引号，JSON 语法锁会当场把字符串截断。
+
+    2026-12-08 实测：Qwen4 返回的 warnings 是
+    「core_payoffs[0]（以吓代打的反向破局）与 core_payoffs[2]（鬼班底养成）在」
+    ——断点正好在它想写 `"…"` 的位置，后半句连同 `suggested_fix` 一起丢了。
+    这不是审计逻辑的问题，提示词里不许用裸引号就能避免。
+    """
+    for text in (KERNEL_AUDIT_SYSTEM, BIBLE_AUDIT_SYSTEM, doc_service.PROMPT_B_SYSTEM):
+        assert "不要使用英文双引号" in text

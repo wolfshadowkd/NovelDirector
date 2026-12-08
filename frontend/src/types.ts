@@ -3786,6 +3786,8 @@ export interface AuditReport {
   phase?: "skeleton" | "expansion" | null;
   /** 本次审计对应的内容指纹；与当前内容不一致即视为已过期。 */
   content_hash?: string | null;
+  /** 这份结论的产出时间（命中缓存时就是当初那次）。 */
+  audited_at?: string | null;
 }
 
 /** 一条被采纳的软警告修改。`cascade` 是被它连带影响、且能证明是同一份数据的字段。 */

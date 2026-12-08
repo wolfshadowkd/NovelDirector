@@ -144,10 +144,18 @@ async def audit_document_endpoint(
     project_id: str,
     doc_type: DocType,
     user: UserDep,
+    force: bool = False,
     session: AsyncSession = Depends(get_session),
 ) -> AuditReport:
+    """跑一次语义审计。
+
+    `?force=true` 跳过审计缓存：作者点「运行语义审计」时用这个，否则内容没变时
+    会 0ms 返回同一份缓存结论，看上去就是按钮没反应。
+    """
     await project_service.get_project(session, project_id, str(user["id"]))
-    report = await doc_service.audit_document(session, project_id, doc_type)
+    report = await doc_service.audit_document(
+        session, project_id, doc_type, force=force
+    )
     await session.commit()
     return report
 

@@ -88,7 +88,9 @@ export function KernelPanel({ projectId }: { projectId: string }) {
     setBusy("audit");
     setError("");
     try {
-      setAudit(await api.auditDocument(projectId, "kernel"));
+      // 手点按钮 = 「再查一遍」：必须跳过缓存，否则内容没变时后端直接回同一份
+      // 结论，页面上什么都看不到。
+      setAudit(await api.auditDocument(projectId, "kernel", { force: true }));
     } catch (err) {
       setError(errorText(err));
     } finally {
