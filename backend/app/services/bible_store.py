@@ -49,6 +49,7 @@ from app.schemas.bible_v3 import (
     StructureInfo,
     VoiceProfileV3,
 )
+from app.schemas.roles import ROLE_TIER_VALUES
 from app.services.bible_spec import SPEC_VERSION, module_status_of, phase_of_aggregate
 from app.services.common import json_dumps, transaction
 
@@ -311,6 +312,23 @@ async def get_bible_by_id(session: AsyncSession, bible_id: str) -> BibleAggregat
     return await _aggregate_from_main(session, main)
 
 
+def _reading_order(module: str, models: list[Any]) -> list[Any]:
+    """模块内实体的阅读顺序。
+
+    人物按 `role_tier` 的重要性排（顺序即 `RoleTier` 的声明顺序），而不是按
+    `character_id` 的字母序：`char_key_partner` / `char_minor` 都排得比
+    `char_protagonist` 靠前，作者打开人物页第一眼看到的不是主角。同一档位内
+    仍按 ID，保证每次读到的顺序一致。其它模块没有「重要性」维度，保持原样。
+    """
+    if module != "characters":
+        return models
+    rank = {tier: index for index, tier in enumerate(ROLE_TIER_VALUES)}
+    return sorted(
+        models,
+        key=lambda m: (rank.get(m.role_tier, len(rank)), m.character_id),
+    )
+
+
 async def _aggregate_from_main(session: AsyncSession, main: dict[str, Any]) -> BibleAggregate:
     bible_id = str(main["id"])
     payload: dict[str, Any] = {
@@ -336,7 +354,9 @@ async def _aggregate_from_main(session: AsyncSession, main: dict[str, Any]) -> B
             f"SELECT * FROM {_TABLE[module]} WHERE bible_id = :bid ORDER BY {_ORDER_SQL[module]}",
             bid=bible_id,
         )
-        payload[module] = [_row_to_model(module, row) for row in rows]
+        payload[module] = _reading_order(
+            module, [_row_to_model(module, row) for row in rows]
+        )
     return BibleAggregate.model_validate(payload)
 
 

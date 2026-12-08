@@ -501,3 +501,48 @@ def test_bible_audit_prompt_survives_empty_inputs():
     assert "（未提供）" in prompt
     # 空文档也要是合法 JSON，否则模型会照着残缺结构瞎补。
     assert "{}" in prompt
+
+
+# ---------------------------------------------------------------------------
+# 人物阅读顺序：主角必须在第一张卡片
+# ---------------------------------------------------------------------------
+def test_characters_read_back_in_importance_order():
+    """库里按 `character_id` 字母序读，人物页第一眼看到的不是主角。
+
+    `char_antagonist` / `char_key_partner` / `char_minor` 都排在
+    `char_protagonist` 前面，作者打开人物页看到的第一张卡是反派。所以读回时
+    按 `role_tier` 的重要性重排，同档位内仍按 ID 保证顺序稳定。
+    """
+    from app.schemas.bible_v3 import BibleCharacter
+    from app.services.bible_store import _reading_order
+
+    rows = [
+        BibleCharacter(character_id="char_antagonist", name="灰面", role_tier="antagonist"),
+        BibleCharacter(character_id="char_key_partner", name="苏棠", role_tier="key_partner"),
+        BibleCharacter(character_id="char_protagonist", name="陆鸣", role_tier="protagonist"),
+        BibleCharacter(character_id="char_minor", name="小陈", role_tier="supporting"),
+        BibleCharacter(character_id="char_antagonist_02", name="柳三娘", role_tier="antagonist"),
+    ]
+
+    ordered = [c.character_id for c in _reading_order("characters", rows)]
+
+    assert ordered == [
+        "char_protagonist",
+        "char_key_partner",
+        "char_antagonist",
+        "char_antagonist_02",
+        "char_minor",
+    ]
+
+
+def test_reading_order_leaves_other_modules_untouched():
+    """只有人物有「重要性」维度；别给规则/场景凭空发明一套排序。"""
+    from app.schemas.bible_v3 import BibleLocation
+    from app.services.bible_store import _reading_order
+
+    rows = [
+        BibleLocation(location_id="loc_2", name="黑雾区"),
+        BibleLocation(location_id="loc_1", name="钟楼"),
+    ]
+
+    assert _reading_order("locations", rows) is rows
