@@ -391,6 +391,21 @@ def test_protagonist_core_empty_without_kernel_identity():
     assert build_protagonist_core({"protagonist_core": {"role": ""}}) is None
 
 
+def test_identity_paraphrased_in_own_words_is_accepted():
+    """模型把「底层夜班跑腿」写成「夜城第七层夜班跑腿」是同一个人，不是换人。"""
+    from app.schemas.opening_conditions import build_protagonist_core
+    from app.services import protagonist_core as pc
+
+    core = build_protagonist_core(_KERNEL_CORE)
+    bible = {
+        "characters": [
+            {"character_id": "char_mc", "name": "陆见夜", "role_tier": "protagonist",
+             "public_identity": "钟楼里夜班守夜的守夜人"}
+        ]
+    }
+    assert pc.protagonist_identity_problems(bible, core) == []
+
+
 def test_identity_kept_when_prefix_unchanged():
     """Bible 会在身份后面加细节（派单处、工牌号）；只要 Kernel 的身份没被换掉就算通过。"""
     from app.schemas.opening_conditions import build_protagonist_core

@@ -523,7 +523,7 @@ export function LiveStatePanel({
           {opening?.chosen && (
             <div>
               <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 8 }}>
-                <b style={{ fontSize: 13 }}>开局镜头（t=0）</b>
+                <b style={{ fontSize: 13 }}>开局切入点（t=0）</b>
                 <Badge tone={opening.confirmed ? "good" : "warn"}>
                   {opening.confirmed ? "已确认" : "未确认"}
                 </Badge>

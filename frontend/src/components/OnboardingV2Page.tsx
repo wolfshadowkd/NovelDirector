@@ -135,10 +135,10 @@ const STEPS: {
   },
   {
     num: 3,
-    title: "开局镜头",
-    hint: "三个节奏",
-    heading: "3. 开局镜头（从哪一刻开始）",
-    desc: "按已确认的内核给出三个节奏不同的开局镜头：切入时刻、一句话画面、这个节奏的得失。选定后一次生成故事圣经骨架与初始世界状态。不满意可以换一批，也可以自己写一句开局。",
+    title: "开局设计",
+    hint: "切入点",
+    heading: "3. 开局设计（从哪一刻开始）",
+    desc: "按已确认的内核给出三个节奏不同的切入方式：只写从哪一刻开始、第一眼看到什么。选中一个即开始铺开舞台；不满意可以换一批，也可以自己写一句。",
   },
   {
     num: 4,
@@ -1325,9 +1325,9 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
     });
 
   // -----------------------------------------------------------------------
-  // 第 3 步：开局镜头（三个节奏不同的镜头或作者一句 → 一次生成 Bible 骨架 + Genesis）
+  // 第 3 步：开局设计（三个切入点或作者一句 → 一次生成圣经骨架 + 初始状态）
   // -----------------------------------------------------------------------
-  /** 生成 3 个节奏不同的开局镜头；传 `avoid` 就是「换一批」。 */
+  /** 生成 3 个节奏不同的切入点；传 `avoid` 就是「换一批」。 */
   const proposeOpening = (avoid: string[] = []) =>
     run("opening", async () => {
       if (!kernel) throw new Error("先确认故事内核：开局要按主角的身份与目标来设计。");
@@ -1418,9 +1418,9 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
     });
 
   /**
-   * 换一批镜头：把这一批的切入时刻与画面当作「已否决」传回去，避免换出同一张脸。
+   * 换一批切入点：把这一批的切入时刻与画面当作「已否决」传回去，避免换出同一张脸。
    *
-   * avoid 必须是「上一次结果里的镜头」，所以在重抽前先拼好，不能读 `openingAvoid`
+   * avoid 必须是「上一次结果里的切入点」，所以在重抽前先拼好，不能读 `openingAvoid`
    * 之后又被 `setOpeningAvoid` 覆盖成空——那样第二次点「换一批」等于第一次。
    */
   const regenerateOpenings = () => {
@@ -1858,7 +1858,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
       // 还没选开局：先抽候选（或写一段自己的）。
       if (!chosenOpening && !openingProposal) {
         return {
-          label: busy === "opening" ? "正在设计开局..." : "下一步：生成开局镜头 →",
+          label: busy === "opening" ? "正在设计切入点..." : "下一步：设计开局切入点 →",
           onClick: () => proposeOpening(),
           disabled: saving,
         };
@@ -1996,17 +1996,17 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
   const gateDocument: GateDocumentActions | undefined =
     gate === 3 && !chosenOpening
       ? {
-          // 开局镜头没有版本体系（不落库），但它同样会覆盖作者眼前这批结果，
+          // 开局切入点没有版本体系（不落库），但它同样会覆盖作者眼前这批结果，
           // 所以给同一个「重新生成」入口，避免作者以为它是只读的。
           isRegenerating: busy === "opening",
           regenerateDisabled: saving,
-          regenerateHint: "按已确认的内核重新设计三个节奏不同的开局镜头。",
+          regenerateHint: "按已确认的内核重新设计三个节奏不同的开局切入点。",
           onRegenerate: () => {
             if (!openingProposal) {
               void proposeOpening();
               return;
             }
-            if (window.confirm("重新生成会换掉当前这三个开局镜头。继续？")) {
+            if (window.confirm("重新生成会换掉当前这三个开局切入点。继续？")) {
               regenerateOpenings();
             }
           },
@@ -2751,7 +2751,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
               </div>
             )}
 
-            {/* 第 3 步：开局镜头 —— 三个节奏不同的镜头 + 一句话输入，选定后一次生成整包 */}
+            {/* 第 3 步：开局设计 —— 三个切入点 + 一句话输入，选中即生成整包 */}
             {!loading && gate === 3 && (
               <div style={{ display: "grid", gap: 16 }}>
                 {genesisStaleReason && (
@@ -2765,20 +2765,33 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
 
                 <StageBlock
                   code="3A"
-                  title="开局镜头"
-                  status={chosenOpening ? "done" : "active"}
+                  title="开局切入点"
+                  status={openingReady ? "done" : "active"}
                   summary={
                     chosenOpening ? (
                       <>
-                        开局：<b>{chosenOpening.when || "已选定镜头"}</b>
-                        {chosenOpening.preview ? ` · ${chosenOpening.preview}` : ""}
+                        <Badge tone="good">{`切入点 ${chosenOpening.option_id}`}</Badge>
+                        {chosenOpening.when && <span> · {chosenOpening.when}</span>}
+                        {chosenOpening.preview && <span> · {chosenOpening.preview}</span>}
                       </>
                     ) : (
-                      "三个节奏不同的「第一秒」：只写切入时刻与一句话画面"
+                      "三个节奏不同的开场；选中即按切入点开始，也可以写一句自己的"
                     )
                   }
-                  open={!chosenOpening}
+                  open={!openingReady}
                   onToggle={() => undefined}
+                  actions={
+                    (openingProposal || chosenOpening) && !openingReady ? (
+                      <button
+                        className="ghost"
+                        onClick={regenerateOpenings}
+                        disabled={saving || Boolean(busy)}
+                        title="换一批新的切入点"
+                      >
+                        {busy === "opening" ? "换一批中…" : "🔄 换一批"}
+                      </button>
+                    ) : undefined
+                  }
                 >
                   {chosenOpening ? (
                     <OpeningConditionsCard
@@ -2788,102 +2801,115 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                       busy={saving || Boolean(busy)}
                     />
                   ) : openingProposal ? (
-                    <div style={{ display: "grid", gap: 14 }}>
-                      <OpeningConditionsCard
-                        proposal={openingProposal}
-                        problems={openingProblems}
-                        onChoose={(option) => generateOpeningPack({ option })}
-                        busy={saving || Boolean(busy)}
-                      />
-
-                      <div className="ob-actions">
-                        <button
-                          className="ghost"
-                          onClick={regenerateOpenings}
-                          disabled={saving}
-                          style={{ padding: "4px 12px", fontSize: 12 }}
-                        >
-                          {busy === "opening" ? "正在换一批..." : "🔄 换一批镜头"}
-                        </button>
-                        <span className="ob-note">不满意的可以换一批，也可以在下面写自己的开局。</span>
-                      </div>
-
-                      <div className="ob-compose">
-                        <label className="ob-compose-label" htmlFor="manual-opening">
-                          ✍️ 或者，写一句你自己想要的开局
-                        </label>
-                        <textarea
-                          id="manual-opening"
-                          className="ob-compose-input"
-                          value={manualOpening}
-                          onChange={(e) => setManualOpening(e.target.value)}
-                          placeholder="一句话就行，比如：主角在停尸房醒来，手边放着一张写着自己名字的纸条。"
-                          rows={3}
-                          disabled={saving}
-                        />
-                        <button
-                          className="primary"
-                          onClick={() => generateOpeningPack({ manual: manualOpening })}
-                          disabled={saving || busy !== null || !manualOpening.trim()}
-                          style={{ padding: "8px 20px", fontSize: 14 }}
-                        >
-                          {busy === "opening-pack" ? "正在生成故事圣经与初始状态..." : "用这句话开局 →"}
-                        </button>
-                      </div>
-                    </div>
+                    <OpeningConditionsCard
+                      proposal={openingProposal}
+                      problems={openingProblems}
+                      onChoose={(option) => generateOpeningPack({ option })}
+                      busy={saving || Boolean(busy)}
+                    />
                   ) : (
                     <div style={{ display: "grid", gap: 12, justifyItems: "start" }}>
                       <div className="ob-empty-hint">
-                        还没有开局镜头。系统会按已确认的内核设计三个节奏完全不同的切入方式。
+                        还没有开局切入点。系统会按已确认的内核设计三个节奏完全不同的切入方式。
                       </div>
-                      <button
-                        className="primary"
-                        onClick={() => proposeOpening()}
-                        disabled={saving}
-                        style={{ padding: "8px 20px", fontSize: 14 }}
-                      >
-                        {busy === "opening" ? "正在设计开局镜头..." : "🚀 生成开局镜头"}
-                      </button>
-                    </div>
-                  )}
-                </StageBlock>
-
-                <StageBlock
-                  code="3B"
-                  title="故事圣经骨架 + 初始状态 Genesis"
-                  status={openingReady ? "done" : chosenOpening ? "active" : "locked"}
-                  summary={
-                    openingReady
-                      ? "已按选定的开局生成圣经骨架与 t=0 初始状态，可以进入下一步"
-                      : chosenOpening
-                        ? "开局已选定，可以一次生成圣经骨架与初始状态"
-                        : "需要先在 3A 选定一个开局"
-                  }
-                  open={Boolean(chosenOpening) && !openingReady}
-                  onToggle={() => undefined}
-                >
-                  {!bible && (
-                    <div style={{ display: "grid", gap: 12, justifyItems: "start" }}>
-                      <div className="ob-empty-hint">
-                        {chosenOpening
-                          ? "按选定的开局一次生成两部分：故事圣经骨架（定下主角名、配角名与地点），再照骨架推 t=0 初始状态。这一步要跑两次模型，请耐心等待。"
-                          : "请先在上方 3A 选定开局。"}
-                      </div>
-                      {chosenOpening && (
+                      {!busy && (
                         <button
                           className="primary"
-                          onClick={() => generateOpeningPack({ option: chosenOpening })}
+                          onClick={() => proposeOpening()}
                           disabled={saving}
-                          style={{ padding: "8px 24px", fontSize: 14 }}
+                          style={{ padding: "6px 18px", fontSize: 13 }}
                         >
-                          {busy === "opening-pack" ? "正在生成..." : "⚡ 生成故事圣经与初始状态"}
+                          🚀 设计开局切入点
                         </button>
                       )}
                     </div>
                   )}
 
-                  {bible && openingProblems.length > 0 && (
-                    <ul style={{ color: "var(--warn)", fontSize: 12, paddingLeft: 18, margin: 0 }}>
+                  {!chosenOpening && !openingReady && (
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        if (!manualOpening.trim()) return;
+                        void generateOpeningPack({ manual: manualOpening });
+                      }}
+                      style={{ marginTop: 12, display: "flex", gap: 8 }}
+                    >
+                      <input
+                        className="ob-compose-input"
+                        value={manualOpening}
+                        onChange={(e) => setManualOpening(e.target.value)}
+                        placeholder="输入你自己想要的开局切入点"
+                        disabled={saving || Boolean(busy)}
+                        style={{ flex: 1, minWidth: 0 }}
+                      />
+                      <button
+                        className="primary"
+                        type="submit"
+                        disabled={saving || busy !== null || !manualOpening.trim()}
+                        style={{ flex: "none", padding: "6px 16px", fontSize: 13 }}
+                      >
+                        {busy === "opening-pack" ? "生成中…" : "开始"}
+                      </button>
+                    </form>
+                  )}
+                </StageBlock>
+
+                <StageBlock
+                  code="3B"
+                  title="开局舞台"
+                  status={openingReady ? "done" : chosenOpening ? "active" : "locked"}
+                  summary={
+                    openingReady
+                      ? "已按切入点铺开舞台：故事圣经骨架与 t=0 初始状态已就绪，可以进入下一步"
+                      : chosenOpening
+                        ? "开场舞台正在铺开：先立故事圣经骨架，再推那一刻的世界状态"
+                        : "先在上方选定切入点，系统再铺开这片舞台"
+                  }
+                  open
+                  onToggle={() => undefined}
+                >
+                  {openingReady ? (
+                    <div style={{ display: "grid", gap: 6 }}>
+                      <div style={{ fontSize: 13, lineHeight: 1.7 }}>
+                        <span style={{ color: "var(--muted)" }}>主角：</span>
+                        {openingProtagonist?.name ?? "（Bible 里待定）"}
+                        {openingProtagonist?.role ? (
+                          <span style={{ color: "var(--muted)" }}> · {openingProtagonist.role}</span>
+                        ) : null}
+                      </div>
+                      {(() => {
+                        const where = (
+                          genesis as {
+                            state?: { starting_location?: { name?: string; environment?: string } };
+                          } | null
+                        )?.state?.starting_location;
+                        if (!where?.name) return null;
+                        return (
+                          <div style={{ fontSize: 13, lineHeight: 1.7 }}>
+                            <span style={{ color: "var(--muted)" }}>第一幕：</span>
+                            {where.name}
+                            {where.environment ? (
+                              <span style={{ color: "var(--muted)" }}> · {where.environment}</span>
+                            ) : null}
+                          </div>
+                        );
+                      })()}
+                      <div style={{ color: "var(--muted)", fontSize: 12 }}>
+                        下一步可以逐项核对角色、地点与初始状态。
+                      </div>
+                    </div>
+                  ) : busy === "opening-pack" ? (
+                    <div style={{ color: "var(--muted)", fontSize: 12, lineHeight: 1.7 }}>
+                      按切入点「{chosenOpening?.when || chosenOpening?.preview || ""}」铺开舞台：
+                      正在立故事圣经骨架，随后推 t=0 初始状态。要跑两次模型，请稍候。
+                    </div>
+                  ) : (
+                    <div style={{ color: "var(--muted)", fontSize: 12, opacity: 0.6 }}>
+                      等待选定切入点。
+                    </div>
+                  )}
+                  {openingProblems.length > 0 && (
+                    <ul style={{ color: "var(--warn)", fontSize: 12, paddingLeft: 18, margin: "8px 0 0" }}>
                       {openingProblems.map((p, i) => (
                         <li key={`op-${i}`}>{p.issue}</li>
                       ))}

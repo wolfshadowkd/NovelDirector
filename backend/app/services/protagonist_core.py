@@ -23,11 +23,14 @@
 
 from __future__ import annotations
 
-import re
 from typing import Any
 
 from app.schemas.opening_conditions import ProtagonistCore
 from app.services.character_roles import _PROTAGONIST_IDS, normalize_character_role
+
+#: 两份身份至少共用的二元组个数。3 个字已经能表达「夜班/跑腿/守夜」这类身份核心词；
+#: 少于这个数，说明两个身份只是碰巧用了同一座城市或同一个「跑」字。
+_MIN_SHARED_BIGRAMS = 3
 
 
 
@@ -45,13 +48,27 @@ def _find_protagonist(bible: Any) -> dict[str, Any] | None:
     return None
 
 
+def _bigrams(text: str) -> set[str]:
+    """中文字符二元组：忽略标点，也忽略「的/了/着」这类虚词造成的错位。
+
+    子串匹配会把「底层夜班跑腿」和「底层夜班跑腿行的编外跑腿」判成 0%
+    （中间多了一个「的」），这种改写恰恰是同一个人。二元组只看相邻两个字
+    是否连着出现，能容忍这类语序与助词漂移。
+    """
+    chars = [c for c in text if "\u4e00" <= c <= "\u9fff"]
+    return {chars[i] + chars[i + 1] for i in range(len(chars) - 1)}
+
+
 def protagonist_identity_problems(
     bible: Any, core: ProtagonistCore | None
 ) -> list[str]:
     """Bible 里的主角是否还是 Kernel 那个人。
 
     只核对身份（目标与代价常被扩写成心理动机，放太严只会把正常骨架驳回去）。
-    判定按「Kernel 身份的分句在 Bible 里保留了几成」，详见函数体。
+    判定用二元组覆盖率：Kernel 身份里的字词至少有固定几个还在 Bible 身份里，就算同个人。
+    实测：
+      「…底层夜班跑腿…」→「夜城第七层夜班跑腿」（共用「夜城/层夜/夜班/班跑/跑腿」）= 5 个，同一人；
+      「…底层夜班跑腿…」→「钟楼守夜人」、「废土拾荒者」= 0 个，是换人。
     """
     if core is None or not (core.role or core.primary_goal):
         return []
@@ -66,28 +83,11 @@ def protagonist_identity_problems(
     if core.role:
         expected = core.role.strip()
         actual = identity or ""
-        # 把 Kernel 的原话按标点切开，看 Bible 保留了多大比例（按字数，不按段数：
-        # 短分句「刚被」「无背景」全对上也顶不上一句身份描述）。低于三分之一就是换人。
-        # 标点（含引号）一律当分隔符：「刚被“招”进夜城」与「刚被招进夜城」是同一个人。
-        # 至少 3 字的分句才算身份描述：「刚被」「无战力」太短，凑不出身份；
-        # 只有「底层夜班跑腿」「第一晚就撞进怪谈副本」真正说明了他是谁。
-        segments = [
-            seg.strip()
-            for seg in re.split(r"[^\w]+", expected)
-            if len(seg.strip()) >= 3
-        ]
-        if not segments:
-            segments = [expected]
-        # 按子串匹配率：Kernel 原话里有多少比例出现在 Bible 身份中。
-        #   * 缩写到「刚被招进夜城的底层夜班跑腿」≈ 45%，是同一个人（只是没展开）；
-        #   * 改成「…编外跑腿，无背景、无战力、无编制」≈ 29%，也是同一个人（换了说法）；
-        #   * 整段换成「钟楼守夜人」= 0%，是换人。
-        # 三分之一这条线，是按「模型改写了措辞但保留了事实」和「换了个身份」之间的
-        # 实际分布定的；它只拦最明显的那一类，宁可放过也别把正常骨架驳回去。
-        joined = "".join(segments)
-        kept = sum(len(seg) for seg in segments if seg in actual)
-        if actual and kept * 10 < len(joined) * 3:
-            problems.append(
-                f"主角身份被改写了：Kernel 定的是「{expected}」，Bible 写成了「{actual}」（{name}）"
-            )
+        want = _bigrams(expected)
+        if actual and want:
+            shared = len(want & _bigrams(actual))
+            if shared < _MIN_SHARED_BIGRAMS:
+                problems.append(
+                    f"主角身份被改写了：Kernel 定的是「{expected}」，Bible 写成了「{actual}」（{name}）"
+                )
     return problems

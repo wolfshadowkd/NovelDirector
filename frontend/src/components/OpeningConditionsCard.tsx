@@ -1,13 +1,11 @@
 import React, { useState } from "react";
 import type { OpeningProposal, OpeningShot, OpeningVariationAxis } from "../types";
-import { Badge, PANEL_STYLE } from "./ui";
-
-const CARD: React.CSSProperties = PANEL_STYLE;
+import { Badge } from "./ui";
 
 const MUTED: React.CSSProperties = { color: "var(--muted)", fontSize: 12, lineHeight: 1.6 };
 
-/** 一张镜头卡：只见「第一画面」，优势/代价作为选择的依据，不渲染成设定。 */
-const ShotCard: React.FC<{
+/** 一张切入点卡：只见画面；得失作为选择依据，用一行小字带过。 */
+const CutCard: React.FC<{
   shot: OpeningShot;
   selected: boolean;
   disabled: boolean;
@@ -25,12 +23,12 @@ const ShotCard: React.FC<{
       backgroundColor: selected ? "var(--panel-2)" : "var(--panel)",
       border: `2px solid ${selected ? "var(--good)" : "var(--line)"}`,
       borderRadius: 8,
-      padding: 14,
+      padding: "12px 14px",
       cursor: disabled ? "default" : "pointer",
       transition: "all 0.15s ease",
     }}
   >
-    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
       <span
         style={{
           backgroundColor: selected ? "var(--good)" : "var(--line)",
@@ -41,40 +39,35 @@ const ShotCard: React.FC<{
           borderRadius: 4,
         }}
       >
-        镜头 {shot.option_id}
+        切入点 {shot.option_id}
       </span>
       {shot.when && <span style={{ ...MUTED, color: "var(--accent)" }}>{shot.when}</span>}
-      {shot.is_recommended && <Badge tone="good">⭐ 推荐</Badge>}
+      {shot.is_recommended && <Badge tone="good">推荐</Badge>}
     </div>
 
-    <div style={{ fontSize: 14, lineHeight: 1.6, color: "var(--text)" }}>{shot.preview}</div>
+    <div style={{ fontSize: 14, lineHeight: 1.65, color: "var(--text)" }}>{shot.preview}</div>
 
-    <div style={{ display: "grid", gap: 2, borderTop: "1px solid var(--line-soft)", paddingTop: 8 }}>
-      {shot.pacing_gain && (
-        <div style={{ ...MUTED, color: "var(--good)" }}>＋ {shot.pacing_gain}</div>
-      )}
-      {shot.pacing_cost && (
-        <div style={{ ...MUTED, color: "var(--warn)" }}>－ {shot.pacing_cost}</div>
-      )}
-    </div>
-
-    {selected && (
-      <div style={{ ...MUTED, color: "var(--good)", fontWeight: 600 }}>✓ 当前选中</div>
+    {(shot.pacing_gain || shot.pacing_cost) && (
+      <div style={{ display: "grid", gap: 2 }}>
+        {shot.pacing_gain && <div style={{ ...MUTED, color: "var(--good)" }}>＋{shot.pacing_gain}</div>}
+        {shot.pacing_cost && <div style={{ ...MUTED, color: "var(--warn)" }}>－{shot.pacing_cost}</div>}
+      </div>
     )}
   </div>
 );
 
 const AXIS_HINT: Record<OpeningVariationAxis, string> = {
-  stage: "三个节奏完全不同的开场：换个景，也换个切入方式。选一个最想写的。",
-  position: "场景已经定了，这三个是三种不同的切入时刻。选一个最想写的。",
-  manual: "这是你自己写的那句开局。确认它就按这一刻开始。",
+  stage: "三个节奏不同的开场，选一个最想写的。",
+  position: "场景已定，这三种是主角不同的切入时刻。",
+  manual: "这是你自己写的切入点。",
 };
 
 export const OpeningConditionsCard: React.FC<{
   proposal: OpeningProposal;
-  /** 已选中的镜头 id；有值时收起选择区，只显示选中的那个。 */
+  /** 已选中的切入点 id；有值时收起选择区，只显示选中的那个。 */
   chosenId?: string | null;
   problems?: Array<{ field?: string; issue: string }>;
+  /** 选中即开始生成：不需要额外的确认按钮。 */
   onChoose?: (shot: OpeningShot) => void;
   onUnlock?: () => void;
   busy?: boolean;
@@ -92,81 +85,61 @@ export const OpeningConditionsCard: React.FC<{
     const chosen = options.find((o) => o.option_id === chosenId) ?? initial;
     if (!chosen) return null;
     return (
-      <div style={CARD}>
-        <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 10 }}>
-          <span style={{ fontSize: 14, fontWeight: 600, color: "var(--good)" }}>
-            🎬 开局已选定
-          </span>
+      <div style={{ display: "grid", gap: 8 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          <Badge tone="good">✓ 切入点 {chosen.option_id}</Badge>
           {chosen.when && <span style={MUTED}>{chosen.when}</span>}
-        </div>
-        <div style={{ fontSize: 14, lineHeight: 1.7 }}>{chosen.preview}</div>
-        {onUnlock && (
-          <div style={{ marginTop: 10 }}>
+          {onUnlock && (
             <button
               className="ghost"
               onClick={onUnlock}
               disabled={busy}
-              style={{ padding: "4px 12px", fontSize: 12 }}
+              style={{ marginLeft: "auto", padding: "2px 10px", fontSize: 11 }}
             >
-              🔓 换一个开局
+              换一个
             </button>
-          </div>
-        )}
+          )}
+        </div>
+        <div style={{ fontSize: 14, lineHeight: 1.7 }}>{chosen.preview}</div>
       </div>
     );
   }
 
   return (
-    <div style={CARD}>
-      <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 8 }}>
-        <span style={{ fontSize: 14, fontWeight: 600, color: "var(--accent)" }}>
-          🎬 开局镜头
-        </span>
-        <Badge tone="neutral">{options.length} 个方案</Badge>
-      </div>
-      <p style={{ ...MUTED, margin: "0 0 12px 0" }}>{AXIS_HINT[proposal.variation_axis]}</p>
+    <div style={{ display: "grid", gap: 10 }}>
+      <p style={{ ...MUTED, margin: 0 }}>{AXIS_HINT[proposal.variation_axis]}</p>
 
       <div
         style={{
           display: "grid",
-          gridTemplateColumns: `repeat(auto-fit, minmax(220px, 1fr))`,
+          gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))",
           gap: 10,
         }}
       >
         {options.map((shot) => (
-          <ShotCard
+          <CutCard
             key={shot.option_id}
             shot={shot}
             selected={selected?.option_id === shot.option_id}
             disabled={busy}
-            onSelect={() => setSelected(shot)}
+            onSelect={() => {
+              setSelected(shot);
+              // 选中即开始：多一个「就按切入点 X 开始」按钮只是多一次点击。
+              onChoose?.(shot);
+            }}
           />
         ))}
       </div>
 
       {problems.length > 0 && (
-        <ul style={{ ...MUTED, color: "var(--warn)", margin: "10px 0 0 0", paddingLeft: 18 }}>
+        <ul style={{ ...MUTED, color: "var(--warn)", margin: 0, paddingLeft: 18 }}>
           {problems.map((p, i) => (
             <li key={`${p.field ?? "problem"}-${i}`}>{p.issue}</li>
           ))}
         </ul>
       )}
 
-      {onChoose && (
-        <div style={{ marginTop: 14, display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
-          <button
-            className="primary"
-            onClick={() => selected && onChoose(selected)}
-            disabled={busy || !selected}
-            style={{ padding: "7px 20px", fontSize: 13 }}
-          >
-            {busy
-              ? "正在生成故事圣经与初始状态..."
-              : `就按镜头 ${selected?.option_id ?? "A"} 开始 →`}
-          </button>
-          <span style={MUTED}>选定后一次生成故事圣经骨架与 t=0 初始状态。</span>
-        </div>
-      )}
+      {busy && <div style={MUTED}>正在按选定的切入点生成故事圣经与初始状态...</div>}
     </div>
   );
 };

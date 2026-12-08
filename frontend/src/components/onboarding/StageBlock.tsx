@@ -27,6 +27,7 @@ export function StageBlock({
   status,
   open,
   onToggle,
+  actions,
   children,
   extra,
 }: {
@@ -38,6 +39,8 @@ export function StageBlock({
   status: StageStatus;
   open: boolean;
   onToggle: () => void;
+  /** 标题栏右侧的额外按钮（例如「换一批」）。不占正文一行。 */
+  actions?: ReactNode;
   children: ReactNode;
   /** 标题右侧的附加信息（例如版本徽章）。 */
   extra?: ReactNode;
@@ -64,6 +67,11 @@ export function StageBlock({
           </div>
           {summary && <div className="stage-summary">{summary}</div>}
         </div>
+        {actions && (
+          <div className="stage-head-actions" onClick={(e) => e.stopPropagation()}>
+            {actions}
+          </div>
+        )}
         <span className="stage-caret" aria-hidden>
           {open ? "▾" : "▸"}
         </span>
