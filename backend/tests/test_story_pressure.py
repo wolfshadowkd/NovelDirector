@@ -281,6 +281,43 @@ def test_matrix_accepts_structurally_different_options():
     assert validate_matrix([a, b, c]) == []
 
 
+def test_matrix_does_not_punish_a_cost_collision_the_pool_makes_unavoidable():
+    """牌只有 2 张时，三案必然有两案用同一张牌——这不是同构。
+
+    回归（2026-12-08 01:21）：`build_l2_block` 明说「不要试图让三案各用一个
+    不同的 id，改用锚点或状态增量区分」，`validate_matrix` 却仍把 cost 算进
+    「相同」，于是 actor/method 都不同的 A/C 照样被判同构、回灌重试。
+    指令与校验互相矛盾，第一次生成必然白等两分半。
+    """
+    cp = _chapter(["cost_01", "cost_02"])
+    a = _Opt("A", "刀疤", "正面拦截", "忘记顾言的名字", "备用电源被抢走")
+    b = _Opt("B", "拾荒队", "提前设伏", "暴露藏身点", "拾荒队接管入口")
+    c = _Opt("C", "断电", "延迟兑现", "忘记顾言的名字", "全楼陷入黑暗")
+    # A/C 共用 cost_01 的代价文本，但拦的人与拦法都不同。
+    assert validate_matrix([a, b, c], cp) == []
+
+
+def test_matrix_still_rejects_identical_actor_and_method_when_the_pool_is_short():
+    """牌不够只能放过「代价撞车」，不能放过「拦法一样」。"""
+    cp = _chapter(["cost_01", "cost_02"])
+    a = _Opt("A", "刀疤", "正面拦截", "忘记顾言的名字", "备用电源被抢走")
+    b = _Opt("B", "刀疤", "正面拦截", "暴露藏身点", "拾荒队接管入口")
+    c = _Opt("C", "断电", "延迟兑现", "放弃物资", "全楼陷入黑暗")
+    errs = validate_matrix([a, b, c], cp)
+    assert any("同构选项" in e for e in errs)
+    assert any("只有 2 张代价牌" in e for e in errs)
+
+
+def test_matrix_counts_the_cost_dimension_again_when_cards_are_plentiful():
+    """牌够三案各用一张时，代价撞车仍然是问题——这条不能被上一条放宽掉。"""
+    cp = _chapter(["cost_01", "cost_02", "cost_03"])
+    a = _Opt("A", "刀疤", "正面拦截", "忘记顾言的名字", "备用电源被抢走")
+    b = _Opt("B", "刀疤", "提前设伏", "忘记顾言的名字", "拾荒队接管入口")
+    c = _Opt("C", "断电", "延迟兑现", "放弃物资", "全楼陷入黑暗")
+    errs = validate_matrix([a, b, c], cp)
+    assert any("actor/method/cost 里有 2 项相同" in e for e in errs)
+
+
 def test_matrix_rejects_already_spent_combination():
     canon = _canon()
     cp = _chapter()

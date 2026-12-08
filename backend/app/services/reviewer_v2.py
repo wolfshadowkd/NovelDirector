@@ -917,6 +917,24 @@ async def run_chapter_editor_edits(
 
     length_section, _need_expand = _editor_length_section(draft_text, length_plan)
 
+    # 超上限时，评审的 `must_add` 与「必须删到区间内」是**直接冲突**的两条指令：
+    # 编辑照着补事件，稿子必然更长，随后被 `_refine_guard` 整轮丢掉，连它同时
+    # 修对的去重编辑一起丢（2026-12-08 01:38 / 01:41 两次都是这么没的）。
+    # 这一轮只做删减与病灶修复；新增事件等字数回到区间之后再补。
+    if (
+        not _need_expand
+        and length_section
+        and add_section
+        and "无需新增事件" not in add_section
+    ):
+        add_section = (
+            "（本轮**一条事件都不要新增**：本章已经超出字数上限，这一稿必须变短。"
+            "下面这些事件先记着，等字数回到区间后再补——现在补上去，整稿会被退回，"
+            "连同你这一轮修对的其它病灶一起作废：\n"
+            + add_section
+            + "）"
+        )
+
     evidence_lines: list[str] = []
     for item in failed_items:
         quote = (getattr(item, "evidence", "") or "").strip()
@@ -1004,6 +1022,9 @@ async def run_chapter_editor_edits(
     report = {
         "mode": "edits",
         "edits": result.applied,
+        # 原始编辑清单（纯 dict）：`_refine_guard` 拦下时，调用方要能摘掉
+        # 「把字数推向错误方向」的那几条重新贴一次，而不是把整轮丢掉。
+        "parsed": [edit.to_dict() for edit in edits],
         "skipped": result.skipped,
         "errors": errors,
         "applied_checks": result.applied_checks,

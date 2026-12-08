@@ -572,6 +572,27 @@ async def _resolve_platform_id(
     )
 
 
+def _adopt_compiled_contract(document: dict[str, Any]) -> dict[str, Any]:
+    """接一份**已经编译过**的契约，顺手把它投影成闸门条款。不调模型。
+
+    `as_contract_document` 的投影是有损的（`judge` / `params` / `enforceable`
+    不进文档），但判定器是 `_bind_judge(level, rule)` 按规则文本**确定性**绑定的，
+    `normalize_contract` 能把它们原样算回来——所以这里既保住了「文档与条款是
+    同一批规则的两种投影」，也不必再跑一次模型。
+
+    文档本身原样采用：作者在第 5 步确认的是它，落库的就必须是它。
+    """
+    if contract_document_service.is_structural_contract(document):
+        # 旧 StoryContractV2 不经过八类规整，投影不出条款，交给下游按形状处理。
+        return {"contract": document, "clauses": [], "problems": []}
+    normalized, problems = contract_constitution.normalize_contract(document)
+    return {
+        "contract": document,
+        "clauses": contract_constitution.runtime_clauses(normalized),
+        "problems": problems,
+    }
+
+
 async def finalize(
     session: AsyncSession,
     project_id: str,
@@ -579,13 +600,14 @@ async def finalize(
     user_id: str,
     payload: dict[str, Any],
 ) -> dict[str, Any]:
-    """第四步：Planning + Structural Contract 一起确认，然后开书。
+    """最后一步：Planning + Contract 一起确认，然后开书。
 
     `payload` 直接复用 `OnboardingCompleteRequest` 的字段（书名/规划/契约/
     Genesis/架构）。这里额外做两件旧向导没做的事：
 
-    - 把 Structural 契约编译并**落库**（`contract_clauses` + `contract_documents`），
-      让闸门从第一章起就有判定器可查；
+    - 把契约文档投影成闸门条款并**落库**（`contract_clauses` +
+      `contract_documents`），让闸门从第一章起就有判定器可查。契约本身在第 5 步
+      已经编译过，这里**不再重跑模型**；
     - 把 Bible 文档确认与依赖边登记补齐，Provenance 页面才能回答「改 Bible
       会影响哪些章」。
     """
@@ -600,33 +622,36 @@ async def finalize(
         )
 
     passed_contract = payload.get("contract")
-    if passed_contract and (
-        (isinstance(passed_contract, dict) and passed_contract.get("contract_version") == "2.0")
-        or hasattr(passed_contract, "contract_version")
-        or (isinstance(passed_contract, dict) and "timeline_guards" in passed_contract)
-    ):
-        contract_data = passed_contract if isinstance(passed_contract, dict) else passed_contract.model_dump(mode="json")
-        structural = {
-            "contract": contract_data,
-            "clauses": [],
-            "problems": [],
-        }
+    contract_data = (
+        passed_contract
+        if isinstance(passed_contract, dict)
+        else (passed_contract.model_dump(mode="json") if passed_contract else None)
+    )
+
+    # 契约**只编译一次**，编译点是第 5 步（`/contract/v2/compile-baseline`）。
+    # 这里优先接手作者确认过的那一份，其次接手库里已落的那一份，都拿不到才编译。
+    #
+    # 以前这里只认旧 StoryContractV2 形状（`contract_version == "2.0"` 或
+    # `timeline_guards`），而现行八类约束文档的版本号是 `"1.0"`——于是页面传进来
+    # 的那份被当成「不是契约」，落到下面又编译一遍。作者在第 5 步等了两分钟，
+    # 点「确认并建书」再等两分钟，还可能拿到一份内容不同的契约。
+    if contract_data and contract_document_service.is_contract_document(contract_data):
+        structural = _adopt_compiled_contract(contract_data)
     else:
-        # 尝试从契约文档表读取已编译的 contract v2
         stored_contract = await contract_document_service.get_contract_document(
             session, project_id
         )
         wb_contract = (
             stored_contract.document.model_dump(mode="json")
             if hasattr(stored_contract.document, "model_dump")
-            else (stored_contract.document if isinstance(stored_contract.document, dict) else None)
+            else (
+                stored_contract.document
+                if isinstance(stored_contract.document, dict)
+                else None
+            )
         )
-        if wb_contract and isinstance(wb_contract, dict) and (wb_contract.get("contract_version") == "2.0" or "timeline_guards" in wb_contract):
-            structural = {
-                "contract": wb_contract,
-                "clauses": [],
-                "problems": [],
-            }
+        if wb_contract and contract_document_service.is_contract_document(wb_contract):
+            structural = _adopt_compiled_contract(wb_contract)
         else:
             structural = await contract_constitution.compile_contract(
                 session, project_id, contract_type="structural", persist=False, user_id=user_id

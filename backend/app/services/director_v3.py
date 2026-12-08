@@ -814,9 +814,17 @@ async def generate_director_options_v3(
     matrix_errors: list[str] = []
     for attempt in range(2):
         try:
+            # 回灌重试在任务面板里会**另起一条任务**（新 chain、attempt=1），
+            # 名字和第一次一模一样，作者看到的就是「同一拍跑了两遍」。
+            # 把轮次写进 task_name：面板上能一眼看出这是重试而不是重复执行。
+            task_name = (
+                f"构思剧情走向 (Director v3.0 Turn {current_turn}/{estimated_turns})"
+            )
+            if attempt > 0:
+                task_name += f" · 第 {attempt + 1} 轮（结构校验打回）"
             response = await model_gateway.chat_completion(
                 node="director",
-                task_name=f"构思剧情走向 (Director v3.0 Turn {current_turn}/{estimated_turns})",
+                task_name=task_name,
                 messages=[
                     {"role": "system", "content": DIRECTOR_SYSTEM_PROMPT},
                     {"role": "user", "content": user_prompt + extra},
@@ -856,7 +864,13 @@ async def generate_director_options_v3(
                 matrix_errors += structure_errors
                 if not matrix_errors:
                     return output
-                logger.info("director: 三案不合格（%s 处），回灌重试", len(matrix_errors))
+                # 只打「N 处」等于没打：事后想知道为什么多跑一遍，得去翻
+                # `logs/llm.jsonl` 里下一轮的 `【重试】` 段才看得出来。
+                logger.info(
+                    "director: 三案不合格（%s 处），回灌重试：%s",
+                    len(matrix_errors),
+                    "；".join(matrix_errors[:4]),
+                )
                 extra = (
                     "\n\n【重试】上一次的三个方案有以下结构问题，请重新构思并输出完整 JSON：\n- "
                     + "\n- ".join(matrix_errors)

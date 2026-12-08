@@ -2450,6 +2450,63 @@ def _refine_guard(
     return ""
 
 
+def _retry_without_length_regression(
+    report: dict[str, Any], draft_text: str, edited_text: str
+) -> tuple[str, dict[str, Any]] | None:
+    """护栏拦下时，先摘掉「把字数推向错误方向」的编辑，再贴一次。
+
+    护栏是**整稿级**的：一稿里五条编辑，只要两条插入让稿子变长，另外三条修对的
+    去重编辑也会一起被丢掉，原稿原样写回。日志实证（2026-12-08 01:38 / 01:41）：
+    两次精修都带着正确的 `C6_repeat` 修复，却因为夹着「补事件」的插入被整轮拒绝，
+    作者连点四次，同一个重复一次都没修掉。
+
+    只在**退回原稿方向**上做取舍，不会把稿子推得更偏：这一稿变长了就摘掉加长的，
+    变短了就摘掉删字的。摘不干净时返回 None，交回原来的「整轮拒绝」。
+    """
+    from app.services.quality.edits import apply_edits, parse_edits, split_by_length
+
+    parsed = report.get("parsed") or []
+    if not parsed:
+        return None
+    edits, _errors = parse_edits({"edits": parsed})
+    if not edits:
+        return None
+    before_words = count_words(draft_text)
+    after_words = count_words(edited_text)
+    longer, shorter, same = split_by_length(edits)
+    if after_words > before_words:
+        drop, keep = longer, [*same, *shorter]
+    elif after_words < before_words:
+        drop, keep = shorter, [*same, *longer]
+    else:
+        return None
+    if not drop or not keep:
+        return None
+    result = apply_edits(draft_text, keep)
+    if not result.applied:
+        return None
+    dropped = [
+        {
+            **edit.to_dict(),
+            "skip_reason": (
+                "会让正文离字数区间更远（本章已超上限，需变短）"
+                if after_words > before_words
+                else "会让正文离字数区间更远（本章低于下限，需变长）"
+            ),
+        }
+        for edit in drop
+    ]
+    new_report = {
+        **report,
+        "edits": result.applied,
+        "skipped": [*report.get("skipped", []), *result.skipped, *dropped],
+        "applied_checks": result.applied_checks,
+        "after_words": count_words(result.text),
+        "length_trimmed": len(dropped),
+    }
+    return result.text, new_report
+
+
 async def _refine_chapter_impl(
     session: AsyncSession,
     project_id: str,
@@ -2541,6 +2598,22 @@ async def _refine_chapter_impl(
     #    日志实证：三轮精修里两次把 2033→1781、2042→1920，跌破了平台下限 2000，
     #    而这一章本来就离目标差 750 字。全文重写没有"只改病灶"的约束，缩水是常态。
     guard = _refine_guard(before_words, count_words(edited), length_plan)
+    if guard and mode == "edits":
+        # 定点模式下，字数跑偏只可能来自那几条会加减字的编辑。先摘掉它们重贴
+        # 一次，保住这一轮修对的病灶——整轮丢掉等于把正确修复一起作废。
+        retry = _retry_without_length_regression(report, before_text, edited)
+        if retry is not None:
+            candidate, candidate_report = retry
+            if not _refine_guard(before_words, count_words(candidate), length_plan):
+                logger.info(
+                    "一键精修触发护栏，已摘掉 %s 条改动字数的编辑后放行（%s → %s 字）",
+                    candidate_report.get("length_trimmed", 0),
+                    before_words,
+                    count_words(candidate),
+                )
+                edited = candidate
+                report = candidate_report
+                guard = ""
     if guard:
         logger.warning("一键精修被护栏拦下：%s（保留原稿）", guard)
         ctx["refine_round"] = round_no

@@ -964,6 +964,21 @@ def build_l2_block(cp: ChapterPressure | None, canon: PressureCanon | None) -> s
     return "\n".join(lines)
 
 
+def _free_cost_ids(cp: ChapterPressure | None) -> list[str]:
+    """本回合还能打的代价 id。任何账本异常都当「没有牌」。
+
+    只用于判断「牌够不够三案各用一张」，所以不能抛：`PressureExhausted`
+    是一次正常的工程事件（该换牌了），不该让校验变成 500。
+    """
+    if cp is None:
+        return []
+    try:
+        free, _ = next_available(cp)
+    except Exception:  # noqa: BLE001 - PressureExhausted 及账本异常都不阻断判定
+        return []
+    return [str(c.cost_id) for c in free if getattr(c, "cost_id", "")]
+
+
 def validate_matrix(options: list[Any], cp: ChapterPressure | None = None) -> list[str]:
     """L2 校验：三案必须来自矩阵，且结构上真的不同。
 
@@ -986,6 +1001,17 @@ def validate_matrix(options: list[Any], cp: ChapterPressure | None = None) -> li
         if div is None or not getattr(div, "three_turns_later", "").strip():
             errs.append(f"选项 {getattr(opt, 'option_id', '?')} 未说明「选它，3 回合后世界有什么不同」")
 
+    # 牌不够三案各用一张时，代价这一维撞车是**必然**的。
+    #
+    # `build_l2_block` 已经明说了「不要试图让三案各用一个不同的 id，用同一张牌的
+    # 两个方案必须让推进的锚点或状态增量不同」；这里却仍把 cost 算进「相同」，
+    # 于是 actor/method 都不同的两案照样被判同构、回灌、再撞——指令与校验互相
+    # 矛盾，第一次生成几乎必然白等两分半（2026-12-08 01:21 那次就是这么来的）。
+    # 所以按同一个前提判：牌够就查三维，牌不够只查 actor/method，代价撞车交给
+    # `validate_option_divergence` 用锚点与状态增量兜底。
+    free_ids = _free_cost_ids(cp)
+    pool_short = cp is not None and len(free_ids) < len(options)
+
     for i in range(len(options)):
         for j in range(i + 1, len(options)):
             a, b = options[i], options[j]
@@ -993,17 +1019,26 @@ def validate_matrix(options: list[Any], cp: ChapterPressure | None = None) -> li
             ap, bp = getattr(a, "cost_paid", None), getattr(b, "cost_paid", None)
             if not (ao and bo and ap and bp):
                 continue
-            same = sum(
-                [
-                    ao.actor == bo.actor,
-                    ao.method == bo.method,
-                    ap.cost == bp.cost,
-                ]
-            )
-            if same >= 2:
-                errs.append(
-                    f"{a.option_id}/{b.option_id} 在 actor/method/cost 里有 {same} 项相同，构成同构选项"
+            if pool_short:
+                same = sum([ao.actor == bo.actor, ao.method == bo.method])
+                if same >= 2:
+                    errs.append(
+                        f"{a.option_id}/{b.option_id} 的 actor/method 完全相同，"
+                        f"构成同构选项（本回合只有 {len(free_ids)} 张代价牌，"
+                        "代价撞车不算，但拦法与阻拦者必须不同）"
+                    )
+            else:
+                same = sum(
+                    [
+                        ao.actor == bo.actor,
+                        ao.method == bo.method,
+                        ap.cost == bp.cost,
+                    ]
                 )
+                if same >= 2:
+                    errs.append(
+                        f"{a.option_id}/{b.option_id} 在 actor/method/cost 里有 {same} 项相同，构成同构选项"
+                    )
             ad, bd = getattr(a, "divergence", None), getattr(b, "divergence", None)
             if ad and bd and ad.three_turns_later.strip() == bd.three_turns_later.strip():
                 errs.append(f"{a.option_id}/{b.option_id} 的长期分叉相同，选择没有意义")

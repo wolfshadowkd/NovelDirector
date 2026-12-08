@@ -275,6 +275,32 @@ def _conflicts(
     return a_begin < b_end and b_begin < a_end
 
 
+def split_by_length(edits: list[Edit]) -> tuple[list[Edit], list[Edit], list[Edit]]:
+    """按「会不会改变字数」分成三组：`(变长, 变短, 不变)`。
+
+    护栏（`_refine_guard`）是**整稿级**的判断：一稿里五条编辑，只要有两条插入
+    让稿子变长，另外三条修对的东西也会一起被丢掉。摘掉推到错误方向的那几条
+    重贴一次，才能既守住字数，又不把这一轮真正的修复作废。
+    """
+    longer: list[Edit] = []
+    shorter: list[Edit] = []
+    same: list[Edit] = []
+    for edit in edits:
+        if edit.op == "delete":
+            delta = -len(edit.anchor)
+        elif edit.op in ("insert_after", "insert_before"):
+            delta = len(edit.text)
+        else:
+            delta = len(edit.text) - len(edit.anchor)
+        if delta > 0:
+            longer.append(edit)
+        elif delta < 0:
+            shorter.append(edit)
+        else:
+            same.append(edit)
+    return longer, shorter, same
+
+
 def apply_edits(text: str, edits: list[Edit]) -> EditResult:
     """在原文上应用编辑。**没有被编辑覆盖的字节原样保留。**
 

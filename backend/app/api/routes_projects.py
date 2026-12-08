@@ -11,7 +11,7 @@ logger = logging.getLogger(__name__)
 
 from app.api.deps import IdempotencyKeyDep, SessionDep, UserDep
 from app.core.config import settings
-from app.core.errors import HardValidationFailed
+from app.core.errors import Conflict, HardValidationFailed
 from app.core.schema_repair import align_dict_to_schema
 from app.db.session import fetch_all, fetch_one
 from app.schemas.architecture import ArchitectureGenerateResponse, ArchitectureView

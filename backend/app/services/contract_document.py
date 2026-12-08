@@ -153,7 +153,7 @@ _STRUCTURAL_GUARD_KEYS = (
 )
 
 
-def _is_structural_contract(raw: Any) -> bool:
+def is_structural_contract(raw: Any) -> bool:
     """这份文档是不是结构契约 v2（StoryContractV2）形状。
 
     判形状不能靠 `ContractDocument.model_validate` 抛不抛错：那个模型的字段
@@ -166,6 +166,28 @@ def _is_structural_contract(raw: Any) -> bool:
     if str(raw.get("contract_stage") or "").strip():
         return True
     return any(key in raw for key in _STRUCTURAL_GUARD_KEYS)
+
+
+def is_contract_document(raw: Any) -> bool:
+    """这份 payload 是不是一份**已编译好的契约文档**（任一形状）。
+
+    `finalize` 靠它判断「第 5 步编译并确认的那份能不能直接落库」：能，就不该
+    再跑一遍模型——重跑既慢（一次编译近两分钟），又可能编出一份与作者确认的
+    内容不同的契约，变成「页面 A、库里 B」。
+
+    认两种形状：
+    - 旧 StoryContractV2（`contract_version: "2.0"` / `timeline_guards` 等护栏字段）；
+    - 现行八类约束文档（`narrative_constraints` 里至少有一条规则）。
+      现行文档的 `contract_version` 是 `"1.0"`，**不能**用版本号判形状。
+    """
+    if is_structural_contract(raw):
+        return True
+    if not isinstance(raw, dict):
+        return False
+    constraints = raw.get("narrative_constraints")
+    if not isinstance(constraints, dict):
+        return False
+    return any(isinstance(entries, list) and entries for entries in constraints.values())
 
 
 def _structural_rule_count(raw: Any) -> int:
@@ -208,7 +230,7 @@ async def get_contract_document(
     # 先认形状再校验。`ContractDocument` 的所有字段都有默认值，结构契约 v2
     # 也能被它「成功」校验成一份空契约（rules=[]）——结构护栏全部丢掉，页面
     # 于是把一整份 v2 契约显示成「库被手改过」。v2 文档必须原样透传。
-    if _is_structural_contract(raw):
+    if is_structural_contract(raw):
         return ContractDocumentView(
             document=raw,
             version=version,

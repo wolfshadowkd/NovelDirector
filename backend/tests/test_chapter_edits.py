@@ -434,3 +434,115 @@ def test_insert_before_refuses_to_cut_the_previous_sentence():
     )
     assert not result.changed
     assert "句子开头" in result.skipped[0]["skip_reason"]
+
+
+# ---------------------------------------------------------------------------
+# 字数与「补事件」的冲突
+# ---------------------------------------------------------------------------
+
+
+def test_split_by_length_groups_edits_by_whether_they_change_the_word_count():
+    """护栏要摘的是「把字数推向错误方向」的那几条，所以得先分得出来。"""
+    from app.services.quality.edits import split_by_length
+
+    longer = Edit(check_id="C1_event", op="insert_after", anchor="甲。", text="很长的一段新事件。")
+    shorter = Edit(check_id="C6_repeat", op="delete", anchor="重复的一整句话。")
+    same = Edit(check_id="C8_pov", op="replace", anchor="三百年来第一次。", text="他第一次听说了。")
+    grown = Edit(check_id="C6_repeat", op="replace", anchor="短句。", text="换成一句明显更长的话。")
+
+    got_longer, got_shorter, got_same = split_by_length([longer, shorter, same, grown])
+    assert got_longer == [longer, grown]
+    assert got_shorter == [shorter]
+    assert got_same == [same]
+
+
+def _plan_over_the_ceiling() -> dict:
+    return {"target_words": 2500, "accept_min": 2250, "accept_max": 2750}
+
+
+@pytest.mark.asyncio
+async def test_editor_forbids_new_events_when_the_chapter_is_over_the_ceiling():
+    """超上限时，「必须补上这些事件」和「必须删到区间内」是互相打架的两条指令。
+
+    回归（2026-12-08 01:38 / 01:41）：编辑照着补事件，稿子从 2761 涨到 2956，
+    随后被护栏整轮丢掉——连同它同时修对的 C6_repeat 一起丢。
+    """
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, patch
+
+    from app.services.reviewer_v2 import run_chapter_editor_edits
+
+    long_text = TEXT * 80  # 远超 2750 字上限
+    gateway = AsyncMock(return_value=SimpleNamespace(content="", parsed_json={"edits": []}))
+    with patch("app.services.reviewer_v2.model_gateway.chat_completion", gateway):
+        await run_chapter_editor_edits(
+            session=AsyncMock(),
+            draft_text=long_text,
+            review=_review_with_evidence(),
+            length_plan=_plan_over_the_ceiling(),
+        )
+
+    prompt = gateway.await_args_list[0].kwargs["messages"][1]["content"]
+    assert "一条事件都不要新增" in prompt
+    # 评审给的事件仍然列出来（作者要知道欠着什么），只是这一轮不许补
+    assert "章末给出倒计时" in prompt
+
+
+@pytest.mark.asyncio
+async def test_editor_still_asks_for_new_events_when_the_chapter_is_short():
+    """短稿要扩写，`must_add` 是这一轮的正事，不能一起被压掉。"""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, patch
+
+    from app.services.reviewer_v2 import run_chapter_editor_edits
+
+    gateway = AsyncMock(return_value=SimpleNamespace(content="", parsed_json={"edits": []}))
+    with patch("app.services.reviewer_v2.model_gateway.chat_completion", gateway):
+        await run_chapter_editor_edits(
+            session=AsyncMock(),
+            draft_text=TEXT,
+            review=_review_with_evidence(),
+            length_plan={"target_words": 2500, "accept_min": 2250, "accept_max": 2750},
+        )
+
+    prompt = gateway.await_args_list[0].kwargs["messages"][1]["content"]
+    assert "一条事件都不要新增" not in prompt
+    assert "至少还要写约" in prompt
+
+
+def test_retry_without_length_regression_keeps_the_real_fixes():
+    """护栏拦下时，摘掉加长的编辑重贴，去重的那几条必须留下。"""
+    from app.services.chapter_execution import (
+        _refine_guard,
+        _retry_without_length_regression,
+    )
+    from app.services.common import count_words
+
+    # 这一段本来就超上限（目标 30 字），所以「补事件」会让它离区间更远。
+    plan = {"target_words": 30, "accept_min": 27, "accept_max": 33}
+    draft = TEXT
+    parsed = [
+        {"check_id": "C6_repeat", "op": "delete", "anchor": "苏晚的膝盖微微一软，这次她自己稳住了。",
+         "occurrence": "first", "text": "", "reason": "去重"},
+        {"check_id": "C1_event", "op": "insert_after", "anchor": "他听见远处有滴水声，断断续续。",
+         "occurrence": "first",
+         "text": "他后背撞上砖墙，眼角扫到巷口一只倒地的红漆桶，白漆写的拆字冲上，漆还没干透，电线杆上贴满层层叠叠的黄纸，最上面那张角翘起来，在风里抖。",
+         "reason": "补环境物"},
+    ]
+    edits, _ = parse_edits({"edits": parsed})
+    applied = apply_edits(draft, edits)
+    report = {"mode": "edits", "parsed": parsed, "edits": applied.applied,
+              "skipped": applied.skipped, "applied_checks": applied.applied_checks}
+
+    before_words = count_words(draft)
+    assert _refine_guard(before_words, count_words(applied.text), plan), "这一稿本该被护栏拦下"
+
+    retry = _retry_without_length_regression(report, draft, applied.text)
+    assert retry is not None
+    text, new_report = retry
+
+    assert _refine_guard(before_words, count_words(text), plan) == "", "摘掉加长编辑后应当放行"
+    assert "这次她自己稳住了" not in text, "去重的那一条必须生效"
+    assert "红漆桶" not in text, "补事件的那一条必须被摘掉"
+    assert new_report["length_trimmed"] == 1
+    assert any("字数区间" in s.get("skip_reason", "") for s in new_report["skipped"])
