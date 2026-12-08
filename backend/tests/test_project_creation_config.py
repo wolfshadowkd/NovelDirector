@@ -4,7 +4,7 @@
 1. 平台默认联动规则正确性 (fanqie, qidian, faloo, jjwxc, zhihu, fallback)
 2. create_draft 持久化与覆写机制
 3. derive_clauses 视角一致性条款生成
-4. normalize_anchor_proposal 开局切入偏好联动
+4. 开局切入偏好联动（提示词 + 推荐位收敛）
 """
 
 import uuid
@@ -12,7 +12,6 @@ import pytest
 
 from app.services import projects as project_service
 from app.services import kernel as kernel_service
-from app.services.opening_conditions import normalize_anchor_proposal
 
 
 def test_platform_creation_defaults():
@@ -88,48 +87,41 @@ def test_derive_clauses_pov_consistency():
     assert "第三人称多视角" in pov_cm["content"]
 
 
-def test_normalize_anchor_proposal_with_opening_style():
+def test_opening_style_feeds_prompt_and_proposal():
+    """开局切入偏好：写进提示词，并在清洗后保留恰好一个推荐项。"""
+    from app.services.opening_conditions import (
+        build_opening_prompt,
+        normalize_opening_proposal,
+    )
+
+    _, user_prompt = build_opening_prompt(
+        kernel={"story_premise": "林寻发现停摆怀表能回溯时间"},
+        opening_style="in_medias_res",
+    )
+    assert "强冲突入场" in user_prompt
+
     raw_payload = {
-        "story_milestones": [
-            {"milestone_id": "M1", "summary": "林寻在避难所清理残旧物资"},
-            {"milestone_id": "M2", "summary": "警报骤响，好友陈默在外遇袭死亡"},
-            {"milestone_id": "M3", "summary": "林寻捡到停摆怀表触发首次回溯"},
-        ],
-        "anchor_options": [
+        "variation_axis": "stage",
+        "options": [
             {
                 "option_id": "A",
                 "label": "暴风雨前的平静",
-                "opening_scene_preview": "林寻在昏暗地下室数着剩余饼干",
-                "pacing_note": "日常铺垫起步",
-                "occurred_milestone_ids": [],
-                "excluded_milestone_ids": ["M1", "M2", "M3"],
+                "stage": {"location": "昏暗地下室", "era": "末世"},
+                "protagonist": {"position": "数着剩余饼干", "condition": "平静"},
                 "is_recommended": False,
             },
             {
                 "option_id": "B",
                 "label": "绝望突围时刻",
-                "opening_scene_preview": "警报撕裂防空洞，陈默倒在血泊中",
-                "pacing_note": "危机切入高冲突",
-                "occurred_milestone_ids": ["M1", "M2"],
-                "excluded_milestone_ids": ["M3"],
+                "stage": {"location": "防空洞入口", "era": "末世"},
+                "protagonist": {"position": "被警报惊醒", "condition": "肾上腺素飙升"},
                 "is_recommended": True,
             },
         ],
     }
-
-    # 当指定 chronological 顺叙偏好时，选项 A (occurred: []) 应被锁定为推荐项
-    proposal_chrono = normalize_anchor_proposal(raw_payload, opening_style="chronological")
-    opt_a = next(o for o in proposal_chrono.anchor_options if o.option_id == "A")
-    opt_b = next(o for o in proposal_chrono.anchor_options if o.option_id == "B")
-    assert opt_a.is_recommended is True
-    assert opt_b.is_recommended is False
-
-    # 当指定 in_medias_res 危机切入时，选项 B 应被锁定为推荐项
-    proposal_in_medias = normalize_anchor_proposal(raw_payload, opening_style="in_medias_res")
-    opt_a2 = next(o for o in proposal_in_medias.anchor_options if o.option_id == "A")
-    opt_b2 = next(o for o in proposal_in_medias.anchor_options if o.option_id == "B")
-    assert opt_a2.is_recommended is False
-    assert opt_b2.is_recommended is True
+    proposal = normalize_opening_proposal(raw_payload)
+    assert sum(1 for o in proposal.options if o.is_recommended) == 1
+    assert next(o for o in proposal.options if o.option_id == "B").is_recommended is True
 
 
 @pytest.mark.asyncio

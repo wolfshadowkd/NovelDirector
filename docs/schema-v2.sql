@@ -135,24 +135,24 @@ CREATE TABLE projects (
     kernel_version          INTEGER NOT NULL DEFAULT 0,           -- Kernel 当前版本：0=尚未确认；每次确认 +1 并存对应版本快照（project_snapshots），不存在无快照的版本号
     contract_version        INTEGER NOT NULL DEFAULT 0,           -- Contract 当前版本：语义同 kernel_version
     bible_version           INTEGER NOT NULL DEFAULT 0,           -- Story Bible 当前版本：0=尚未确认；确认时前移（Architecture v2）
-    opening_conditions      JSONB,                                -- OpeningConditions 文档（提示词 §4 Schema）：
-    -- {opening_conditions_version, opening_anchor{relative_position, description},
-    --  world_conditions[], location{name, environment},
-    --  character_states[]{character_id, existence, physical_condition, current_role},
-    --  relationships[], initial_assets[], initial_knowledge[], active_threats[],
-    --  excluded_events[], unresolved_items[]}
-    -- 与 Genesis 分工：这一列是「开局约束」，Genesis 是「开局状态」。
-    -- 锚点候选挂在 unresolved_items[field=opening_anchor].options（§6 不许新增顶层字段）。
-    -- opening_anchor.relative_position.status = confirmed 才算作者定过，未确认不许冻结 Genesis。
-    -- excluded_events 只是「此刻尚未发生」，不得编译成闸门规则。
-    -- initial_assets 为空 ≠ 一无所有。NULL = 没做过这一阶段。
+    opening_conditions      JSONB,                                -- 开局选择（t=0，OpeningSelection）：
+    -- {opening_conditions_version, variation_axis(stage|position|manual),
+    --  options[]{option_id, label, stage{location, era, local_rules[]},
+    --            protagonist{position, condition, holding[], knows[]},
+    --            on_stage[]{name, position, condition, holding[]},
+    --            immediate_pressure, first_conflict, is_recommended, scope},
+    --  chosen_option_id, manual_opening, confirmed}
+    -- 三张卡是**平行**的 t=0 局面，不是时间轴切点：只写第一秒的画面与眼前冲突，不写后续。
+    -- scope 是闭合声明：卡外的人、物、信息一律视为不存在或未发生；Genesis 侧用「在场一致性」校验兜住。
+    -- 选中后由 /opening/pack 一次生成 Bible 骨架 + Genesis；这一列只存选中的那一份。
+    -- confirmed = true 才算作者定过，未确认不许冻结 Genesis。NULL = 还没选开局。
     genesis                 JSONB,                                -- Genesis 文档（提示词 §4 Schema）：
     -- {genesis_version, lifecycle_status(draft|confirmed|superseded),
-    --  metadata{story_id, opening_anchor, source_versions, confirmed_at},
+    --  metadata{story_id, opening_option_id, source_versions, confirmed_at},
     --  world_state{conditions[]}, entity_states[]{entity_id, entity_type, existence, attributes},
     --  relationship_states[], inventory_states[], knowledge_states[], active_conditions[],
     --  initialization_manifest[]{domain, status, reason}, unresolved_items[]{field, reason}}
-    -- 与 Opening Conditions 分工：那一列是「从哪一刻开始」，这一列是「那一刻是什么样」。
+    -- 与开局卡分工：那一列是「从哪一刻开始、谁在场」，这一列是「那一刻世界是什么样」。
     -- initialization_manifest 区分 initialized / initialized_empty / uninitialized；
     -- 空数组 ≠ 确认为空（只有 initialized_empty + reason 才是「真的没有」）。
     -- story_id 与 state_id 由服务端生成；source_refs 不得依赖数组下标。

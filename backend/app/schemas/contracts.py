@@ -1177,58 +1177,62 @@ class ContractCompileRequest(BaseModel):
     confirmed_decisions: list[str] = Field(default_factory=list)
 
 
-class OpeningConditionsRequest(BaseModel):
-    """第 5 步：生成 OpeningConditions（Stage 5 方案）。
+class OpeningOptionsRequest(BaseModel):
+    """生成 3 个平行的 t=0 开局候选。**不落库**。
 
-    只接收**已确认**的上游：内核、设定、契约。**不接收 Plan** —— 顺序反过来才
-    说得通：先定从哪一刻开始，再排前三章写什么。把细纲当输入会让模型拿一份
-    已经写死的开局倒推时间起点，两者必然对不上。
-
-    产出是「一份文档 + 一个待确认的时间锚点」。整份文档按推荐锚点算好，
-    锚点标 `proposed`；作者要么确认它（`/opening-conditions/confirm`），
-    要么带着 `anchor_choice` 重新生成一份。
+    只接收已确认的内核：这一步发生在 Bible 骨架之前，所以没有 Bible 可读。
+    `manual_opening` 非空时不生成候选，而是把作者手写的那段开局实例化成 1 张卡。
     """
 
     kernel: dict[str, Any] | None = None
-    bible: dict[str, Any] | None = None
-    contract: dict[str, Any] | None = None
-    #: 作者补充的开局要求（自由文本或逐条）。进 prompt 的「用户指定的开局要求」。
-    opening_preferences: list[str] = Field(default_factory=list)
-    #: 作者已选定的时间锚点。给了就按这一刻**整份重算**，并直接标 confirmed——
-    #: 换锚点会改变哪些事已经发生，只改锚点那一句会让文档自相矛盾。
-    anchor_choice: str | None = None
+    #: 作者补充的开局要求（逐条）。进 prompt 的「作者的开局偏好」。
+    preferences: list[str] = Field(default_factory=list)
+    #: 作者已经否决过的舞台 / 冲突模式。重新生成时由前端累积传回。
+    avoid: list[str] = Field(default_factory=list)
+    #: 开局强度偏好（`auto` / `in_medias_res` / ...）。缺省读 `projects.opening_style`。
+    opening_style: str | None = None
+    #: 作者自己写的开局。给了就只产 1 张卡。
+    manual_opening: str | None = None
 
 
-class OpeningAnchorConfirmRequest(BaseModel):
-    """确认开局时间锚点（不改其余内容）。
+class OpeningPackRequest(BaseModel):
+    """选定一张 t=0 卡后，一次性生成开局包（Bible 骨架 + Genesis）。
 
-    `document` 是前端当前展示的那份草案，原样回传。`label` 只在作者选了一个
-    **不同**的时间点时才给——那种情况应改用 `POST /opening-conditions` 带
-    `anchor_choice` 重新生成，直接改标签会被服务端拒绝。
+    对作者是**一个动作**；对工程是两次模型调用：先立 Bible 骨架（角色名、地点
+    都在这里定），再照骨架推 Genesis（character_id 必须引用骨架）。合成一次调用
+    会让模型先写 Genesis 再编 Bible，幽灵 ID 只能靠重试整包来修。
+
+    落库仍然是分开的：Bible → `bibles` / `bible_*`；Genesis → `projects.genesis`；
+    选中的卡 → `projects.opening_conditions`。
     """
 
-    document: dict[str, Any]
-    label: str | None = None
+    #: 作者选中的那张卡（`/opening/options` 返回的 options 之一）。
+    option: dict[str, Any] | None = None
+    #: 作者手写的开局（与 option 二选一）。服务端会先把它实例化成 1 张卡。
+    manual_opening: str | None = None
+    kernel: dict[str, Any] | None = None
+    #: 开局强度偏好；只在 `manual_opening` 需要实例化时用到。
+    opening_style: str | None = None
+    #: 候选沿哪条轴变化（`stage` / `position`）。只是记录，用来在界面上说明这批
+    #: 候选为什么可比；单卡落库时不影响结构。
+    variation_axis: str = "stage"
+    #: v4.0：作者明确知道要带着空白走（会写进审计日志）。
+    force: bool = False
 
 
 class GenesisGenerateRequest(BaseModel):
-    """第 6 步：生成 Genesis 初始世界状态（提示词 §四）。
+    """单独重新生成 Genesis（不落库）。
 
-    只接收**已确认**的上游四件套。Genesis 是 L0 基准，拿草案倒推初始状态
-    会让作者每改一次上游就得重写一次历史。
-
-    产出是 `lifecycle_status=draft` 的文档：确认是作者的动作，服务端不代劳。
+    正常流程里 Genesis 由 `/opening/pack` 与 Bible 骨架一起生成；这个接口给
+    「作者改过 Bible，想把初始状态重新生成一遍」用。开局卡从 `opening_conditions`
+    或库里已选定的那一份读，不需要再选一次。
     """
 
     kernel: dict[str, Any] | None = None
     bible: dict[str, Any] | None = None
-    contract: dict[str, Any] | None = None
-    #: 第 5 步已确认的 OpeningConditions / 锚点提案。
+    #: 已选定的开局选择（`OpeningSelection` 形状）。缺省时读库里那份。
     opening_conditions: dict[str, Any] | None = None
-    #: Step 3A 选定的开局锚点
-    selected_anchor: dict[str, Any] | None = None
-    #: v4.0：作者明确知道 Bible 有空白仍要生成初始状态（会写进审计日志）。
-    #: 不给这个开关，闸门就只能靠改代码绕过；给了它，绕过就是一次可见的选择。
+    #: v4.0：作者明确知道 Bible 有空白仍要生成（会写进审计日志）。
     force: bool = False
 
 
@@ -1240,7 +1244,7 @@ class GenesisConfirmRequest(BaseModel):
     """
 
     document: dict[str, Any]
-    #: 用来跑交叉自检（未来事件有没有泄漏、人物存在状态是否与锚点冲突）。
+    #: 选中的开局卡，用来跑在场一致性自检。
     opening_conditions: dict[str, Any] | None = None
 
 
@@ -1373,7 +1377,7 @@ class OnboardingCompleteRequest(BaseModel):
     #: 章节 goal 挂到第一卷下；不给则退回「一卷 + plan.volume_goal」的老行为。
     volume_plan: dict[str, Any] | None = None
     #: 第 5 步作者确认过的 OpeningConditions 文档（提示词 §4 Schema）。
-    #: 时间锚点必须是 `confirmed`；没确认的会被 `enforce_anchor_confirmed` 挡在建书
+    #: 开局选择必须是 `confirmed`；没确认的会被 `validate_selection` 挡在建书
     #: 之外——Genesis 不可重写，不能在「不知道从哪一刻开始」的情况下冻结它。
     opening_conditions: dict[str, Any] | None = None
     #: 第 6 步作者确认过的 Genesis 文档（提示词 §4 Schema）。

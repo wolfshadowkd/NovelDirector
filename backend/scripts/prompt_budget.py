@@ -130,15 +130,23 @@ CONTRACT = {
 }
 
 OPENING = {
-    "opening_anchor": {"label": "停电后的避难所", "time": "23:59", "relative_position": {"value": "inciting", "status": "confirmed"}},
-    "character_states": [
-        {"character_id": "char_protagonist", "status": "alive", "emotional_state": "麻木"},
-        {"character_id": "char_support_01", "status": "alive", "emotional_state": "警觉"},
+    "opening_conditions_version": "3.0",
+    "variation_axis": "stage",
+    "options": [
+        {
+            "option_id": "A",
+            "label": "停电后的避难所",
+            "stage": {"location": "三号避难所·配电间", "era": "末世", "local_rules": ["停电后不得点明火"]},
+            "protagonist": {"position": "蹲在配电箱前", "condition": "手上全是机油", "holding": ["扳手"], "knows": ["备用电源只够一小时"]},
+            "on_stage": [{"name": "苏晚", "position": "门口", "condition": "警觉", "holding": []}],
+            "immediate_pressure": "黑雾正从通风口渗进来",
+            "first_conflict": "要么现在修好电，要么所有人摸黑",
+            "is_recommended": True,
+            "scope": "本卡即 t=0 的全部事实；卡外的人、物、信息一律视为不存在或未发生。",
+        }
     ],
-    "opening_location": {"location_id": "loc_01", "name": "三号避难所"},
-    "unresolved_questions": [
-        {"question": "手表为什么停在 23:59", "options": [{"text": "因为时间被冻结", "chosen": False}]}
-    ],
+    "chosen_option_id": "A",
+    "confirmed": True,
 }
 
 GENESIS = {
@@ -152,7 +160,6 @@ GENESIS = {
     "initialization_manifest": [
         {"domain": f"domain_{i}", "status": "initialized"} for i in range(8)
     ],
-    "excluded_events": ["M3：苏晚牺牲", "M4：收容所沦陷", "M5：手表碎裂"],
 }
 
 ARCHITECTURE = {
@@ -232,7 +239,7 @@ def collect() -> dict[str, dict[str, object]]:
     from app.services.contract_constitution import CONTRACT_SYSTEM_PROMPT, build_contract_prompt
     from app.services.director_v3 import DIRECTOR_SYSTEM_PROMPT, build_director_user_prompt
     from app.services.genesis import GENESIS_SYSTEM_PROMPT, build_genesis_prompt
-    from app.services.opening_conditions import OPENING_ANCHOR_SYSTEM_PROMPT, build_anchor_proposal_prompt
+    from app.services.opening_conditions import OPENING_SYSTEM_PROMPT, build_opening_prompt
     from app.services.quality.gate import build_checklist_prompt
     from app.services.reviewer_v2 import REVIEWER_V3_SYSTEM_PROMPT
 
@@ -264,13 +271,10 @@ def collect() -> dict[str, dict[str, object]]:
         build_blueprint_prompt(bible_ctx),
     )
 
-    # --- Opening Anchor ---
+    # --- Opening Options（t=0 候选）---
     attempt(
         "opening",
-        lambda: (
-            OPENING_ANCHOR_SYSTEM_PROMPT,
-            build_anchor_proposal_prompt(kernel=KERNEL, bible=BIBLE)[1],
-        ),
+        lambda: build_opening_prompt(kernel=KERNEL),
     )
 
     # --- Genesis ---
@@ -278,7 +282,7 @@ def collect() -> dict[str, dict[str, object]]:
         "genesis",
         lambda: (
             GENESIS_SYSTEM_PROMPT,
-            build_genesis_prompt(kernel=KERNEL, bible=BIBLE, opening=OPENING)[1],
+            build_genesis_prompt(kernel=KERNEL, bible=BIBLE, opening_card=OPENING["options"][0])[1],
         ),
     )
 

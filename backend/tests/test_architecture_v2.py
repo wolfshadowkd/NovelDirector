@@ -545,7 +545,7 @@ async def test_onboarding_genesis_confirm_accepts_draft(project, session_factory
 async def test_onboarding_opening_draft_does_not_persist(
     client, project, session_factory
 ):
-    """第三步上半只出草案：不写库，换锚点可以重来。"""
+    """第三步上半只出草案：不写库，换开局可以重来。"""
     project_id = project["project"]["id"]
     base = f"/api/projects/{project_id}/architecture"
 
@@ -554,7 +554,8 @@ async def test_onboarding_opening_draft_does_not_persist(
     assert response.status_code == 200, response.text
     body = response.json()
     assert body["source"] in {"model", "fallback"}
-    assert "opening_anchor" in body["document"]
+    assert body["proposal"]["options"]
+    assert body["proposal"]["variation_axis"] in {"stage", "position"}
 
     async with session_factory() as session:
         stored = await fetch_one(
@@ -563,6 +564,58 @@ async def test_onboarding_opening_draft_does_not_persist(
             pid=project_id,
         )
     assert not stored["opening_conditions"]
+
+
+def _t0_card() -> dict:
+    return {
+        "option_id": "A",
+        "label": "停电后的钟楼",
+        "stage": {"location": "钟楼顶层值守室", "era": "末世", "local_rules": ["宵禁后不得点灯"]},
+        "protagonist": {"position": "蹲在配电箱前", "condition": "双手冻伤", "holding": [], "knows": []},
+        "on_stage": [],
+        "immediate_pressure": "黑雾正从窗缝渗进来",
+        "first_conflict": "备用电源只够一小时",
+        "is_recommended": True,
+        "scope": "本卡即 t=0 的全部事实；卡外的人、物、信息一律视为不存在或未发生。",
+    }
+
+
+@pytest.mark.asyncio
+async def test_opening_pack_builds_bible_and_genesis_together(client, project, session_factory):
+    """选定一张 t=0 卡后，一次生成开局包：Bible 骨架 + Genesis + 选中卡一起落库。"""
+    project_id = project["project"]["id"]
+    base = f"/api/projects/{project_id}/architecture"
+
+    await client.post(f"{base}/onboarding/kernel/confirm", json={"kernel": _kernel()})
+    res = await client.post(
+        f"{base}/onboarding/opening/pack", json={"option": _t0_card()}
+    )
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["chosen"]["option_id"] == "A"
+    assert body["selection"]["confirmed"] is True
+    assert body["bible"], "开局包没有生成 Bible 骨架"
+    assert body["genesis"]["opening_option_id"] == "A"
+    assert body["genesis"]["lifecycle_status"] == "confirmed"
+
+    async with session_factory() as session:
+        stored = await fetch_one(
+            session,
+            "SELECT opening_conditions, genesis FROM projects WHERE id = :pid",
+            pid=project_id,
+        )
+    opening = stored["opening_conditions"]
+    assert isinstance(opening, dict) and opening["chosen_option_id"] == "A"
+    assert stored["genesis"]["opening_label"] == "停电后的钟楼"
+
+
+@pytest.mark.asyncio
+async def test_opening_pack_requires_a_card(client, project):
+    project_id = project["project"]["id"]
+    base = f"/api/projects/{project_id}/architecture"
+    await client.post(f"{base}/onboarding/kernel/confirm", json={"kernel": _kernel()})
+    res = await client.post(f"{base}/onboarding/opening/pack", json={})
+    assert res.status_code == 422, res.text
 
 
 @pytest.mark.asyncio

@@ -97,9 +97,9 @@ export const GenesisCard: React.FC<{
                 要动就回第 4 步重新生成。 */}
             <Badge tone="neutral">🔒 只读</Badge>
           </div>
-          {v2Doc.opening_anchor_label && (
+          {v2Doc.opening_label && (
             <div style={{ ...MUTED, marginTop: 4 }}>
-              开局时刻边界：<span style={{ color: "var(--accent)" }}>{v2Doc.opening_anchor_label}</span>
+              照着开局「<span style={{ color: "var(--accent)" }}>{v2Doc.opening_label}</span>」生成
             </div>
           )}
         </div>

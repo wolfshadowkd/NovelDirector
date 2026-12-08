@@ -1,8 +1,10 @@
 """Genesis（初始世界状态）服务 —— Genesis v2.0 纯值与唯一真相源。
 
-Step 3B：初始世界基线（Genesis v2.0）
-定位：作者选定 AnchorOption 后，直接生成唯一、无冗余的初始状态快照。
-initialization_manifest 和 state_id 由后端代码确定性计算生成，不让 LLM 瞎填。
+定位：作者选定一张 t=0 开局卡后，直接生成唯一、无冗余的初始状态快照。
+`initialization_manifest` 由后端代码确定性计算，不让 LLM 瞎填。
+
+没有时间轴之后，Genesis 不再接收「已发生 / 未发生」两份事件清单：开局卡就是
+t=0 的全部事实，卡外的人、物、信息一律视为尚未发生。
 """
 
 from __future__ import annotations
@@ -39,12 +41,14 @@ GENESIS_SYSTEM_PROMPT = """\
 你是商业网络小说创作系统的 Genesis Builder。
 
 ## 任务
-根据 Story Kernel、Core Bible 以及作者已锁定的开局锚点（含已发生前提与尚未发生的未来事件清单），实例化故事正式开始瞬间（t=0）的客观初始世界状态（Genesis）。
+根据 Story Kernel、Core Bible 以及作者选定的 t=0 开局卡，实例化故事正式开始瞬间（t=0）的客观初始世界状态（Genesis）。
 
 ## 核心铁律（违者判定无效）
-1. 严格的时间线隔离：
-   - 只能写入开局瞬间已经客观成立的状态。
-   - excluded_events 中的事件在 t=0 尚未发生：严禁将未来事件的结果（如未发生的死亡/退婚/危机爆发）、未来才获得的物品（inventory_states）、未来才觉醒的能力或知晓的秘密（knowledge_states）、未来事件催生的心理执念或关系裂痕（relationship_states）写入本状态！
+1. 开局卡就是 t=0 的全部事实：
+   - 只能写入开局卡与 Bible 已经客观成立的状态。
+   - 卡上写明「此刻在场」的人，必须在 character_states 里 `existence=active_on_stage`，且 `current_location_id` 等于开局地点。
+   - 卡外的人、物、信息一律视为尚未发生：严禁写出卡上还没出现的死亡/退婚/危机爆发、未来才获得的物品（inventory_states）、未来才觉醒的能力或知晓的秘密（knowledge_states）、尚未形成的心理执念或关系裂痕（relationship_states）。
+   - 不要替故事安排「接下来会发生什么」——只交这一刻的切片。
 2. 严禁虚构或篡改实体名称：
    - character_id、item_id、location_id 必须严格引用 Bible 中的原始 ID；不得擅自给既定道具、地点或人物改名（如将既定名称替换为其他近义物品）。
    - 若开局需要一个尚未在 Bible.locations 中登记的具体落脚点，可使用新语义 ID（如 loc_opening）并赋予贴合世界观的具象地名。
@@ -52,7 +56,7 @@ GENESIS_SYSTEM_PROMPT = """\
    - 若上游资料未提及角色随身普通物资或具体持物，且没有明确说明“身无分文/两手空空”，inventory_states 留 []，并将 empty_inventory_confirmed 设为 false。
    - 只有确定开局时该角色确实没有任何相关物品，才允许设为 true 并填写原因。
 4. 个人认知边界：
-   - knowledge_states 仅记录各角色在 t=0 时刻【真正知道】的事实（如常识基线及 occurred_events 带来的信息），严禁透支 Bible 谜题或未来线索。
+   - knowledge_states 仅记录各角色在 t=0 时刻【真正知道】的事实（常识基线 + 开局卡上写明的已知信息），严禁透支 Bible 谜题的谜底或后续线索。
 5. 思考与推演收敛硬约束（Thinking Discipline）：
    - 聚焦开局瞬态约束：思考过程仅推演 t=0 瞬间的在场状态、环境与认知切片，严禁逐条复述上游材料。
    - 内部思考控制在 1500~2500 字以内：快速敲定初始瞬态切片与已知事实即可。
@@ -97,7 +101,7 @@ GENESIS_SYSTEM_PROMPT = """\
   "knowledge_states": [
     {
       "character_id": "string",
-      "known_facts": ["string（t=0 时刻该角色已知的客观事实，严禁包含 excluded_events 及未揭晓谜底）"]
+      "known_facts": ["string（t=0 时刻该角色已知的客观事实，严禁包含尚未揭晓的谜底）"]
     }
   ],
   "active_pressures": ["string（t=0 时已经存在并正在逼近的即时压力、威胁或倒计时，2~4条）"],
@@ -121,15 +125,10 @@ GENESIS_USER_PROMPT = """\
 {{bible_json}}
 </core_bible>
 
-## 已确认的开局时间锚点（t=0 边界）
-<selected_anchor>
-- 锚点定位：{{selected_anchor.label}}
-- 开局画面：{{selected_anchor.opening_scene_preview}}
-- 开局前已发生的事件（可作为初始状态前提）：
-{{occurred_milestones_bullet_list}}
-- 开局时尚未发生的未来事件（【绝对禁止】写入初始状态）：
-{{excluded_milestones_bullet_list}}
-</selected_anchor>
+## 已选定的开局卡（t=0 唯一事实来源）
+<opening_card>
+{{opening_card_block}}
+</opening_card>
 
 请生成 t=0 初始世界状态 Genesis JSON。
 """
@@ -143,96 +142,21 @@ def _ctx_block(value: Any) -> str:
     return render_block(value)
 
 
-def _build_milestone_map(opening: Any = None, anchor: Any = None) -> dict[str, str]:
-    milestones = []
-    if isinstance(opening, dict):
-        milestones = opening.get("story_milestones") or []
-    elif hasattr(opening, "story_milestones"):
-        milestones = opening.story_milestones or []
-
-    if not milestones and isinstance(anchor, dict):
-        milestones = anchor.get("story_milestones") or []
-    elif not milestones and hasattr(anchor, "story_milestones"):
-        milestones = anchor.story_milestones or []
-
-    milestone_map: dict[str, str] = {}
-    for m in milestones:
-        if isinstance(m, dict) and m.get("milestone_id") and m.get("summary"):
-            milestone_map[str(m["milestone_id"]).strip()] = str(m["summary"]).strip()
-        elif hasattr(m, "milestone_id") and hasattr(m, "summary"):
-            milestone_map[str(m.milestone_id).strip()] = str(m.summary).strip()
-    return milestone_map
-
-
-def _resolve_milestone_text(item: Any, milestone_map: dict[str, str]) -> str:
-    s = str(item).strip()
-    if s in milestone_map:
-        return f"{s}：{milestone_map[s]}"
-    return s
-
-
 def build_genesis_prompt(
     *,
     kernel: Any,
     bible: Any,
-    selected_anchor: dict[str, Any] | None = None,
-    opening: dict[str, Any] | None = None,
+    opening_card: dict[str, Any] | None = None,
     contract: Any = None,
 ) -> tuple[str, str]:
-    anchor = selected_anchor or {}
-    if not anchor and opening:
-        # 兼容旧 opening_conditions 结构
-        if "anchor_options" in opening:
-            opts = opening.get("anchor_options") or []
-            confirmed_label = ((opening.get("opening_anchor") or {}).get("relative_position") or {}).get("value")
-            matched = next((o for o in opts if o.get("label") == confirmed_label), None) if confirmed_label else None
-            rec = matched or next((o for o in opts if o.get("is_recommended")), (opts[0] if opts else {}))
-            anchor = rec
-        else:
-            rel = ((opening.get("opening_anchor") or {}).get("relative_position") or {}).get("value")
-            anchor = {
-                "label": rel or "危机爆发瞬间",
-                "opening_scene_preview": "主角在据点面临第一波冲击",
-                "occurred_events": ["背景前置危机发生"],
-                "excluded_events": [e.get("event") for e in opening.get("excluded_events") or [] if isinstance(e, dict)],
-            }
+    from app.services.opening_conditions import render_opening_card
 
-    label = anchor.get("label") or "危机初现时刻"
-    preview = anchor.get("opening_scene_preview") or "故事第一幕开启"
-
-    milestone_map = _build_milestone_map(opening, anchor)
-
-    occurred_raw = anchor.get("occurred_events")
-    if occurred_raw is None:
-        occurred_raw = anchor.get("occurred_milestone_ids")
-    occurred_list = occurred_raw if occurred_raw is not None else []
-    if isinstance(occurred_list, list):
-        if not occurred_list:
-            occurred_bullets = "- （无，故事从零开始顺叙，此前未发生任何重大里程碑事件）"
-        else:
-            occurred_bullets = "\n".join(f"- {_resolve_milestone_text(item, milestone_map)}" for item in occurred_list)
-    else:
-        occurred_bullets = f"- {_resolve_milestone_text(occurred_list, milestone_map)}"
-
-    excluded_raw = anchor.get("excluded_events")
-    if excluded_raw is None:
-        excluded_raw = anchor.get("excluded_milestone_ids")
-    excluded_list = excluded_raw if excluded_raw is not None else []
-    if isinstance(excluded_list, list):
-        if not excluded_list:
-            excluded_bullets = "- （无特定排除事件）"
-        else:
-            excluded_bullets = "\n".join(f"- {_resolve_milestone_text(item, milestone_map)}" for item in excluded_list)
-    else:
-        excluded_bullets = f"- {_resolve_milestone_text(excluded_list, milestone_map)}"
+    card_block = render_opening_card(opening_card or {})
 
     user_text = (
         GENESIS_USER_PROMPT.replace("{{story_kernel_json}}", _ctx_block(kernel))
         .replace("{{bible_json}}", _ctx_block(prune_bible_for_prompt(bible)))
-        .replace("{{selected_anchor.label}}", label)
-        .replace("{{selected_anchor.opening_scene_preview}}", preview)
-        .replace("{{occurred_milestones_bullet_list}}", occurred_bullets)
-        .replace("{{excluded_milestones_bullet_list}}", excluded_bullets)
+        .replace("{{opening_card_block}}", card_block)
     )
     return GENESIS_SYSTEM_PROMPT, user_text
 
@@ -491,47 +415,25 @@ async def compile_genesis(
     kernel: Any,
     bible: Any,
     contract: Any = None,
-    opening: dict[str, Any] | None = None,
-    selected_anchor: dict[str, Any] | None = None,
+    opening_card: dict[str, Any] | None = None,
     session: AsyncSession,
     user_id: str | None = None,
     project_id: str = "",
 ) -> dict[str, Any]:
-    """生成 Genesis v2.0 初始世界状态（Step 3B）。"""
+    """生成 Genesis v2.0 初始世界状态（照着已选定的 t=0 开局卡）。"""
     # Genesis 在流水线上先于扩写：它读到的永远是骨架。前端会把「当前那份
     # Bible」原样传上来，若那份已经扩写，Genesis 就会读到扩写字段——于是
     # 「改扩写不影响初始状态」这条设计当场失效。投影放在服务端，不信客户端。
     bible = skeleton_only(bible) if isinstance(bible, dict) else bible
-    if not selected_anchor and opening:
-        opts = opening.get("anchor_options") or []
-        confirmed_label = ((opening.get("opening_anchor") or {}).get("relative_position") or {}).get("value")
-        matched = next((o for o in opts if o.get("label") == confirmed_label), None) if confirmed_label else None
-        selected_anchor = matched or next((o for o in opts if o.get("is_recommended")), (opts[0] if opts else {}))
 
-    anchor_label = (
-        (selected_anchor or {}).get("label")
-        or (opening or {}).get("label")
-        or "开局时刻"
-    )
-    occurred_raw = (selected_anchor or {}).get("occurred_events")
-    if occurred_raw is None:
-        occurred_raw = (selected_anchor or {}).get("occurred_milestone_ids")
-    occurred_events = occurred_raw if occurred_raw is not None else []
-
-    excluded_raw = (selected_anchor or {}).get("excluded_events")
-    if excluded_raw is None:
-        excluded_raw = (selected_anchor or {}).get("excluded_milestone_ids")
-    excluded_events = excluded_raw if excluded_raw is not None else []
-
-    milestone_map = _build_milestone_map(opening, selected_anchor)
-    occurred_events = [_resolve_milestone_text(x, milestone_map) for x in occurred_events]
-    excluded_events = [_resolve_milestone_text(x, milestone_map) for x in excluded_events]
+    card = opening_card if isinstance(opening_card, dict) else {}
+    opening_label = str(card.get("label") or "开局时刻")
+    opening_option_id = str(card.get("option_id") or "")
 
     system_prompt, user_prompt = build_genesis_prompt(
         kernel=kernel,
         bible=bible,
-        selected_anchor=selected_anchor,
-        opening=opening,
+        opening_card=card,
         contract=contract,
     )
 
@@ -566,9 +468,9 @@ async def compile_genesis(
     genesis_v2 = build_genesis_with_validation(
         llm_out=llm_out,
         bible=bible,
-        anchor_label=anchor_label,
-        occurred_events=occurred_events,
-        excluded_events=excluded_events,
+        opening_label=opening_label,
+        opening_option_id=opening_option_id,
+        opening_card=card,
     )
 
     doc_dict = genesis_v2.model_dump(mode="json")
@@ -648,8 +550,8 @@ async def record_upstream(session: AsyncSession, project_id: str) -> dict[str, i
             WHERE project_id = CAST(:pid AS UUID) AND doc_type = 'bible') AS bible_version,
           (SELECT working_version FROM project_doc_pointers
             WHERE project_id = CAST(:pid AS UUID) AND doc_type = 'kernel') AS kernel_version,
-          (SELECT working_version FROM project_doc_pointers
-            WHERE project_id = CAST(:pid AS UUID) AND doc_type = 'opening_anchor') AS opening_anchor_version
+          (SELECT CASE WHEN opening_conditions IS NULL THEN 0 ELSE 1 END
+             FROM projects WHERE id = CAST(:pid AS UUID)) AS opening_version
         """,
         pid=project_id,
     )
@@ -657,7 +559,7 @@ async def record_upstream(session: AsyncSession, project_id: str) -> dict[str, i
     return {
         "bible_version": int(row.get("bible_version") or 0),
         "kernel_version": int(row.get("kernel_version") or 0),
-        "opening_anchor_version": int(row.get("opening_anchor_version") or 0),
+        "opening_version": int(row.get("opening_version") or 0),
     }
 
 
@@ -666,7 +568,6 @@ async def confirm_genesis(
     project_id: str,
     *,
     document: Any,
-    opening: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """确认 Genesis 并落库。"""
     if hasattr(document, "model_dump"):
@@ -701,8 +602,71 @@ def enforce_confirmed(document: Any) -> Any:
 
 
 def genesis_problems(document: Any, opening: Any = None) -> list[dict[str, str]]:
-    """自检自愈问题列表。"""
-    return []
+    """自检：这份初始状态与开局卡是否对得上。
+
+    真正的校验在 `build_genesis_with_validation`（写库前硬拦）。这里给界面用，
+    只报「能看出来但没到硬失败」的问题：主角没落在开局地点、卡上在场的人缺席。
+    """
+    from app.schemas.genesis import _bible_characters, _card_names, _protagonist_id
+
+    doc = document.model_dump(mode="json") if hasattr(document, "model_dump") else document
+    if not isinstance(doc, dict):
+        return []
+    state = doc.get("state") if isinstance(doc.get("state"), dict) else doc
+    states = [cs for cs in (state.get("character_states") or []) if isinstance(cs, dict)]
+    if not states:
+        return [{"field": "character_states", "issue": "初始状态里没有任何人物状态"}]
+
+    problems: list[dict[str, str]] = []
+    location_id = str((state.get("starting_location") or {}).get("location_id") or "")
+    protagonist_id = _protagonist_id([]) or next(
+        (
+            str(cs.get("character_id"))
+            for cs in states
+            if "protagonist" in str(cs.get("character_id") or "")
+        ),
+        "",
+    )
+    protagonist = next(
+        (cs for cs in states if str(cs.get("character_id")) == protagonist_id), None
+    )
+    if protagonist is None:
+        problems.append({"field": "character_states", "issue": "初始状态缺少主角"})
+    else:
+        if protagonist.get("existence") != "active_on_stage":
+            problems.append(
+                {
+                    "field": "character_states",
+                    "issue": "主角在 t=0 不是「在场」状态，与开局卡矛盾",
+                }
+            )
+        if location_id and protagonist.get("current_location_id") not in (None, "", location_id):
+            problems.append(
+                {
+                    "field": "starting_location",
+                    "issue": "主角当前位置与开局地点不一致",
+                }
+            )
+
+    from app.services.opening_conditions import resolve_opening_option
+
+    card = resolve_opening_option(opening) if isinstance(opening, dict) else {}
+    names = set(_card_names(card))
+    if names:
+        active_names = {
+            str(cs.get("name") or "").strip()
+            for cs in states
+            if cs.get("existence") == "active_on_stage"
+        }
+        missing = sorted(n for n in names if n not in active_names)
+        if missing:
+            problems.append(
+                {
+                    "field": "character_states",
+                    "issue": "开局卡写明此刻在场、但初始状态里不在场：" + "、".join(missing),
+                }
+            )
+    return problems
 
 
 def validate_document(raw: Any) -> tuple[Any, list[dict[str, str]]]:

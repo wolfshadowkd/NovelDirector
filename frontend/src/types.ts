@@ -1726,158 +1726,104 @@ export interface SandboxDesignResult {
 }
 
 // ---------------------------------------------------------------------------
-// OpeningConditions（Stage 5 方案）：故事从哪一刻开始
+// Opening（Step 3）：平行的 t=0 开局
 // ---------------------------------------------------------------------------
-// 字段名与后端 `app/schemas/opening_conditions.py`（提示词 §4 JSON Schema）
-// 一一对应，顶层字段一个不多一个不少（§6 第 2 条）。
+// 字段名与后端 `app/schemas/opening_conditions.py` 一一对应。
 //
-// 这一版**没有** `opening_options`：作者要回答的只有「故事从哪一刻开始」，
-// 其余八项是跟着这个锚点走的结果，不是并列的选项。锚点的候选时间点挂在
-// `unresolved_items[field="opening_anchor"].options` 上——§6 禁止新增顶层
-// 字段，而候选值确实需要一个落点。
+// 三张卡不是同一条时间轴上的三个切点，而是**同一个主角、同一套核心机制**下
+// 的三个「第 1 秒」：只写那一刻的画面、在场的人、眼前的第一个冲突，不写后续。
 //
-// 三条渲染时不能写错的语义（写错就会变成 Genesis 里的假事实）：
-//   initial_assets 为空      = 原始创意没提供物品，**不等于一无所有**
-//   excluded_events          = 此刻尚未发生，**不是永久禁令**
-//   initial_knowledge        = 知道什么，**不等于知道真相**
+// 没有时间轴之后，「哪些事还没发生」靠卡上的 `scope` 声明：卡外的人、物、
+// 信息一律视为不存在或未发生。Genesis 侧再用「在场一致性」校验兜住这一点。
+//
+// 选中后一次请求生成开局包（Bible 骨架 + Genesis），落库仍是分开的三份：
+//   Bible → bibles / bible_*      Genesis → projects.genesis      卡 → projects.opening_conditions
 
-/** 业务字段状态。`unknown` 是正经取值：本阶段允许「还不知道」。 */
-export type OpeningStatus = "confirmed" | "proposed" | "unknown";
-export type OpeningSource = "user_input" | "ai_inferred" | "derived";
-export type OpeningImportance = "high" | "medium" | "low";
+/** 三张卡沿哪条轴变化：换舞台 / 同一舞台换处境 / 作者手写。 */
+export type OpeningVariationAxis = "stage" | "position" | "manual";
 
-/** `{value, status, source}`；未知字段的 value 与 source 都是 null。 */
-export interface OpeningValue {
-  value: string | null;
-  status: OpeningStatus;
-  source: OpeningSource | null;
+export interface T0Stage {
+  /** 具象地名，如「维多利亚活体鬼宅·门厅」。 */
+  location: string;
+  /** 时代 / 世界层。 */
+  era: string;
+  /** 这个舞台此刻正在生效的局部规矩。 */
+  local_rules: string[];
 }
 
-/** 故事正式开始的时间锚点。`relative_position` 是 Genesis 唯一必须有的输入。 */
-export interface OpeningAnchor {
-  relative_position: OpeningValue;
-  description: OpeningValue;
+/** 主角此刻的处境。**没有名字**：名字要到 Bible 阶段才定。 */
+export interface T0Protagonist {
+  position: string;
+  condition: string;
+  holding: string[];
+  knows: string[];
 }
 
-export interface OpeningLocation {
-  name: OpeningValue;
-  environment: OpeningValue;
+export interface T0Character {
+  name: string;
+  position: string;
+  condition: string;
+  holding: string[];
 }
 
-export interface OpeningCharacterState {
-  /** 角色别名（`protagonist` / `friend`），不是数据库 UUID：人物可能还没落库。 */
-  character_id: string;
-  existence: OpeningValue;
-  physical_condition: OpeningValue;
-  current_role: OpeningValue;
-}
-
-/** 开局时**已经成立**的关系（「将会形成」属于 Canon 事件，不在这里）。 */
-export interface OpeningRelationship {
-  character_ids: string[];
-  value: string | null;
-  status: OpeningStatus;
-  source: OpeningSource | null;
-}
-
-export interface OpeningKnowledge {
-  character_id: string;
-  value: string | null;
-  status: OpeningStatus;
-  source: OpeningSource | null;
-}
-
-/** 开局时**尚未发生**的关键事件。是时间事实，不是禁令。 */
-export interface OpeningEvent {
-  event: string;
-  status: OpeningStatus;
-  source: OpeningSource | null;
-}
-
-/** 时间锚点的候选值（作者要从中选一个）。 */
-export interface OpeningAnchorOption {
+export interface OpeningOption {
   option_id: string;
   label: string;
-}
-
-/**
- * 影响 Genesis 正确生成的未知事项。
- *
- * `options` 只对 `field="opening_anchor"` 有意义：候选时间点没有别的落点。
- */
-export interface OpeningUnresolved {
-  field: string;
-  importance: OpeningImportance;
-  reason: string;
-  options: OpeningAnchorOption[];
-}
-
-// ===========================================================================
-// Step 3A：开局锚点提案（OpeningAnchorProposal）
-// ===========================================================================
-
-export interface StoryMilestone {
-  milestone_id: string;
-  summary: string;
-}
-
-export interface AnchorOption {
-  option_id: string;
-  label: string;
-  opening_scene_preview: string;
-  pacing_note: string;
-  occurred_milestone_ids: string[];
-  excluded_milestone_ids: string[];
+  stage: T0Stage;
+  protagonist: T0Protagonist;
+  on_stage: T0Character[];
+  immediate_pressure: string;
+  first_conflict: string;
   is_recommended: boolean;
+  /** 闭合声明：本卡即 t=0 的全部事实，卡外一律视为未发生。 */
+  scope: string;
 }
 
-export interface OpeningAnchorProposal {
+export interface OpeningProposal {
   opening_conditions_version?: string;
-  story_milestones: StoryMilestone[];
-  anchor_options: AnchorOption[];
+  variation_axis: OpeningVariationAxis;
+  options: OpeningOption[];
 }
 
-export interface OpeningConditionsDocument {
+/** 落 `projects.opening_conditions` 的那一份：候选 + 选中项 + 是否确认。 */
+export interface OpeningSelection {
   opening_conditions_version?: string;
-  opening_anchor?: OpeningAnchor;
-  world_conditions?: OpeningValue[];
-  location?: OpeningLocation;
-  character_states?: OpeningCharacterState[];
-  relationships?: OpeningRelationship[];
-  initial_assets?: OpeningValue[];
-  initial_knowledge?: OpeningKnowledge[];
-  active_threats?: OpeningValue[];
-  excluded_events?: OpeningEvent[];
-  unresolved_items?: OpeningUnresolved[];
-  // v2 提案扩展
-  story_milestones?: StoryMilestone[];
-  anchor_options?: AnchorOption[];
+  variation_axis: OpeningVariationAxis;
+  options: OpeningOption[];
+  chosen_option_id: string;
+  manual_opening: string;
+  confirmed: boolean;
 }
 
-/**
- * 生成结果。`source=fallback` 表示模型没给可用结果，文档里各项都是空的——
- * 前端必须能区分「没生成」和「生成了空文档」。
- */
-export interface OpeningConditionsResult {
-  document: OpeningConditionsDocument;
-  proposal?: OpeningAnchorProposal;
+/** `POST /opening/options` 的返回。**不落库**。 */
+export interface OpeningProposalResponse {
+  proposal: OpeningProposal;
   source: "model" | "fallback";
   problems: Array<{ field?: string; issue: string }>;
 }
 
 /**
- * `GET /opening-conditions`：已落库的那一份。
+ * `POST /opening/pack` 的返回：Bible 骨架 + Genesis + 选中的卡。
  *
- * `document === null` 有两种含义：立项期还没生成（条件在草稿里），
- * 或老项目建书时还没有这一列。
+ * 三份都是服务端已经落库的形状，前端直接存进草稿、接着走后面的门。
  */
-export interface OpeningConditionsView {
-  document: OpeningConditionsDocument | null;
-  /** 时间锚点是否已由作者确认。没确认就不能建书。 */
-  anchor_confirmed: boolean;
-  /** 时间锚点正文，列表页直接显示。 */
-  anchor: string | null;
-  unresolved_count: number;
+export interface OpeningPackResult {
+  step: "opening";
+  selection: OpeningSelection;
+  chosen: OpeningOption;
+  bible: Record<string, unknown>;
+  bible_lifecycle?: string | null;
+  bible_problems: string[];
+  genesis: Record<string, unknown>;
+  genesis_source?: "model" | "fallback";
+  problems: Array<{ field?: string; issue: string }>;
+}
+
+/** `GET /opening`：已落库的那一份。`chosen === null` 表示还没选开局。 */
+export interface OpeningView {
+  selection: OpeningSelection | null;
+  chosen: OpeningOption | null;
+  confirmed: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -1967,7 +1913,8 @@ export interface GenesisUnresolved {
 
 export interface GenesisMetadata {
   story_id: string;
-  opening_anchor: string;
+  /** 照着哪张 t=0 开局卡推出来的（`projects.opening_conditions.chosen_option_id`）。 */
+  opening_option_id: string;
   source_versions: Record<string, string>;
   confirmed_at: string | null;
 }
@@ -2052,9 +1999,9 @@ export interface ManifestEntry {
 export interface GenesisV2 {
   genesis_version: "2.0" | "1.0";
   lifecycle_status: "draft" | "confirmed" | "superseded";
-  opening_anchor_label: string;
-  occurred_events: string[];
-  excluded_events: string[];
+  /** 这份初始状态是照着哪张 t=0 开局卡推出来的。 */
+  opening_option_id: string;
+  opening_label: string;
   state: GenesisLLMOutput;
   initialization_manifest: ManifestEntry[];
 }
@@ -2073,9 +2020,8 @@ export type GenesisDocument = GenesisV2 | {
   unresolved_items?: GenesisUnresolved[];
   // v2 direct fields
   state?: GenesisLLMOutput;
-  opening_anchor_label?: string;
-  occurred_events?: string[];
-  excluded_events?: string[];
+  opening_option_id?: string;
+  opening_label?: string;
 };
 
 /** 生成结果。`source=fallback` 表示模型没给可用结果，文档只剩骨架。 */
@@ -3707,7 +3653,6 @@ export interface AutopilotRunResponse {
 export type DocType =
   | "kernel"
   | "bible"
-  | "opening_anchor"
   | "genesis"
   | "contract"
   | "architecture"

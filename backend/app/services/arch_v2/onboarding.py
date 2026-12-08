@@ -352,45 +352,41 @@ async def confirm_genesis(
     genesis: dict[str, Any],
     opening_conditions: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """第三步：冻结初始状态。Genesis 写入即不可重写，所以确认标志由代码强制。
+    """冻结初始状态。Genesis 写入即不可重写，所以确认标志由代码强制。
 
     前端传上来的通常还是**草案**：作者按的是「确认」按钮，不是「手改
-    lifecycle_status」。所以确认动作必须由服务端跑完整校验（未来事件泄漏、
-    人物存在状态与锚点冲突、未初始化域），再把 `confirmed` 写回去。
-    直接 `enforce_confirmed` 会把每一次正常确认都拒成 422。
+    lifecycle_status」。所以确认动作必须由服务端跑完整校验（在场一致性、
+    未初始化域），再把 `confirmed` 写回去。
     """
-    opening_document = None
-    opening_anchor = None
+    chosen_card: dict[str, Any] = {}
     if opening_conditions:
-        opening_document, problems = opening_service.validate_document(opening_conditions)
+        selection, problems = opening_service.validate_selection(opening_conditions)
         if problems:
             raise Conflict(
-                "Opening Conditions 不完整，不能冻结 Genesis",
+                "开局选择不完整，不能冻结 Genesis",
                 details={"problems": problems},
             )
-        opening_anchor = opening_service.enforce_anchor_confirmed(opening_document)
-        await opening_service.write_opening_conditions(
-            session, project_id, opening_document
+        selection.confirmed = True
+        chosen_card = opening_service.resolve_opening_option(
+            selection.model_dump(mode="json")
         )
+        await opening_service.write_selection(session, project_id, selection)
 
     if str(genesis.get("lifecycle_status") or "") != "confirmed":
         confirmed = await genesis_service.confirm_genesis(
             session,
             project_id,
             document=genesis,
-            opening=opening_document.model_dump(mode="json") if opening_document else None,
         )
         genesis = confirmed["document"]
     genesis_model = genesis_service.enforce_confirmed(genesis)
-    # `write_genesis` 不自己开事务；Opening Conditions 也是「调用方负责事务」。
-    # 两条写一起提交，避免「Genesis 确认了、时间锚点没落库」的半截状态。
     async with transaction(session):
         written = await genesis_service.write_genesis(session, project_id, genesis_model)
     await unknown.refresh(session, project_id)
     return {
         "step": "genesis",
         "genesis": written,
-        "opening_anchor": opening_anchor,
+        "opening_card": chosen_card or None,
     }
 
 
@@ -431,26 +427,145 @@ async def propose_opening(
     *,
     user_id: str,
     kernel: dict[str, Any] | None = None,
-    bible: dict[str, Any] | None = None,
-    contract: dict[str, Any] | None = None,
-    opening_preferences: list[str] | None = None,
-    anchor_choice: str | None = None,
+    preferences: list[str] | None = None,
+    avoid: list[str] | None = None,
+    opening_style: str | None = None,
+    manual_opening: str | None = None,
 ) -> dict[str, Any]:
-    """第 3 步上半：推一份开局条件草案。**不落库**，作者确认的锚点才算数。
+    """给出 3 个平行的 t=0 开局候选（或把作者手写的开局实例化成 1 张卡）。
 
-    与 `confirm_genesis` 写进 `projects.opening_conditions` 的那一份是同一形状：
-    后者冻结时原样验证并写入，所以这里不能顺手补字段——草案与落库必须一致。
+    **不落库**：这一步只发生在内核之后、Bible 之前，所以没有 Bible 可读。
     """
-    proposed = await opening_service.compile_opening_conditions(
+    if not kernel:
+        current = await kernel_service.current_kernel(session, project_id)
+        kernel = current.get("confirmed") or current.get("kernel")
+    return await opening_service.propose_opening_options(
+        session,
+        project_id,
         kernel=kernel,
-        bible=bible,
-        contract=contract,
-        opening_preferences=list(opening_preferences or []),
-        anchor_choice=anchor_choice,
+        user_preference=list(preferences or []),
+        avoid=list(avoid or []),
+        opening_style=opening_style,
+        manual_opening=manual_opening,
+        user_id=user_id,
+    )
+
+
+async def build_opening_pack(
+    session: AsyncSession,
+    project_id: str,
+    *,
+    user_id: str,
+    option: dict[str, Any] | None = None,
+    manual_opening: str | None = None,
+    kernel: dict[str, Any] | None = None,
+    opening_style: str | None = None,
+    variation_axis: str = "stage",
+    force: bool = False,
+) -> dict[str, Any]:
+    """作者选定一张 t=0 卡后，一次生成开局包：Bible 骨架 + Genesis。
+
+    对作者是一个动作；对工程是两次模型调用：
+
+    1. 先立 Bible 骨架——主角名、配角名、地点都在这里定；
+    2. 再照骨架推 Genesis——`character_id` 必须引用骨架里的真实 ID。
+
+    合成一次调用会让模型先编 Genesis 再编 Bible，幽灵 ID 只能靠重试整包来修。
+
+    落库分开：Bible → `bibles` / `bible_*`；Genesis → `projects.genesis`；
+    选中的卡 → `projects.opening_conditions`。没有新的数据结构。
+    """
+    from app.services import bible as bible_service
+    from app.services import bible_pipeline
+    from app.schemas.opening_conditions import (
+        OpeningOption,
+        OpeningProposal,
+        OpeningSelection,
+    )
+
+    if not kernel:
+        current = await kernel_service.current_kernel(session, project_id)
+        kernel = current.get("confirmed") or current.get("kernel")
+    if not kernel:
+        raise Conflict("还没有已确认的故事内核，不能生成开局包", details={"project_id": project_id})
+
+    # 作者手写开局：先实例化成 1 张卡，后面的流程与「选中候选」完全一致。
+    if manual_opening and str(manual_opening).strip():
+        instantiated = await opening_service.propose_opening_options(
+            session,
+            project_id,
+            kernel=kernel,
+            opening_style=opening_style,
+            manual_opening=str(manual_opening).strip(),
+            user_id=user_id,
+        )
+        proposal = OpeningProposal.model_validate(instantiated["proposal"])
+        card = proposal.options[0]
+    else:
+        if not isinstance(option, dict) or not option:
+            raise HardValidationFailed(
+                "没有选中的开局卡：先选一个开局，或自己写一段开局。",
+                details={"field": "option"},
+            )
+        card = OpeningOption.model_validate(option)
+
+    card_dict = card.model_dump(mode="json")
+    card_block = opening_service.render_opening_card(card_dict)
+
+    # 1. Bible 骨架：把开局卡当作硬约束喂进去，骨架里才会真的有这批人、这个地点。
+    ctx = await bible_pipeline.build_context(
+        session,
+        project_id,
+        kernel=kernel,
+        constraints=(
+            "## 开局卡（Bible 骨架必须支持这一幕）\n"
+            + card_block
+            + "\n- 主角的名字、身份、外形在这里定；开局卡里只写「主角」，你负责给他一个名字。\n"
+            + "- 开局卡上「此刻在场」的配角必须作为 Bible 角色存在，名字原样沿用。\n"
+            + "- 开局舞台必须作为 Bible 地点存在。\n"
+        ),
+    )
+    aggregate, bible_problems = await bible_pipeline.generate_bible(
+        session, project_id, ctx, user_id=user_id, blueprint_only=True
+    )
+    bible_document = bible_service.normalize_bible(aggregate.to_legacy_dict())
+
+    # 2. Genesis：照着刚立起来的骨架推 t=0 状态。
+    genesis_result = await genesis_service.compile_genesis(
+        kernel=kernel,
+        bible=bible_document,
+        opening_card=card_dict,
+        project_id=project_id,
         session=session,
         user_id=user_id,
     )
-    return proposed
+    genesis_document = genesis_result["document"]
+    genesis_document["lifecycle_status"] = "confirmed"
+
+    # 3. 三份产物一起落库（形状各自不变）。
+    selection = OpeningSelection(
+        variation_axis="manual" if manual_opening else (variation_axis or "stage"),
+        options=[card],
+        chosen_option_id=card.option_id,
+        manual_opening=str(manual_opening or "").strip(),
+        confirmed=True,
+    )
+    async with transaction(session):
+        await opening_service.write_selection(session, project_id, selection)
+        await genesis_service.write_genesis(session, project_id, genesis_document)
+
+    await unknown.refresh(session, project_id)
+    return {
+        "step": "opening",
+        "selection": selection.model_dump(mode="json"),
+        "chosen": card_dict,
+        "bible": bible_document,
+        "bible_lifecycle": aggregate.lifecycle_status,
+        "bible_problems": bible_problems,
+        "genesis": genesis_document,
+        "genesis_source": genesis_result.get("source", "model"),
+        "problems": [*bible_problems, *(genesis_result.get("problems") or [])],
+    }
 
 
 async def _lookup_ok(session: AsyncSession, *, table: str, column: str, value: Any) -> str | None:

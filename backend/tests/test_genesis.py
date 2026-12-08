@@ -143,13 +143,12 @@ def test_build_genesis_success_and_hydrates_item_name():
     genesis = build_genesis_with_validation(
         llm_out=llm_out,
         bible=bible,
-        anchor_label="危机爆发前夜",
-        occurred_events=["寒冬降临"],
-        excluded_events=["好友牺牲", "怀表复苏"],
+        opening_label="危机爆发前夜",
+        opening_option_id="A",
     )
 
     assert genesis.genesis_version == "2.0"
-    assert genesis.opening_anchor_label == "危机爆发前夜"
+    assert genesis.opening_label == "危机爆发前夜"
     # 道具名称强制对齐为 Bible 中的官方名称
     assert genesis.state.inventory_states[0].item_name == "停摆的黄铜怀表"
 
@@ -218,9 +217,7 @@ def test_ghost_character_id_in_character_states_is_rejected():
         build_genesis_with_validation(
             llm_out=llm_out,
             bible=bible,
-            anchor_label="开局",
-            occurred_events=[],
-            excluded_events=[],
+            opening_label="开局",
         )
 
 
@@ -238,9 +235,7 @@ def test_ghost_character_id_in_relationships_is_rejected():
         build_genesis_with_validation(
             llm_out=llm_out,
             bible=bible,
-            anchor_label="开局",
-            occurred_events=[],
-            excluded_events=[],
+            opening_label="开局",
         )
 
 
@@ -258,9 +253,7 @@ def test_ghost_character_id_in_knowledge_is_rejected():
         build_genesis_with_validation(
             llm_out=llm_out,
             bible=bible,
-            anchor_label="开局",
-            occurred_events=[],
-            excluded_events=[],
+            opening_label="开局",
         )
 
 
@@ -280,10 +273,79 @@ def test_nonexistent_item_id_is_rejected():
         build_genesis_with_validation(
             llm_out=llm_out,
             bible=bible,
-            anchor_label="开局",
-            occurred_events=[],
-            excluded_events=[],
+            opening_label="开局",
         )
+
+
+def test_protagonist_must_be_active_on_stage():
+    """开局卡写明主角此刻在场，Genesis 就不能把主角写成缺席。"""
+    bible = _sample_bible()
+    llm_out = _sample_llm_output()
+    for cs in llm_out.character_states:
+        if cs.character_id == "c_protagonist":
+            cs.existence = "offstage"
+
+    with pytest.raises(ValueError, match="主角"):
+        build_genesis_with_validation(
+            llm_out=llm_out,
+            bible=bible,
+            opening_label="开局",
+        )
+
+
+def test_protagonist_location_defaults_to_starting_location():
+    bible = _sample_bible()
+    llm_out = _sample_llm_output()
+    for cs in llm_out.character_states:
+        if cs.character_id == "c_protagonist":
+            cs.current_location_id = None
+
+    genesis = build_genesis_with_validation(
+        llm_out=llm_out,
+        bible=bible,
+        opening_label="开局",
+    )
+    protagonist = next(
+        cs for cs in genesis.state.character_states if cs.character_id == "c_protagonist"
+    )
+    assert protagonist.current_location_id == genesis.state.starting_location.location_id
+
+
+def test_card_on_stage_character_must_be_present_in_genesis():
+    """卡上写明此刻在场的配角，Genesis 必须让他 active_on_stage。"""
+    bible = _sample_bible()
+    llm_out = _sample_llm_output()
+    card = {
+        "option_id": "A",
+        "label": "开局",
+        "stage": {"location": "钟楼顶层值守室"},
+        "on_stage": [{"name": "苏晴"}],
+    }
+
+    # 正例：苏晴确实在场
+    build_genesis_with_validation(
+        llm_out=llm_out, bible=bible, opening_label="开局", opening_card=card
+    )
+
+    # 反例：把苏晴挪出场景
+    for cs in llm_out.character_states:
+        if cs.character_id == "c_friend":
+            cs.existence = "offstage"
+    with pytest.raises(ValueError, match="苏晴"):
+        build_genesis_with_validation(
+            llm_out=llm_out, bible=bible, opening_label="开局", opening_card=card
+        )
+
+
+def test_card_character_unknown_to_bible_is_tolerated():
+    """卡上的名字在 Bible 里不存在时不硬失败——Bible 可能微调过名字。"""
+    bible = _sample_bible()
+    llm_out = _sample_llm_output()
+    card = {"label": "开局", "stage": {"location": "某处"}, "on_stage": [{"name": "没注册的路人"}]}
+    genesis = build_genesis_with_validation(
+        llm_out=llm_out, bible=bible, opening_label="开局", opening_card=card
+    )
+    assert genesis.opening_label == "开局"
 
 
 def test_empty_inventory_manifest_status_distinction():
@@ -297,9 +359,7 @@ def test_empty_inventory_manifest_status_distinction():
     g1 = build_genesis_with_validation(
         llm_out=llm_out,
         bible=bible,
-        anchor_label="开局",
-        occurred_events=[],
-        excluded_events=[],
+        opening_label="开局",
     )
     m1 = next(m for m in g1.initialization_manifest if m.domain == "inventory")
     assert m1.status == "initialized_empty"
@@ -310,9 +370,7 @@ def test_empty_inventory_manifest_status_distinction():
     g2 = build_genesis_with_validation(
         llm_out=llm_out,
         bible=bible,
-        anchor_label="开局",
-        occurred_events=[],
-        excluded_events=[],
+        opening_label="开局",
     )
     m2 = next(m for m in g2.initialization_manifest if m.domain == "inventory")
     assert m2.status == "uninitialized"
@@ -326,30 +384,32 @@ def test_empty_factions_manifest_status_uninitialized():
     genesis = build_genesis_with_validation(
         llm_out=llm_out,
         bible=bible,
-        anchor_label="开局",
-        occurred_events=[],
-        excluded_events=[],
+        opening_label="开局",
     )
     m = next(m for m in genesis.initialization_manifest if m.domain == "factions")
     assert m.status == "uninitialized"
 
 
-def test_build_genesis_prompt_isolates_excluded_events():
+def test_build_genesis_prompt_carries_opening_card():
     sys_prompt, user_prompt = service.build_genesis_prompt(
         kernel={"title": "末世循环"},
         bible={"characters": [{"character_id": "c_protagonist", "name": "林巡"}]},
-        selected_anchor={
+        opening_card={
+            "option_id": "A",
             "label": "避难所失守前夕",
-            "opening_scene_preview": "林巡在整理防寒服",
-            "occurred_events": ["寒流席卷北方"],
-            "excluded_events": ["苏晴牺牲", "避难所被异兽攻陷"],
+            "stage": {"location": "钟楼顶层值守室", "era": "末世第三年", "local_rules": ["宵禁后不得点灯"]},
+            "protagonist": {"position": "守着最后一台发电机", "condition": "双手冻伤"},
+            "on_stage": [{"name": "苏晴", "position": "门口", "condition": "喘着气"}],
+            "immediate_pressure": "黑雾正在漫过外墙",
+            "first_conflict": "发电机的燃料只够撑一小时",
         },
     )
     assert "Genesis Builder" in sys_prompt
-    assert "严格的时间线隔离" in sys_prompt
+    assert "开局卡就是 t=0 的全部事实" in sys_prompt
     assert "避难所失守前夕" in user_prompt
-    assert "苏晴牺牲" in user_prompt
-    assert "【绝对禁止】写入初始状态" in user_prompt
+    assert "钟楼顶层值守室" in user_prompt
+    assert "此刻在场" in user_prompt
+    assert "苏晴" in user_prompt
 
 
 @pytest.mark.asyncio
@@ -360,14 +420,7 @@ async def test_genesis_generate_and_confirm_lifecycle(client, project, session_f
     # 模拟生成草案
     gen_res = await client.post(
         f"{base}/genesis/generate",
-        json={
-            "selected_anchor": {
-                "label": "前哨站切入",
-                "opening_scene_preview": "值守室内",
-                "occurred_events": ["前置异动"],
-                "excluded_events": ["核心战役"],
-            }
-        },
+        json={"opening_conditions": _OPENING_SELECTION},
     )
     assert gen_res.status_code == 200, gen_res.text
     gen_data = gen_res.json()
@@ -378,7 +431,7 @@ async def test_genesis_generate_and_confirm_lifecycle(client, project, session_f
     # 确认落库
     confirm_res = await client.post(
         f"{base}/genesis/confirm",
-        json={"document": doc},
+        json={"document": doc, "opening_conditions": _OPENING_SELECTION},
     )
     assert confirm_res.status_code == 200, confirm_res.text
     confirmed_data = confirm_res.json()
@@ -388,11 +441,24 @@ async def test_genesis_generate_and_confirm_lifecycle(client, project, session_f
 # ---------------------------------------------------------------------------
 # Bible 闸门分档：reveal_plan 不该拦住 Genesis（2026-11-24 故障）
 # ---------------------------------------------------------------------------
-_ANCHOR = {
-    "label": "避难所失守前夕",
-    "opening_scene_preview": "林澈在灯下修表",
-    "occurred_events": ["静默发生"],
-    "excluded_events": ["好友牺牲"],
+_OPENING_SELECTION = {
+    "opening_conditions_version": "3.0",
+    "variation_axis": "stage",
+    "options": [
+        {
+            "option_id": "A",
+            "label": "避难所失守前夕",
+            "stage": {"location": "钟楼顶层值守室", "era": "末世", "local_rules": []},
+            "protagonist": {"position": "在灯下修表", "condition": "疲惫", "holding": [], "knows": []},
+            "on_stage": [],
+            "immediate_pressure": "黑雾正在漫过外墙",
+            "first_conflict": "钟楼电力只剩一小时",
+            "is_recommended": True,
+            "scope": "本卡即 t=0 的全部事实；卡外的人、物、信息一律视为不存在或未发生。",
+        }
+    ],
+    "chosen_option_id": "A",
+    "confirmed": True,
 }
 
 #: 一份骨架级 Bible：核心字段齐、扩写期字段（外貌 / 硬边界 / 揭示清单）为空。
@@ -494,7 +560,7 @@ async def test_genesis_does_not_block_on_reveal_plan(client, project):
     project_id = project["project"]["id"]
     res = await client.post(
         f"/api/projects/{project_id}/genesis/generate",
-        json={"bible": _CLOSED_BIBLE_EXCEPT_REVEAL_PLAN, "selected_anchor": _ANCHOR},
+        json={"bible": _CLOSED_BIBLE_EXCEPT_REVEAL_PLAN, "opening_conditions": _OPENING_SELECTION},
     )
     assert res.status_code == 200, res.text
     issues = "\n".join(p.get("issue", "") for p in res.json().get("problems", []))
@@ -509,7 +575,7 @@ async def test_genesis_still_blocks_on_world_defects(client, project):
     bible = {**_CLOSED_BIBLE_EXCEPT_REVEAL_PLAN, "locations": []}
     res = await client.post(
         f"/api/projects/{project_id}/genesis/generate",
-        json={"bible": bible, "selected_anchor": _ANCHOR},
+        json={"bible": bible, "opening_conditions": _OPENING_SELECTION},
     )
     assert res.status_code == 422, res.text
     err = res.json()["error"]
@@ -529,7 +595,7 @@ async def test_genesis_allows_blueprint_ready_bible_without_expansion_fields(cli
     blueprint_bible = {"lifecycle_status": "blueprint_ready", **_BLUEPRINT_BIBLE}
     res = await client.post(
         f"/api/projects/{project_id}/genesis/generate",
-        json={"bible": blueprint_bible, "selected_anchor": _ANCHOR},
+        json={"bible": blueprint_bible, "opening_conditions": _OPENING_SELECTION},
     )
     assert res.status_code == 200, res.text
 
@@ -563,6 +629,6 @@ async def test_genesis_reads_lifecycle_from_store_when_payload_omits_it(
     # 刻意不带 lifecycle_status
     res = await client.post(
         f"/api/projects/{project_id}/genesis/generate",
-        json={"bible": dict(_BLUEPRINT_BIBLE), "selected_anchor": _ANCHOR},
+        json={"bible": dict(_BLUEPRINT_BIBLE), "opening_conditions": _OPENING_SELECTION},
     )
     assert res.status_code == 200, res.text

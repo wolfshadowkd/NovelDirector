@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 
 from app.api.deps import SessionDep, UserDep
 from app.core.errors import Conflict
+from app.schemas.contracts import OpeningPackRequest
 from app.services import projects as project_service
 from app.services.arch_v2 import (
     canon,
@@ -79,24 +80,19 @@ class ContractCompileRequest(BaseModel):
 
 
 class OpeningDraftRequest(BaseModel):
-    """第一步生成开局条件：**不落库**，只是作者要确认的草案。
-
-    与 `finalize` 的区别不是新旧，而是「草案 / 已落库」：这里重跑模型，作者
-    可以换锚点重来；`finalize` 会连同 Genesis 一起冻结。
-    """
+    """生成 t=0 开局候选：**不落库**，只是作者要挑的草案。"""
 
     kernel: dict[str, Any] | None = None
-    bible: dict[str, Any] | None = None
-    contract: dict[str, Any] | None = None
-    opening_preferences: list[str] = Field(default_factory=list)
-    anchor_choice: str | None = None
+    preferences: list[str] = Field(default_factory=list)
+    avoid: list[str] = Field(default_factory=list)
+    opening_style: str | None = None
+    manual_opening: str | None = None
 
 
 class OpeningDraftResponse(BaseModel):
     """`POST /onboarding/opening/draft` 的返回体。"""
 
-    document: dict[str, Any]
-    proposal: dict[str, Any] | None = None
+    proposal: dict[str, Any]
     source: Literal["model", "fallback", "fake"] = "model"
     problems: list[dict[str, Any]] = Field(default_factory=list)
 
@@ -216,12 +212,34 @@ async def onboarding_opening_draft(
         project_id,
         user_id=str(user["id"]),
         kernel=payload.kernel,
-        bible=payload.bible,
-        contract=payload.contract,
-        opening_preferences=payload.opening_preferences,
-        anchor_choice=payload.anchor_choice,
+        preferences=payload.preferences,
+        avoid=payload.avoid,
+        opening_style=payload.opening_style,
+        manual_opening=payload.manual_opening,
     )
     return OpeningDraftResponse.model_validate(result)
+
+
+@router.post("/onboarding/opening/pack")
+async def onboarding_opening_pack(
+    project_id: str,
+    payload: OpeningPackRequest,
+    session: SessionDep,
+    user: UserDep,
+) -> dict:
+    """选定一张 t=0 卡后，一次生成开局包：Bible 骨架 + Genesis。"""
+    await _owned(session, project_id, user)
+    return await onboarding.build_opening_pack(
+        session,
+        project_id,
+        user_id=str(user["id"]),
+        option=payload.option,
+        manual_opening=payload.manual_opening,
+        kernel=payload.kernel,
+        opening_style=payload.opening_style,
+        variation_axis=payload.variation_axis,
+        force=payload.force,
+    )
 
 
 @router.post("/onboarding/genesis/confirm")

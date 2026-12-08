@@ -10,7 +10,6 @@ T = TypeVar("T")
 DocType = Literal[
     "kernel",
     "bible",
-    "opening_anchor",
     "genesis",
     "contract",
     "architecture",

@@ -810,12 +810,12 @@ export const api = {
      */
     contract?: import("./types").ContractDocument | null;
     /**
-     * 第 5 步确认过的 OpeningConditions 文档。
+     * 第 3 步选定的开局选择（`OpeningSelection`）。
      *
-     * 时间锚点必须是 `confirmed`——服务端会用 `enforce_anchor_confirmed` 挡下来：
+     * 必须带选中的卡且 `confirmed=true`——服务端会用 `validate_selection` 挡下来：
      * Genesis 不可重写，不能在「不知道从哪一刻开始」的情况下冻结它。
      */
-    opening_conditions?: import("./types").OpeningConditionsDocument | null;
+    opening_conditions?: import("./types").OpeningSelection | null;
     /**
      * 第 6 步确认过的 Genesis 文档。
      *
@@ -1025,82 +1025,69 @@ export const api = {
     ),
 
   /**
-   * 第 5 步：生成一份开局条件（OpeningConditions，Stage 5 方案）。
+   * 第 3 步：生成 3 个平行的 t=0 开局候选（OpeningProposal）。
    *
-   * 这一步**必须走模型**：判断「故事从哪一刻开始最有力」是创作判断，
-   * 没有任何本地函数能推出来。服务端不落库——产物是作者要确认的草案。
+   * 这一步在 Bible **之前**：此刻还没有角色名与地点名，正是靠开局卡把它们定下来。
+   * 所以只吃内核与作者偏好，不吃 Bible / 契约。
    *
-   * 产出是「一份文档 + 一个待确认的时间锚点」：文档按推荐锚点算好，锚点标
-   * `proposed`（模型不得替作者锁定）。作者确认走 `confirmOpeningAnchor`；
-   * 换锚点则带上 `anchor_choice` 再调一次这个接口——换锚点会改变哪些事
-   * 已经发生，必须整份重算。
+   * **不落库**——候选是作者要挑的草案。作者选定后走 `generateOpeningPack`，
+   * 一次生成 Bible 骨架 + Genesis。
    *
-   * 刻意不传 Plan：顺序是「先定从哪一刻开始，再排前三章」。反过来会让模型
-   * 拿已经写死的细纲倒推时间起点，两者必然对不上。
+   * - 不满意可带 `avoid`（已否决的舞台 / 冲突模式）重新生成；
+   * - 自己有想法就传 `manual_opening`：服务端把它实例化成 1 张卡，不生成候选。
    */
-  proposeOpeningConditions: (
+  proposeOpeningOptions: (
     projectId: string,
     payload: {
       kernel?: Record<string, unknown> | null;
-      bible?: Record<string, unknown> | null;
-      contract?: Record<string, unknown> | null;
       /** 作者补充的开局要求，逐条。 */
-      opening_preferences?: string[];
-      /** 作者已选定的时间锚点：给了就按这一刻整份重算，并直接标 confirmed。 */
-      anchor_choice?: string | null;
+      preferences?: string[];
+      /** 已经否决过的舞台 / 冲突模式，重新生成时累积传回。 */
+      avoid?: string[];
+      /** 开局强度偏好（`auto` / `in_medias_res` ...）。缺省读项目设置。 */
+      opening_style?: string | null;
+      /** 作者自己写的开局：给了就只产 1 张卡。 */
+      manual_opening?: string | null;
     },
   ) =>
-    request<import("./types").OpeningConditionsResult>(
-      `/api/projects/${projectId}/opening-conditions`,
+    request<import("./types").OpeningProposalResponse>(
+      `/api/projects/${projectId}/opening/options`,
       { method: "POST", body: JSON.stringify(payload) },
     ),
 
   /**
-   * 确认开局时间锚点（不改其余内容）。
+   * 选定一张 t=0 卡后，一次生成开局包：Bible 骨架 + Genesis。
    *
-   * 立项期文档还在前端草案里，所以把当前草案原样回传。换锚点（`label` 与
-   * 当前值不同）会被服务端拒绝——那一刻哪些事已经发生全变了，必须改用
-   * `proposeOpeningConditions({anchor_choice})` 重新生成。
-   */
-  confirmOpeningAnchor: (
-    projectId: string,
-    payload: { document: import("./types").OpeningConditionsDocument; label?: string | null },
-  ) =>
-    request<import("./types").OpeningConditionsResult>(
-      `/api/projects/${projectId}/opening-conditions/confirm`,
-      { method: "POST", body: JSON.stringify(payload) },
-    ),
-
-  /**
-   * 读这本书**已确认**的开局条件。
+   * 对作者是一个动作；对服务端是两次模型调用（先立 Bible 骨架，再照骨架推
+   * t=0 状态）。三份产物一起落库：Bible → `bibles` / `bible_*`；Genesis →
+   * `projects.genesis`；选中的卡 → `projects.opening_conditions`。
    *
-   * 与 `proposeOpeningConditions` 的区别不是新旧，而是「草案 / 已落库」：
-   * 生成接口每次重跑模型、不写库；这里读的是建书时随事务写进去的那一份。
+   * `option` 与 `manual_opening` 二选一：传手写开局时服务端会先把它实例化成
+   * 1 张卡，再走完全相同的流程。
    */
-  getOpeningConditions: (projectId: string) =>
-    request<import("./types").OpeningConditionsView>(
-      `/api/projects/${projectId}/opening-conditions`,
-    ),
-
-  /**
-   * v2 开书第三步（上半）：按已确认的 Bible 推一份开局条件草案。
-   *
-   * **不落库**——作者换锚点可以重来；冻结发生在本步确认 Genesis 时。
-   */
-  draftArchitectureOpening: (
+  generateOpeningPack: (
     projectId: string,
     payload: {
+      option?: import("./types").OpeningOption | null;
+      manual_opening?: string | null;
       kernel?: Record<string, unknown> | null;
-      bible?: Record<string, unknown> | null;
-      contract?: Record<string, unknown> | null;
-      opening_preferences?: string[];
-      anchor_choice?: string | null;
+      opening_style?: string | null;
+      variation_axis?: string;
+      force?: boolean;
     },
   ) =>
-    request<import("./types").OpeningConditionsResult>(
-      `/api/projects/${projectId}/architecture/onboarding/opening/draft`,
+    request<import("./types").OpeningPackResult>(
+      `/api/projects/${projectId}/opening/pack`,
       { method: "POST", body: JSON.stringify(payload) },
     ),
+
+  /**
+   * 读这本书**已选定**的开局卡。
+   *
+   * 与 `proposeOpeningOptions` 的区别不是新旧，而是「草案 / 已落库」。
+   */
+  getOpening: (projectId: string) =>
+    request<import("./types").OpeningView>(`/api/projects/${projectId}/opening`),
 
   /**
    * 第 6 步：生成 Genesis 初始世界状态（Stage 6）。
@@ -1121,7 +1108,6 @@ export const api = {
       bible?: Record<string, unknown> | null;
       contract?: Record<string, unknown> | null;
       opening_conditions?: Record<string, unknown> | null;
-      selected_anchor?: Record<string, unknown> | null;
     },
   ) =>
     request<import("./types").GenesisGenerateResult>(

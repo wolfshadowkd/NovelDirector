@@ -22,8 +22,9 @@ KERNEL = {
 }
 
 GENESIS = {
-    "selected_anchor": {"label": "钟楼停摆的瞬间"},
-    "excluded_events": ["妹妹在终局前始终不知道循环存在"],
+    "opening_option_id": "A",
+    "opening_label": "钟楼停摆的瞬间",
+    "state": {"starting_location": {"location_id": "loc_clock"}},
 }
 
 BIBLE = {
@@ -257,7 +258,7 @@ def test_fabricated_ref_is_caught():
 
 def test_refs_pointing_at_kernel_and_genesis_are_recognized():
     assert cc._ref_exists("kernel.story_premise", PATHS)
-    assert cc._ref_exists("genesis.excluded_events", PATHS)
+    assert cc._ref_exists("genesis.opening_label", PATHS)
     assert not cc._ref_exists("kernel.unknown_field", PATHS)
 
 

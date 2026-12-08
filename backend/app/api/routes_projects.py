@@ -25,8 +25,8 @@ from app.schemas.contracts import (
     GenesisGenerateRequest,
     IntentUpdate,
     NextVolumeRequest,
-    OpeningAnchorConfirmRequest,
-    OpeningConditionsRequest,
+    OpeningOptionsRequest,
+    OpeningPackRequest,
     ProjectUpdate,
     PurgeAllArchivedRequest,
     PurgeProjectRequest,
@@ -37,12 +37,13 @@ from app.schemas.genesis import GenesisGenerateResponse, GenesisProblem, Genesis
 from app.services import bible_sync as bible_sync_service
 from app.services import runtime_state as runtime_state_service
 from app.schemas.opening_conditions import (
-    OpeningConditionsResponse,
     OpeningConditionsView,
+    OpeningProposalResponse,
 )
 from app.services import architecture as architecture_service
 from app.services import contract_constitution, craft
 from app.services.arch_v2 import contract_constitution as arch_contract_constitution
+from app.services.arch_v2 import onboarding as arch_onboarding
 from app.services import contract_document as contract_document_service
 from app.services import genesis as genesis_service
 from app.services import kernel as kernel_service
@@ -515,101 +516,75 @@ async def get_contract_document(
 
 
 @router.post(
-    "/projects/{project_id}/opening-conditions",
-    response_model=OpeningConditionsResponse,
+    "/projects/{project_id}/opening/options",
+    response_model=OpeningProposalResponse,
 )
-async def propose_opening_conditions(
+async def propose_opening_options(
     project_id: str,
-    payload: OpeningConditionsRequest,
+    payload: OpeningOptionsRequest,
     session: SessionDep,
     user: UserDep,
-) -> OpeningConditionsResponse:
-    """第 5 步：生成一份 Opening Conditions（Stage 5 方案）。
+) -> OpeningProposalResponse:
+    """给出 3 个平行的 t=0 开局候选（或把作者手写的开局实例化成 1 张卡）。
 
-    返回 `{document, source, problems}`，**不落库**：这是作者要确认的草案。
-    文档里的时间锚点标 `proposed`（模型不得替作者锁定），作者确认发生在
-    `/opening-conditions/confirm`，落库发生在建书时（`/onboarding/complete`
-    带上 `opening_conditions`），这样「作者确认的锚点」和「Genesis 依据的锚点」
-    永远是同一份。
+    **不落库**：候选是作者要挑的草案。选定之后走 `/opening/pack` 一次生成
+    Bible 骨架 + Genesis。
 
-    带 `anchor_choice` 表示作者换了时间点：整份文档按那一刻重算，锚点直接
-    标 confirmed。**不是**改一句话——换锚点会改变哪些事已经发生。
-
-    刻意不接受 Plan：顺序是「先定从哪一刻开始，再排前三章」，反过来会让模型
-    拿已经写死的细纲倒推时间起点，两者必然对不上。
+    这一步发生在 Bible 之前——所以只吃内核，不吃 Bible：此刻还没有角色名与
+    地点名，正是要靠开局卡把它们定下来。
     """
     await project_service.get_project(session, project_id, str(user["id"]))
-    if payload.kernel:
-        kernel = payload.kernel
-    else:
-        current = await kernel_service.current_kernel(session, project_id)
-        kernel = current["confirmed"] or current["kernel"]
-
-    contract = payload.contract
-    if not contract:
-        # 没传就取库里已确认的那份：开局条件必须尊重契约里的禁止揭露项，
-        # 拿不到就等于让模型自由发挥悬念边界。
-        stored = await contract_document_service.get_contract_document(session, project_id)
-        contract = (
-            stored.document.model_dump(mode="json")
-            if hasattr(stored.document, "model_dump")
-            else (stored.document if isinstance(stored.document, dict) else None)
-        )
-
-    result = await opening_service.compile_opening_conditions(
-        kernel=kernel,
-        bible=payload.bible,
-        contract=contract,
-        opening_preferences=payload.opening_preferences,
-        anchor_choice=payload.anchor_choice,
-        session=session,
+    result = await opening_service.propose_opening_options(
+        session,
+        project_id,
+        kernel=payload.kernel,
+        user_preference=payload.preferences,
+        avoid=payload.avoid,
+        opening_style=payload.opening_style,
+        manual_opening=payload.manual_opening,
         user_id=str(user["id"]),
     )
-    # 用模型再收一次：`normalize_opening_conditions` 负责把近似输出收成合法值，
-    # 这里负责「收完之后必须长成这样」，坏字段过不了这一关。
-    return OpeningConditionsResponse.model_validate(result)
+    return OpeningProposalResponse.model_validate(result)
 
 
-@router.post(
-    "/projects/{project_id}/opening-conditions/confirm",
-    response_model=OpeningConditionsResponse,
-)
-async def confirm_opening_anchor(
+@router.post("/projects/{project_id}/opening/pack")
+async def build_opening_pack(
     project_id: str,
-    payload: OpeningAnchorConfirmRequest,
+    payload: OpeningPackRequest,
     session: SessionDep,
     user: UserDep,
-) -> OpeningConditionsResponse:
-    """作者确认开局时间锚点。**不落库**，返回确认后的整份文档。
+) -> dict[str, Any]:
+    """选定开局卡后，一次生成开局包：Bible 骨架 + Genesis。
 
-    立项期文档还在前端草案里，所以这里由前端把当前草案原样回传。服务端做两件事：
-    把锚点标成 `confirmed / user_input`，并把 `unresolved_items` 里那一条
-    `field=opening_anchor` 去掉（锚点已定，它不再是未决项）。
-
-    换锚点（`label` 与当前值不同）会被拒绝：那一刻哪些事已经发生全变了，
-    必须带 `anchor_choice` 重新生成整份文档。
+    对作者是一个动作；对工程是两次模型调用（先立骨架，再照骨架推 t=0 状态）。
+    落库仍然分开：Bible → `bibles` / `bible_*`；Genesis → `projects.genesis`；
+    选中的卡 → `projects.opening_conditions`。
     """
     await project_service.get_project(session, project_id, str(user["id"]))
-    document, problems = opening_service.validate_document(payload.document)
-    confirmed = opening_service.confirm_anchor(document, payload.label)
-    return OpeningConditionsResponse(
-        document=confirmed, source="model", problems=problems
+    result = await arch_onboarding.build_opening_pack(
+        session,
+        project_id,
+        user_id=str(user["id"]),
+        option=payload.option,
+        manual_opening=payload.manual_opening,
+        kernel=payload.kernel,
+        opening_style=payload.opening_style,
+        variation_axis=payload.variation_axis,
+        force=payload.force,
     )
+    return result
 
 
 @router.get(
-    "/projects/{project_id}/opening-conditions",
+    "/projects/{project_id}/opening",
     response_model=OpeningConditionsView,
 )
-async def get_opening_conditions(
+async def get_opening(
     project_id: str,
     session: SessionDep,
     user: UserDep,
 ) -> OpeningConditionsView:
-    """读这本书已落库的开局条件（作者视角的那一份）。
-
-    立项期返回 `document=null`：条件还在草稿里，建书才落库。
-    """
+    """读这本书已选定的开局卡。立项期返回空视图。"""
     await project_service.get_project(session, project_id, str(user["id"]))
     return await opening_service.get_opening_conditions(session, project_id)
 
@@ -624,29 +599,21 @@ async def generate_genesis_draft(
     session: SessionDep,
     user: UserDep,
 ) -> GenesisGenerateResponse:
-    """第 6 步：生成 Genesis 初始世界状态（提示词 §四）。
+    """单独重新生成 Genesis（不落库）。
 
-    返回 `{document, source, problems}`，**不落库**：产物是作者要确认的初始
-    状态草案。确认走 `/genesis/confirm`，建书时带 `genesis` 一起落库并冻结。
-
-    只接受已确认的上游。没有 Opening Conditions 就直接拒绝：Genesis 的唯一
-    初始时间点来自那个锚点，缺了它只能凭空造一个「现在」。
+    正常流程里 Genesis 由 `/opening/pack` 一次性生成；这个接口给「改过 Bible，
+    想重推初始状态」用。开局卡是唯一事实来源，缺了它就只能凭空造一个「现在」。
     """
     await project_service.get_project(session, project_id, str(user["id"]))
 
     opening = payload.opening_conditions
-    selected_anchor = payload.selected_anchor
-    if not opening and not selected_anchor:
-        stored_opening = await opening_service.get_opening_conditions(session, project_id)
-        opening = (
-            stored_opening.document.model_dump(mode="json")
-            if stored_opening.document
-            else None
-        )
-    if not opening and not selected_anchor:
+    if not opening:
+        opening = await opening_service.get_raw_opening_conditions(session, project_id)
+    card = opening_service.resolve_opening_option(opening) if opening else {}
+    if not card:
         raise HardValidationFailed(
-            "还没有开局锚点：Genesis 要按一个已确认的时间锚点生成，"
-            "先在第 3A 步定下「故事从哪一刻开始」。",
+            "还没有选定的开局卡：Genesis 必须照着 t=0 开局生成，"
+            "先在第 3 步选一个开局。",
             details={"project_id": project_id, "missing": "opening_conditions"},
         )
 
@@ -668,7 +635,7 @@ async def generate_genesis_draft(
     # 科幻应急灯"就是这么长出来的。缺陷必须拦在这里，不能让它渗到正典。
     #
     # v4.0.1：只有 blocking 才拦。reveal_plan / decision_deadline_chapter 这类
-    # "揭示节奏"字段 Genesis 不消费，用它们拦第 6 步等于让作者拿着已经写完的
+    # "揭示节奏"字段 Genesis 不消费，用它们拦这一步等于让作者拿着已经写完的
     # Bible 卡死在这里；改成 advisory，照常随结果返回。
     bible_warnings: list[str] = []
     if settings.bible_gate_enforce and not payload.force:
@@ -700,9 +667,7 @@ async def generate_genesis_draft(
     result = await genesis_service.compile_genesis(
         kernel=kernel,
         bible=bible,
-        contract=payload.contract,
-        opening=opening,
-        selected_anchor=selected_anchor,
+        opening_card=card,
         project_id=project_id,
         session=session,
         user_id=str(user["id"]),
@@ -727,20 +692,15 @@ async def confirm_genesis_document(
 ) -> GenesisView:
     """作者确认 Genesis：草案 → 已确认，并落库。
 
-    确认之后禁止覆盖。要改初始状态只能开修订版本 + 重放（§七）——
-    直接覆盖会让所有已提交的 Delta 指向一个不存在的过去。
+    确认之后禁止覆盖。要改初始状态只能重新生成开局包。
     """
     await project_service.get_project(session, project_id, str(user["id"]))
     opening = payload.opening_conditions
     if not opening:
-        stored_opening = await opening_service.get_opening_conditions(session, project_id)
-        opening = (
-            stored_opening.document.model_dump(mode="json")
-            if stored_opening.document
-            else None
-        )
+        stored = await opening_service.get_raw_opening_conditions(session, project_id)
+        opening = stored
     result = await genesis_service.confirm_genesis(
-        session, project_id, document=payload.document, opening=opening
+        session, project_id, document=payload.document
     )
     return genesis_service.build_view(result["document"], opening)
 
@@ -751,20 +711,14 @@ async def get_genesis_view(
     session: SessionDep,
     user: UserDep,
 ) -> GenesisView:
-    """读这本书的 Genesis。
-
-    立项期返回 `document=null`：草案在前端，确认后才落库。
-    `document=null` 而书已建好，说明是老项目（那时还没有这一列）。
-    """
+    """读这本书的 Genesis。立项期返回 `document=null`。"""
     await project_service.get_project(session, project_id, str(user["id"]))
     document = await genesis_service.get_genesis(session, project_id)
-    stored_opening = await opening_service.get_opening_conditions(session, project_id)
-    opening = (
-        stored_opening.document.model_dump(mode="json")
-        if stored_opening.document
-        else None
-    )
+    opening = await opening_service.get_raw_opening_conditions(session, project_id)
     return genesis_service.build_view(document, opening)
+
+
+
 
 
 async def _resolve_architecture_inputs(
@@ -801,12 +755,7 @@ async def _resolve_architecture_inputs(
             contract = None
 
     if not opening:
-        stored_opening = await opening_service.get_opening_conditions(session, project_id)
-        opening = (
-            stored_opening.document.model_dump(mode="json")
-            if stored_opening.document
-            else None
-        )
+        opening = await opening_service.get_raw_opening_conditions(session, project_id)
 
     if not genesis:
         genesis = await genesis_service.get_genesis(session, project_id)

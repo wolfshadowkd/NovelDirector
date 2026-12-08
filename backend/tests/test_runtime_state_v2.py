@@ -59,9 +59,8 @@ def mock_genesis():
         active_pressures=["30分钟倒计时"],
     )
     return GenesisV2(
-        opening_anchor_label="危机爆发前10分钟",
-        occurred_events=["避难所外围电网跳闸"],
-        excluded_events=["好友牺牲"],
+        opening_option_id="A",
+        opening_label="危机爆发前10分钟",
         state=llm_output,
         initialization_manifest=[
             ManifestEntry(domain="character", entity_id="c_protagonist", status="initialized", reason="登场主角")

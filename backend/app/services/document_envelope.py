@@ -37,8 +37,7 @@ logger = logging.getLogger("noveldirector.document_envelope")
 DOC_DEPENDENCY_GRAPH: dict[DocType, list[DocType]] = {
     "kernel": [],
     "bible": ["kernel"],
-    "opening_anchor": ["kernel", "bible"],
-    "genesis": ["kernel", "bible", "opening_anchor"],
+    "genesis": ["kernel", "bible"],
     "contract": ["kernel", "bible", "genesis"],
     "architecture": ["kernel", "bible", "genesis", "contract"],
     "blueprint": ["kernel", "bible", "genesis", "contract", "architecture"],

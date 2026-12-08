@@ -3,8 +3,8 @@ import { api } from "../api";
 import type {
   CurrentStateView,
   GenesisView,
-  OpeningConditionsView,
-  TimelineGuard,
+  OpeningOption,
+  OpeningView,
 } from "../types";
 import { GenesisCard } from "./GenesisCard";
 import { Badge, Card, Empty, PANEL_STYLE, errorText, Spinner } from "./ui";
@@ -29,132 +29,38 @@ import { Badge, Card, Empty, PANEL_STYLE, errorText, Spinner } from "./ui";
  * 作者看到一个随时回退的数字。
  */
 
-const MILESTONE_RE = /^\s*([Mm]\d+)\s*[:：]\s*([\s\S]*)$/;
-
-interface MilestoneRow {
-  id: string;
-  text: string;
-  guard_id?: string;
-}
-
-/** `"M3：陆鸣…"` → `{id:"M3", text:"陆鸣…"}`；拆不开就把整句当正文。 */
-function splitMilestone(raw: string): MilestoneRow {
-  const body = String(raw ?? "").trim();
-  const match = MILESTONE_RE.exec(body);
-  if (!match) return { id: "", text: body };
-  return { id: match[1].toUpperCase(), text: match[2].trim() };
-}
-
-/** 同一编号重复出现只留一条：旧数据会把 excluded 存两份。 */
-function dedupeMilestones(items: unknown): MilestoneRow[] {
-  const list = Array.isArray(items) ? items : [];
-  const seen = new Set<string>();
-  const out: MilestoneRow[] = [];
-  for (const item of list) {
-    const raw =
-      item && typeof item === "object"
-        ? String(
-            (item as { event?: unknown; value?: unknown }).event ??
-              (item as { value?: unknown }).value ??
-              "",
-          )
-        : String(item ?? "");
-    const row = splitMilestone(raw);
-    if (!row.text) continue;
-    const key = row.id || row.text;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push(row);
-  }
-  return out;
-}
-
-function genesisEventLists(document: unknown): {
-  occurred: unknown;
-  excluded: unknown;
-} {
-  if (!document || typeof document !== "object") return { occurred: [], excluded: [] };
-  const doc = document as Record<string, unknown>;
-  return {
-    occurred: doc.occurred_events ?? [],
-    excluded: doc.excluded_events ?? [],
-  };
-}
-
-const MILESTONE_COLUMN: React.CSSProperties = {
-  border: "1px solid var(--line-soft)",
-  borderRadius: 6,
-  padding: "10px 12px",
-  backgroundColor: "var(--panel)",
-};
-
-function MilestoneList({ rows, tone }: { rows: MilestoneRow[]; tone: "good" | "warn" | "accent" }) {
-  if (rows.length === 0) {
-    return <div className="muted small">（无）</div>;
-  }
-  return (
-    <ol style={{ margin: 0, paddingLeft: 0, listStyle: "none", display: "grid", gap: 6 }}>
-      {rows.map((row) => (
-        <li key={`${row.id || row.text}`} style={{ display: "flex", gap: 8, alignItems: "baseline" }}>
-          <Badge tone={tone}>{row.id || "事件"}</Badge>
-          <span style={{ fontSize: 13, lineHeight: 1.6 }}>{row.text}</span>
-          {row.guard_id && (
-            <span className="muted small" style={{ marginLeft: "auto", whiteSpace: "nowrap" }}>
-              禁区 {row.guard_id}
-            </span>
-          )}
-        </li>
-      ))}
-    </ol>
+const OpeningCard: React.FC<{ card: OpeningOption }> = ({ card }) => {
+  const cast = (card.on_stage ?? []).map((c) =>
+    [c.name, c.position, c.condition].filter(Boolean).join(" / "),
   );
-}
-
-const OpeningTimelineCard: React.FC<{
-  label: string;
-  occurred: MilestoneRow[];
-  pending: MilestoneRow[];
-  realized: MilestoneRow[];
-}> = ({ label, occurred, pending, realized }) => (
-  <div style={{ display: "grid", gap: 10 }}>
-    <div style={{ fontSize: 13, lineHeight: 1.7 }}>
-      <span className="muted">开局时刻边界：</span>
-      <b>{label}</b>
-    </div>
-    <div
-      style={{
-        display: "grid",
-        gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))",
-        gap: 10,
-      }}
-    >
-      <div style={MILESTONE_COLUMN}>
-        <div style={{ marginBottom: 6, fontSize: 13, fontWeight: 600, color: "var(--good)" }}>
-          ✓ 开局前已发生（{occurred.length}）
-        </div>
-        <MilestoneList rows={occurred} tone="good" />
-      </div>
-      <div style={MILESTONE_COLUMN}>
-        <div style={{ marginBottom: 6, fontSize: 13, fontWeight: 600, color: "var(--bad)" }}>
-          ⛔ 开局时尚未发生（{pending.length}）
-        </div>
-        <MilestoneList rows={pending} tone="warn" />
-      </div>
-      {realized.length > 0 && (
-        <div style={MILESTONE_COLUMN}>
-          <div style={{ marginBottom: 6, fontSize: 13, fontWeight: 600, color: "var(--accent)" }}>
-            ✅ 后来已在正文兑现（{realized.length}）
+  const rows: Array<[string, string]> = [
+    ["开局", card.label],
+    ["舞台", [card.stage.location, card.stage.era].filter(Boolean).join("（") + (card.stage.era ? "）" : "")],
+    ["主角此刻", [card.protagonist.position, card.protagonist.condition].filter(Boolean).join("；")],
+    ["手里/身上", (card.protagonist.holding ?? []).join("、")],
+    ["已知", (card.protagonist.knows ?? []).join("；")],
+    ["此刻在场", cast.join("；")],
+    ["正在逼近", card.immediate_pressure],
+    ["眼前的冲突", card.first_conflict],
+  ];
+  return (
+    <div style={{ display: "grid", gap: 6 }}>
+      {rows
+        .filter(([, value]) => value && value.trim())
+        .map(([label, value]) => (
+          <div key={label} style={{ display: "flex", gap: 10, fontSize: 13, lineHeight: 1.7 }}>
+            <span className="muted" style={{ flex: "none", width: 72 }}>
+              {label}
+            </span>
+            <span>{value}</span>
           </div>
-          <MilestoneList rows={realized} tone="accent" />
-        </div>
-      )}
+        ))}
+      <div className="muted small" style={{ lineHeight: 1.7 }}>
+        {card.scope}
+      </div>
     </div>
-    <div className="muted small" style={{ lineHeight: 1.7 }}>
-      「开局时尚未发生」是时间事实，不是永久禁令：这些事之后可以正常发生，只是不能
-      当成开局时就已经知道或已经发生的事实来写。「后来已在正文兑现」按最新快照里的
-      已提交事件判定，不改变 Genesis 本身。
-    </div>
-  </div>
-);
+  );
+};
 
 const ROLE_TIER_LABEL: Record<string, string> = {
   protagonist: "主角",
@@ -522,10 +428,8 @@ export function LiveStatePanel({
 }) {
   const [live, setLive] = useState<CurrentStateView | null>(null);
   const [genesis, setGenesis] = useState<GenesisView | null>(null);
-  /** 开局条件：页尾只读展示作者最终选定的那一个切入点。 */
-  const [opening, setOpening] = useState<OpeningConditionsView | null>(null);
-  /** 契约里的时间线禁区：按顺序对接 Genesis 的 excluded，用来显示「已兑现」。 */
-  const [guards, setGuards] = useState<TimelineGuard[]>([]);
+  /** 开局：页尾只读展示作者最终选定的那张 t=0 卡。 */
+  const [opening, setOpening] = useState<OpeningView | null>(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
 
@@ -536,20 +440,13 @@ export function LiveStatePanel({
     Promise.all([
       api.getCurrentState(projectId),
       api.getGenesis(projectId).catch(() => null),
-      api.getOpeningConditions(projectId).catch(() => null),
-      api.getContractDocument(projectId).catch(() => null),
+      api.getOpening(projectId).catch(() => null),
     ])
-      .then(([liveData, genesisData, openingData, contractData]) => {
+      .then(([liveData, genesisData, openingData]) => {
         if (cancelled) return;
         setLive(liveData);
         setGenesis(genesisData);
         setOpening(openingData);
-        // 契约两种形状：只有结构契约 v2 有 `timeline_guards`，Baseline v0 没有。
-        const contractDoc = contractData?.document as
-          | { timeline_guards?: TimelineGuard[] }
-          | null
-          | undefined;
-        setGuards(Array.isArray(contractDoc?.timeline_guards) ? contractDoc.timeline_guards : []);
       })
       .catch((err) => {
         if (!cancelled) setError(errorText(err));
@@ -570,29 +467,6 @@ export function LiveStatePanel({
   const characters = Object.values(live.state.world_snapshot.character_states ?? {}).map(
     (character) => ({ character_id: character.character_id, name: character.name }),
   );
-
-  // ---- 开局时刻的里程碑三段划分 ----
-  // 已发生 / 未发生取自冻结的 Genesis；「已兑现」按最新快照里的已提交事件现算。
-  // 契约按同一份 excluded 列表、同一顺序生成，所以第 n 条未发生事件对应 tg_{n+1}。
-  const lists = genesisEventLists(document);
-  const occurredRows = dedupeMilestones(lists.occurred);
-  const excludedRows = dedupeMilestones(lists.excluded);
-  const writtenEvents = (live.state.narrative_tracker.committed_events ?? [])
-    .map((event) => String(event.summary ?? ""))
-    .filter((text) => text.trim());
-  const pendingRows: MilestoneRow[] = [];
-  const realizedRows: MilestoneRow[] = [];
-  excludedRows.forEach((row, index) => {
-    const guard = guards[index];
-    const written = writtenEvents.some((summary) => {
-      if (!summary.trim()) return false;
-      if (row.id) return splitMilestone(summary).id === row.id;
-      return !!row.text && summary.includes(row.text);
-    });
-    const entry = { ...row, guard_id: guard?.guard_id };
-    if (written) realizedRows.push(entry);
-    else pendingRows.push(entry);
-  });
 
   return (
     <div style={{ display: "grid", gap: 12 }}>
@@ -656,20 +530,15 @@ export function LiveStatePanel({
             />
           )}
 
-          {opening?.anchor && (
+          {opening?.chosen && (
             <div>
               <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 8 }}>
-                <b style={{ fontSize: 13 }}>开局边界</b>
-                <Badge tone={opening.anchor_confirmed ? "good" : "warn"}>
-                  {opening.anchor_confirmed ? "已确认" : "未确认"}
+                <b style={{ fontSize: 13 }}>开局卡（t=0）</b>
+                <Badge tone={opening.confirmed ? "good" : "warn"}>
+                  {opening.confirmed ? "已确认" : "未确认"}
                 </Badge>
               </div>
-              <OpeningTimelineCard
-                label={opening.anchor}
-                occurred={occurredRows}
-                pending={pendingRows}
-                realized={realizedRows}
-              />
+              <OpeningCard card={opening.chosen} />
             </div>
           )}
         </div>

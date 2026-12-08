@@ -132,37 +132,14 @@ class BibleContext:
 
     @property
     def initial_state_block(self) -> str:
-        """若已锁定开局锚点与 Genesis 初始状态，格式化为扩写阶段的强约束上下文。"""
+        """已锁定开局卡与 Genesis 初始状态的强约束上下文（扩写阶段用）。"""
         sections: list[str] = []
         if isinstance(self.opening_conditions, dict) and self.opening_conditions:
-            # 别直接读 `opening_anchor.label`：库里存的是提案形态
-            # （`anchor_options` + `is_recommended`），那个键根本不存在，于是提示词
-            # 里会出现「已锁定开局锚点：（）」——模型拿到一个空锚点，等于没有约束。
-            from app.services.opening_conditions import resolve_anchor
+            from app.services.opening_conditions import render_opening_card, resolve_opening_option
 
-            anchor = resolve_anchor(self.opening_conditions)
-            parts: list[str] = []
-
-            def _bullets(items: list[str]) -> str:
-                # `render_block` 给列表加的是顶格 `- `，直接拼在「已发生事件：」后面
-                # 会变成「：- M1：…」，而且多行没有缩进。这里手动缩进两级。
-                return "\n".join(f"  - {item}" for item in items)
-
-            if anchor.get("label"):
-                # 标签本身常带冒号（「危机爆发：…」），用引号括起来才不会读成两层冒号。
-                line = f"- 已锁定开局锚点：「{anchor['label']}」"
-                if anchor.get("preview"):
-                    line += f"（{anchor['preview']}）"
-                parts.append(line)
-            if anchor.get("occurred"):
-                parts.append("- 开局前已发生事件：\n" + _bullets(anchor["occurred"]))
-            if anchor.get("excluded"):
-                parts.append(
-                    "- 开局时尚未发生事件（严禁在圣经静态设定或常识基线中剧透/提前写入）：\n"
-                    + _bullets(anchor["excluded"])
-                )
-            if parts:
-                sections.append("### 开局时间锚点与事件边界\n" + "\n".join(parts))
+            card = resolve_opening_option(self.opening_conditions)
+            if card:
+                sections.append("### 已选定的开局卡（t=0 唯一事实来源）\n" + render_opening_card(card))
 
         if isinstance(self.genesis, dict) and self.genesis:
             snapshot = {
@@ -187,7 +164,7 @@ class BibleContext:
         if not sections:
             return ""
         return (
-            "## 已确认的开局锚点与初始状态（扩写必须与之严密自洽，严禁把未发生事件写进静态设定或常识基线）\n"
+            "## 已确认的开局与初始状态（扩写必须与之严密自洽；卡外的人、物、信息视为尚未发生）\n"
             + "\n\n".join(sections)
         )
 
@@ -245,9 +222,8 @@ async def build_context(
         try:
             from app.services import opening_conditions as opening_service
 
-            # 用原样读取，不用 `get_opening_conditions(...).document`：那个视图对
-            # 提案形态（`anchor_options`）的 `document` 是 None，于是整段开局锚点
-            # 会被静默跳过——扩写提示词里既没有锚点也没有事件边界。
+            # 用原样读取，不用 `get_opening_conditions(...).chosen`：扩写提示词要的是
+            # 完整选择（含 `manual_opening`），由 `resolve_opening_option` 统一取卡。
             ctx.opening_conditions = await opening_service.get_raw_opening_conditions(
                 session, project_id
             )

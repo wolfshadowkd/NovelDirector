@@ -198,14 +198,14 @@ async def test_compile_genesis_only_feeds_the_skeleton():
 
 @pytest.mark.asyncio
 async def test_record_upstream_reads_the_working_pointers():
-    row = {"bible_version": 11, "kernel_version": 7, "opening_anchor_version": 1}
+    row = {"bible_version": 11, "kernel_version": 7, "opening_version": 1}
     with patch.object(genesis_service, "fetch_one", AsyncMock(return_value=row)):
         recorded = await genesis_service.record_upstream(AsyncMock(), "pid")
 
     assert recorded == {
         "bible_version": 11,
         "kernel_version": 7,
-        "opening_anchor_version": 1,
+        "opening_version": 1,
     }
 
 
@@ -217,7 +217,7 @@ async def test_record_upstream_survives_an_empty_project():
     assert recorded == {
         "bible_version": 0,
         "kernel_version": 0,
-        "opening_anchor_version": 0,
+        "opening_version": 0,
     }
 
 

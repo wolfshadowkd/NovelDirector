@@ -849,130 +849,31 @@ def _intent_block(intent: dict[str, str]) -> str:
 
 
 def _opening_block(opening: dict[str, Any] | None) -> str:
-    """把已确认的开局条件压成一段规划约束。
+    """把已选定的开局卡压成一段规划约束。
 
-    这是「开局条件排在黄金三章之前」的唯一理由：不把开局喂给规划师，
-    先定开局就只是多了一步点击——细纲仍然会按模型自己的直觉写，
-    与开局定的时间点打架。
+    这是「开局排在黄金三章之前」的唯一理由：不把开局喂给规划师，先定开局就只是
+    多了一步点击——细纲仍然会按模型自己的直觉写，与开局那一刻的处境打架。
 
-    只取规划真正用得上的几项：时间锚点、世界条件、地点、人物状态、
-    已有资源、已知信息、已有威胁，以及**此刻尚未发生**的事件。
-    整份文档塞进去会把规划师的注意力从「这三章写什么」拉走。
-
-    `excluded_events` 在这里的措辞是「尚未发生」，不是「禁止发生」：
-    它只是时间事实，主角之后仍然可以救人、可以拿到那件东西。
-    写成禁令会让前三章之后的所有章节都受一条本不存在的约束。
+    没有时间轴之后，这里只写**这一刻**：舞台、在场者、主角处境、眼前的冲突。
+    不写「尚未发生清单」——未来还没确定，编不出来，也不该编。
     """
     if not isinstance(opening, dict):
         return ""
 
-    def _value(item: Any) -> str:
-        if isinstance(item, dict):
-            return str(item.get("value") or "").strip()
-        return str(item or "").strip()
+    from app.services.opening_conditions import render_opening_card, resolve_opening_option
 
-    def _values(items: Any) -> list[str]:
-        if not isinstance(items, list):
-            return []
-        return [text for text in (_value(item) for item in items) if text]
-
-    # 锚点有两种落库形态：扁平（`opening_anchor.relative_position`）和提案
-    # （`anchor_options[].is_recommended`）。只读前者，提案形态的库会让整段
-    # 开局约束被当成「没有时间锚点」直接丢掉，规划师于是自己挑一个起点。
-    from app.services.opening_conditions import resolve_anchor
-
-    resolved = resolve_anchor(opening)
-    position = resolved.get("label") or ""
-    if not position:
-        # 没有时间锚点的开局条件对规划毫无用处：三章从哪一刻开始写都没定。
+    card = resolve_opening_option(opening)
+    if not card:
+        # 没有开局卡的条件对规划毫无用处：三章从哪一刻开始写都没定。
         return ""
 
-    # 标签本身常带冒号（「危机爆发：…」），括起来才不会读成两层冒号。
-    lines = [f"- 时间起点：「{position}」"]
-    description = resolved.get("preview") or ""
-    if description:
-        lines.append(f"- 起点说明：{description}")
-    if resolved.get("occurred"):
-        lines.append("- 起点之前已发生：" + "；".join(resolved["occurred"]))
-
-    world = _values(opening.get("world_conditions"))
-    if world:
-        lines.append("- 开局世界条件：" + "；".join(world))
-
-    location = opening.get("location") or {}
-    place = " / ".join(
-        text
-        for text in (_value(location.get("name")), _value(location.get("environment")))
-        if text
-    )
-    if place:
-        lines.append(f"- 开局地点：{place}")
-
-    states: list[str] = []
-    for item in opening.get("character_states") or []:
-        if not isinstance(item, dict):
-            continue
-        parts = [
-            text
-            for text in (
-                _value(item.get("existence")),
-                _value(item.get("physical_condition")),
-                _value(item.get("current_role")),
-            )
-            if text
-        ]
-        if parts:
-            states.append(f"{item.get('character_id') or '人物'}（{'，'.join(parts)}）")
-    if states:
-        lines.append("- 开局人物状态：" + "；".join(states))
-
-    relationships = _values(opening.get("relationships"))
-    if relationships:
-        lines.append("- 开局已成立的关系：" + "；".join(relationships))
-
-    assets = _values(opening.get("initial_assets"))
-    if assets:
-        lines.append("- 开局已有资源：" + "；".join(assets))
-    else:
-        # 空数组 ≠ 一无所有。不写这一句，规划师会当成「两人什么都没有」，
-        # 然后给第一章安排一场「一无所有地逃命」。
-        lines.append("- 开局已有资源：原始创意未提供（**不等于一无所有**，不要凭空写成身无分文）")
-
-    known = _values(opening.get("initial_knowledge"))
-    if known:
-        lines.append("- 开局已知信息：" + "；".join(known))
-
-    threats = _values(opening.get("active_threats"))
-    if threats:
-        lines.append("- 开局已存在的威胁：" + "；".join(threats))
-
-    pending: list[str] = list(resolved.get("excluded") or [])
-    for item in opening.get("excluded_events") or []:
-        if isinstance(item, dict):
-            text = str(item.get("event") or "").strip()
-        else:
-            text = str(item or "").strip()
-        if text:
-            pending.append(text)
-    if pending:
-        lines.append(
-            "- 此刻尚未发生（**不能写成已发生**；三章之后可以正常发生）："
-            + "；".join(pending)
-        )
-
-    open_items = [
-        str(item.get("field") or "").strip()
-        for item in opening.get("unresolved_items") or []
-        if isinstance(item, dict) and item.get("importance") == "high"
-    ]
-    open_items = [text for text in open_items if text]
-    if open_items:
-        lines.append("- 仍待确认（不要当成既定事实）：" + "、".join(open_items))
-
+    block = render_opening_card(card)
+    if not block:
+        return ""
     return (
-        "\n故事开局（作者已确认时间锚点，三章必须按它写，不得违背）：\n"
-        + "\n".join(lines)
-        + "\n"
+        "\n开局卡（第 1 章必须从这一刻起势，不得跳过或提前）：\n"
+        + block
+        + "\n- 卡外的人、物、信息视为尚未发生，不得写成已经存在。\n"
     )
 
 
@@ -2218,27 +2119,20 @@ async def complete_onboarding(
         # 定的是「从哪一刻开始算」。锚点没确认就不许落库——Genesis 不可重写，
         # 不能在不知道时间起点的情况下把它冻结掉。
         opening_payload = getattr(payload, "opening_conditions", None)
-        opening_anchor: str | None = None
+        opening_label: str | None = None
         opening_version: str | None = None
         if opening_payload:
-            opening_document, _ = opening_conditions_service.validate_document(
+            opening_selection, _ = opening_conditions_service.validate_selection(
                 opening_payload
             )
-            opening_anchor = opening_conditions_service.enforce_anchor_confirmed(
-                opening_document
+            opening_selection.confirmed = True
+            chosen_card = opening_conditions_service.resolve_opening_option(
+                opening_selection.model_dump(mode="json")
             )
-            opening_version = (
-                getattr(opening_document, "opening_conditions_version", None)
-                or getattr(opening_document, "version", None)
-                or (
-                    opening_document.get("opening_conditions_version")
-                    if isinstance(opening_document, dict)
-                    else None
-                )
-                or "2.0"
-            )
-            await opening_conditions_service.write_opening_conditions(
-                session, project_id, opening_document
+            opening_label = str(chosen_card.get("label") or "") or None
+            opening_version = opening_selection.opening_conditions_version
+            await opening_conditions_service.write_selection(
+                session, project_id, opening_selection
             )
 
         # 8f. Genesis（初始世界状态，Stage 6）：故事开始那一刻的客观状态。
@@ -2330,7 +2224,7 @@ async def complete_onboarding(
                 # Genesis 是 L0 资产：不只记「由哪一版圣经/契约/规划生成」，
                 # 还要记「按哪一刻冻结的」。事后要回答「为什么第一章的世界
                 # 是这个样子」，这一行是唯一线索。
-                "opening_anchor": opening_anchor,
+                "opening_label": opening_label,
                 "opening_conditions_version": opening_version,
                 "genesis_version": (
                     genesis_document.get("genesis_version") if genesis_document else None

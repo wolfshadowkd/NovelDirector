@@ -1,7 +1,16 @@
-"""OpeningAnchorProposal 与 Opening Conditions（开局锚点提案与初始条件）。
+"""开局 t=0 提案与选择（OpeningProposal）。
 
-Step 3A：开局锚点提案（OpeningAnchorProposal）
-定位：先基于 Kernel 和 Bible 排出因果时间轴，给出 2~4 个真正不同的开局切入时刻供作者（或默认规则）拍板。
+Step 2A：以已确认的 Kernel 为不变底座，给出 3 个**平行**的 t=0 初始局面。
+
+设计要点（与 `schemas/opening_conditions.py` 的模块注释对应）：
+
+* 没有时间轴。作者选的是「先写哪场戏」，不是「故事时间轴的第几秒」。
+* 「哪些事还没发生」靠每张卡上的 `scope` 闭合声明，而不是枚举未来事件。
+* 主角不换人、不换名：卡里只出现「主角」，名字留给 Bible 阶段。
+* 变体轴自适应：创意宽泛就换舞台，创意已限定舞台就换主角处境。
+
+选定后由 `/onboarding/opening/pack` 一次性生成 Bible 骨架 + Genesis，
+本模块只负责「给出候选」和「存取选中卡」。
 """
 
 from __future__ import annotations
@@ -15,85 +24,178 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.errors import HardValidationFailed
 from app.db.session import fetch_one
 from app.schemas.opening_conditions import (
-    AnchorOption,
-    OpeningAnchorProposal,
-    OpeningConditionsDocument,
+    DEFAULT_T0_SCOPE,
     OpeningConditionsView,
-    StoryMilestone,
+    OpeningOption,
+    OpeningProposal,
+    OpeningSelection,
+    T0Character,
+    T0Protagonist,
+    T0Stage,
 )
 from app.services.model_gateway import GatewayResponse, model_gateway
 from app.services.prompt_format import prune_bible_for_prompt, render_block
 
 logger = logging.getLogger("noveldirector.opening_conditions")
 
-ARTIFACT_VERSION = "2.0"
+ARTIFACT_VERSION = "3.0"
 
 # ===========================================================================
-# Step 3A: Prompts
+# Step 2A: Prompts
 # ===========================================================================
 
-OPENING_ANCHOR_SYSTEM_PROMPT = """\
-你是商业网络小说创作系统的 Opening Anchor Designer。
+OPENING_SYSTEM_PROMPT = """\
+你是商业网络小说创作系统的开局设计师（Opening Designer）。
 
 ## 任务
-根据 Story Kernel 与 Core Bible，梳理故事前期前提所包含的因果里程碑事件，并设计 2~4 个在叙事节奏上真正不同的开局切入点（Opening Anchor），供作者选择故事正式落笔的第一幕。
+根据已确认的 Story Kernel，设计 3 个**平行**的 t=0 初始局面，供作者挑选第一幕。
+它们不是同一条时间轴上的前中后三个切点，而是**同一个主角、同一套核心机制**下的三个「第 1 秒」。
 
-## 核心原则
-1. 先排时间轴，再切开局点：
-   - 将前提中蕴含的关键前置事件按先后因果拆解为有序里程碑（M1, M2, ...）。
-   - 每个候选锚点必须精确切分时间轴：锚点之前已发生的里程碑放入 occurred_milestone_ids，锚点之后才会发生的放入 excluded_milestone_ids；两者顺序拼接必须严格等于完整的 story_milestones 列表，禁止跳序或重叠。
-2. 候选必须具备实质性的叙事差异：
-   - 不同选项应代表不同的商业网文开篇结构（如：日常铺垫推进式、危机爆发切入式、核心机制触发后倒叙/悬念式等），禁止给出仅相差几分钟的无效选项。
-3. 严禁虚构新设定：所有涉及的人物、道具、地点必须严格沿用 Bible 中的既有名称与 ID，不得自行改名或新增未提及的核心元素。
-4. 若用户已指定开局偏好，优先将符合偏好的切入点设为推荐项（is_recommended: true）。
-5. 开局画面（opening_scene_preview）必须严格限定在当前锚点时刻（t=0）的真实物理切入画面，严禁在开局画面中提前描写或剧透 excluded_milestone_ids 中的未来事件！开局画面只能包含已发生（occurred_milestone_ids）之后的状态与当前正在发生的动作。
-6. 思考与推演收敛硬约束（Thinking Discipline）：
-   - 聚焦时间轴与节奏差异：思考过程紧扣里程碑划分与各锚点的商业叙事抓手，严禁逐条复述输入资料。
-   - 内部思考控制在 1500~2500 字以内：快速敲定里程碑划分与切入差异即可。
-   - 严禁在思考过程中提前起草完整 JSON 草稿或伪代码；想清各锚点结构后立刻结束思考，直接输出最终合法 JSON。
+## 铁律（违者判定无效）
+1. 只写 t=0：
+   - 只描述故事正式开始那一瞬间的画面、在场的人、眼前正在发生的第一个冲突。
+   - 严禁写后续情节，严禁出现「随后 / 接下来 / 不久之后 / 最终」这类推进句。
+   - 严禁排事件时间轴，严禁出现 M1 / M2 / 里程碑之类的编号。
+   - 卡外的人、物、信息一律视为不存在或未发生（由 scope 字段声明）。
+2. 主角不换人、不换名：
+   - 三张卡的主角是**同一个人**：身份取 protagonist_core.role，核心目标取 protagonist_core.primary_goal。
+   - **严禁给主角起名字**，一律用「主角」指代。名字要到 Bible 阶段才定。
+   - 三张卡可以改变主角此刻的处境、手里的东西、知道的信息，但不能改变他是谁。
+3. 核心机制与语气不变：
+   - 三张卡共用 Kernel 的 narrative_engine.core_mechanism 与 narrative_tone。
+   - 变的是舞台和第一冲突，不是金手指的运作方式。
+4. 配角名字只能沿用已有名字：
+   - 若 Kernel 的 creative_boundaries.must_preserve 或 story_premise 里出现了具体人名，必须原样沿用。
+   - 需要新配角时，一张卡最多新增 1 个，且必须服务于眼前的冲突。
+5. 变体轴（variation_axis）自适应：
+   - 若作者创意**没有**限定舞台（如「惊悚幽默异世界」）→ variation_axis = "stage"，三张卡落在三个不同舞台，第一冲突的类型也要不同。
+   - 若作者创意**已经**限定舞台（如「必须开局在诡村」）→ variation_axis = "position"，三张卡共用同一个 stage.location，只改变主角的初始处境与关系位置（局外闯入 / 危险身份 / 搭档背锅 之类）。
+   - 判定依据：Kernel 的 story_premise、creative_boundaries.must_preserve、以及作者的开局偏好里，是否出现明确的地点 / 时代 / 场景限定。
+6. 三张卡必须真正可比：
+   - 同一主角、同一核心机制、同一语气；差异只落在 variation_axis 指定的那一个维度上。
 
 ## 输出 JSON Schema
 只输出合法 JSON 对象（首字符为 `{`，尾字符为 `}`，禁止 Markdown 围栏或额外解释）：
 
 {
-  "story_milestones": [
+  "variation_axis": "stage | position",
+  "options": [
     {
-      "milestone_id": "string（按时间顺序依次编号：M1, M2, M3...）",
-      "summary": "string（25字以内，客观描述该阶段发生的核心前提事件）"
-    }
-  ],
-  "anchor_options": [
-    {
-      "option_id": "string（A | B | C | D）",
-      "label": "string（20字以内，用本作具体事件定位该开局时刻）",
-      "opening_scene_preview": "string（40字以内，具体画面：谁在什么环境下正在做什么）",
-      "pacing_note": "string（该开局在网文黄金三章节奏与悬念抓手上的优势/代价）",
-      "occurred_milestone_ids": ["string（开局前已发生或正处于背景中的里程碑ID，必须是 story_milestones 的连续前缀）"],
-      "excluded_milestone_ids": ["string（开局时尚未发生、严禁写入初始状态的未来里程碑ID，必须是剩余连续后缀）"],
-      "is_recommended": "boolean（恰好有一项为 true）"
+      "option_id": "A | B | C",
+      "label": "string（20字以内，用本作具体场景定位这张卡）",
+      "stage": {
+        "location": "string（具象地名，如「维多利亚活体鬼宅·门厅」）",
+        "era": "string（时代/世界层）",
+        "local_rules": ["string（这个舞台此刻正在生效的局部规矩，2~3 条）"]
+      },
+      "protagonist": {
+        "position": "string（主角此刻在哪、以什么身份出现）",
+        "condition": "string（身体/心理/处境状态）",
+        "holding": ["string（手里/身上有什么）"],
+        "knows": ["string（此刻已经知道的事实，不含谜底）"]
+      },
+      "on_stage": [
+        {
+          "name": "string（配角名，只能沿用已有名字）",
+          "position": "string",
+          "condition": "string",
+          "holding": ["string"]
+        }
+      ],
+      "immediate_pressure": "string（此刻正在逼近的压力/倒计时）",
+      "first_conflict": "string（眼前正在发生的第一个冲突）",
+      "is_recommended": "boolean（恰好有一项为 true）",
+      "scope": "string（固定为：本卡即 t=0 的全部事实；卡外的人、物、信息一律视为不存在或未发生。）"
     }
   ]
 }
 """
 
-OPENING_ANCHOR_USER_PROMPT = """\
+OPENING_USER_PROMPT = """\
 ## Story Kernel
 <story_kernel>
 {{story_kernel_json}}
 </story_kernel>
 
-## Core Bible
-<core_bible>
-{{bible_json}}
-</core_bible>
+## 作者的开局偏好
+<author_preference>
+{{author_preference_or_none}}
+</author_preference>
 
-## 用户指定的开局偏好
-<user_opening_preference>
-{{user_opening_preference_or_none}}
-</user_opening_preference>
+## 必须避开的舞台 / 冲突模式（上一次被否决，禁止重复）
+<avoid>
+{{avoid_or_none}}
+</avoid>
 
-请生成开局里程碑与候选锚点 JSON。
+请输出 3 个平行的 t=0 初始局面 JSON。
 """
+
+MANUAL_SYSTEM_PROMPT = """\
+你是商业网络小说创作系统的开局设计师（Opening Designer）。
+
+## 任务
+作者已经写好了自己想要的开局。请把它**忠实地**实例化成 1 张 t=0 卡，不要改写作者的意图，
+也不要替作者加戏。
+
+## 铁律
+1. 只写 t=0：只描述作者那段文字里已经成立的画面、在场的人、眼前的第一个冲突。
+   严禁续写后续，严禁出现「随后 / 接下来 / 之后」这类推进句，严禁时间轴与里程碑编号。
+2. **严禁给主角起名字**，一律用「主角」指代；作者文字里出现的配角名必须原样保留。
+3. 作者没写到的细节可以补足到「能演」的程度，但不得改变舞台、主角身份与冲突方向。
+4. 输出恰好 1 个 option，is_recommended 固定为 true。
+
+## 输出 JSON Schema
+只输出合法 JSON 对象（首字符为 `{`，尾字符为 `}`，禁止 Markdown 围栏或额外解释）：
+
+{
+  "variation_axis": "manual",
+  "options": [
+    {
+      "option_id": "A",
+      "label": "string（20字以内）",
+      "stage": {"location": "string", "era": "string", "local_rules": ["string"]},
+      "protagonist": {
+        "position": "string",
+        "condition": "string",
+        "holding": ["string"],
+        "knows": ["string"]
+      },
+      "on_stage": [
+        {"name": "string", "position": "string", "condition": "string", "holding": ["string"]}
+      ],
+      "immediate_pressure": "string",
+      "first_conflict": "string",
+      "is_recommended": true,
+      "scope": "string（固定为：本卡即 t=0 的全部事实；卡外的人、物、信息一律视为不存在或未发生。）"
+    }
+  ]
+}
+"""
+
+MANUAL_USER_PROMPT = """\
+## Story Kernel
+<story_kernel>
+{{story_kernel_json}}
+</story_kernel>
+
+## 作者手写的开局
+<manual_opening>
+{{manual_opening}}
+</manual_opening>
+
+请把它实例化成 1 张 t=0 卡 JSON。
+"""
+
+#: 开局强度偏好。旧版讲的是「时间轴切在第几秒」，现在只影响第一幕的张力高低。
+OPENING_STYLE_LABELS: dict[str, str] = {
+    "auto": "由系统根据题材判断",
+    "chronological": "平缓入场：先把主角的日常与处境演出来，冲突在场景里慢慢收紧",
+    "chronological_from_zero": "平缓入场：先把主角的日常与处境演出来，冲突在场景里慢慢收紧",
+    "in_medias_res": "强冲突入场：开局第一秒就站在麻烦正中，主角必须立刻反应",
+    "crisis_in_medias_res": "强冲突入场：开局第一秒就站在麻烦正中，主角必须立刻反应",
+    "flashback": "悬念入场：开局先给一个反常的画面，让读者立刻想知道前因",
+    "flashback_suspense": "悬念入场：开局先给一个反常的画面，让读者立刻想知道为什么",
+}
 
 
 def _ctx_block(value: Any) -> str:
@@ -101,351 +203,440 @@ def _ctx_block(value: Any) -> str:
     return render_block(value)
 
 
-OPENING_STYLE_LABELS: dict[str, str] = {
-    "auto": "AI自动推荐（根据题材特性与黄金三章商业爽点推荐最佳切入点）",
-    "chronological": "顺叙从零开局（从主角日常或初始状态平稳起步，首章着重刻画主角性格与生活环境，随后引入异动；优先推荐无前置事件 occurred: [] 的开局点）",
-    "chronological_from_zero": "顺叙从零开局（从主角日常或初始状态平稳起步，首章着重刻画主角性格与生活环境，随后引入异动；优先推荐无前置事件 occurred: [] 的开局点）",
-    "in_medias_res": "突发危机/强冲突切入（开局直接面临生死抉择或重大异动危机，黄金三章快速抓住眼球；优先推荐高冲突切入点）",
-    "crisis_in_medias_res": "突发危机/强冲突切入（开局直接面临生死抉择或重大异动危机，黄金三章快速抓住眼球；优先推荐高冲突切入点）",
-    "flashback": "倒叙/悬念切入（开局呈现核心机制触发后的震撼结果或终局残片，迅速制造强悬念再拉回展开）",
-    "flashback_suspense": "倒叙/悬念切入（开局呈现核心机制触发后的震撼结果或终局残片，迅速制造强悬念再拉回展开）",
-}
-
-
-def build_anchor_proposal_prompt(
+def build_opening_prompt(
     *,
     kernel: Any,
-    bible: Any,
-    user_opening_preference: str | list[str] | None = None,
+    bible: Any = None,
+    user_preference: str | list[str] | None = None,
     opening_style: str | None = None,
+    avoid: list[str] | None = None,
+    manual_opening: str | None = None,
 ) -> tuple[str, str]:
-    pref_parts = []
-    if opening_style and opening_style in OPENING_STYLE_LABELS:
-        pref_parts.append(f"开局切入风格偏好：{OPENING_STYLE_LABELS[opening_style]}")
-    if isinstance(user_opening_preference, list):
-        pref_parts.extend([p.strip() for p in user_opening_preference if p and p.strip()])
-    elif user_opening_preference and str(user_opening_preference).strip():
-        pref_parts.append(str(user_opening_preference).strip())
+    """组装开局提案的 system / user 提示词。"""
+    if manual_opening and str(manual_opening).strip():
+        user_text = MANUAL_USER_PROMPT.replace(
+            "{{story_kernel_json}}", _ctx_block(kernel)
+        ).replace("{{manual_opening}}", str(manual_opening).strip())
+        return MANUAL_SYSTEM_PROMPT, user_text
 
-    pref_str = "\n".join(pref_parts).strip()
+    pref_parts: list[str] = []
+    if opening_style and opening_style in OPENING_STYLE_LABELS:
+        pref_parts.append(f"开局强度偏好：{OPENING_STYLE_LABELS[opening_style]}")
+    if isinstance(user_preference, list):
+        pref_parts.extend([p.strip() for p in user_preference if p and p.strip()])
+    elif user_preference and str(user_preference).strip():
+        pref_parts.append(str(user_preference).strip())
+
+    # Bible 只作为可选参考（新流程里 2A 通常发生在骨架之前）。
+    if bible:
+        pref_parts.append(
+            "可参考的既有设定（若与 Kernel 冲突以 Kernel 为准）：\n"
+            + _ctx_block(prune_bible_for_prompt(bible))
+        )
+
+    avoid_text = "\n".join(f"- {item}" for item in (avoid or []) if str(item).strip())
 
     user_text = (
-        OPENING_ANCHOR_USER_PROMPT.replace("{{story_kernel_json}}", _ctx_block(kernel))
-        .replace("{{bible_json}}", _ctx_block(prune_bible_for_prompt(bible)))
-        .replace("{{user_opening_preference_or_none}}", pref_str or "无特定偏好，按商业网文黄金三章节奏推荐最佳切入点。")
+        OPENING_USER_PROMPT.replace("{{story_kernel_json}}", _ctx_block(kernel))
+        .replace(
+            "{{author_preference_or_none}}",
+            "\n".join(pref_parts) or "无特定偏好，按题材最抓人的第一幕设计。",
+        )
+        .replace("{{avoid_or_none}}", avoid_text or "无")
     )
-    return OPENING_ANCHOR_SYSTEM_PROMPT, user_text
+    return OPENING_SYSTEM_PROMPT, user_text
 
 
-def _parse_json_text(value: Any) -> Any:
-    if isinstance(value, (dict, list)):
-        return value
-    if not isinstance(value, str):
+def _fallback_opening_proposal(kernel: Any = None) -> OpeningProposal:
+    """模型失败时的兜底：仍然给出 3 张结构完整的卡，作者可以改或重抽。"""
+    core = (kernel or {}).get("protagonist_core") if isinstance(kernel, dict) else {}
+    role = str((core or {}).get("role") or "主角").strip()
+    goal = str((core or {}).get("primary_goal") or "活下去").strip()
+    premise = str((kernel or {}).get("story_premise") or "故事开场").strip()
+
+    def _card(oid: str, label: str, place: str, pressure: str, conflict: str) -> OpeningOption:
+        return OpeningOption(
+            option_id=oid,
+            label=label,
+            stage=T0Stage(location=place, era="", local_rules=[]),
+            protagonist=T0Protagonist(
+                position=f"{role}，刚进入{place}",
+                condition="尚未弄清处境",
+                holding=[],
+                knows=[f"自己的目标：{goal}"],
+            ),
+            on_stage=[],
+            immediate_pressure=pressure,
+            first_conflict=conflict,
+            is_recommended=(oid == "A"),
+            scope=DEFAULT_T0_SCOPE,
+        )
+
+    return OpeningProposal(
+        variation_axis="stage",
+        options=[
+            _card("A", "平缓入场", "初始据点", premise[:40] or "麻烦正在靠近", "主角先察觉到不对"),
+            _card("B", "强冲突入场", "冲突现场", "麻烦已经压到面前", "主角必须立刻做出反应"),
+            _card("C", "悬念入场", "反常场景", "一个说不通的现象", "主角发现自己解释不了眼前的事"),
+        ],
+    )
+
+
+def _clean_text(value: Any, limit: int, default: str = "") -> str:
+    text = str(value or "").strip()
+    if not text or text.lower() in {"none", "null", "string"}:
+        return default
+    return text[:limit]
+
+
+def _clean_list(value: Any, limit: int, item_limit: int = 60) -> list[str]:
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, list):
+        return []
+    out: list[str] = []
+    for item in value[:limit]:
+        text = _clean_text(item, item_limit)
+        if text:
+            out.append(text)
+    return out
+
+
+def _coerce_option(raw: Any, index: int) -> OpeningOption | None:
+    if not isinstance(raw, dict):
         return None
-    text = value.strip()
-    if not text:
-        return None
-    if "```json" in text:
-        text = text.split("```json", 1)[1].split("```", 1)[0].strip()
-    elif "```" in text:
-        text = text.split("```", 1)[1].split("```", 1)[0].strip()
-    first_brace = text.find("{")
-    last_brace = text.rfind("}")
-    if first_brace != -1 and last_brace != -1 and last_brace > first_brace:
-        text = text[first_brace : last_brace + 1]
-    try:
-        return json.loads(text)
-    except Exception:
+    stage_raw = raw.get("stage") if isinstance(raw.get("stage"), dict) else {}
+    protagonist_raw = (
+        raw.get("protagonist") if isinstance(raw.get("protagonist"), dict) else {}
+    )
+    location = _clean_text(stage_raw.get("location") or raw.get("location"), 60)
+    if not location:
         return None
 
-
-def _fallback_anchor_proposal(kernel: Any = None, bible: Any = None) -> OpeningAnchorProposal:
-    """当模型返回失败时提供的兜底提案。"""
-    milestones = [
-        StoryMilestone(milestone_id="M1", summary="世界出现异化征兆与危机前置背景"),
-        StoryMilestone(milestone_id="M2", summary="主角在初始据点察觉异动"),
-        StoryMilestone(milestone_id="M3", summary="突发危机爆发，主角被迫做出选择"),
-    ]
-    options = [
-        AnchorOption(
-            option_id="A",
-            label="异动初现（铺垫切入）",
-            opening_scene_preview="主角在初始地点整理物资，尚未觉察即将降临的危机",
-            pacing_note="节奏平稳，利于展开世界观与主角人设",
-            occurred_milestone_ids=["M1"],
-            excluded_milestone_ids=["M2", "M3"],
-            is_recommended=True,
-        ),
-        AnchorOption(
-            option_id="B",
-            label="危机爆发瞬间（强冲突切入）",
-            opening_scene_preview="警报轰鸣，危机直接冲击据点，主角被迫立即行动",
-            pacing_note="黄金三章高抓手，开局即大冲突大悬念",
-            occurred_milestone_ids=["M1", "M2"],
-            excluded_milestone_ids=["M3"],
-            is_recommended=False,
-        ),
-    ]
-    return OpeningAnchorProposal(story_milestones=milestones, anchor_options=options)
-
-
-def normalize_anchor_proposal(raw_payload: Any, opening_style: str | None = None) -> OpeningAnchorProposal:
-    """清洗与校验 LLM 产出的开局提案，确保数学级时间轴切分，并结合开局偏好锁定推荐项。"""
-    parsed = _parse_json_text(raw_payload) if isinstance(raw_payload, str) else raw_payload
-    if not isinstance(parsed, dict):
-        raise HardValidationFailed(f"开局锚点提案: 模型返回内容不是合法的 JSON 对象 (dict)，实际为 {type(parsed).__name__}，请重试")
-
-    raw_milestones = parsed.get("story_milestones")
-    if not isinstance(raw_milestones, list) or len(raw_milestones) < 2:
-        raise HardValidationFailed("开局锚点提案: 模型返回的 story_milestones 缺失或少于 2 个阶段，请重试")
-
-    milestones: list[StoryMilestone] = []
-    seen_ids = set()
-    for idx, item in enumerate(raw_milestones):
+    on_stage: list[T0Character] = []
+    for item in (raw.get("on_stage") or [])[:6]:
         if not isinstance(item, dict):
             continue
-        mid = str(item.get("milestone_id") or f"M{idx + 1}").strip().upper()
-        if not mid.startswith("M"):
-            mid = f"M{idx + 1}"
-        if mid in seen_ids:
-            mid = f"M{idx + 1}"
-        seen_ids.add(mid)
-        summary = str(item.get("summary") or f"第{idx + 1}阶段前提事件")[:60]
-        milestones.append(StoryMilestone(milestone_id=mid, summary=summary))
-
-    if len(milestones) < 2:
-        raise HardValidationFailed("开局锚点提案: 有效里程碑少于 2 个，请重试")
-    if len(milestones) > 16:
-        milestones = milestones[:16]
-
-    ordered_ids = [m.milestone_id for m in milestones]
-
-    raw_options = parsed.get("anchor_options")
-    if not isinstance(raw_options, list) or len(raw_options) < 2:
-        raise HardValidationFailed("开局锚点提案: 模型返回的 anchor_options 缺失或少于 2 个候选开局，请重试")
-
-    options: list[AnchorOption] = []
-    recommended_set = False
-
-    for idx, opt in enumerate(raw_options):
-        if not isinstance(opt, dict):
+        name = _clean_text(item.get("name"), 40)
+        if not name:
             continue
-        oid = str(opt.get("option_id") or chr(ord("A") + idx)).strip().upper()
-        label = str(opt.get("label") or f"开局方案 {oid}")[:40]
-        preview = str(opt.get("opening_scene_preview") or "故事正式展开的第一幕场景")[:100]
-        pacing = str(opt.get("pacing_note") or "适合节奏与悬念推进")
-
-        raw_occurred = opt.get("occurred_milestone_ids")
-        raw_excluded = opt.get("excluded_milestone_ids")
-
-        occurred_candidates: list[str] = []
-        if isinstance(raw_occurred, list):
-            occurred_candidates = [str(x).strip().upper() for x in raw_occurred if x]
-
-        excluded_candidates: list[str] = []
-        if isinstance(raw_excluded, list):
-            excluded_candidates = [str(x).strip().upper() for x in raw_excluded if x]
-
-        # 1. 优先检查模型输出是否已经是严格合法的连续前缀 + 后缀划分
-        if (
-            isinstance(raw_occurred, list)
-            and isinstance(raw_excluded, list)
-            and occurred_candidates + excluded_candidates == ordered_ids
-        ):
-            occurred = occurred_candidates
-            excluded = excluded_candidates
-        # 2. 显式空列表：明确代表开局前尚未发生任何前置里程碑（故事从零开始顺叙）
-        elif isinstance(raw_occurred, list) and len(raw_occurred) == 0:
-            occurred = []
-            excluded = list(ordered_ids)
-        # 3. 自愈切分：根据 occurred_candidates 匹配 ordered_ids 的最大连续前缀
-        else:
-            cut_idx = 0
-            for i, mid in enumerate(ordered_ids):
-                if i < len(occurred_candidates) and occurred_candidates[i] == mid:
-                    cut_idx = i + 1
-                else:
-                    break
-
-            # 仅在非显式空列表且未能匹配出合法前缀时，按选项序数进行分段切分
-            if cut_idx == 0 and not (isinstance(raw_occurred, list) and len(raw_occurred) == 0):
-                cut_idx = min(idx + 1, len(ordered_ids) - 1)
-
-            occurred = ordered_ids[:cut_idx]
-            excluded = ordered_ids[cut_idx:]
-
-        is_rec = bool(opt.get("is_recommended"))
-        if is_rec and not recommended_set:
-            recommended_set = True
-        elif is_rec and recommended_set:
-            is_rec = False
-
-        options.append(
-            AnchorOption(
-                option_id=oid,
-                label=label,
-                opening_scene_preview=preview,
-                pacing_note=pacing,
-                occurred_milestone_ids=occurred,
-                excluded_milestone_ids=excluded,
-                is_recommended=is_rec,
+        on_stage.append(
+            T0Character(
+                name=name,
+                position=_clean_text(item.get("position"), 120),
+                condition=_clean_text(item.get("condition"), 120),
+                holding=_clean_list(item.get("holding"), 6, 40),
             )
         )
 
-    if len(options) < 2:
-        raise HardValidationFailed("开局锚点提案: 有效开局候选选项少于 2 个，请重试")
-    if len(options) > 6:
-        options = options[:6]
+    return OpeningOption(
+        option_id=_clean_text(raw.get("option_id"), 8, chr(ord("A") + index)).upper(),
+        label=_clean_text(raw.get("label"), 40, f"开局方案 {chr(ord('A') + index)}"),
+        stage=T0Stage(
+            location=location,
+            era=_clean_text(stage_raw.get("era"), 40),
+            local_rules=_clean_list(stage_raw.get("local_rules"), 4, 60),
+        ),
+        protagonist=T0Protagonist(
+            position=_clean_text(protagonist_raw.get("position"), 120),
+            condition=_clean_text(protagonist_raw.get("condition"), 120),
+            holding=_clean_list(protagonist_raw.get("holding"), 6, 40),
+            knows=_clean_list(protagonist_raw.get("knows"), 6, 80),
+        ),
+        on_stage=on_stage,
+        immediate_pressure=_clean_text(raw.get("immediate_pressure"), 160),
+        first_conflict=_clean_text(raw.get("first_conflict"), 200),
+        is_recommended=bool(raw.get("is_recommended")),
+        scope=_clean_text(raw.get("scope"), 200, DEFAULT_T0_SCOPE),
+    )
 
-    # 根据 opening_style 偏好微调推荐锚点
-    if opening_style in ("chronological", "chronological_from_zero"):
-        # 顺叙优先推荐前置事件最少（最好是 0）的开局点
-        zero_opts = [o for o in options if len(o.occurred_milestone_ids) == 0]
-        chosen = zero_opts[0] if zero_opts else min(options, key=lambda o: len(o.occurred_milestone_ids))
-        for o in options:
-            o.is_recommended = (o.option_id == chosen.option_id)
-    elif opening_style in ("in_medias_res", "crisis_in_medias_res"):
-        # 危机切入优先推荐已有前置事件推进、直接切入冲突的开局点
-        mid_opts = [o for o in options if len(o.occurred_milestone_ids) > 0]
-        if mid_opts:
-            chosen = mid_opts[0]
-            for o in options:
-                o.is_recommended = (o.option_id == chosen.option_id)
 
-    if not any(o.is_recommended for o in options):
+def normalize_opening_proposal(
+    raw_payload: Any, *, manual: bool = False
+) -> OpeningProposal:
+    """清洗与校验模型产出的开局提案。
+
+    宁可自愈也不整体报废：三张卡里坏掉一张，仍然把另外两张交给作者，
+    比「重试一次再说」有用得多。
+    """
+    parsed = raw_payload
+    if isinstance(parsed, str):
+        text = parsed.strip()
+        if "```json" in text:
+            text = text.split("```json", 1)[1].split("```", 1)[0].strip()
+        elif "```" in text:
+            text = text.split("```", 1)[1].split("```", 1)[0].strip()
+        first, last = text.find("{"), text.rfind("}")
+        if first != -1 and last > first:
+            text = text[first : last + 1]
+        try:
+            parsed = json.loads(text)
+        except Exception:
+            raise HardValidationFailed("开局提案: 模型返回内容不是合法 JSON，请点击重试")
+
+    if not isinstance(parsed, dict):
+        raise HardValidationFailed("开局提案: 模型返回内容不是 JSON 对象，请点击重试")
+
+    raw_options = parsed.get("options")
+    if isinstance(raw_options, dict):
+        raw_options = [raw_options]
+    if not isinstance(raw_options, list):
+        raise HardValidationFailed("开局提案: 缺少 options 列表，请点击重试")
+
+    options = [
+        opt
+        for idx, item in enumerate(raw_options[:4])
+        if (opt := _coerce_option(item, idx)) is not None
+    ]
+    if not options:
+        raise HardValidationFailed("开局提案: 没有一张可用的 t=0 卡，请点击重试")
+
+    # option_id 去重：模型偶尔三张都写 A。
+    seen: set[str] = set()
+    for idx, opt in enumerate(options):
+        if not opt.option_id or opt.option_id in seen:
+            opt.option_id = chr(ord("A") + idx)
+        seen.add(opt.option_id)
+
+    if manual:
+        options = options[:1]
         options[0].is_recommended = True
+        return OpeningProposal(variation_axis="manual", options=options)
 
+    # 推荐位：恰好一个。模型给了多个就保留第一个，一个都没给就默认第一张。
+    recommended = [opt for opt in options if opt.is_recommended]
+    if not recommended:
+        options[0].is_recommended = True
+    else:
+        for opt in options:
+            opt.is_recommended = opt is recommended[0]
+
+    declared = str(parsed.get("variation_axis") or "").strip()
+    locations = [opt.stage.location.strip() for opt in options]
+    if declared == "position" and len(set(locations)) != 1:
+        # 模型嘴上说「同舞台」，实际给了不同舞台 → 按数据说话。
+        declared = "stage"
+    elif declared == "stage" and len(set(locations)) != len(locations):
+        declared = "position"
+    if declared not in {"stage", "position"}:
+        declared = "stage" if len(set(locations)) == len(locations) else "position"
+
+    return OpeningProposal(variation_axis=declared, options=options)  # type: ignore[arg-type]
+
+
+async def _load_opening_style(session: AsyncSession | None, project_id: str) -> str | None:
+    if session is None or not project_id:
+        return None
     try:
-        return OpeningAnchorProposal(story_milestones=milestones, anchor_options=options)
-    except Exception as exc:
-        raise HardValidationFailed(f"开局锚点提案: 自愈后 OpeningAnchorProposal 校验仍未通过: {exc}")
+        row = await fetch_one(
+            session,
+            "SELECT opening_style FROM projects WHERE id = CAST(:pid AS UUID)",
+            pid=project_id,
+        )
+    except Exception:  # noqa: BLE001
+        return None
+    return str((row or {}).get("opening_style") or "") or None
 
 
-async def propose_opening_anchors(
-    session: AsyncSession,
-    project_id: str,
+async def propose_opening_options(
+    session: AsyncSession | None,
+    project_id: str = "",
     *,
     kernel: Any,
-    bible: Any,
-    user_opening_preference: str | list[str] | None = None,
+    bible: Any = None,
+    user_preference: str | list[str] | None = None,
     opening_style: str | None = None,
+    avoid: list[str] | None = None,
+    manual_opening: str | None = None,
     user_id: str | None = None,
 ) -> dict[str, Any]:
-    """生成开局锚点提案（Step 3A）。"""
-    # 若调用方未显式传 opening_style，从 projects 表读取
-    resolved_style = opening_style
-    if not resolved_style and project_id:
-        try:
-            from app.db.session import fetch_one
-            p_row = await fetch_one(
-                session,
-                "SELECT opening_style FROM projects WHERE id = CAST(:pid AS UUID)",
-                pid=project_id,
-            )
-            if p_row and p_row.get("opening_style"):
-                resolved_style = str(p_row["opening_style"])
-        except Exception:
-            resolved_style = None
+    """生成 3 个平行 t=0 候选（或把作者手写的开局实例化成 1 张卡）。**不落库**。"""
+    is_manual = bool(manual_opening and str(manual_opening).strip())
+    resolved_style = opening_style or await _load_opening_style(session, project_id)
 
-    system_prompt, user_prompt = build_anchor_proposal_prompt(
+    system_prompt, user_prompt = build_opening_prompt(
         kernel=kernel,
         bible=bible,
-        user_opening_preference=user_opening_preference,
+        user_preference=user_preference,
         opening_style=resolved_style,
+        avoid=avoid,
+        manual_opening=manual_opening,
     )
 
     response: GatewayResponse | None = await model_gateway.chat_completion(
-        node="opening_anchor_proposal",
-        task_name="设计开局锚点提案",
+        node="opening_options",
+        task_name="设计开局候选" if not is_manual else "实例化作者的开局",
         messages=[
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ],
         session=session,
         user_id=user_id,
-        prompt_template="opening_anchor_proposal",
-        prompt_version="v2",
-        temperature=0.7,
-        max_tokens=16384,
+        prompt_template="opening_options",
+        prompt_version="v3",
+        temperature=0.8,
+        max_tokens=8192,
         response_format={"type": "json_object"},
     )
     if not response:
-        raise HardValidationFailed("开局锚点提案: 模型未返回任何响应，请点击重试")
+        raise HardValidationFailed("开局提案: 模型未返回任何响应，请点击重试")
 
-    # 仅离线测试模式 (provider=fake) 允许采用手写测试桩
     if response.provider == "fake":
-        proposal = _fallback_anchor_proposal(kernel, bible)
+        proposal = _fallback_opening_proposal(kernel)
+        if is_manual:
+            proposal = normalize_opening_proposal(
+                proposal.model_dump(mode="json"), manual=True
+            )
         source = "fallback"
     else:
         if not response.content and not response.parsed_json:
-            raise HardValidationFailed("开局锚点提案: 模型返回为空，请点击重试")
-        proposal = normalize_anchor_proposal(response.parsed_json or response.content, opening_style=resolved_style)
+            raise HardValidationFailed("开局提案: 模型返回为空，请点击重试")
+        proposal = normalize_opening_proposal(
+            response.parsed_json or response.content, manual=is_manual
+        )
         source = "model"
 
-    proposal_dict = proposal.model_dump(mode="json")
-    rec_option = next(
-        (o for o in proposal.anchor_options if o.is_recommended),
-        proposal.anchor_options[0],
-    )
-    # 同时注入 opening_anchor 确保遗留断言和兼容调用无缝工作
-    doc_dict = {
-        **proposal_dict,
-        "opening_anchor": {
-            "relative_position": {
-                "value": rec_option.label,
-                "status": "proposed",
-            },
-            "description": {
-                "value": rec_option.opening_scene_preview,
-                "status": "proposed",
-            },
-        },
-    }
     return {
-        "proposal": proposal_dict,
-        "document": doc_dict,
+        "proposal": proposal.model_dump(mode="json"),
         "source": source,
         "problems": [],
     }
 
 
 # ===========================================================================
-# 兼容旧 Opening Conditions 接口与持久化（供遗留代码引用）
+# 选中卡的存取
 # ===========================================================================
 
 
-async def compile_opening_conditions(
-    *,
-    kernel: Any,
-    bible: Any,
-    contract: Any = None,
-    opening_preferences: list[str] | None = None,
-    anchor_choice: str | None = None,
-    session: AsyncSession,
-    user_id: str | None = None,
-    project_id: str = "",
-) -> dict[str, Any]:
-    """旧接口包装器：直接调用 propose_opening_anchors。"""
-    return await propose_opening_anchors(
-        session,
-        project_id,
-        kernel=kernel,
-        bible=bible,
-        user_opening_preference=opening_preferences,
-        user_id=user_id,
+def resolve_opening_option(document: Any) -> dict[str, Any]:
+    """取出「作者选中的那张 t=0 卡」。返回空字典表示没有可用开局。
+
+    下游（扩写提示词、章节规划）只认这一份：卡外的人、物、信息一律视为不存在。
+    """
+    doc = document
+    if hasattr(doc, "model_dump"):
+        doc = doc.model_dump(mode="json")
+    if not isinstance(doc, dict) or not doc:
+        return {}
+
+    options = [o for o in (doc.get("options") or []) if isinstance(o, dict)]
+    if not options:
+        return {}
+
+    chosen_id = str(doc.get("chosen_option_id") or "").strip()
+    chosen = next((o for o in options if o.get("option_id") == chosen_id), None)
+    if chosen is None:
+        chosen = next((o for o in options if o.get("is_recommended")), None)
+    if chosen is None:
+        chosen = options[0]
+
+    stage = chosen.get("stage") if isinstance(chosen.get("stage"), dict) else {}
+    protagonist = (
+        chosen.get("protagonist") if isinstance(chosen.get("protagonist"), dict) else {}
     )
+    return {
+        "option_id": str(chosen.get("option_id") or "").strip(),
+        "label": str(chosen.get("label") or "").strip(),
+        "stage": stage,
+        "protagonist": protagonist,
+        "on_stage": [c for c in (chosen.get("on_stage") or []) if isinstance(c, dict)],
+        "immediate_pressure": str(chosen.get("immediate_pressure") or "").strip(),
+        "first_conflict": str(chosen.get("first_conflict") or "").strip(),
+        "scope": str(chosen.get("scope") or DEFAULT_T0_SCOPE).strip(),
+    }
 
 
-async def write_opening_conditions(
-    session: AsyncSession,
-    project_id: str,
-    document: Any,
+def render_opening_card(card: dict[str, Any]) -> str:
+    """把一张 t=0 卡渲染成给模型读的文本块。下游提示词共用这一份。"""
+    if not isinstance(card, dict) or not card:
+        return "- （没有开局卡：按 Kernel 自行判断第一幕，但只写 t=0 这一刻）"
+
+    stage = card.get("stage") if isinstance(card.get("stage"), dict) else {}
+    protagonist = card.get("protagonist") if isinstance(card.get("protagonist"), dict) else {}
+    lines: list[str] = []
+
+    label = str(card.get("label") or "").strip()
+    if label:
+        lines.append(f"- 开局卡：「{label}」")
+    location = str(stage.get("location") or "").strip()
+    if location:
+        era = str(stage.get("era") or "").strip()
+        lines.append(f"- 舞台：{location}" + (f"（{era}）" if era else ""))
+    rules = [str(r).strip() for r in (stage.get("local_rules") or []) if str(r).strip()]
+    if rules:
+        lines.append("- 此刻生效的局部规矩：\n" + "\n".join(f"  - {r}" for r in rules))
+
+    def _protagonist_line() -> str:
+        parts = [
+            str(protagonist.get(k) or "").strip()
+            for k in ("position", "condition")
+            if str(protagonist.get(k) or "").strip()
+        ]
+        holding = [str(h).strip() for h in (protagonist.get("holding") or []) if str(h).strip()]
+        knows = [str(k).strip() for k in (protagonist.get("knows") or []) if str(k).strip()]
+        text = "- 主角此刻：" + ("；".join(parts) or "在场")
+        if holding:
+            text += "。手里/身上：" + "、".join(holding)
+        if knows:
+            text += "。已知：" + "；".join(knows)
+        return text
+
+    lines.append(_protagonist_line())
+
+    on_stage = [c for c in (card.get("on_stage") or []) if isinstance(c, dict)]
+    if on_stage:
+        bullets: list[str] = []
+        for char in on_stage:
+            name = str(char.get("name") or "").strip()
+            if not name:
+                continue
+            detail = "；".join(
+                str(char.get(k) or "").strip()
+                for k in ("position", "condition")
+                if str(char.get(k) or "").strip()
+            )
+            bullets.append(f"  - {name}" + (f"：{detail}" if detail else ""))
+        if bullets:
+            lines.append("- 此刻在场（必须出现在 character_states 且为 active_on_stage）：\n" + "\n".join(bullets))
+
+    pressure = str(card.get("immediate_pressure") or "").strip()
+    if pressure:
+        lines.append(f"- 正在逼近的压力：{pressure}")
+    conflict = str(card.get("first_conflict") or "").strip()
+    if conflict:
+        lines.append(f"- 眼前的第一个冲突：{conflict}")
+
+    scope = str(card.get("scope") or DEFAULT_T0_SCOPE).strip()
+    if scope:
+        lines.append(f"- 边界声明：{scope}")
+    return "\n".join(lines)
+
+
+def validate_selection(raw: Any) -> tuple[OpeningSelection, list[dict[str, str]]]:
+    """把落库/前端回传的选择收敛成合法结构。永不抛错。"""
+    try:
+        selection = OpeningSelection.model_validate(raw)
+    except Exception as exc:  # noqa: BLE001
+        return OpeningSelection(), [{"field": "selection", "issue": str(exc)}]
+
+    problems: list[dict[str, str]] = []
+    if not selection.options:
+        problems.append({"field": "options", "issue": "没有任何开局候选"})
+    elif not selection.chosen_option_id:
+        selection.chosen_option_id = selection.options[0].option_id
+    elif selection.chosen() is None:
+        selection.chosen_option_id = selection.options[0].option_id
+    return selection, problems
+
+
+async def write_selection(
+    session: AsyncSession, project_id: str, selection: Any
 ) -> dict[str, Any]:
-    """落库开局条件/开局锚点至 projects.opening_conditions。"""
-    if hasattr(document, "model_dump"):
-        dumped = document.model_dump(mode="json")
-    elif isinstance(document, dict):
-        dumped = document
+    """把选中的开局写进 `projects.opening_conditions`（调用方负责事务）。"""
+    if hasattr(selection, "model_dump"):
+        dumped = selection.model_dump(mode="json")
+    elif isinstance(selection, dict):
+        dumped = dict(selection)
     else:
         dumped = {}
 
@@ -466,13 +657,7 @@ async def write_opening_conditions(
 async def get_raw_opening_conditions(
     session: AsyncSession, project_id: str
 ) -> dict[str, Any] | None:
-    """原样取出 `projects.opening_conditions`，不做形态转换。
-
-    `get_opening_conditions` 返回的是给界面看的**视图**：遇到提案形态
-    （`anchor_options`）时它只挑一个 label 塞进 `view.anchor`，`document` 留空。
-    想拿锚点去做提示词就不能走那条路——`document is None` 会让整段开局约束
-    被静默跳过，提示词里既没有锚点也没有事件边界，作者看不出少了什么。
-    """
+    """原样取出 `projects.opening_conditions`，不做形态转换。"""
     row = await fetch_one(
         session,
         "SELECT opening_conditions FROM projects WHERE id = CAST(:pid AS UUID)",
@@ -487,177 +672,24 @@ async def get_raw_opening_conditions(
     return raw if isinstance(raw, dict) and raw else None
 
 
+async def get_selection(
+    session: AsyncSession, project_id: str
+) -> OpeningSelection | None:
+    raw = await get_raw_opening_conditions(session, project_id)
+    if not raw:
+        return None
+    selection, _ = validate_selection(raw)
+    return selection if selection.options else None
+
+
 async def get_opening_conditions(
     session: AsyncSession, project_id: str
 ) -> OpeningConditionsView:
-    row = await fetch_one(
-        session,
-        "SELECT opening_conditions FROM projects WHERE id = CAST(:pid AS UUID)",
-        pid=project_id,
+    selection = await get_selection(session, project_id)
+    if selection is None:
+        return OpeningConditionsView()
+    return OpeningConditionsView(
+        selection=selection,
+        chosen=selection.chosen(),
+        confirmed=selection.confirmed,
     )
-    raw = (row or {}).get("opening_conditions")
-    if not raw:
-        return OpeningConditionsView()
-    if isinstance(raw, str):
-        try:
-            raw = json.loads(raw)
-        except Exception:
-            return OpeningConditionsView()
-    if not isinstance(raw, dict):
-        return OpeningConditionsView()
-
-    # 如果是新版提案
-    if "anchor_options" in raw or "story_milestones" in raw:
-        options = raw.get("anchor_options") or []
-        rec = next((o.get("label") for o in options if o.get("is_recommended")), None)
-        return OpeningConditionsView(
-            anchor_confirmed=True,
-            anchor=rec or (options[0].get("label") if options else None),
-            unresolved_count=0,
-        )
-
-    try:
-        doc = OpeningConditionsDocument.model_validate(raw)
-        anchor_val = doc.opening_anchor.relative_position.value
-        return OpeningConditionsView(
-            document=doc,
-            anchor_confirmed=doc.opening_anchor.relative_position.status == "confirmed",
-            anchor=anchor_val,
-            unresolved_count=len(doc.unresolved_items),
-        )
-    except Exception:
-        return OpeningConditionsView()
-
-
-def validate_document(raw: Any) -> tuple[Any, list[dict[str, str]]]:
-    """兼容校验函数。"""
-    if isinstance(raw, dict) and ("story_milestones" in raw or "anchor_options" in raw):
-        try:
-            proposal = normalize_anchor_proposal(raw)
-            return proposal, []
-        except Exception as e:
-            return None, [{"field": "proposal", "issue": str(e)}]
-    try:
-        doc = OpeningConditionsDocument.model_validate(raw)
-        return doc, []
-    except Exception as e:
-        return OpeningConditionsDocument(), [{"field": "document", "issue": str(e)}]
-
-
-def enforce_anchor_confirmed(document: Any) -> str:
-    """提取或校验已确认的锚点字符串。"""
-    if hasattr(document, "anchor_options"):
-        for opt in document.anchor_options:
-            if opt.is_recommended:
-                return opt.label
-        return document.anchor_options[0].label if document.anchor_options else "默认开局"
-    if isinstance(document, dict):
-        opts = document.get("anchor_options") or []
-        for opt in opts:
-            if opt.get("is_recommended"):
-                return opt.get("label") or "默认开局"
-        if opts:
-            return opts[0].get("label") or "默认开局"
-        relative = ((document.get("opening_anchor") or {}).get("relative_position") or {}).get("value")
-        if relative:
-            return relative
-    if isinstance(document, OpeningConditionsDocument):
-        return document.opening_anchor.relative_position.value or "默认开局"
-    return "默认开局"
-
-
-def resolve_anchor(document: Any) -> dict[str, Any]:
-    """取出「已锁定的那个开局锚点」：标签、开篇画面、已发生 / 未发生事件。
-
-    `opening_conditions` 有两种落库形态，上游却都当同一个东西传：
-
-    - **提案文档**：`story_milestones` + `anchor_options`，选中项靠 `is_recommended`
-      标记，事件是 `occurred_milestone_ids` / `excluded_milestone_ids`；
-    - **扁平文档**：`opening_anchor.relative_position.value` + 顶层 `excluded_events`。
-
-    只读其中一种，另一种就会拿到空标签——扩写提示词里出现
-    「已锁定开局锚点：（）」就是这么来的：库里存的是提案形态，代码却去读
-    `opening_anchor.label`（这个键在任何形态里都不存在）。
-
-    返回空字典表示「没有任何可用锚点」，调用方应据此跳过整段，而不是打印空括号。
-    """
-    doc = document
-    if hasattr(doc, "model_dump"):
-        doc = doc.model_dump(mode="json")
-    if not isinstance(doc, dict) or not doc:
-        return {}
-
-    milestones = {
-        str(m.get("milestone_id")).strip(): str(m.get("summary") or "").strip()
-        for m in (doc.get("story_milestones") or [])
-        if isinstance(m, dict) and m.get("milestone_id")
-    }
-
-    def _events(ids: Any) -> list[str]:
-        out: list[str] = []
-        for item in ids or []:
-            key = str(item).strip()
-            if not key:
-                continue
-            out.append(f"{key}：{milestones[key]}" if milestones.get(key) else key)
-        return out
-
-    options = [o for o in (doc.get("anchor_options") or []) if isinstance(o, dict)]
-    anchor = doc.get("opening_anchor") if isinstance(doc.get("opening_anchor"), dict) else {}
-    relative = ((anchor.get("relative_position") or {}).get("value")) or ""
-    description = ((anchor.get("description") or {}).get("value")) or ""
-
-    chosen = next((o for o in options if o.get("is_recommended")), None)
-    if chosen is None and relative:
-        chosen = next((o for o in options if o.get("label") == relative), None)
-    if chosen is not None:
-        return {
-            "label": str(chosen.get("label") or relative or "").strip(),
-            "preview": str(chosen.get("opening_scene_preview") or description or "").strip(),
-            "occurred": _events(chosen.get("occurred_milestone_ids")),
-            "excluded": _events(chosen.get("excluded_milestone_ids")),
-        }
-
-    # 扁平形态：没有选项列表，只有 opening_anchor 与顶层事件。
-    excluded_flat: list[str] = []
-    for item in doc.get("excluded_events") or []:
-        text = item.get("event") if isinstance(item, dict) else item
-        if text and str(text).strip():
-            excluded_flat.append(str(text).strip())
-
-    label = str(relative or "").strip()
-    if not label and not description and not excluded_flat:
-        return {}
-    return {
-        "label": label,
-        "preview": str(description or "").strip(),
-        "occurred": _events(doc.get("occurred_events")),
-        "excluded": excluded_flat,
-    }
-
-
-def confirm_anchor(document: Any, anchor_label: str) -> Any:
-    if hasattr(document, "anchor_options"):
-        matched = False
-        for opt in document.anchor_options:
-            if opt.label == anchor_label or opt.option_id == anchor_label:
-                opt.is_recommended = True
-                matched = True
-            else:
-                opt.is_recommended = False
-        if not matched and document.anchor_options:
-            document.anchor_options[0].is_recommended = True
-    elif isinstance(document, dict) and "anchor_options" in document:
-        matched = False
-        opts = document.get("anchor_options") or []
-        for opt in opts:
-            if opt.get("label") == anchor_label or opt.get("option_id") == anchor_label:
-                opt["is_recommended"] = True
-                matched = True
-            else:
-                opt["is_recommended"] = False
-        if not matched and opts:
-            opts[0]["is_recommended"] = True
-    return document
-
-

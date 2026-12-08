@@ -14,7 +14,7 @@ RuleSeverity = Literal["blocking", "warning"]
 
 
 class TimelineGuard(BaseModel):
-    """基于 Genesis.excluded_events 编译的时间线禁区"""
+    """基于开局卡 `scope` 与 Genesis t=0 状态编译的时间线禁区"""
     guard_id: str
     event_description: str            # 例如：“好友为救主角牺牲”
     unlocked: bool = False            # 运行时该事件未正式提交(commit)前为 False

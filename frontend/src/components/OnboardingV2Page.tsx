@@ -1,14 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, ApiError, sendSetupStateBeacon } from "../api";
 import type {
-  AnchorOption,
   ArchitectureDocument,
   BibleDeltaPatch,
   ContractDocument,
   GenesisDocument,
   NovelBibleV0,
   OnboardingPlanResult,
-  OpeningConditionsDocument,
+  OpeningOption,
+  OpeningProposal,
   OpeningStyle,
   POVMode,
   StoryContractV2,
@@ -29,11 +29,7 @@ import { DocumentAuditPanel } from "./DocumentAuditPanel";
 import { GateTitleBar, type GateDocumentActions } from "./GateTitleBar";
 import { GenesisCard, isGenesisDocument } from "./GenesisCard";
 import { KernelEditor } from "./KernelEditor";
-import {
-  OpeningConditionsCard,
-  anchorConfirmed,
-  applyAnchorConfirmation,
-} from "./OpeningConditionsCard";
+import { OpeningConditionsCard } from "./OpeningConditionsCard";
 
 /**
  * 开书五步：Kernel → Bible → Genesis → Contract → Planning & Finalize。
@@ -138,18 +134,18 @@ const STEPS: {
   },
   {
     num: 3,
-    title: "故事圣经",
-    hint: "骨架 → 补全",
-    icon: "📖",
-    heading: "3. 故事圣经 (Story Bible)",
-    desc: "先按已确认的内核立起世界前提、核心规则、关键人物与谜题骨架；确认骨架后去第 4 步定下开局初始状态，再回到这里对齐初始状态补全细节。",
+    title: "开局设计",
+    hint: "三个第一秒",
+    heading: "3. 开局设计（t=0 候选 → 开局包）",
+    desc: "按已确认的内核给出三个平行的开局：只写故事正式开始那一刻的画面与眼前的第一冲突。选定后一次生成故事圣经骨架与初始世界状态。不满意可以换一批，也可以写自己的开局。",
   },
   {
     num: 4,
-    title: "初始状态",
-    hint: "锚点与基线",
-    heading: "4. 初始状态（开局锚点 + Genesis v2.0）",
-    desc: "基于故事内核与圣经骨架排定时间轴并选定开局切入点（4A），生成并校验纯值初始世界基线（4B，唯一真相源）。",
+    title: "故事圣经",
+    hint: "骨架 → 补全",
+    icon: "📖",
+    heading: "4. 故事圣经 (Story Bible)",
+    desc: "先按选定的开局核对世界前提、核心规则、关键人物与谜题骨架与 t=0 初始状态是否自洽；确认后进入扩写，对齐初始状态补全细节。",
   },
   {
     num: 5,
@@ -157,7 +153,7 @@ const STEPS: {
     hint: "对齐开局补全",
     icon: "🌍",
     heading: "5. 圣经扩写与终审 (Bible Expansion)",
-    desc: "基于故事内核、圣经骨架与已确认的初始状态，并发扩写外貌、声线、道具细节、三层揭示路径与常识基线，终审后锁定。",
+    desc: "基于故事内核、故事圣经骨架与已确认的初始状态，并发扩写外貌、声线、道具细节、三层揭示路径与常识基线，终审后锁定。",
   },
   {
     num: 6,
@@ -363,10 +359,17 @@ function isContractDocument(value: unknown): value is ContractDocument {
   );
 }
 
-function isOpeningConditionsDocument(value: unknown): value is OpeningConditionsDocument {
+/** 草稿里的开局候选：`variation_axis` + 非空 `options`。 */
+function isOpeningProposal(value: unknown): value is OpeningProposal {
   if (!value || typeof value !== "object") return false;
   const record = value as Record<string, unknown>;
-  return !!record.opening_anchor && typeof record.opening_anchor === "object";
+  return (
+    (record.variation_axis === "stage" ||
+      record.variation_axis === "position" ||
+      record.variation_axis === "manual") &&
+    Array.isArray(record.options) &&
+    record.options.length > 0
+  );
 }
 
 export interface OnboardingV2PageProps {
@@ -398,7 +401,14 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
   const [kernel, setKernel] = useState<StoryKernel | null>(null);
   const [kernelProblems, setKernelProblems] = useState<string[]>([]);
   const [bible, setBible] = useState<NovelBibleV0 | null>(null);
-  const [opening, setOpening] = useState<OpeningConditionsDocument | null>(null);
+  /** 三张 t=0 开局候选（草案，不落库）。 */
+  const [openingProposal, setOpeningProposal] = useState<OpeningProposal | null>(null);
+  /** 作者选定后落进开局包的 t=0 卡；有值即「开局已定」。 */
+  const [chosenOpening, setChosenOpening] = useState<OpeningOption | null>(null);
+  /** 作者否决过的舞台 / 冲突模式：重新生成时累积传回，避免换成同一张脸。 */
+  const [openingAvoid, setOpeningAvoid] = useState<string[]>([]);
+  /** 作者自己写的开局。与候选二选一，提交后实例化成一张卡。 */
+  const [manualOpening, setManualOpening] = useState("");
   const [openingProblems, setOpeningProblems] = useState<Array<{ field?: string; issue: string }>>([]);
   const [genesis, setGenesis] = useState<GenesisDocument | null>(null);
   const [genesisProblems, setGenesisProblems] = useState<Array<{ field?: string; issue: string }>>([]);
@@ -734,8 +744,27 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
         }
         if (drafts.synced_bible) setSyncedBible(drafts.synced_bible as Record<string, unknown>);
         if (drafts.bible_patch) setBiblePatch(drafts.bible_patch as BibleDeltaPatch);
-        if (isOpeningConditionsDocument(drafts.opening_conditions)) {
-          setOpening(drafts.opening_conditions);
+        if (isOpeningProposal(drafts.opening_proposal)) {
+          setOpeningProposal(drafts.opening_proposal);
+        }
+        let chosenOpeningLoaded = false;
+        if (isOpeningProposal(drafts.opening_conditions)) {
+          // 开局已定：草稿里存的选卡（`OpeningSelection` 形状）就是那一份。
+          const selection = drafts.opening_conditions as unknown as {
+            options?: OpeningOption[];
+            chosen_option_id?: string;
+            manual_opening?: string;
+          };
+          const options = selection.options ?? [];
+          const chosen =
+            options.find((o) => o.option_id === selection.chosen_option_id) ?? options[0] ?? null;
+          if (chosen) {
+            setChosenOpening(chosen);
+            chosenOpeningLoaded = true;
+          }
+          if (typeof selection.manual_opening === "string") {
+            setManualOpening(selection.manual_opening);
+          }
         }
         if (isGenesisDocument(drafts.genesis)) setGenesis(drafts.genesis);
         if (isArchitectureDocument(drafts.architecture)) setArchitecture(drafts.architecture);
@@ -765,21 +794,13 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                 String(loadedBible.lifecycle_status || ""),
               )),
         );
-        // 「骨架确认过」= 当前内容有一份通过且没过期的审计，不是「阶段字段看起来
-        // 像已确认」。后者刷新一次就成立，作者会跳过审计直接进初始状态。
-        //
-        // 已经扩写/已确认的稿子不再退回这一步：扩写会让内容指纹变化，用它单独
-        // 判定会把走完第 5 步的书又拽回第 3 步。
-        const bibleAuditCurrent = steps.bible?.audit_current ?? false;
-        const skeletonSettled =
-          bibleAuditCurrent ||
-          bibleConfirmed ||
-          steps.bible?.phase === "expansion";
         setGenesisStaleReason(steps.genesis?.stale_reason ?? null);
+        // 第 3 步（开局设计）完成 = 选了一张卡，且开局包已经生成出 Bible 骨架。
+        const openingSettled = Boolean(chosenOpeningLoaded && blueprintDone);
         setGateDone({
           1: Boolean(drafts.idea || state.project.seed_idea || hasKernel),
           2: steps.kernel?.done ?? false,
-          3: skeletonSettled,
+          3: openingSettled,
           4: genesisDone,
           5: bibleConfirmed,
           6: steps.contract?.done ?? Boolean(drafts.contract_confirmed),
@@ -788,13 +809,16 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
         const next = state.next_step;
         setGate(
           next === "bible"
-            ? // 骨架还没有：先做骨架。骨架有了：初始状态还没站住（没做过 / 圣经
-              // 骨架改了 / 还是草案）就回第 4 步，只有它确实有效才往扩写走。
+            ? // 骨架还没有：开局包没生成过就停在第 3 步；有了骨架但初始状态还没站住
+              // （没做过 / 圣经骨架改了 / 还是草案）就回第 4 步，只有它确实有效
+              // 才往扩写走。
               !blueprintDone
               ? 3
-              : genesisDone
-                ? 5
-                : 4
+              : !openingSettled
+                ? 3
+                : genesisDone
+                  ? 5
+                  : 4
             : next === "genesis"
               ? 4
               : next === "contract"
@@ -1128,71 +1152,22 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
       await refreshKernelEnvelope();
     });
 
-  // -----------------------------------------------------------------------
-  // Gate 3：圣经骨架（仅生成 Blueprint，确认后先进入初始状态）
-  // -----------------------------------------------------------------------
-  const generateBible = () =>
-    run("bible", async () => {
-      if (!kernel) throw new Error("先确认内核：设定要按身份长出来。");
-      const id = await ensureDraft();
-      const res = await api.proposeBible(id, {
-        kernel: kernel as unknown as Record<string, unknown>,
-        blueprint_only: true,
-      });
-      const rawBible = (res as any)?.bible ?? res;
-      const bibleData = res.lifecycle_status
-        ? { ...rawBible, lifecycle_status: res.lifecycle_status }
-        : rawBible;
-      setBible(bibleData);
-      setBibleModules(res.module_status ?? {});
-      setBiblePipelineProblems(res.problems ?? []);
-      await persist({ bible: bibleData, bible_blueprint_ready: false }, 3);
-      await api.resetDocumentDraft(id, "bible", bibleData as unknown as Record<string, any>);
-      setBibleAudit(null);
-      setGateDone((prev) => ({ ...prev, 3: false, 5: false }));
-      await refreshBibleEnvelope();
-    });
-
-  const confirmBibleBlueprint = () =>
-    run("confirm-blueprint", async () => {
-      if (!bible) throw new Error("还没有圣经骨架可以确认。");
-      const id = await ensureDraft();
-      // 骨架也要过审计：Genesis 会按骨架里的事实推初始状态，跨阶段矛盾
-      // （主角身份被改、核心能力丢失、没有具名对手）在这一步还拦得住；
-      // 放行到第 4 步就只能带着病往下走，等正文写出来才发现。
-      //
-      // 与内核同理：刷新后本地 pointer 可能还没加载完，不能因为它是 null 就
-      // 跳过审计——以服务端当前工作版本为准。
-      const fresh = await api.getDocumentEnvelope(id, "bible");
-      setBibleEnvelope(fresh.envelope);
-      setBiblePointer(fresh.pointer);
-      setIsAuditingBible(true);
-      try {
-        const audit = await api.auditDocument(id, "bible");
-        setBibleAudit(audit);
-        if (audit.blocking_conflicts.length > 0) {
-          // 面板已经逐条列出来了，不再在顶部重复一遍。
-          pulseAuditPanel("bible");
-          return;
-        }
-        if (audit.warnings.length > 0) {
-          const proceed = window.confirm(
-            `检测到提醒项：\n${audit.warnings.map((w) => w.issue).join("\n")}\n\n` +
-              "这些多是扩写阶段才补的细节，可以先带着进初始状态，之后再补。\n\n是否继续确认骨架？",
-          );
-          if (!proceed) return;
-        }
-      } finally {
-        setIsAuditingBible(false);
-      }
-      await persist({ bible, bible_blueprint_ready: true }, 4);
-      // 骨架这一步已经确认完毕：审计警告属于「确认前」的参考，跟进下一步后
-      // 不该再挂在这一步上。骨架本身没换版本，服务端缓存留给下次重新审计。
-      setBibleAudit(null);
-      setBibleFix(null);
-      setGateDone((prev) => ({ ...prev, 3: true }));
-      setGate(4);
-    });
+  /**
+   * 重跑整包：换一张开局卡再生成 Bible 骨架 + Genesis。
+   *
+   * 圣经骨架不是在这里单独长的——它要照着开局卡立起来（主角名、在场配角、
+   * 开局地点都是那张卡定的）。所以这里先退回选卡阶段，而不是单独重抽骨架。
+   */
+  const regenerateBible = () => {
+    if (
+      !window.confirm(
+        "重新生成长圣经骨架要重新选定开局：当前这份圣经骨架与初始状态（包括你手动改过的部分）会被丢掉。继续？",
+      )
+    ) {
+      return;
+    }
+    unlockOpening();
+  };
 
   /**
    * 圣经扩写与补全：基于内核、已确认的初始状态（Genesis + 开局锚点）在骨架上扩写细节。
@@ -1208,7 +1183,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
         waves,
         kernel: (kernel ?? null) as Record<string, unknown> | null,
         genesis: (genesis ?? null) as Record<string, unknown> | null,
-        opening_conditions: (opening ?? null) as Record<string, unknown> | null,
+        opening_conditions: openingSelection as unknown as Record<string, unknown> | null,
       });
       const rawBible = (res as any)?.bible ?? res;
       const bibleData = res.lifecycle_status
@@ -1327,81 +1302,139 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
     });
 
   // -----------------------------------------------------------------------
-  // Gate 4：初始状态（Step 4A 锚点提案 + Step 4B Genesis v2.0）
+  // Gate 3：开局设计（三张 t=0 卡或作者手写 → 一次生成 Bible 骨架 + Genesis）
   // -----------------------------------------------------------------------
-  const proposeOpening = (anchorChoice?: string) =>
+  const describeOption = (option: OpeningOption) =>
+    `${option.label}（${option.stage.location}）`;
+
+  /** 生成 3 个平行的 t=0 候选；传 `avoid` 就是「换一批」。 */
+  const proposeOpening = (avoid: string[] = []) =>
     run("opening", async () => {
-      if (!kernel || !bible) throw new Error("先确认内核与圣经。");
+      if (!kernel) throw new Error("先确认故事内核：开局要按主角的身份与目标来设计。");
       const id = await ensureDraft();
-      const res = await api.draftArchitectureOpening(id, {
+      const res = await api.proposeOpeningOptions(id, {
         kernel: kernel as unknown as Record<string, unknown>,
-        bible: bible as unknown as Record<string, unknown>,
-        opening_preferences: [],
-        anchor_choice: anchorChoice ?? null,
+        preferences: [],
+        avoid,
+        opening_style: openingStyle,
       });
-      const document = res.document;
-      setOpening(document);
+      setOpeningProposal(res.proposal);
+      setOpeningAvoid(avoid);
       setOpeningProblems(
         (Array.isArray(res.problems) ? res.problems : []).map((p) =>
           typeof p === "string" ? { issue: p } : { field: p?.field, issue: p?.issue ?? "" },
         ),
       );
-      await persist({ opening_conditions: document }, 4);
+      // 候选不落库，但存进草稿：刷新后作者不用重新抽。
+      await persist({ opening_proposal: res.proposal }, 3);
     });
 
-  const confirmAnchor = (chosen?: AnchorOption) => {
-    if (!opening) return;
-    const next = applyAnchorConfirmation(opening, chosen);
-    setOpening(next);
-    setOpeningProblems([]);
-    void persist({ opening_conditions: next }, 4);
+  /**
+   * 作者选定后一次生成开局包：Bible 骨架 + Genesis。
+   *
+   * 这一步是长请求（两次模型调用）。三份产物由服务端各自落库，这里只把结果
+   * 同步进本地草稿与界面状态。
+   */
+  const generateOpeningPack = (payload: { option?: OpeningOption; manual?: string }) =>
+    run("opening-pack", async () => {
+      if (!kernel) throw new Error("先确认故事内核。");
+      const id = await ensureDraft();
+      const res = await api.generateOpeningPack(id, {
+        option: payload.option ?? null,
+        manual_opening: payload.manual?.trim() || null,
+        kernel: kernel as unknown as Record<string, unknown>,
+        opening_style: openingStyle,
+        variation_axis: payload.manual ? "manual" : openingProposal?.variation_axis ?? "stage",
+      });
+      const bibleData = res.bible_lifecycle
+        ? { ...res.bible, lifecycle_status: res.bible_lifecycle }
+        : res.bible;
+      setBible(bibleData as unknown as NovelBibleV0);
+      setBibleModules({});
+      setBiblePipelineProblems(res.bible_problems ?? []);
+      setChosenOpening(res.chosen);
+      setManualOpening(res.selection?.manual_opening ?? payload.manual ?? "");
+      setOpeningProposal({
+        variation_axis: res.selection.variation_axis,
+        options: res.selection.options,
+      });
+      setGenesis(res.genesis as unknown as GenesisDocument);
+      setGenesisProblems(
+        (Array.isArray(res.problems) ? res.problems : []).map((p) =>
+          typeof p === "string" ? { issue: p } : { field: p?.field, issue: p?.issue ?? "" },
+        ),
+      );
+      // Genesis 与骨架是一次生成的，旧的「需重新校验」到此解除。
+      setGenesisStaleReason(null);
+      setBibleAudit(null);
+      setGateDone((prev) => ({ ...prev, 3: true, 4: true, 5: false }));
+      setGate(4);
+
+      const payloadSelection = {
+        opening_conditions_version: res.selection.opening_conditions_version,
+        variation_axis: res.selection.variation_axis,
+        options: res.selection.options,
+        chosen_option_id: res.selection.chosen_option_id,
+        manual_opening: res.selection.manual_opening,
+        confirmed: true,
+      };
+      await persist(
+        {
+          bible: bibleData,
+          bible_blueprint_ready: false,
+          opening_conditions: payloadSelection,
+          genesis: res.genesis,
+        },
+        4,
+      );
+      // 骨架要以「工作草稿」的身份进版本体系，否则审计与扩写拿不到它。
+      await api.resetDocumentDraft(id, "bible", bibleData as unknown as Record<string, any>);
+      await refreshBibleEnvelope();
+    });
+
+  /** 换一批候选：把现有候选的舞台与冲突当作「已否决」传回去。 */
+  const regenerateOpenings = () => {
+    const seen = new Set(openingAvoid);
+    for (const opt of openingProposal?.options ?? []) {
+      seen.add(describeOption(opt));
+      if (opt.stage.location) seen.add(opt.stage.location);
+      if (opt.first_conflict) seen.add(opt.first_conflict);
+    }
+    void proposeOpening([...seen].slice(0, 24));
   };
 
-  const unlockAnchor = () => {
-    if (!opening) return;
-    const next: OpeningConditionsDocument = {
-      ...opening,
-      opening_anchor: {
-        relative_position: { value: null, status: "proposed", source: null },
-        description: { value: null, status: "proposed", source: null },
-      },
-    };
-    setOpening(next);
-    void persist({ opening_conditions: next }, 4);
+  const unlockOpening = () => {
+    setChosenOpening(null);
+    setGenesis(null);
+    setGenesisProblems([]);
+    setGateDone((prev) => ({ ...prev, 3: false, 4: false, 5: false }));
+    void persist({ opening_conditions: null, genesis: null }, 3);
+    setGate(3);
   };
 
+  /**
+   * 重新生成初始状态（只重跑 Genesis，不动 Bible 骨架）。
+   *
+   * 圣经骨架改过之后，旧初始状态是「一个不存在的世界」的底片——必须按当前
+   * 骨架重新生成一份，确认后它才会重新生效。
+   */
   const generateGenesis = () =>
     run("genesis", async () => {
       if (!kernel || !bible) throw new Error("先确认内核与圣经。");
-      if (!opening || !anchorConfirmed(opening)) {
-        throw new Error("开局切入点还没锁定：请先在上方 Step 3A 选定并锁定开局时刻。");
-      }
+      if (!chosenOpening) throw new Error("开局还没选定：请先在第 3 步选一个开局。");
       const id = await ensureDraft();
-      const options = opening.anchor_options ?? [];
-      const confirmedLabel = opening.opening_anchor?.relative_position?.value;
-      const chosen = (confirmedLabel ? options.find((o) => o.label === confirmedLabel) : null)
-        ?? options.find((o) => o.is_recommended)
-        ?? options[0];
-      const selectedAnchor = chosen
-        ? {
-            option_id: chosen.option_id,
-            label: chosen.label,
-            opening_scene_preview: chosen.opening_scene_preview,
-            occurred_events: chosen.occurred_milestone_ids ?? [],
-            excluded_events: chosen.excluded_milestone_ids ?? [],
-          }
-        : null;
-
       const res = await api.generateGenesis(id, {
         kernel: kernel as unknown as Record<string, unknown>,
         bible: bible as unknown as Record<string, unknown>,
-        opening_conditions: opening as unknown as Record<string, unknown>,
-        selected_anchor: selectedAnchor,
+        opening_conditions: {
+          variation_axis: openingProposal?.variation_axis ?? "stage",
+          options: [chosenOpening],
+          chosen_option_id: chosenOpening.option_id,
+          confirmed: true,
+        },
       });
       setGenesis(res.document);
       setGenesisProblems(Array.isArray(res.problems) ? res.problems : []);
-      // 新推导出来的这一份就是照着当前圣经写的，旧的「需重新校验」到此解除；
-      // 确认之后服务端会重新记一次上游版本。
       setGenesisStaleReason(null);
       await persist({ genesis: res.document }, 4);
     });
@@ -1413,7 +1446,14 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
       const res = await api.confirmArchitectureGenesis(
         id,
         genesis as unknown as Record<string, unknown>,
-        (opening ?? null) as unknown as Record<string, unknown> | null,
+        chosenOpening
+          ? ({
+              variation_axis: openingProposal?.variation_axis ?? "stage",
+              options: [chosenOpening],
+              chosen_option_id: chosenOpening.option_id,
+              confirmed: true,
+            } as unknown as Record<string, unknown>)
+          : null,
       );
       const doc = res.genesis;
       if (isGenesisDocument(doc)) {
@@ -1437,7 +1477,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
         kernel: kernel as unknown as Record<string, unknown>,
         bible: bible as unknown as Record<string, unknown>,
         contract: (baselineContract ?? null) as unknown as Record<string, unknown> | null,
-        opening_conditions: (opening ?? {}) as unknown as Record<string, unknown>,
+        opening_conditions: (openingSelection ?? {}) as unknown as Record<string, unknown>,
         genesis: genesis as unknown as Record<string, unknown>,
       });
       setArchitecture(res.document);
@@ -1454,7 +1494,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
         document: architecture,
         bible: (bible ?? null) as unknown as Record<string, unknown> | null,
         contract: (baselineContract ?? null) as unknown as Record<string, unknown> | null,
-        opening_conditions: (opening ?? null) as unknown as Record<string, unknown> | null,
+        opening_conditions: openingSelection as unknown as Record<string, unknown> | null,
       });
       if (isArchitectureDocument(res.document)) {
         setArchitecture(res.document);
@@ -1483,7 +1523,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
           characters: ((syncedBible?.characters as typeof bible.characters) || bible.characters),
           length_preset: lengthPreset,
           project_id: id,
-          opening_conditions: (opening ?? {}) as unknown as Record<string, unknown>,
+          opening_conditions: (openingSelection ?? {}) as unknown as Record<string, unknown>,
           genesis: (genesis ?? {}) as unknown as Record<string, unknown>,
           architecture: architecture as unknown as Record<string, unknown>,
           contract: (baselineContract ?? {}) as unknown as Record<string, unknown>,
@@ -1545,7 +1585,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
         kernel: kernel as unknown as Record<string, unknown>,
         bible: bible as unknown as Record<string, unknown>,
         genesis: genesis as unknown as Record<string, unknown>,
-        opening: opening as unknown as Record<string, unknown>,
+        opening: (openingSelection ?? {}) as unknown as Record<string, unknown>,
       });
       setBaselineContract(res.contract);
       setContractProblems((res.problems ?? []).map((p) => p.issue));
@@ -1620,7 +1660,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
         opening_style: openingStyle,
         plan,
         kernel,
-        opening_conditions: opening,
+        opening_conditions: openingSelection,
         genesis,
         architecture,
         // 卷结构没生成也能建书（服务端退回「一卷 + plan.volume_goal」），
@@ -1640,8 +1680,8 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
   const canVisit = (target: Gate): boolean => {
     if (target === 1) return true;
     if (target === 2) return gateDone[1] || Boolean(ideaText.trim()) || Boolean(kernel);
-    if (target === 3) return gateDone[2] || Boolean(bible);
-    if (target === 4) return gateDone[3] || Boolean(opening) || Boolean(genesis);
+    if (target === 3) return gateDone[2] || Boolean(bible) || Boolean(chosenOpening);
+    if (target === 4) return gateDone[3] || Boolean(chosenOpening) || Boolean(genesis);
     if (target === 5) {
       return (
         gateDone[4] ||
@@ -1667,24 +1707,35 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
   const currentStep =
     gate === 5
       ? {
-          ...(STEPS.find((s) => s.num === 3) ?? STEPS[0]),
-          heading: "3. 故事圣经 · 补全 (Bible Expansion)",
+          ...(STEPS.find((s) => s.num === 4) ?? STEPS[0]),
+          heading: "4. 故事圣经 · 补全 (Bible Expansion)",
           desc: "基于已确认的初始状态补齐外貌、声线、道具细节、三层揭示路径与常识基线，终审后锁定。",
         }
       : STEPS.find((s) => s.num === gate) ?? STEPS[0];
 
-  /** 导航栏里的序号：第 5 步折进第 3 步后，可见序号必须连续。 */
+  /** 导航栏里的序号：第 5 步折进第 4 步后，可见序号必须连续。 */
   const stepNo = (g: Gate): number => {
-    const idx = RAIL_STEPS.findIndex((s) => s.num === (g === 5 ? 3 : g));
+    const idx = RAIL_STEPS.findIndex((s) => s.num === (g === 5 ? 4 : g));
     return idx >= 0 ? idx + 1 : g;
   };
 
   // -----------------------------------------------------------------------
   // 阶段化：一步之内只展开「此刻该动手的那一个」
   // -----------------------------------------------------------------------
-  const anchorReady = Boolean(opening && anchorConfirmed(opening));
+  const openingReady = Boolean(chosenOpening && bible);
+  /** 送给下游（扩写 / 架构 / 建书）的开局选择：单卡 + 确认。 */
+  const openingSelection = chosenOpening
+    ? {
+        opening_conditions_version: openingProposal?.opening_conditions_version,
+        variation_axis: openingProposal?.variation_axis ?? "stage",
+        options: [chosenOpening],
+        chosen_option_id: chosenOpening.option_id,
+        manual_opening: manualOpening.trim(),
+        confirmed: true,
+      }
+    : null;
 
-  const autoStage4: "opening" | "genesis" = anchorReady ? "genesis" : "opening";
+  const autoStage4: "opening" | "genesis" = bible ? "genesis" : "opening";
   const stage4 = stage4Pick ?? autoStage4;
 
   const archConfirmed = architecture?.design_status === "confirmed";
@@ -1762,18 +1813,20 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
     }
 
     if (gate === 3) {
-      if (!bible) {
+      // 还没选开局：先抽候选（或写一段自己的）。
+      if (!chosenOpening && !openingProposal) {
         return {
-          label: busy === "bible" ? "正在生成圣经骨架..." : "下一步：生成圣经骨架 →",
-          onClick: generateBible,
+          label: busy === "opening" ? "正在设计开局..." : "下一步：生成开局候选 →",
+          onClick: () => proposeOpening(),
           disabled: saving,
         };
       }
-      if (!gateDone[3]) {
+      // 开局已定后，下一次点击就是生成整包；生成完会自动进入第 4 步。
+      if (!openingReady) {
         return {
-          label: busy === "confirm-blueprint" ? "正在确认骨架..." : "确认圣经骨架，进入初始状态 →",
-          onClick: confirmBibleBlueprint,
-          disabled: saving,
+          label: busy === "opening-pack" ? "正在生成故事圣经与初始状态..." : "下一步：生成故事圣经与初始状态 →",
+          onClick: () => (chosenOpening ? generateOpeningPack({ option: chosenOpening }) : undefined),
+          disabled: saving || !chosenOpening,
         };
       }
       return {
@@ -1784,32 +1837,18 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
     }
 
     if (gate === 4) {
-      if (!opening) {
-        return {
-          label: busy === "opening" ? "正在推导开局条件..." : "下一步：确定开局条件 →",
-          onClick: () => proposeOpening(),
-          disabled: saving,
-        };
-      }
-      if (!anchorConfirmed(opening)) {
-        return {
-          label: "确认时间点：就按这一刻开局 →",
-          onClick: confirmAnchor,
-          disabled: saving,
-        };
-      }
       if (!genesis || genesisStaleReason) {
         // 圣经骨架改过之后，旧初始状态是「一个不存在的世界」的底片：不能直接
-        // 确认，必须先按当前骨架重新推导一份。
+        // 确认，必须先按当前骨架重新生成一份。
         return {
           label:
             busy === "genesis"
-              ? "正在按当前圣经重新推导..."
+              ? "正在按当前圣经重新生成..."
               : genesisStaleReason
                 ? "圣经骨架已更新：重新生成初始状态 →"
                 : "下一步：生成初始状态 →",
           onClick: generateGenesis,
-          disabled: saving,
+          disabled: saving || !chosenOpening,
         };
       }
       if (!gateDone[4]) {
@@ -1829,8 +1868,8 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
     if (gate === 5) {
       if (!bible) {
         return {
-          label: busy === "bible" ? "正在生成圣经骨架..." : "先生成圣经骨架 →",
-          onClick: generateBible,
+          label: "回到开局设计，先生成故事圣经 →",
+          onClick: () => setGate(3),
           disabled: saving,
         };
       }
@@ -1949,7 +1988,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                   "确定要重新生成小说圣经骨架草案吗？当前这份草案（包括你手动改过的部分）会被丢掉。",
                 )
               ) {
-                generateBible();
+                regenerateBible();
               }
             },
             onDiscardDraft: handleDiscardBibleDraft,
@@ -2071,16 +2110,16 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
       <div className="onboarding-body">
         <nav className="onboarding-rail">
           {RAIL_STEPS.map((s, railIdx) => {
-            // 第 3 步同时代表骨架与补全两个阶段：gate 5 时仍然高亮它。
-            const isBibleEntry = s.num === 3;
+            // 第 4 步同时代表骨架与补全两个阶段：gate 5 时仍然高亮它。
+            const isBibleEntry = s.num === 4;
             const isCurrent = gate === s.num || (isBibleEntry && gate === 5);
             const isDone = isBibleEntry
-              ? Boolean(gateDone[3] && gateDone[5])
+              ? Boolean(gateDone[3] && gateDone[4] && gateDone[5])
               : Boolean(gateDone[s.num]);
             const isReachable = canVisit(s.num);
             const isInProgress = isReachable && !isDone;
             // 骨架确认后，点「故事圣经」应该回到补全阶段，而不是又进骨架页。
-            const target: Gate = isBibleEntry && gateDone[4] ? 5 : s.num;
+            const target: Gate = isBibleEntry && gateDone[5] ? 5 : s.num;
 
             const classNames = [
               "onboarding-step",
@@ -2116,9 +2155,11 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                   </span>
                   <em>
                     {isBibleEntry
-                      ? gateDone[4]
-                        ? "对齐初始状态补全"
-                        : "先立骨架"
+                      ? gateDone[5]
+                        ? "已补全"
+                        : gateDone[4]
+                          ? "对齐初始状态补全"
+                          : "先核对骨架"
                       : s.hint}
                   </em>
                 </span>
@@ -2536,11 +2577,11 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
               </div>
             )}
 
-            {/* 故事圣经：骨架（第 3 步）与补全（第 5 步）共用同一个工作区。
+            {/* 故事圣经：骨架（第 4 步）与补全（第 5 步）共用同一个工作区。
                 导航栏只显示一条「故事圣经」，这里按阶段换提示语。 */}
-            {!loading && (gate === 3 || gate === 5) && (
+            {!loading && (gate === 4 || gate === 5) && (
               <div style={{ display: "grid", gap: 16 }}>
-                {gate === 3 && (
+                {gate === 4 && (
                   <div
                     style={{
                       display: "flex",
@@ -2556,8 +2597,9 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                       🦴 阶段 1 / 2 · 骨架
                     </span>
                     <span>
-                      先定支撑开篇的世界前提、规则边界、人物与谜题；外貌、声线、道具外观、揭示路径留给阶段
-                      2。确认骨架后先去第 4 步定下「初始状态」，再回来补全。
+                      这一版骨架是第 3 步按你选的开局一次生成的：世界前提、规则边界、人物与谜题。
+                      外貌、声线、道具外观、揭示路径留给阶段 2。确认骨架后去扩写，扩写会以初始状态
+                      为对齐基准。
                     </span>
                   </div>
                 )}
@@ -2650,50 +2692,89 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
               </div>
             )}
 
-            {/* 第 4 步：开局切入点（Step 3A） + 初始世界基线（Step 3B） */}
-            {/* 第 4 步：开局锚点（4A） + 初始世界基线（4B） */}
-            {!loading && gate === 4 && (
-              <div>
+            {/* 第 3 步：开局设计 —— 三张平行的 t=0 卡 + 手写输入，选定后一次生成整包 */}
+            {!loading && gate === 3 && (
+              <div style={{ display: "grid", gap: 16 }}>
                 {genesisStaleReason && (
                   <Notice tone="warn" key={genesisStaleReason} icon="⚠️">
                     {genesisStaleReason}
                     <div style={{ marginTop: 4, opacity: 0.85 }}>
-                      初始状态是照着一份旧的圣经推出来的，下面的锚点与基线需要重新走一遍；确认后它才会重新生效。
+                      初始状态是照着一份旧的圣经推出来的，需要按当前骨架重新生成一次；确认后它才会重新生效。
                     </div>
                   </Notice>
                 )}
-                <StageNav
-                  items={[
-                    { key: "opening", label: "4A 开局锚点", done: anchorReady },
-                    { key: "genesis", label: "4B 初始世界基线", done: gateDone[4], locked: !anchorReady },
-                  ]}
-                  value={stage4}
-                  onChange={setStage4Pick}
-                />
 
                 <StageBlock
-                  code="4A"
-                  title="开局锚点提案"
-                  status={anchorReady ? "done" : "active"}
+                  code="3A"
+                  title="开局设计（t=0 候选）"
+                  status={chosenOpening ? "done" : "active"}
                   summary={
-                    opening ? (
+                    chosenOpening ? (
                       <>
-                        切入点：<b>{opening.opening_anchor?.relative_position?.value || "尚未锁定"}</b>
-                        {opening.anchor_options?.length
-                          ? ` · 候选 ${opening.anchor_options.length} 个`
-                          : ""}
+                        开局：<b>{chosenOpening.label}</b> · {chosenOpening.stage.location}
                       </>
                     ) : (
-                      "先排因果时间轴，再给出 2~4 个节奏不同的切入点供你拍板"
+                      "三个平行的「第一秒」候选：同一主角、同一套核心机制，只换舞台或处境"
                     )
                   }
-                  open={stage4 === "opening"}
-                  onToggle={() => setStage4Pick("opening")}
+                  open={!chosenOpening}
+                  onToggle={() => undefined}
                 >
-                  {!opening && (
+                  {chosenOpening ? (
+                    <OpeningConditionsCard
+                      proposal={openingProposal ?? { variation_axis: "manual", options: [chosenOpening] }}
+                      chosenId={chosenOpening.option_id}
+                      onUnlock={unlockOpening}
+                      busy={saving || Boolean(busy)}
+                    />
+                  ) : openingProposal ? (
+                    <div style={{ display: "grid", gap: 14 }}>
+                      <OpeningConditionsCard
+                        proposal={openingProposal}
+                        problems={openingProblems}
+                        onChoose={(option) => generateOpeningPack({ option })}
+                        busy={saving || Boolean(busy)}
+                      />
+
+                      <div className="ob-actions">
+                        <button
+                          className="ghost"
+                          onClick={regenerateOpenings}
+                          disabled={saving}
+                          style={{ padding: "4px 12px", fontSize: 12 }}
+                        >
+                          {busy === "opening" ? "正在换一批..." : "🔄 换一批候选"}
+                        </button>
+                        <span className="ob-note">不满意的可以换一批，也可以在下面写自己的开局。</span>
+                      </div>
+
+                      <div className="ob-compose">
+                        <label className="ob-compose-label" htmlFor="manual-opening">
+                          ✍️ 或者，写你自己想要的开局
+                        </label>
+                        <textarea
+                          id="manual-opening"
+                          className="ob-compose-input"
+                          value={manualOpening}
+                          onChange={(e) => setManualOpening(e.target.value)}
+                          placeholder="比如：主角在一座维多利亚鬼宅的门厅醒来，浑身湿透，管家正举着烛台等他回答一个问题……"
+                          rows={4}
+                          disabled={saving}
+                        />
+                        <button
+                          className="primary"
+                          onClick={() => generateOpeningPack({ manual: manualOpening })}
+                          disabled={saving || busy !== null || !manualOpening.trim()}
+                          style={{ padding: "8px 20px", fontSize: 14 }}
+                        >
+                          {busy === "opening-pack" ? "正在生成故事圣经与初始状态..." : "用这段开局生成全书开局 →"}
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
                     <div style={{ display: "grid", gap: 12, justifyItems: "start" }}>
                       <div className="ob-empty-hint">
-                        还没有开局锚点提案。系统会先把主线因果时间轴排开，再给出几个叙事节奏不同的切入点。
+                        还没有开局候选。系统会按已确认的内核设计三个平行的开局：同一主角、同一套核心机制，只换舞台或处境。
                       </div>
                       <button
                         className="primary"
@@ -2701,32 +2782,98 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                         disabled={saving}
                         style={{ padding: "8px 20px", fontSize: 14 }}
                       >
-                        {busy === "opening" ? "正在推导时间轴与候选切入点..." : "🚀 生成开局锚点提案"}
+                        {busy === "opening" ? "正在设计开局候选..." : "🚀 生成开局候选"}
                       </button>
                     </div>
                   )}
+                </StageBlock>
 
-                  {opening && (
-                    <OpeningConditionsCard
-                      document={opening}
-                      problems={openingProblems}
-                      onConfirm={gateDone[4] ? undefined : confirmAnchor}
-                      onUnlock={gateDone[4] ? undefined : unlockAnchor}
-                      busy={busy === "opening"}
-                    />
+                <StageBlock
+                  code="3B"
+                  title="故事圣经骨架 + 初始状态 Genesis"
+                  status={openingReady ? "done" : chosenOpening ? "active" : "locked"}
+                  summary={
+                    openingReady
+                      ? "已按选定的开局生成圣经骨架与 t=0 初始状态，可以进入下一步"
+                      : chosenOpening
+                        ? "开局已选定，可以一次生成圣经骨架与初始状态"
+                        : "需要先在 3A 选定一个开局"
+                  }
+                  open={Boolean(chosenOpening) && !openingReady}
+                  onToggle={() => undefined}
+                >
+                  {!bible && (
+                    <div style={{ display: "grid", gap: 12, justifyItems: "start" }}>
+                      <div className="ob-empty-hint">
+                        {chosenOpening
+                          ? "按选定的开局一次生成两部分：故事圣经骨架（定下主角名、配角名与地点），再照骨架推 t=0 初始状态。这一步要跑两次模型，请耐心等待。"
+                          : "请先在上方 3A 选定开局。"}
+                      </div>
+                      {chosenOpening && (
+                        <button
+                          className="primary"
+                          onClick={() => generateOpeningPack({ option: chosenOpening })}
+                          disabled={saving}
+                          style={{ padding: "8px 24px", fontSize: 14 }}
+                        >
+                          {busy === "opening-pack" ? "正在生成..." : "⚡ 生成故事圣经与初始状态"}
+                        </button>
+                      )}
+                    </div>
                   )}
 
-                  {opening && !gateDone[4] && (
-                    <div className="ob-actions">
-                      <button
-                        className="ghost"
-                        onClick={() => proposeOpening()}
-                        disabled={saving}
-                        style={{ padding: "4px 12px", fontSize: 12 }}
-                      >
-                        {busy === "opening" ? "重新推导中..." : "换一批候选切入点"}
-                      </button>
-                      <span className="ob-note">锁定切入点后才能实例化初始世界。</span>
+                  {bible && openingProblems.length > 0 && (
+                    <ul style={{ color: "var(--warn)", fontSize: 12, paddingLeft: 18, margin: 0 }}>
+                      {openingProblems.map((p, i) => (
+                        <li key={`op-${i}`}>{p.issue}</li>
+                      ))}
+                    </ul>
+                  )}
+                </StageBlock>
+              </div>
+            )}
+
+            {/* 第 4 步：故事圣经骨架（3B 生成结果）与生成/复核初始状态（Genesis） */}
+            {!loading && gate === 4 && (
+              <div>
+                {genesisStaleReason && (
+                  <Notice tone="warn" key={genesisStaleReason} icon="⚠️">
+                    {genesisStaleReason}
+                    <div style={{ marginTop: 4, opacity: 0.85 }}>
+                      初始状态是照着一份旧的圣经推出来的，需要按当前骨架重新生成一遍；确认后它才会重新生效。
+                    </div>
+                  </Notice>
+                )}
+                <StageNav
+                  items={[
+                    { key: "opening", label: "4A 故事圣经骨架", done: Boolean(bible) },
+                    { key: "genesis", label: "4B 初始世界状态", done: gateDone[4], locked: !bible },
+                  ]}
+                  value={stage4}
+                  onChange={setStage4Pick}
+                />
+
+                <StageBlock
+                  code="4A"
+                  title="故事圣经骨架"
+                  status={bible ? "done" : "locked"}
+                  summary={
+                    bible
+                      ? `已按开局「${chosenOpening?.label ?? "开局"}」生成骨架；需要改理由可直接编辑下方圣经`
+                      : "需要先在 3A 选定开局并生成故事圣经"
+                  }
+                  open={stage4 === "opening"}
+                  onToggle={() => setStage4Pick("opening")}
+                >
+                  {!bible && (
+                    <div className="ob-empty-hint">
+                      还没有故事圣经。回到第 3 步选定一个开局，系统会一次生成圣经骨架与初始状态。
+                    </div>
+                  )}
+                  {bible && (
+                    <div style={{ fontSize: 12, color: "var(--muted)", lineHeight: 1.7 }}>
+                      圣经由第 3 步的开局卡立起：主角名、在场配角、开局地点都在骨架里。要调整请直接在
+                      「故事圣经」这一步编辑；初始状态若与之冲突，下方会提示重新生成。
                     </div>
                   )}
                 </StageBlock>
@@ -2734,13 +2881,13 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                 <StageBlock
                   code="4B"
                   title="初始世界基线 Genesis v2.0"
-                  status={gateDone[4] ? "done" : anchorReady ? "active" : "locked"}
+                  status={gateDone[4] ? "done" : bible ? "active" : "locked"}
                   summary={
                     genesis
-                      ? "t=0 客观世界状态已实例化，确认后冻结为唯一真相源"
-                      : anchorReady
-                        ? "切入点已锁定，可以实例化 t=0 的世界状态"
-                        : "需先在 4A 锁定开局切入点"
+                      ? "t=0 客观世界状态已生成，确认后冻结为唯一真相源"
+                      : bible
+                        ? "开局已选定，可以生成 t=0 的世界状态"
+                        : "需先在 4A 生成故事圣经"
                   }
                   open={stage4 === "genesis"}
                   onToggle={() => setStage4Pick("genesis")}
@@ -2748,11 +2895,11 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                   {!genesis && (
                     <div style={{ display: "grid", gap: 12, justifyItems: "start" }}>
                       <div className="ob-empty-hint">
-                        {anchorReady
-                          ? "切入时刻已锁定。点击下方按钮实例化 t=0 客观世界状态（由后端确定性计算，杜绝未来事件泄漏）。"
-                          : "请先在上方 4A 选定并锁定开局切入点。"}
+                        {bible
+                          ? "开局已选定。点击下方按钮生成 t=0 客观世界状态（只写开局卡上写明的事实，卡外一律视为未发生）。"
+                          : "请先在 4A 生成故事圣经。"}
                       </div>
-                      {anchorReady && (
+                      {bible && (
                         <button
                           className="primary"
                           onClick={generateGenesis}
@@ -2780,8 +2927,8 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                       <button
                         className="ghost"
                         onClick={generateGenesis}
-                        disabled={saving || !anchorReady}
-                        title={anchorReady ? "" : "先确认开局时间点"}
+                        disabled={saving || !chosenOpening}
+                        title={chosenOpening ? "" : "先在 3A 选定开局"}
                         style={{ padding: "4px 12px", fontSize: 12 }}
                       >
                         {busy === "genesis" ? "重新推导中..." : "重新生成草案"}

@@ -70,8 +70,9 @@ def mock_bible():
 @pytest.fixture
 def mock_genesis():
     return {
-        "opening_anchor_label": "末日倒计时3小时：主角发现停滞怀表",
-        "excluded_events": ["好友苏晓为掩护主角牺牲", "怀表发生第2次深度同调"],
+        "opening_option_id": "A",
+        "opening_label": "末日倒计时3小时：主角发现停滞怀表",
+        "state": {"starting_location": {"location_id": "loc_clock", "name": "钟楼"}},
     }
 
 

@@ -3730,6 +3730,43 @@ button.gate-action.is-audit:hover:not(:disabled) {
   color: var(--muted);
 }
 
+/* 手写开局：与三个候选并列的第二个入口。
+   用户不想挑的时候要能直接写，所以它跟候选卡放在同一个阶段里。 */
+.ob-compose {
+  display: grid;
+  gap: 10px;
+  justify-items: start;
+  padding: 14px;
+  border: 1px dashed var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+}
+
+.ob-compose-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.ob-compose-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 10px 12px;
+  font-size: 13px;
+  line-height: 1.7;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  resize: vertical;
+  font-family: inherit;
+}
+
+.ob-compose-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
 /* 架构卡内部的分节：默认收起，标题行始终可见。
    十节全摊开是建书页最长的那一段，收起来之后一屏就能看完骨架。 */
 .arch-section {

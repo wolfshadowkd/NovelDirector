@@ -107,7 +107,7 @@ class ContractRule(BaseModel):
     #: 设置这条约束的原因。作者改契约时要靠它判断「删了会不会出事」。
     rationale: str = ""
     source: ContractSource = ""
-    #: 对应的输入内容或设定：`kernel.story_premise` / `genesis.excluded_events` /
+    #: 对应的输入内容或设定：`kernel.story_premise` / `opening_conditions.options[].scope` /
     #: `bible.world_rules`。只记路径，不抄正文。
     source_reference: list[str] = Field(default_factory=list)
     #: 允许修改吗、要满足什么条件。AI 推断的规则在这里要写明「需作者确认后
