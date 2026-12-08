@@ -566,17 +566,14 @@ async def test_onboarding_opening_draft_does_not_persist(
     assert not stored["opening_conditions"]
 
 
-def _t0_card() -> dict:
+def _t0_shot() -> dict:
     return {
         "option_id": "A",
-        "label": "停电后的钟楼",
-        "stage": {"location": "钟楼顶层值守室", "era": "末世", "local_rules": ["宵禁后不得点灯"]},
-        "protagonist": {"position": "蹲在配电箱前", "condition": "双手冻伤", "holding": [], "knows": []},
-        "on_stage": [],
-        "immediate_pressure": "黑雾正从窗缝渗进来",
-        "first_conflict": "备用电源只够一小时",
+        "when": "停电后第 3 分钟",
+        "preview": "主角蹲在配电箱前，黑雾正从窗缝渗进来。",
+        "pacing_gain": "第一秒就在危险里。",
+        "pacing_cost": "读者还不认识主角。",
         "is_recommended": True,
-        "scope": "本卡即 t=0 的全部事实；卡外的人、物、信息一律视为不存在或未发生。",
     }
 
 
@@ -588,7 +585,7 @@ async def test_opening_pack_builds_bible_and_genesis_together(client, project, s
 
     await client.post(f"{base}/onboarding/kernel/confirm", json={"kernel": _kernel()})
     res = await client.post(
-        f"{base}/onboarding/opening/pack", json={"option": _t0_card()}
+        f"{base}/onboarding/opening/pack", json={"option": _t0_shot()}
     )
     assert res.status_code == 200, res.text
     body = res.json()
@@ -606,7 +603,7 @@ async def test_opening_pack_builds_bible_and_genesis_together(client, project, s
         )
     opening = stored["opening_conditions"]
     assert isinstance(opening, dict) and opening["chosen_option_id"] == "A"
-    assert stored["genesis"]["opening_label"] == "停电后的钟楼"
+    assert stored["genesis"]["opening_label"] == "主角蹲在配电箱前，黑雾正从窗缝渗进来。"
 
 
 @pytest.mark.asyncio

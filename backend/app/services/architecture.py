@@ -90,7 +90,7 @@ ARCHITECTURE_SYSTEM_PROMPT = """你是商业类型小说的宏观叙事架构设
 
 ## 核心原则
 1. 起点严格对齐 Genesis：
-   - core_causal_chain 第一环必须从 Genesis 记录的 t=0 开局卡自然起势（开局卡上写明的人、位置、眼前的冲突），严禁跳过开局直接从后置阶段写起。
+   - core_causal_chain 第一环必须从 Genesis 记录的 t=0 开局镜头自然起势（镜头写明的切入时刻与第一画面），严禁跳过开局直接从后置阶段写起。
 2. 人物双维弧光（Character Arcs）：
    - 必须为核心人物设计分阶段的心理/行为蜕变弧（初始状态 -> 催化转折 -> 深化蜕变），明确每阶段触发转变的剧情事件条件与行为变化，供后续推进节点锚定人物成长。
 3. 单元剧情弧（Story Arcs）：
@@ -285,14 +285,14 @@ def _ctx_block(value: Any) -> str:
 
 
 def _render_opening_block(opening: dict[str, Any]) -> str:
-    """把已选定的 t=0 卡渲染成架构提示词里的「这一刻」。"""
-    from app.services.opening_conditions import render_opening_card, resolve_opening_option
+    """把已选定的开局镜头渲染成架构提示词里的「这一刻」。"""
+    from app.services.opening_conditions import render_opening_shot, resolve_opening_option
 
-    card = resolve_opening_option(opening)
-    if not card:
-        # 传进来的可能已经是单独一张卡（老调用方），直接渲染。
-        return render_opening_card(opening) if opening.get("stage") else "（未提供）"
-    return render_opening_card(card)
+    shot = resolve_opening_option(opening)
+    if not shot:
+        # 传进来的可能已经是单独一个镜头（老调用方），直接渲染。
+        return render_opening_shot(opening) if opening.get("preview") else "（未提供）"
+    return render_opening_shot(shot)
 
 
 def build_architecture_prompt(
@@ -351,7 +351,7 @@ def build_architecture_prompt(
             "3. Baseline Contract",
             _ctx_block(contract),
             "",
-            "4. 开局卡（t=0 唯一事实来源）",
+            "4. 开局镜头（t=0 唯一事实来源）",
             "（未提供）" if not opening else _render_opening_block(opening),
             "",
             "5. Genesis",

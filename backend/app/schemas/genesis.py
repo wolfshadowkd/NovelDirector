@@ -1,6 +1,6 @@
 """Genesis（初始世界状态）的字段定义 —— Genesis v2.0 纯值基线。
 
-定位：作者选定一张 t=0 开局卡后，直接生成唯一、无冗余的初始状态快照。
+定位：作者选定一个开局镜头后，直接生成唯一、无冗余的初始状态快照。
 `initialization_manifest` 由后端代码确定性计算，不让 LLM 瞎填。
 
 ## 没有时间轴之后
@@ -8,9 +8,9 @@
 旧版这里存 `occurred_events` / `excluded_events`，那是「时间轴切点」方案的产物。
 现在开局只描述 t=0 这一刻，未来尚未确定，也就不存在一份可枚举的「未发生清单」。
 
-防剧透不再靠排除清单，而靠**在场一致性**：开局卡上写明的人、位置、处境必须逐项
-对上（见 `build_genesis_with_validation`）。卡外的人可以存在，但不能被放进开局
-场景，也不能知道场景里发生的事。
+防剧透不再靠排除清单，而靠**在场一致性**：主角必须在场、且就在开局地点
+（见 `build_genesis_with_validation`）。镜头以外的人可以存在于世界其他角落，
+但不能被摆进开局场景，也不能知道场景里发生的事。
 """
 
 from __future__ import annotations
@@ -108,8 +108,8 @@ class GenesisV2(BaseModel):
 
     genesis_version: Literal["2.0", "1.0"] = "2.0"
     lifecycle_status: Literal["draft", "confirmed", "superseded"] = "draft"
-    #: 这份初始状态是照着哪张 t=0 开局卡推出来的（`projects.opening_conditions` 里的
-    #: `chosen_option_id`）。卡本身不复制进来——两份副本迟早会不一致。
+    #: 这份初始状态是照着哪个开局镜头推出来的（`projects.opening_conditions` 里的
+    #: `chosen_option_id`）。镜头本身不复制进来——两份副本迟早会不一致。
     opening_option_id: str = ""
     opening_label: str = ""
     state: GenesisLLMOutput
@@ -233,27 +233,12 @@ def _protagonist_id(characters: list[dict[str, str]]) -> str:
     return ""
 
 
-def _card_names(card: Any) -> list[str]:
-    """开局卡上「此刻在场」的配角名。主角在卡里只写「主角」，不参与名字匹配。"""
-    if not isinstance(card, dict):
-        return []
-    names: list[str] = []
-    for item in card.get("on_stage") or []:
-        if isinstance(item, dict):
-            name = str(item.get("name") or "").strip()
-        else:
-            name = str(item or "").strip()
-        if name:
-            names.append(name)
-    return names
-
-
 def build_genesis_with_validation(
     llm_out: GenesisLLMOutput,
     bible: Any,
     opening_label: str,
     opening_option_id: str = "",
-    opening_card: dict[str, Any] | None = None,
+    opening_shot: dict[str, Any] | None = None,
 ) -> GenesisV2:
     characters = _bible_characters(bible)
     valid_char_ids = {c["character_id"] for c in characters}
@@ -294,11 +279,14 @@ def build_genesis_with_validation(
                 item_obj.get("name") if isinstance(item_obj, dict) else inv.item_name
             )  # 强制水合官方名称
 
-    # 3. 在场一致性：开局卡是 t=0 的唯一事实来源。
+    # 3. 在场一致性：主角必须真的站在开局那一格画面里。
     #
-    # 没有时间轴之后，「哪些事还没发生」没法枚举，所以防剧透靠这一条：卡上写明
-    # 此刻在场的人，必须真的在场；主角必须在开局地点。卡外的人可以存在于世界
-    # 其他地方（反派此刻在别处也是 t=0 的一部分），但不能被摆进开局场景。
+    # 开局镜头只写「从哪一刻、以什么画面开始」，没有在场者名单，所以这里只校验
+    # 主角：他必须在场，而且就在开局地点。这个镜头是整部书的第一格画面，
+    # 主角缺席等于第一幕根本不存在。
+    #
+    # 配角不进 Genesis 校验：镜头里出现的人由 Bible 定名（见镜头渲染块），
+    # 他们的存在状态在缺无名单时无法逐项核对——硬猜只会把正常开局驳成失败。
     by_id = {cs.character_id: cs for cs in llm_out.character_states}
     protagonist_id = _protagonist_id(characters) or (
         "protagonist" if "protagonist" in by_id else ""
@@ -307,34 +295,15 @@ def build_genesis_with_validation(
         state = by_id.get(protagonist_id)
         if state is None:
             raise ValueError(
-                "Genesis 缺少主角的 t=0 状态：开局卡写明了主角此刻在场，"
+                "Genesis 缺少主角的 t=0 状态：开局镜头写明主角此刻在场，"
                 "character_states 必须包含主角"
             )
         if state.existence != "active_on_stage":
             raise ValueError(
-                f"主角的 t=0 存在状态是 {state.existence}，与开局卡「此刻在场」矛盾"
+                f"主角的 t=0 存在状态是 {state.existence}，与开局镜头「第一幕主角在场」矛盾"
             )
         if not state.current_location_id:
             state.current_location_id = llm_out.starting_location.location_id
-
-    on_stage_names = _card_names(opening_card)
-    if on_stage_names:
-        id_by_name = {c["name"]: c["character_id"] for c in characters if c["name"]}
-        missing: list[str] = []
-        for name in on_stage_names:
-            cid = id_by_name.get(name)
-            if not cid:
-                # Bible 没有这个人：可能是模型改名了。不硬失败——2B 生成 Bible 时
-                # 名字可能微调，卡上的名字只是意图，不是注册表。
-                continue
-            state = by_id.get(cid)
-            if state is None or state.existence != "active_on_stage":
-                missing.append(name)
-        if missing:
-            raise ValueError(
-                "Genesis 与开局卡的在场人物矛盾：卡上写明此刻在场，"
-                f"但初始状态里不在场：{'、'.join(missing)}"
-            )
 
     # 4. 确定性计算 initialization_manifest（彻底杜绝数据与清单脱节）
     if llm_out.inventory_states:

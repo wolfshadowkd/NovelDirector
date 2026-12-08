@@ -854,26 +854,26 @@ def _opening_block(opening: dict[str, Any] | None) -> str:
     这是「开局排在黄金三章之前」的唯一理由：不把开局喂给规划师，先定开局就只是
     多了一步点击——细纲仍然会按模型自己的直觉写，与开局那一刻的处境打架。
 
-    没有时间轴之后，这里只写**这一刻**：舞台、在场者、主角处境、眼前的冲突。
+    没有时间轴之后，这里只写**这一刻**：切入时刻与第一画面。
     不写「尚未发生清单」——未来还没确定，编不出来，也不该编。
     """
     if not isinstance(opening, dict):
         return ""
 
-    from app.services.opening_conditions import render_opening_card, resolve_opening_option
+    from app.services.opening_conditions import render_opening_shot, resolve_opening_option
 
-    card = resolve_opening_option(opening)
-    if not card:
-        # 没有开局卡的条件对规划毫无用处：三章从哪一刻开始写都没定。
+    shot = resolve_opening_option(opening)
+    if not shot:
+        # 没有开局镜头的条件对规划毫无用处：三章从哪一刻开始写都没定。
         return ""
 
-    block = render_opening_card(card)
+    block = render_opening_shot(shot)
     if not block:
         return ""
     return (
-        "\n开局卡（第 1 章必须从这一刻起势，不得跳过或提前）：\n"
+        "\n开局镜头（第 1 章必须从这一刻起势，不得跳过或提前）：\n"
         + block
-        + "\n- 卡外的人、物、信息视为尚未发生，不得写成已经存在。\n"
+        + "\n- 镜头以外的人、物、信息视为尚未发生，不得写成已经存在。\n"
     )
 
 

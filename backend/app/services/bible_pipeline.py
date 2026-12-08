@@ -132,14 +132,14 @@ class BibleContext:
 
     @property
     def initial_state_block(self) -> str:
-        """已锁定开局卡与 Genesis 初始状态的强约束上下文（扩写阶段用）。"""
+        """已锁定开局镜头与 Genesis 初始状态的强约束上下文（扩写阶段用）。"""
         sections: list[str] = []
         if isinstance(self.opening_conditions, dict) and self.opening_conditions:
-            from app.services.opening_conditions import render_opening_card, resolve_opening_option
+            from app.services.opening_conditions import render_opening_shot, resolve_opening_option
 
-            card = resolve_opening_option(self.opening_conditions)
-            if card:
-                sections.append("### 已选定的开局卡（t=0 唯一事实来源）\n" + render_opening_card(card))
+            shot = resolve_opening_option(self.opening_conditions)
+            if shot:
+                sections.append("### 已选定的开局镜头（t=0 唯一事实来源）\n" + render_opening_shot(shot))
 
         if isinstance(self.genesis, dict) and self.genesis:
             snapshot = {

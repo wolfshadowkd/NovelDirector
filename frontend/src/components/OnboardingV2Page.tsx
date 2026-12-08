@@ -7,7 +7,7 @@ import type {
   GenesisDocument,
   NovelBibleV0,
   OnboardingPlanResult,
-  OpeningOption,
+  OpeningShot,
   OpeningProposal,
   OpeningStyle,
   POVMode,
@@ -134,10 +134,10 @@ const STEPS: {
   },
   {
     num: 3,
-    title: "开局设计",
-    hint: "三个第一秒",
-    heading: "3. 开局设计（t=0 候选 → 开局包）",
-    desc: "按已确认的内核给出三个平行的开局：只写故事正式开始那一刻的画面与眼前的第一冲突。选定后一次生成故事圣经骨架与初始世界状态。不满意可以换一批，也可以写自己的开局。",
+    title: "开局镜头",
+    hint: "三个节奏",
+    heading: "3. 开局镜头（从哪一刻开始）",
+    desc: "按已确认的内核给出三个节奏不同的开局镜头：切入时刻、一句话画面、这个节奏的得失。选定后一次生成故事圣经骨架与初始世界状态。不满意可以换一批，也可以自己写一句开局。",
   },
   {
     num: 4,
@@ -359,7 +359,7 @@ function isContractDocument(value: unknown): value is ContractDocument {
   );
 }
 
-/** 草稿里的开局候选：`variation_axis` + 非空 `options`。 */
+/** 草稿里的开局镜头：`variation_axis` + 非空 `options`。 */
 function isOpeningProposal(value: unknown): value is OpeningProposal {
   if (!value || typeof value !== "object") return false;
   const record = value as Record<string, unknown>;
@@ -401,10 +401,10 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
   const [kernel, setKernel] = useState<StoryKernel | null>(null);
   const [kernelProblems, setKernelProblems] = useState<string[]>([]);
   const [bible, setBible] = useState<NovelBibleV0 | null>(null);
-  /** 三张 t=0 开局候选（草案，不落库）。 */
+  /** 三个开局镜头（草案，不落库）。 */
   const [openingProposal, setOpeningProposal] = useState<OpeningProposal | null>(null);
   /** 作者选定后落进开局包的 t=0 卡；有值即「开局已定」。 */
-  const [chosenOpening, setChosenOpening] = useState<OpeningOption | null>(null);
+  const [chosenOpening, setChosenOpening] = useState<OpeningShot | null>(null);
   /** 作者否决过的舞台 / 冲突模式：重新生成时累积传回，避免换成同一张脸。 */
   const [openingAvoid, setOpeningAvoid] = useState<string[]>([]);
   /** 作者自己写的开局。与候选二选一，提交后实例化成一张卡。 */
@@ -751,7 +751,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
         if (isOpeningProposal(drafts.opening_conditions)) {
           // 开局已定：草稿里存的选卡（`OpeningSelection` 形状）就是那一份。
           const selection = drafts.opening_conditions as unknown as {
-            options?: OpeningOption[];
+            options?: OpeningShot[];
             chosen_option_id?: string;
             manual_opening?: string;
           };
@@ -795,7 +795,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
               )),
         );
         setGenesisStaleReason(steps.genesis?.stale_reason ?? null);
-        // 第 3 步（开局设计）完成 = 选了一张卡，且开局包已经生成出 Bible 骨架。
+        // 第 3 步（开局镜头）完成 = 选了一个镜头，且开局包已经生成出 Bible 骨架。
         const openingSettled = Boolean(chosenOpeningLoaded && blueprintDone);
         setGateDone({
           1: Boolean(drafts.idea || state.project.seed_idea || hasKernel),
@@ -1302,12 +1302,9 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
     });
 
   // -----------------------------------------------------------------------
-  // Gate 3：开局设计（三张 t=0 卡或作者手写 → 一次生成 Bible 骨架 + Genesis）
+  // 第 3 步：开局镜头（三个节奏不同的镜头或作者一句 → 一次生成 Bible 骨架 + Genesis）
   // -----------------------------------------------------------------------
-  const describeOption = (option: OpeningOption) =>
-    `${option.label}（${option.stage.location}）`;
-
-  /** 生成 3 个平行的 t=0 候选；传 `avoid` 就是「换一批」。 */
+  /** 生成 3 个节奏不同的开局镜头；传 `avoid` 就是「换一批」。 */
   const proposeOpening = (avoid: string[] = []) =>
     run("opening", async () => {
       if (!kernel) throw new Error("先确认故事内核：开局要按主角的身份与目标来设计。");
@@ -1335,7 +1332,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
    * 这一步是长请求（两次模型调用）。三份产物由服务端各自落库，这里只把结果
    * 同步进本地草稿与界面状态。
    */
-  const generateOpeningPack = (payload: { option?: OpeningOption; manual?: string }) =>
+  const generateOpeningPack = (payload: { option?: OpeningShot; manual?: string }) =>
     run("opening-pack", async () => {
       if (!kernel) throw new Error("先确认故事内核。");
       const id = await ensureDraft();
@@ -1392,13 +1389,12 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
       await refreshBibleEnvelope();
     });
 
-  /** 换一批候选：把现有候选的舞台与冲突当作「已否决」传回去。 */
+  /** 换一批镜头：把这一批的切入时刻与画面当作「已否决」传回去，避免换出同一张脸。 */
   const regenerateOpenings = () => {
     const seen = new Set(openingAvoid);
     for (const opt of openingProposal?.options ?? []) {
-      seen.add(describeOption(opt));
-      if (opt.stage.location) seen.add(opt.stage.location);
-      if (opt.first_conflict) seen.add(opt.first_conflict);
+      if (opt.when) seen.add(opt.when);
+      if (opt.preview) seen.add(opt.preview);
     }
     void proposeOpening([...seen].slice(0, 24));
   };
@@ -1816,7 +1812,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
       // 还没选开局：先抽候选（或写一段自己的）。
       if (!chosenOpening && !openingProposal) {
         return {
-          label: busy === "opening" ? "正在设计开局..." : "下一步：生成开局候选 →",
+          label: busy === "opening" ? "正在设计开局..." : "下一步：生成开局镜头 →",
           onClick: () => proposeOpening(),
           disabled: saving,
         };
@@ -1868,7 +1864,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
     if (gate === 5) {
       if (!bible) {
         return {
-          label: "回到开局设计，先生成故事圣经 →",
+          label: "回到第 3 步，先生成故事圣经 →",
           onClick: () => setGate(3),
           disabled: saving,
         };
@@ -2692,7 +2688,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
               </div>
             )}
 
-            {/* 第 3 步：开局设计 —— 三张平行的 t=0 卡 + 手写输入，选定后一次生成整包 */}
+            {/* 第 3 步：开局镜头 —— 三个节奏不同的镜头 + 一句话输入，选定后一次生成整包 */}
             {!loading && gate === 3 && (
               <div style={{ display: "grid", gap: 16 }}>
                 {genesisStaleReason && (
@@ -2706,15 +2702,16 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
 
                 <StageBlock
                   code="3A"
-                  title="开局设计（t=0 候选）"
+                  title="开局镜头"
                   status={chosenOpening ? "done" : "active"}
                   summary={
                     chosenOpening ? (
                       <>
-                        开局：<b>{chosenOpening.label}</b> · {chosenOpening.stage.location}
+                        开局：<b>{chosenOpening.when || "已选定镜头"}</b>
+                        {chosenOpening.preview ? ` · ${chosenOpening.preview}` : ""}
                       </>
                     ) : (
-                      "三个平行的「第一秒」候选：同一主角、同一套核心机制，只换舞台或处境"
+                      "三个节奏不同的「第一秒」：只写切入时刻与一句话画面"
                     )
                   }
                   open={!chosenOpening}
@@ -2743,22 +2740,22 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                           disabled={saving}
                           style={{ padding: "4px 12px", fontSize: 12 }}
                         >
-                          {busy === "opening" ? "正在换一批..." : "🔄 换一批候选"}
+                          {busy === "opening" ? "正在换一批..." : "🔄 换一批镜头"}
                         </button>
                         <span className="ob-note">不满意的可以换一批，也可以在下面写自己的开局。</span>
                       </div>
 
                       <div className="ob-compose">
                         <label className="ob-compose-label" htmlFor="manual-opening">
-                          ✍️ 或者，写你自己想要的开局
+                          ✍️ 或者，写一句你自己想要的开局
                         </label>
                         <textarea
                           id="manual-opening"
                           className="ob-compose-input"
                           value={manualOpening}
                           onChange={(e) => setManualOpening(e.target.value)}
-                          placeholder="比如：主角在一座维多利亚鬼宅的门厅醒来，浑身湿透，管家正举着烛台等他回答一个问题……"
-                          rows={4}
+                          placeholder="一句话就行，比如：主角在停尸房醒来，手边放着一张写着自己名字的纸条。"
+                          rows={3}
                           disabled={saving}
                         />
                         <button
@@ -2767,14 +2764,14 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                           disabled={saving || busy !== null || !manualOpening.trim()}
                           style={{ padding: "8px 20px", fontSize: 14 }}
                         >
-                          {busy === "opening-pack" ? "正在生成故事圣经与初始状态..." : "用这段开局生成全书开局 →"}
+                          {busy === "opening-pack" ? "正在生成故事圣经与初始状态..." : "用这句话开局 →"}
                         </button>
                       </div>
                     </div>
                   ) : (
                     <div style={{ display: "grid", gap: 12, justifyItems: "start" }}>
                       <div className="ob-empty-hint">
-                        还没有开局候选。系统会按已确认的内核设计三个平行的开局：同一主角、同一套核心机制，只换舞台或处境。
+                        还没有开局镜头。系统会按已确认的内核设计三个节奏完全不同的切入方式。
                       </div>
                       <button
                         className="primary"
@@ -2782,7 +2779,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                         disabled={saving}
                         style={{ padding: "8px 20px", fontSize: 14 }}
                       >
-                        {busy === "opening" ? "正在设计开局候选..." : "🚀 生成开局候选"}
+                        {busy === "opening" ? "正在设计开局镜头..." : "🚀 生成开局镜头"}
                       </button>
                     </div>
                   )}
@@ -2859,7 +2856,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                   status={bible ? "done" : "locked"}
                   summary={
                     bible
-                      ? `已按开局「${chosenOpening?.label ?? "开局"}」生成骨架；需要改理由可直接编辑下方圣经`
+                      ? `已按开局「${chosenOpening?.when || chosenOpening?.preview || "开局"}」生成骨架；要调整请在下方故事圣经编辑`
                       : "需要先在 3A 选定开局并生成故事圣经"
                   }
                   open={stage4 === "opening"}

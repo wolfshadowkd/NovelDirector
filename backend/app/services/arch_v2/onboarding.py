@@ -358,7 +358,7 @@ async def confirm_genesis(
     lifecycle_status」。所以确认动作必须由服务端跑完整校验（在场一致性、
     未初始化域），再把 `confirmed` 写回去。
     """
-    chosen_card: dict[str, Any] = {}
+    chosen_shot: dict[str, Any] = {}
     if opening_conditions:
         selection, problems = opening_service.validate_selection(opening_conditions)
         if problems:
@@ -367,7 +367,7 @@ async def confirm_genesis(
                 details={"problems": problems},
             )
         selection.confirmed = True
-        chosen_card = opening_service.resolve_opening_option(
+        chosen_shot = opening_service.resolve_opening_option(
             selection.model_dump(mode="json")
         )
         await opening_service.write_selection(session, project_id, selection)
@@ -386,7 +386,7 @@ async def confirm_genesis(
     return {
         "step": "genesis",
         "genesis": written,
-        "opening_card": chosen_card or None,
+        "opening_shot": chosen_shot or None,
     }
 
 
@@ -478,9 +478,9 @@ async def build_opening_pack(
     from app.services import bible as bible_service
     from app.services import bible_pipeline
     from app.schemas.opening_conditions import (
-        OpeningOption,
         OpeningProposal,
         OpeningSelection,
+        OpeningShot,
     )
 
     if not kernel:
@@ -489,40 +489,44 @@ async def build_opening_pack(
     if not kernel:
         raise Conflict("还没有已确认的故事内核，不能生成开局包", details={"project_id": project_id})
 
-    # 作者手写开局：先实例化成 1 张卡，后面的流程与「选中候选」完全一致。
-    if manual_opening and str(manual_opening).strip():
+    # 作者手写：那句话本身就是一个镜头，整理成四项（时刻/画面/优势/代价），
+    # 与选中候选走完全相同的下游流程。
+    manual_text = str(manual_opening or "").strip()
+    if manual_text:
         instantiated = await opening_service.propose_opening_options(
             session,
             project_id,
             kernel=kernel,
             opening_style=opening_style,
-            manual_opening=str(manual_opening).strip(),
+            manual_opening=manual_text,
             user_id=user_id,
         )
         proposal = OpeningProposal.model_validate(instantiated["proposal"])
-        card = proposal.options[0]
+        shot = proposal.options[0]
     else:
         if not isinstance(option, dict) or not option:
             raise HardValidationFailed(
-                "没有选中的开局卡：先选一个开局，或自己写一段开局。",
+                "没有选中的开局镜头：先选一个开局，或自己写一句开局。",
                 details={"field": "option"},
             )
-        card = OpeningOption.model_validate(option)
+        shot = OpeningShot.model_validate(option)
 
-    card_dict = card.model_dump(mode="json")
-    card_block = opening_service.render_opening_card(card_dict)
+    shot_dict = shot.model_dump(mode="json")
+    shot_dict["manual_opening"] = manual_text
+    shot_block = opening_service.render_opening_shot(shot_dict)
 
-    # 1. Bible 骨架：把开局卡当作硬约束喂进去，骨架里才会真的有这批人、这个地点。
+    # 1. Bible 骨架：把开局镜头当作硬约束喂进去——镜头里出现的人与地，骨架必须承接。
     ctx = await bible_pipeline.build_context(
         session,
         project_id,
         kernel=kernel,
         constraints=(
-            "## 开局卡（Bible 骨架必须支持这一幕）\n"
-            + card_block
-            + "\n- 主角的名字、身份、外形在这里定；开局卡里只写「主角」，你负责给他一个名字。\n"
-            + "- 开局卡上「此刻在场」的配角必须作为 Bible 角色存在，名字原样沿用。\n"
-            + "- 开局舞台必须作为 Bible 地点存在。\n"
+            "## 开局镜头（Bible 骨架必须承接这一幕）\n"
+            + shot_block
+            + "\n- 主角的名字、身份、外形在这里定；镜头里只写「主角」，你负责给他一个名字。\n"
+            + "- 镜头里出现的配角，你负责给他们正式名字与身份，并作为 Bible 角色存在。\n"
+            + "- 镜头所在的场景必须作为 Bible 地点存在。\n"
+            + "- 镜头没提到的人、物、势力、规矩都不必为了填满骨架而编：只写这个故事真正需要的。\n"
         ),
     )
     aggregate, bible_problems = await bible_pipeline.generate_bible(
@@ -534,7 +538,7 @@ async def build_opening_pack(
     genesis_result = await genesis_service.compile_genesis(
         kernel=kernel,
         bible=bible_document,
-        opening_card=card_dict,
+        opening_shot=shot_dict,
         project_id=project_id,
         session=session,
         user_id=user_id,
@@ -544,10 +548,10 @@ async def build_opening_pack(
 
     # 3. 三份产物一起落库（形状各自不变）。
     selection = OpeningSelection(
-        variation_axis="manual" if manual_opening else (variation_axis or "stage"),
-        options=[card],
-        chosen_option_id=card.option_id,
-        manual_opening=str(manual_opening or "").strip(),
+        variation_axis="manual" if manual_text else (variation_axis or "stage"),
+        options=[shot],
+        chosen_option_id=shot.option_id,
+        manual_opening=manual_text,
         confirmed=True,
     )
     async with transaction(session):
@@ -558,7 +562,7 @@ async def build_opening_pack(
     return {
         "step": "opening",
         "selection": selection.model_dump(mode="json"),
-        "chosen": card_dict,
+        "chosen": shot_dict,
         "bible": bible_document,
         "bible_lifecycle": aggregate.lifecycle_status,
         "bible_problems": bible_problems,

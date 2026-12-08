@@ -1,10 +1,10 @@
 """Genesis（初始世界状态）服务 —— Genesis v2.0 纯值与唯一真相源。
 
-定位：作者选定一张 t=0 开局卡后，直接生成唯一、无冗余的初始状态快照。
+定位：作者选定一个开局镜头后，直接生成唯一、无冗余的初始状态快照。
 `initialization_manifest` 由后端代码确定性计算，不让 LLM 瞎填。
 
-没有时间轴之后，Genesis 不再接收「已发生 / 未发生」两份事件清单：开局卡就是
-t=0 的全部事实，卡外的人、物、信息一律视为尚未发生。
+没有时间轴之后，Genesis 不再接收「已发生 / 未发生」两份事件清单：开局镜头就是
+t=0 的全部事实，镜头以外的人、物、信息一律视为尚未发生。
 """
 
 from __future__ import annotations
@@ -41,13 +41,12 @@ GENESIS_SYSTEM_PROMPT = """\
 你是商业网络小说创作系统的 Genesis Builder。
 
 ## 任务
-根据 Story Kernel、Core Bible 以及作者选定的 t=0 开局卡，实例化故事正式开始瞬间（t=0）的客观初始世界状态（Genesis）。
+根据 Story Kernel、Core Bible 以及作者选定的开局镜头，实例化故事正式开始瞬间（t=0）的客观初始世界状态（Genesis）。
 
 ## 核心铁律（违者判定无效）
-1. 开局卡就是 t=0 的全部事实：
-   - 只能写入开局卡与 Bible 已经客观成立的状态。
-   - 卡上写明「此刻在场」的人，必须在 character_states 里 `existence=active_on_stage`，且 `current_location_id` 等于开局地点。
-   - 卡外的人、物、信息一律视为尚未发生：严禁写出卡上还没出现的死亡/退婚/危机爆发、未来才获得的物品（inventory_states）、未来才觉醒的能力或知晓的秘密（knowledge_states）、尚未形成的心理执念或关系裂痕（relationship_states）。
+1. 开局镜头就是 t=0 的全部事实：
+   - 镜头写明的主角必须在 character_states 里 `existence=active_on_stage`，且 `current_location_id` 等于开局地点——整部书的第一格画面不能没有主角。
+   - 镜头以外的人、物、信息一律视为尚未发生：严禁写出镜头里还没出现的死亡/退婚/危机爆发、未来才获得的物品（inventory_states）、未来才觉醒的能力或知晓的秘密（knowledge_states）、尚未形成的心理执念或关系裂痕（relationship_states）。
    - 不要替故事安排「接下来会发生什么」——只交这一刻的切片。
 2. 严禁虚构或篡改实体名称：
    - character_id、item_id、location_id 必须严格引用 Bible 中的原始 ID；不得擅自给既定道具、地点或人物改名（如将既定名称替换为其他近义物品）。
@@ -56,7 +55,7 @@ GENESIS_SYSTEM_PROMPT = """\
    - 若上游资料未提及角色随身普通物资或具体持物，且没有明确说明“身无分文/两手空空”，inventory_states 留 []，并将 empty_inventory_confirmed 设为 false。
    - 只有确定开局时该角色确实没有任何相关物品，才允许设为 true 并填写原因。
 4. 个人认知边界：
-   - knowledge_states 仅记录各角色在 t=0 时刻【真正知道】的事实（常识基线 + 开局卡上写明的已知信息），严禁透支 Bible 谜题的谜底或后续线索。
+   - knowledge_states 仅记录各角色在 t=0 时刻【真正知道】的事实（常识基线 + 开局镜头里已呈现的信息），严禁透支 Bible 谜题的谜底或后续线索。
 5. 思考与推演收敛硬约束（Thinking Discipline）：
    - 聚焦开局瞬态约束：思考过程仅推演 t=0 瞬间的在场状态、环境与认知切片，严禁逐条复述上游材料。
    - 内部思考控制在 1500~2500 字以内：快速敲定初始瞬态切片与已知事实即可。
@@ -125,10 +124,10 @@ GENESIS_USER_PROMPT = """\
 {{bible_json}}
 </core_bible>
 
-## 已选定的开局卡（t=0 唯一事实来源）
-<opening_card>
-{{opening_card_block}}
-</opening_card>
+## 已选定的开局镜头（t=0 唯一事实来源）
+<opening_shot>
+{{opening_shot_block}}
+</opening_shot>
 
 请生成 t=0 初始世界状态 Genesis JSON。
 """
@@ -146,17 +145,17 @@ def build_genesis_prompt(
     *,
     kernel: Any,
     bible: Any,
-    opening_card: dict[str, Any] | None = None,
+    opening_shot: dict[str, Any] | None = None,
     contract: Any = None,
 ) -> tuple[str, str]:
-    from app.services.opening_conditions import render_opening_card
+    from app.services.opening_conditions import render_opening_shot
 
-    card_block = render_opening_card(opening_card or {})
+    shot_block = render_opening_shot(opening_shot or {})
 
     user_text = (
         GENESIS_USER_PROMPT.replace("{{story_kernel_json}}", _ctx_block(kernel))
         .replace("{{bible_json}}", _ctx_block(prune_bible_for_prompt(bible)))
-        .replace("{{opening_card_block}}", card_block)
+        .replace("{{opening_shot_block}}", shot_block)
     )
     return GENESIS_SYSTEM_PROMPT, user_text
 
@@ -415,25 +414,25 @@ async def compile_genesis(
     kernel: Any,
     bible: Any,
     contract: Any = None,
-    opening_card: dict[str, Any] | None = None,
+    opening_shot: dict[str, Any] | None = None,
     session: AsyncSession,
     user_id: str | None = None,
     project_id: str = "",
 ) -> dict[str, Any]:
-    """生成 Genesis v2.0 初始世界状态（照着已选定的 t=0 开局卡）。"""
+    """生成 Genesis v2.0 初始世界状态（照着已选定的开局镜头）。"""
     # Genesis 在流水线上先于扩写：它读到的永远是骨架。前端会把「当前那份
     # Bible」原样传上来，若那份已经扩写，Genesis 就会读到扩写字段——于是
     # 「改扩写不影响初始状态」这条设计当场失效。投影放在服务端，不信客户端。
     bible = skeleton_only(bible) if isinstance(bible, dict) else bible
 
-    card = opening_card if isinstance(opening_card, dict) else {}
-    opening_label = str(card.get("label") or "开局时刻")
-    opening_option_id = str(card.get("option_id") or "")
+    shot = opening_shot if isinstance(opening_shot, dict) else {}
+    opening_label = str(shot.get("preview") or "开局时刻")
+    opening_option_id = str(shot.get("option_id") or "")
 
     system_prompt, user_prompt = build_genesis_prompt(
         kernel=kernel,
         bible=bible,
-        opening_card=card,
+        opening_shot=shot,
         contract=contract,
     )
 
@@ -470,7 +469,7 @@ async def compile_genesis(
         bible=bible,
         opening_label=opening_label,
         opening_option_id=opening_option_id,
-        opening_card=card,
+        opening_shot=shot,
     )
 
     doc_dict = genesis_v2.model_dump(mode="json")
@@ -602,12 +601,12 @@ def enforce_confirmed(document: Any) -> Any:
 
 
 def genesis_problems(document: Any, opening: Any = None) -> list[dict[str, str]]:
-    """自检：这份初始状态与开局卡是否对得上。
+    """自检：这份初始状态与开局镜头是否对得上。
 
     真正的校验在 `build_genesis_with_validation`（写库前硬拦）。这里给界面用，
-    只报「能看出来但没到硬失败」的问题：主角没落在开局地点、卡上在场的人缺席。
+    只报「能看出来但没到硬失败」的问题：主角缺席，或者没落在开局地点。
     """
-    from app.schemas.genesis import _bible_characters, _card_names, _protagonist_id
+    from app.schemas.genesis import _protagonist_id
 
     doc = document.model_dump(mode="json") if hasattr(document, "model_dump") else document
     if not isinstance(doc, dict):
@@ -637,7 +636,7 @@ def genesis_problems(document: Any, opening: Any = None) -> list[dict[str, str]]
             problems.append(
                 {
                     "field": "character_states",
-                    "issue": "主角在 t=0 不是「在场」状态，与开局卡矛盾",
+                    "issue": "主角在 t=0 不是「在场」状态，与开局镜头矛盾",
                 }
             )
         if location_id and protagonist.get("current_location_id") not in (None, "", location_id):
@@ -645,25 +644,6 @@ def genesis_problems(document: Any, opening: Any = None) -> list[dict[str, str]]
                 {
                     "field": "starting_location",
                     "issue": "主角当前位置与开局地点不一致",
-                }
-            )
-
-    from app.services.opening_conditions import resolve_opening_option
-
-    card = resolve_opening_option(opening) if isinstance(opening, dict) else {}
-    names = set(_card_names(card))
-    if names:
-        active_names = {
-            str(cs.get("name") or "").strip()
-            for cs in states
-            if cs.get("existence") == "active_on_stage"
-        }
-        missing = sorted(n for n in names if n not in active_names)
-        if missing:
-            problems.append(
-                {
-                    "field": "character_states",
-                    "issue": "开局卡写明此刻在场、但初始状态里不在场：" + "、".join(missing),
                 }
             )
     return problems

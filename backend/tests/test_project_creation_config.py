@@ -98,23 +98,25 @@ def test_opening_style_feeds_prompt_and_proposal():
         kernel={"story_premise": "林寻发现停摆怀表能回溯时间"},
         opening_style="in_medias_res",
     )
-    assert "强冲突入场" in user_prompt
+    assert "偏强冲突" in user_prompt
 
     raw_payload = {
         "variation_axis": "stage",
         "options": [
             {
                 "option_id": "A",
-                "label": "暴风雨前的平静",
-                "stage": {"location": "昏暗地下室", "era": "末世"},
-                "protagonist": {"position": "数着剩余饼干", "condition": "平静"},
+                "when": "停电后第一个小时",
+                "preview": "主角在昏暗的地下室数着剩下的饼干。",
+                "pacing_gain": "先给日常，读者容易代入。",
+                "pacing_cost": "开头偏慢。",
                 "is_recommended": False,
             },
             {
                 "option_id": "B",
-                "label": "绝望突围时刻",
-                "stage": {"location": "防空洞入口", "era": "末世"},
-                "protagonist": {"position": "被警报惊醒", "condition": "肾上腺素飙升"},
+                "when": "警报响起的瞬间",
+                "preview": "主角被警报惊醒，队友正倒在血泊里。",
+                "pacing_gain": "第一秒就是危机。",
+                "pacing_cost": "读者还不认识任何人。",
                 "is_recommended": True,
             },
         ],

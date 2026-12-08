@@ -3,7 +3,7 @@ import { api } from "../api";
 import type {
   CurrentStateView,
   GenesisView,
-  OpeningOption,
+  OpeningShot,
   OpeningView,
 } from "../types";
 import { GenesisCard } from "./GenesisCard";
@@ -29,19 +29,12 @@ import { Badge, Card, Empty, PANEL_STYLE, errorText, Spinner } from "./ui";
  * 作者看到一个随时回退的数字。
  */
 
-const OpeningCard: React.FC<{ card: OpeningOption }> = ({ card }) => {
-  const cast = (card.on_stage ?? []).map((c) =>
-    [c.name, c.position, c.condition].filter(Boolean).join(" / "),
-  );
+const OpeningShotCard: React.FC<{ shot: OpeningShot }> = ({ shot }) => {
   const rows: Array<[string, string]> = [
-    ["开局", card.label],
-    ["舞台", [card.stage.location, card.stage.era].filter(Boolean).join("（") + (card.stage.era ? "）" : "")],
-    ["主角此刻", [card.protagonist.position, card.protagonist.condition].filter(Boolean).join("；")],
-    ["手里/身上", (card.protagonist.holding ?? []).join("、")],
-    ["已知", (card.protagonist.knows ?? []).join("；")],
-    ["此刻在场", cast.join("；")],
-    ["正在逼近", card.immediate_pressure],
-    ["眼前的冲突", card.first_conflict],
+    ["切入时刻", shot.when],
+    ["第一画面", shot.preview],
+    ["换来", shot.pacing_gain],
+    ["代价", shot.pacing_cost],
   ];
   return (
     <div style={{ display: "grid", gap: 6 }}>
@@ -49,15 +42,12 @@ const OpeningCard: React.FC<{ card: OpeningOption }> = ({ card }) => {
         .filter(([, value]) => value && value.trim())
         .map(([label, value]) => (
           <div key={label} style={{ display: "flex", gap: 10, fontSize: 13, lineHeight: 1.7 }}>
-            <span className="muted" style={{ flex: "none", width: 72 }}>
+            <span className="muted" style={{ flex: "none", width: 64 }}>
               {label}
             </span>
             <span>{value}</span>
           </div>
         ))}
-      <div className="muted small" style={{ lineHeight: 1.7 }}>
-        {card.scope}
-      </div>
     </div>
   );
 };
@@ -533,12 +523,12 @@ export function LiveStatePanel({
           {opening?.chosen && (
             <div>
               <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 8 }}>
-                <b style={{ fontSize: 13 }}>开局卡（t=0）</b>
+                <b style={{ fontSize: 13 }}>开局镜头（t=0）</b>
                 <Badge tone={opening.confirmed ? "good" : "warn"}>
                   {opening.confirmed ? "已确认" : "未确认"}
                 </Badge>
               </div>
-              <OpeningCard card={opening.chosen} />
+              <OpeningShotCard shot={opening.chosen} />
             </div>
           )}
         </div>

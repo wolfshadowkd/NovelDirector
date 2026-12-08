@@ -311,41 +311,33 @@ def test_protagonist_location_defaults_to_starting_location():
     assert protagonist.current_location_id == genesis.state.starting_location.location_id
 
 
-def test_card_on_stage_character_must_be_present_in_genesis():
-    """卡上写明此刻在场的配角，Genesis 必须让他 active_on_stage。"""
+def test_shot_without_cast_still_requires_protagonist_only():
+    """镜头没有在场者名单：配角不校验，主角必须在场。"""
     bible = _sample_bible()
     llm_out = _sample_llm_output()
-    card = {
-        "option_id": "A",
-        "label": "开局",
-        "stage": {"location": "钟楼顶层值守室"},
-        "on_stage": [{"name": "苏晴"}],
-    }
+    shot = {"option_id": "A", "when": "停电后第 3 分钟", "preview": "主角蹲在配电箱前。"}
 
-    # 正例：苏晴确实在场
-    build_genesis_with_validation(
-        llm_out=llm_out, bible=bible, opening_label="开局", opening_card=card
-    )
-
-    # 反例：把苏晴挪出场景
+    # 配角不在场不算矛盾——镜头里根本没写他们在场。
     for cs in llm_out.character_states:
         if cs.character_id == "c_friend":
             cs.existence = "offstage"
-    with pytest.raises(ValueError, match="苏晴"):
-        build_genesis_with_validation(
-            llm_out=llm_out, bible=bible, opening_label="开局", opening_card=card
-        )
-
-
-def test_card_character_unknown_to_bible_is_tolerated():
-    """卡上的名字在 Bible 里不存在时不硬失败——Bible 可能微调过名字。"""
-    bible = _sample_bible()
-    llm_out = _sample_llm_output()
-    card = {"label": "开局", "stage": {"location": "某处"}, "on_stage": [{"name": "没注册的路人"}]}
     genesis = build_genesis_with_validation(
-        llm_out=llm_out, bible=bible, opening_label="开局", opening_card=card
+        llm_out=llm_out,
+        bible=bible,
+        opening_label=shot["preview"],
+        opening_option_id="A",
+        opening_shot=shot,
     )
-    assert genesis.opening_label == "开局"
+    assert genesis.opening_option_id == "A"
+
+    # 主角不在场才是矛盾。
+    for cs in llm_out.character_states:
+        if cs.character_id == "c_protagonist":
+            cs.existence = "offstage"
+    with pytest.raises(ValueError, match="主角"):
+        build_genesis_with_validation(
+            llm_out=llm_out, bible=bible, opening_label=shot["preview"], opening_shot=shot
+        )
 
 
 def test_empty_inventory_manifest_status_distinction():
@@ -390,26 +382,23 @@ def test_empty_factions_manifest_status_uninitialized():
     assert m.status == "uninitialized"
 
 
-def test_build_genesis_prompt_carries_opening_card():
+def test_build_genesis_prompt_carries_opening_shot():
     sys_prompt, user_prompt = service.build_genesis_prompt(
         kernel={"title": "末世循环"},
         bible={"characters": [{"character_id": "c_protagonist", "name": "林巡"}]},
-        opening_card={
+        opening_shot={
             "option_id": "A",
-            "label": "避难所失守前夕",
-            "stage": {"location": "钟楼顶层值守室", "era": "末世第三年", "local_rules": ["宵禁后不得点灯"]},
-            "protagonist": {"position": "守着最后一台发电机", "condition": "双手冻伤"},
-            "on_stage": [{"name": "苏晴", "position": "门口", "condition": "喘着气"}],
-            "immediate_pressure": "黑雾正在漫过外墙",
-            "first_conflict": "发电机的燃料只够撑一小时",
+            "when": "停电后第 3 分钟",
+            "preview": "主角蹲在配电箱前，黑雾正从窗缝渗进来。",
+            "pacing_gain": "第一秒就在危险里。",
+            "pacing_cost": "读者还不认识主角。",
         },
     )
     assert "Genesis Builder" in sys_prompt
-    assert "开局卡就是 t=0 的全部事实" in sys_prompt
-    assert "避难所失守前夕" in user_prompt
-    assert "钟楼顶层值守室" in user_prompt
-    assert "此刻在场" in user_prompt
-    assert "苏晴" in user_prompt
+    assert "开局镜头就是 t=0 的全部事实" in sys_prompt
+    assert "停电后第 3 分钟" in user_prompt
+    assert "黑雾正从窗缝渗进来" in user_prompt
+    assert "第一幕必须真的从这一刻" in user_prompt
 
 
 @pytest.mark.asyncio
@@ -442,19 +431,16 @@ async def test_genesis_generate_and_confirm_lifecycle(client, project, session_f
 # Bible 闸门分档：reveal_plan 不该拦住 Genesis（2026-11-24 故障）
 # ---------------------------------------------------------------------------
 _OPENING_SELECTION = {
-    "opening_conditions_version": "3.0",
+    "opening_conditions_version": "4.0",
     "variation_axis": "stage",
     "options": [
         {
             "option_id": "A",
-            "label": "避难所失守前夕",
-            "stage": {"location": "钟楼顶层值守室", "era": "末世", "local_rules": []},
-            "protagonist": {"position": "在灯下修表", "condition": "疲惫", "holding": [], "knows": []},
-            "on_stage": [],
-            "immediate_pressure": "黑雾正在漫过外墙",
-            "first_conflict": "钟楼电力只剩一小时",
+            "when": "停电后第 3 分钟",
+            "preview": "主角在灯下修表，黑雾正漫过窗框。",
+            "pacing_gain": "第一秒给出危险与手艺人的对照。",
+            "pacing_cost": "读者还不认识主角。",
             "is_recommended": True,
-            "scope": "本卡即 t=0 的全部事实；卡外的人、物、信息一律视为不存在或未发生。",
         }
     ],
     "chosen_option_id": "A",

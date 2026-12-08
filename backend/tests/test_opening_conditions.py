@@ -1,11 +1,11 @@
-"""开局 t=0 提案（OpeningProposal）单元与集成测试。
+"""开局镜头（OpeningProposal）单元与集成测试。
 
 覆盖：
-1. `OpeningProposal` 的变体轴校验（stage 换舞台 / position 换处境 / 单卡手动）
-2. 提示词拼装（Kernel + 偏好 + Avoid List + 手写开局）
-3. LLM 输出自愈（坏卡丢弃、option_id 去重、推荐位收敛、轴按数据判定）
-4. `resolve_opening_option` / `render_opening_card` 的提示词投影
-5. 下游提示词（扩写 `initial_state_block`、规划 `_opening_block`）
+1. `OpeningProposal` 的结构校验（单镜头自动推荐、多镜头恰好 1 个推荐、id 去重）
+2. 提示词拼装（Kernel + 偏好 + 避免清单 + 手写开局）
+3. LLM 输出自愈（坏镜头丢弃、id 去重、推荐位收敛、超长字段按句读截断）
+4. `resolve_opening_option` / `render_opening_shot` 的提示词投影
+5. 下游提示词（扩写 `initial_state_block`、规划 `_opening_block`、架构）
 """
 
 from __future__ import annotations
@@ -14,38 +14,26 @@ import pytest
 from pydantic import ValidationError
 
 from app.schemas.opening_conditions import (
-    DEFAULT_T0_SCOPE,
-    OpeningOption,
     OpeningProposal,
-    T0Protagonist,
-    T0Stage,
+    OpeningShot,
 )
 from app.services import opening_conditions as service
 
 
-def _card(
+def _shot(
     option_id: str,
-    label: str,
-    location: str,
+    preview: str,
     *,
+    when: str = "停电后第 3 分钟",
     recommended: bool = False,
-    on_stage: list[dict] | None = None,
-) -> OpeningOption:
-    return OpeningOption(
+) -> OpeningShot:
+    return OpeningShot(
         option_id=option_id,
-        label=label,
-        stage=T0Stage(location=location, era="现代都市", local_rules=["主人问话必须答"]),
-        protagonist=T0Protagonist(
-            position="站在门厅中央",
-            condition="浑身湿透",
-            holding=["一把伞"],
-            knows=["自己是来找人的"],
-        ),
-        on_stage=on_stage or [],
-        immediate_pressure="管家正在倒数",
-        first_conflict="主人要他立刻回答一个问题",
+        when=when,
+        preview=preview,
+        pacing_gain="第一秒就在危险里，读者立刻紧张。",
+        pacing_cost="读者还不认识主角，共情要从零建立。",
         is_recommended=recommended,
-        scope=DEFAULT_T0_SCOPE,
     )
 
 
@@ -54,49 +42,26 @@ def _card(
 # ===========================================================================
 
 
-def test_stage_axis_requires_distinct_stages():
+def test_three_distinct_shots_are_accepted():
     proposal = OpeningProposal(
         variation_axis="stage",
         options=[
-            _card("A", "鬼宅", "维多利亚活体鬼宅·门厅", recommended=True),
-            _card("B", "公交", "末班公交·车厢"),
-            _card("C", "灵堂", "灵堂·守夜间"),
+            _shot("A", "主角蹲在配电箱前，黑雾正从窗缝渗进来。", recommended=True),
+            _shot("B", "主角被一声巨响掀翻在地，天花板正在塌。"),
+            _shot("C", "主角正在给一个陌生人倒茶，屋里安静得反常。"),
         ],
     )
     assert len(proposal.options) == 3
 
 
-def test_stage_axis_rejects_duplicate_stage():
-    with pytest.raises(ValidationError, match="每个候选必须落在不同舞台"):
-        OpeningProposal(
-            variation_axis="stage",
-            options=[
-                _card("A", "门厅", "诡村·门厅", recommended=True),
-                _card("B", "祠堂", "诡村·门厅"),
-            ],
-        )
+def test_shot_rejects_overlong_preview():
+    with pytest.raises(ValidationError):
+        _shot("A", "很长的画面" * 20)
 
 
-def test_position_axis_requires_same_stage():
-    proposal = OpeningProposal(
-        variation_axis="position",
-        options=[
-            _card("A", "局外闯入", "诡村·祠堂", recommended=True),
-            _card("B", "危险身份", "诡村·祠堂"),
-        ],
-    )
-    assert {o.stage.location for o in proposal.options} == {"诡村·祠堂"}
-
-
-def test_position_axis_rejects_different_stages():
-    with pytest.raises(ValidationError, match="所有候选必须共享同一舞台"):
-        OpeningProposal(
-            variation_axis="position",
-            options=[
-                _card("A", "局外闯入", "诡村·祠堂", recommended=True),
-                _card("B", "危险身份", "鬼宅·门厅"),
-            ],
-        )
+def test_single_manual_shot_is_auto_recommended():
+    proposal = OpeningProposal(variation_axis="manual", options=[_shot("A", "主角在停尸房醒来。")])
+    assert proposal.options[0].is_recommended is True
 
 
 def test_exactly_one_recommended_required():
@@ -104,17 +69,10 @@ def test_exactly_one_recommended_required():
         OpeningProposal(
             variation_axis="stage",
             options=[
-                _card("A", "鬼宅", "鬼宅·门厅", recommended=True),
-                _card("B", "公交", "公交·车厢", recommended=True),
+                _shot("A", "画面一", recommended=True),
+                _shot("B", "画面二", recommended=True),
             ],
         )
-
-
-def test_single_manual_card_is_auto_recommended():
-    proposal = OpeningProposal(
-        variation_axis="manual", options=[_card("A", "手写开局", "任意舞台")]
-    )
-    assert proposal.options[0].is_recommended is True
 
 
 def test_duplicate_option_id_is_rejected():
@@ -122,10 +80,28 @@ def test_duplicate_option_id_is_rejected():
         OpeningProposal(
             variation_axis="stage",
             options=[
-                _card("A", "鬼宅", "鬼宅·门厅", recommended=True),
-                _card("A", "公交", "公交·车厢"),
+                _shot("A", "画面一", recommended=True),
+                _shot("A", "画面二"),
             ],
         )
+
+
+def test_stage_axis_rejects_identical_previews():
+    with pytest.raises(ValidationError, match="第一画面必须不同"):
+        OpeningProposal(
+            variation_axis="stage",
+            options=[
+                _shot("A", "同一个画面", recommended=True),
+                _shot("B", "同一个画面"),
+            ],
+        )
+
+
+def test_shot_has_no_character_or_world_fields():
+    """镜头不许带人物 / 地点 / 势力字段——那是 Bible 的活，重复写只会互相打脸。"""
+    fields = set(OpeningShot.model_fields)
+    assert not fields & {"stage", "protagonist", "on_stage", "immediate_pressure", "first_conflict", "scope"}
+    assert fields == {"option_id", "when", "preview", "pacing_gain", "pacing_cost", "is_recommended"}
 
 
 # ===========================================================================
@@ -136,24 +112,24 @@ def test_duplicate_option_id_is_rejected():
 def test_build_opening_prompt_contains_kernel_and_preferences():
     system_prompt, user_prompt = service.build_opening_prompt(
         kernel={"story_premise": "惊悚幽默异世界", "protagonist_core": {"role": "外卖员"}},
-        user_preference=["开局必须落在诡村"],
+        user_preference=["第一幕必须下雨"],
         opening_style="in_medias_res",
-        avoid=["鬼宅礼仪"],
+        avoid=["鬼宅门厅"],
     )
     assert "Opening Designer" in system_prompt
-    assert "严禁给主角起名字" in system_prompt
+    assert "严禁" in system_prompt and "人物档案" in system_prompt
     assert "variation_axis" in system_prompt
     assert "惊悚幽默异世界" in user_prompt
-    assert "开局必须落在诡村" in user_prompt
-    assert "强冲突入场" in user_prompt
-    assert "- 鬼宅礼仪" in user_prompt
+    assert "第一幕必须下雨" in user_prompt
+    assert "偏强冲突" in user_prompt
+    assert "- 鬼宅门厅" in user_prompt
 
 
 def test_build_opening_prompt_switches_to_manual_template():
     system_prompt, user_prompt = service.build_opening_prompt(
         kernel={"story_premise": "测试"}, manual_opening="主角在停尸房醒来，手边有一张纸条"
     )
-    assert "作者已经写好了自己想要的开局" in system_prompt
+    assert "作者已经写了一句自己想要的开始" in system_prompt
     assert "主角在停尸房醒来" in user_prompt
 
 
@@ -162,28 +138,24 @@ def test_build_opening_prompt_switches_to_manual_template():
 # ===========================================================================
 
 
-def _raw_payload(axis: str = "stage") -> dict:
+def _raw_payload() -> dict:
     return {
-        "variation_axis": axis,
+        "variation_axis": "stage",
         "options": [
             {
                 "option_id": "A",
-                "label": "规则礼仪流",
-                "stage": {"location": "维多利亚活体鬼宅·门厅", "era": "维多利亚", "local_rules": ["主人问话必须答"]},
-                "protagonist": {"position": "门厅中央", "condition": "湿透", "holding": ["伞"], "knows": []},
-                "on_stage": [{"name": "管家", "position": "楼梯口", "condition": "面带微笑", "holding": []}],
-                "immediate_pressure": "管家在倒数",
-                "first_conflict": "必须回答主人的问题",
+                "when": "停电后第 3 分钟",
+                "preview": "主角蹲在配电箱前，黑雾正从窗缝渗进来。",
+                "pacing_gain": "第一秒就在危险里。",
+                "pacing_cost": "读者还不认识主角。",
                 "is_recommended": True,
             },
             {
                 "option_id": "B",
-                "label": "末班车播报流",
-                "stage": {"location": "末班公交·车厢", "era": "现代"},
-                "protagonist": {"position": "最后一排", "condition": "困倦"},
-                "on_stage": [],
-                "immediate_pressure": "报站声念出了不存在的站名",
-                "first_conflict": "没人敢下车",
+                "when": "午夜钟声响到一半",
+                "preview": "主角正在给陌生人倒茶，屋里安静得反常。",
+                "pacing_gain": "用日常反衬不安。",
+                "pacing_cost": "开头偏慢。",
                 "is_recommended": False,
             },
         ],
@@ -194,14 +166,12 @@ def test_normalize_opening_proposal_reads_valid_payload():
     proposal = service.normalize_opening_proposal(_raw_payload())
     assert proposal.variation_axis == "stage"
     assert len(proposal.options) == 2
-    assert proposal.options[0].stage.local_rules == ["主人问话必须答"]
-    assert proposal.options[0].on_stage[0].name == "管家"
-    assert proposal.options[0].scope == DEFAULT_T0_SCOPE
+    assert proposal.options[0].when == "停电后第 3 分钟"
 
 
-def test_normalize_opening_proposal_drops_broken_card():
+def test_normalize_opening_proposal_drops_broken_shot():
     payload = _raw_payload()
-    payload["options"].append({"option_id": "C", "label": "没有舞台"})
+    payload["options"].append({"option_id": "C", "when": "某一刻"})
     proposal = service.normalize_opening_proposal(payload)
     assert [o.option_id for o in proposal.options] == ["A", "B"]
 
@@ -213,13 +183,6 @@ def test_normalize_opening_proposal_dedupes_option_ids():
     assert [o.option_id for o in proposal.options] == ["A", "B"]
 
 
-def test_normalize_opening_proposal_trusts_data_over_declared_axis():
-    payload = _raw_payload()
-    payload["variation_axis"] = "position"  # 嘴上说同舞台，实际两个舞台
-    proposal = service.normalize_opening_proposal(payload)
-    assert proposal.variation_axis == "stage"
-
-
 def test_normalize_opening_proposal_fills_recommended_when_missing():
     payload = _raw_payload()
     for opt in payload["options"]:
@@ -229,12 +192,23 @@ def test_normalize_opening_proposal_fills_recommended_when_missing():
     assert proposal.options[0].is_recommended is True
 
 
-def test_normalize_opening_proposal_manual_keeps_single_card():
-    payload = _raw_payload()
-    proposal = service.normalize_opening_proposal(payload, manual=True)
+def test_normalize_opening_proposal_manual_keeps_single_shot():
+    proposal = service.normalize_opening_proposal(_raw_payload(), manual=True)
     assert proposal.variation_axis == "manual"
     assert len(proposal.options) == 1
     assert proposal.options[0].is_recommended is True
+
+
+def test_normalize_opening_proposal_truncates_long_preview_at_punctuation():
+    payload = _raw_payload()
+    payload["options"][0]["preview"] = (
+        "主角蹲在配电箱前，黑雾正从窗缝里一点点渗进来，"
+        "走廊尽头的灯忽明忽暗，远处传来某种东西拖过地面的声音。"
+    )
+    proposal = service.normalize_opening_proposal(payload)
+    preview = proposal.options[0].preview
+    assert len(preview) <= 60
+    assert preview.endswith(("。", "；", "，"))
 
 
 def test_normalize_opening_proposal_raises_on_garbage():
@@ -246,14 +220,17 @@ def test_normalize_opening_proposal_raises_on_garbage():
 
     with pytest.raises(HardValidationFailed) as exc_info2:
         service.normalize_opening_proposal({"options": []})
-    assert "没有一张可用的 t=0 卡" in str(exc_info2.value)
+    assert "没有一个可用的镜头" in str(exc_info2.value)
 
 
 def test_fallback_opening_proposal_is_valid():
-    fallback = service._fallback_opening_proposal({"protagonist_core": {"role": "守夜人", "primary_goal": "活到天亮"}})
+    fallback = service._fallback_opening_proposal(
+        {"protagonist_core": {"role": "守夜人", "primary_goal": "活到天亮"}}
+    )
     assert len(fallback.options) == 3
     assert sum(1 for o in fallback.options if o.is_recommended) == 1
-    assert all(o.stage.location for o in fallback.options)
+    assert all(o.preview for o in fallback.options)
+    assert len({o.pacing_gain for o in fallback.options}) == 3
 
 
 # ===========================================================================
@@ -262,34 +239,28 @@ def test_fallback_opening_proposal_is_valid():
 
 
 _SELECTION = {
-    "opening_conditions_version": "3.0",
+    "opening_conditions_version": "4.0",
     "variation_axis": "stage",
     "options": [
-        _card(
-            "A",
-            "规则礼仪流",
-            "维多利亚活体鬼宅·门厅",
-            recommended=True,
-            on_stage=[{"name": "老管家", "position": "楼梯口", "condition": "面带微笑", "holding": []}],
-        ).model_dump(mode="json"),
-        _card("B", "末班车播报流", "末班公交·车厢").model_dump(mode="json"),
+        _shot("A", "主角蹲在配电箱前，黑雾正从窗缝渗进来。", recommended=True).model_dump(mode="json"),
+        _shot("B", "主角正在给陌生人倒茶，屋里安静得反常。").model_dump(mode="json"),
     ],
     "chosen_option_id": "A",
     "confirmed": True,
 }
 
 
-def test_resolve_opening_option_reads_chosen_card():
-    card = service.resolve_opening_option(_SELECTION)
-    assert card["option_id"] == "A"
-    assert card["stage"]["location"] == "维多利亚活体鬼宅·门厅"
-    assert card["on_stage"][0]["name"] == "老管家"
+def test_resolve_opening_option_reads_chosen_shot():
+    shot = service.resolve_opening_option(_SELECTION)
+    assert shot["option_id"] == "A"
+    assert shot["preview"] == "主角蹲在配电箱前，黑雾正从窗缝渗进来。"
+    assert shot["pacing_gain"]
 
 
 def test_resolve_opening_option_falls_back_to_first():
     raw = {k: v for k, v in _SELECTION.items() if k != "chosen_option_id"}
-    card = service.resolve_opening_option(raw)
-    assert card["option_id"] == "A"
+    shot = service.resolve_opening_option(raw)
+    assert shot["option_id"] == "A"
 
 
 def test_resolve_opening_option_empty_for_nothing():
@@ -297,25 +268,22 @@ def test_resolve_opening_option_empty_for_nothing():
         assert service.resolve_opening_option(empty) == {}
 
 
-def test_render_opening_card_lists_stage_and_cast():
-    card = service.resolve_opening_option(_SELECTION)
-    block = service.render_opening_card(card)
-    assert "维多利亚活体鬼宅·门厅" in block
-    assert "主角此刻" in block
-    assert "此刻在场" in block
-    assert "老管家" in block
-    assert "卡外的人、物、信息" in block
+def test_render_opening_shot_lists_the_four_things():
+    shot = service.resolve_opening_option(_SELECTION)
+    block = service.render_opening_shot(shot)
+    assert "切入时刻" in block
+    assert "第一画面" in block
+    assert "换来的效果" in block
+    assert "付出的代价" in block
 
 
-def test_initial_state_block_projects_card():
+def test_initial_state_block_projects_shot():
     from app.services.bible_pipeline import BibleContext
 
     ctx = BibleContext(kernel={}, opening_conditions=_SELECTION)
     block = ctx.initial_state_block
-    assert "已选定的开局卡" in block
-    assert "维多利亚活体鬼宅·门厅" in block
-    assert "老管家" in block
-    assert "（）" not in block
+    assert "已选定的开局镜头" in block
+    assert "黑雾正从窗缝渗进来" in block
 
 
 def test_initial_state_block_empty_without_opening():
@@ -325,20 +293,34 @@ def test_initial_state_block_empty_without_opening():
     assert BibleContext(kernel={}, opening_conditions={}).initial_state_block == ""
 
 
-def test_opening_block_projects_card_for_planner():
+def test_opening_block_projects_shot_for_planner():
     from app.services.onboarding import _opening_block
 
     block = _opening_block(_SELECTION)
-    assert "开局卡" in block
-    assert "维多利亚活体鬼宅·门厅" in block
-    assert "卡外的人、物、信息视为尚未发生" in block
+    assert "开局镜头" in block
+    assert "黑雾正从窗缝渗进来" in block
+    assert "镜头以外的人、物、信息视为尚未发生" in block
 
 
-def test_opening_block_empty_without_card():
+def test_opening_block_empty_without_shot():
     from app.services.onboarding import _opening_block
 
     assert _opening_block(None) == ""
     assert _opening_block({}) == ""
+
+
+def test_architecture_prompt_carries_the_shot():
+    from app.services.architecture import build_architecture_prompt
+
+    prompt = build_architecture_prompt(
+        kernel={"story_premise": "末世"},
+        bible={},
+        contract=None,
+        opening=_SELECTION,
+        genesis=None,
+    )
+    assert "开局镜头" in prompt
+    assert "黑雾正从窗缝渗进来" in prompt
 
 
 # ===========================================================================
@@ -360,7 +342,7 @@ async def test_onboarding_opening_draft_endpoint(client, project):
 
 @pytest.mark.asyncio
 async def test_build_context_loads_raw_opening_from_store(client, project):
-    """`/bible/expand` 不带 opening_conditions 时要能从库里补上选中卡。"""
+    """`/bible/expand` 不带 opening_conditions 时要能从库里补上选中镜头。"""
     from app.db.session import SessionLocal
     from app.services import opening_conditions as oc
     from app.services.bible_pipeline import build_context
@@ -375,4 +357,4 @@ async def test_build_context_loads_raw_opening_from_store(client, project):
         ctx = await build_context(session, project_id, kernel={})
 
     assert ctx.opening_conditions, "库里明明有开局选择，却被当成没有"
-    assert "维多利亚活体鬼宅·门厅" in ctx.initial_state_block
+    assert "黑雾正从窗缝渗进来" in ctx.initial_state_block

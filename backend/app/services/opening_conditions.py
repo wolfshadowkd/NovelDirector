@@ -1,16 +1,16 @@
-"""开局 t=0 提案与选择（OpeningProposal）。
+"""开局镜头（OpeningProposal）—— 给出候选、存取选中的那一镜头。
 
-Step 2A：以已确认的 Kernel 为不变底座，给出 3 个**平行**的 t=0 初始局面。
+第 3 步：以已确认的 Kernel 为不变底座，给出 3 个**节奏截然不同**的开局镜头。
 
 设计要点（与 `schemas/opening_conditions.py` 的模块注释对应）：
 
-* 没有时间轴。作者选的是「先写哪场戏」，不是「故事时间轴的第几秒」。
-* 「哪些事还没发生」靠每张卡上的 `scope` 闭合声明，而不是枚举未来事件。
-* 主角不换人、不换名：卡里只出现「主角」，名字留给 Bible 阶段。
-* 变体轴自适应：创意宽泛就换舞台，创意已限定舞台就换主角处境。
+* 一个镜头只写：切入时刻 / 第一画面（≤60 字）/ 这个节奏换来什么 / 要付什么代价。
+* **不写人物、地点、规矩**——那些是 Bible 骨架的活；候选里写了，骨架就只能照抄或打脸。
+* 主角不换人：镜头里就一个「主角」，名字留给 Bible。
+* 变体轴自适应：创意宽泛就换场景，创意已限定场景就换切入时刻。
 
 选定后由 `/onboarding/opening/pack` 一次性生成 Bible 骨架 + Genesis，
-本模块只负责「给出候选」和「存取选中卡」。
+本模块只负责「给出候选」和「存取选中镜头」。
 """
 
 from __future__ import annotations
@@ -24,55 +24,46 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.errors import HardValidationFailed
 from app.db.session import fetch_one
 from app.schemas.opening_conditions import (
-    DEFAULT_T0_SCOPE,
     OpeningConditionsView,
-    OpeningOption,
     OpeningProposal,
     OpeningSelection,
-    T0Character,
-    T0Protagonist,
-    T0Stage,
+    OpeningShot,
 )
 from app.services.model_gateway import GatewayResponse, model_gateway
 from app.services.prompt_format import prune_bible_for_prompt, render_block
 
 logger = logging.getLogger("noveldirector.opening_conditions")
 
-ARTIFACT_VERSION = "3.0"
+ARTIFACT_VERSION = "4.0"
 
 # ===========================================================================
-# Step 2A: Prompts
+# 第 3 步：Prompts
 # ===========================================================================
 
 OPENING_SYSTEM_PROMPT = """\
 你是商业网络小说创作系统的开局设计师（Opening Designer）。
 
 ## 任务
-根据已确认的 Story Kernel，设计 3 个**平行**的 t=0 初始局面，供作者挑选第一幕。
-它们不是同一条时间轴上的前中后三个切点，而是**同一个主角、同一套核心机制**下的三个「第 1 秒」。
+根据已确认的 Story Kernel，设计 3 个**节奏截然不同**的开局镜头，供作者挑选「故事从第一秒让读者看到什么」。
+
+## 只写镜头，不写设定
+每个镜头只有四项：
+1. 切入时刻：故事从哪一刻开始（如「停电后第 3 分钟」「婚礼进行到一半时」）。
+2. 第一画面：读者睁眼看到的那一格，40 字以内。写得具体、可视，一句话能拍出来。
+3. 节奏优势：这个切入换来什么（读者因此获得什么）。
+4. 节奏代价：这个切入要付出什么（读者因此失去了什么）。
+
+**严禁**输出人物档案、外貌、身份设定、地点介绍、势力、道具清单、世界规则、情节大纲或后续发展。
+镜头里可以出现人与地，但只作为画面的一部分，一句带过；不许给配角起名、不许描写性格。
+主角一律写作「主角」，不给他名字。
 
 ## 铁律（违者判定无效）
-1. 只写 t=0：
-   - 只描述故事正式开始那一瞬间的画面、在场的人、眼前正在发生的第一个冲突。
-   - 严禁写后续情节，严禁出现「随后 / 接下来 / 不久之后 / 最终」这类推进句。
-   - 严禁排事件时间轴，严禁出现 M1 / M2 / 里程碑之类的编号。
-   - 卡外的人、物、信息一律视为不存在或未发生（由 scope 字段声明）。
-2. 主角不换人、不换名：
-   - 三张卡的主角是**同一个人**：身份取 protagonist_core.role，核心目标取 protagonist_core.primary_goal。
-   - **严禁给主角起名字**，一律用「主角」指代。名字要到 Bible 阶段才定。
-   - 三张卡可以改变主角此刻的处境、手里的东西、知道的信息，但不能改变他是谁。
-3. 核心机制与语气不变：
-   - 三张卡共用 Kernel 的 narrative_engine.core_mechanism 与 narrative_tone。
-   - 变的是舞台和第一冲突，不是金手指的运作方式。
-4. 配角名字只能沿用已有名字：
-   - 若 Kernel 的 creative_boundaries.must_preserve 或 story_premise 里出现了具体人名，必须原样沿用。
-   - 需要新配角时，一张卡最多新增 1 个，且必须服务于眼前的冲突。
-5. 变体轴（variation_axis）自适应：
-   - 若作者创意**没有**限定舞台（如「惊悚幽默异世界」）→ variation_axis = "stage"，三张卡落在三个不同舞台，第一冲突的类型也要不同。
-   - 若作者创意**已经**限定舞台（如「必须开局在诡村」）→ variation_axis = "position"，三张卡共用同一个 stage.location，只改变主角的初始处境与关系位置（局外闯入 / 危险身份 / 搭档背锅 之类）。
-   - 判定依据：Kernel 的 story_premise、creative_boundaries.must_preserve、以及作者的开局偏好里，是否出现明确的地点 / 时代 / 场景限定。
-6. 三张卡必须真正可比：
-   - 同一主角、同一核心机制、同一语气；差异只落在 variation_axis 指定的那一个维度上。
+1. 只写 t=0：画面只描述故事正式开始那一瞬间；禁止「随后 / 接下来 / 之后 / 最终」这类推进句，禁止时间轴与里程碑编号。
+2. 三个镜头必须**节奏不同**，而不是同一节奏换三个景：
+   - 例如：冷开场（先给一个反常画面）/ 强冲突（第一秒就在麻烦里）/ 日常被打破（先给正常再撕裂）。
+3. 同一个主角、同一套核心机制、同一语气；差异只落在「从哪一刻切入」和「怎么切入」。
+4. 若作者创意**已经**限定场景，`variation_axis` 用 "position"，三个镜头共用同一个场面，只改变切入时刻与视角位置。
+   若没有限定，`variation_axis` 用 "stage"，三个镜头落在三个不同的场景。
 
 ## 输出 JSON Schema
 只输出合法 JSON 对象（首字符为 `{`，尾字符为 `}`，禁止 Markdown 围栏或额外解释）：
@@ -82,30 +73,11 @@ OPENING_SYSTEM_PROMPT = """\
   "options": [
     {
       "option_id": "A | B | C",
-      "label": "string（20字以内，用本作具体场景定位这张卡）",
-      "stage": {
-        "location": "string（具象地名，如「维多利亚活体鬼宅·门厅」）",
-        "era": "string（时代/世界层）",
-        "local_rules": ["string（这个舞台此刻正在生效的局部规矩，2~3 条）"]
-      },
-      "protagonist": {
-        "position": "string（主角此刻在哪、以什么身份出现）",
-        "condition": "string（身体/心理/处境状态）",
-        "holding": ["string（手里/身上有什么）"],
-        "knows": ["string（此刻已经知道的事实，不含谜底）"]
-      },
-      "on_stage": [
-        {
-          "name": "string（配角名，只能沿用已有名字）",
-          "position": "string",
-          "condition": "string",
-          "holding": ["string"]
-        }
-      ],
-      "immediate_pressure": "string（此刻正在逼近的压力/倒计时）",
-      "first_conflict": "string（眼前正在发生的第一个冲突）",
-      "is_recommended": "boolean（恰好有一项为 true）",
-      "scope": "string（固定为：本卡即 t=0 的全部事实；卡外的人、物、信息一律视为不存在或未发生。）"
+      "when": "string（切入时刻，≤20 字）",
+      "preview": "string（第一画面，≤40 字）",
+      "pacing_gain": "string（节奏优势，≤40 字）",
+      "pacing_cost": "string（节奏代价，≤40 字）",
+      "is_recommended": "boolean（恰好有一项为 true）"
     }
   ]
 }
@@ -122,27 +94,27 @@ OPENING_USER_PROMPT = """\
 {{author_preference_or_none}}
 </author_preference>
 
-## 必须避开的舞台 / 冲突模式（上一次被否决，禁止重复）
+## 必须避开的镜头（上一次被否决，禁止重复同样的切入方式）
 <avoid>
 {{avoid_or_none}}
 </avoid>
 
-请输出 3 个平行的 t=0 初始局面 JSON。
+请输出 3 个节奏截然不同的开局镜头 JSON。
 """
 
 MANUAL_SYSTEM_PROMPT = """\
 你是商业网络小说创作系统的开局设计师（Opening Designer）。
 
 ## 任务
-作者已经写好了自己想要的开局。请把它**忠实地**实例化成 1 张 t=0 卡，不要改写作者的意图，
+作者已经写了一句自己想要的开始。请把它整理成 **1 个开局镜头**，不要改写作者的意图，
 也不要替作者加戏。
 
-## 铁律
-1. 只写 t=0：只描述作者那段文字里已经成立的画面、在场的人、眼前的第一个冲突。
-   严禁续写后续，严禁出现「随后 / 接下来 / 之后」这类推进句，严禁时间轴与里程碑编号。
-2. **严禁给主角起名字**，一律用「主角」指代；作者文字里出现的配角名必须原样保留。
-3. 作者没写到的细节可以补足到「能演」的程度，但不得改变舞台、主角身份与冲突方向。
-4. 输出恰好 1 个 option，is_recommended 固定为 true。
+## 规则
+1. 只写镜头四项：切入时刻 / 第一画面（≤40 字）/ 节奏优势 / 节奏代价。
+2. **严禁**补写人物档案、外貌、身份、地点介绍、势力、道具清单、世界规则、后续情节。
+3. 主角一律写作「主角」，不给他名字；作者原文里出现的人名原样保留。
+4. 作者那句话本身就是画面时，直接压缩到 40 字以内，不要扩写成剧情。
+5. 输出恰好 1 个 option，`variation_axis` 固定 "manual"，`is_recommended` 固定 true。
 
 ## 输出 JSON Schema
 只输出合法 JSON 对象（首字符为 `{`，尾字符为 `}`，禁止 Markdown 围栏或额外解释）：
@@ -152,21 +124,11 @@ MANUAL_SYSTEM_PROMPT = """\
   "options": [
     {
       "option_id": "A",
-      "label": "string（20字以内）",
-      "stage": {"location": "string", "era": "string", "local_rules": ["string"]},
-      "protagonist": {
-        "position": "string",
-        "condition": "string",
-        "holding": ["string"],
-        "knows": ["string"]
-      },
-      "on_stage": [
-        {"name": "string", "position": "string", "condition": "string", "holding": ["string"]}
-      ],
-      "immediate_pressure": "string",
-      "first_conflict": "string",
-      "is_recommended": true,
-      "scope": "string（固定为：本卡即 t=0 的全部事实；卡外的人、物、信息一律视为不存在或未发生。）"
+      "when": "string",
+      "preview": "string",
+      "pacing_gain": "string",
+      "pacing_cost": "string",
+      "is_recommended": true
     }
   ]
 }
@@ -178,23 +140,23 @@ MANUAL_USER_PROMPT = """\
 {{story_kernel_json}}
 </story_kernel>
 
-## 作者手写的开局
+## 作者写下的开局
 <manual_opening>
 {{manual_opening}}
 </manual_opening>
 
-请把它实例化成 1 张 t=0 卡 JSON。
+请把它整理成 1 个开局镜头 JSON。
 """
 
-#: 开局强度偏好。旧版讲的是「时间轴切在第几秒」，现在只影响第一幕的张力高低。
+#: 开局节奏偏好。只影响三个候选的张力高低，不再决定「时间轴第几秒」。
 OPENING_STYLE_LABELS: dict[str, str] = {
-    "auto": "由系统根据题材判断",
-    "chronological": "平缓入场：先把主角的日常与处境演出来，冲突在场景里慢慢收紧",
-    "chronological_from_zero": "平缓入场：先把主角的日常与处境演出来，冲突在场景里慢慢收紧",
-    "in_medias_res": "强冲突入场：开局第一秒就站在麻烦正中，主角必须立刻反应",
-    "crisis_in_medias_res": "强冲突入场：开局第一秒就站在麻烦正中，主角必须立刻反应",
-    "flashback": "悬念入场：开局先给一个反常的画面，让读者立刻想知道前因",
-    "flashback_suspense": "悬念入场：开局先给一个反常的画面，让读者立刻想知道为什么",
+    "auto": "由系统根据题材判断：三个镜头覆盖冷开场、强冲突、日常被打破。",
+    "chronological": "偏平缓：三个镜头都从更早的一刻切入，让读者先看见主角的日常。",
+    "chronological_from_zero": "偏平缓：三个镜头都从更早的一刻切入，让读者先看见主角的日常。",
+    "in_medias_res": "偏强冲突：三个镜头第一秒都站在麻烦正中，节奏差异在「麻烦的类型」。",
+    "crisis_in_medias_res": "偏强冲突：三个镜头第一秒都站在麻烦正中，节奏差异在「麻烦的类型」。",
+    "flashback": "偏悬念：三个镜头都先给一个说不通的画面，让读者先追问为什么。",
+    "flashback_suspense": "偏悬念：三个镜头都先给一个说不通的画面，让读者先追问为什么。",
 }
 
 
@@ -212,7 +174,7 @@ def build_opening_prompt(
     avoid: list[str] | None = None,
     manual_opening: str | None = None,
 ) -> tuple[str, str]:
-    """组装开局提案的 system / user 提示词。"""
+    """组装开局镜头的 system / user 提示词。"""
     if manual_opening and str(manual_opening).strip():
         user_text = MANUAL_USER_PROMPT.replace(
             "{{story_kernel_json}}", _ctx_block(kernel)
@@ -221,13 +183,13 @@ def build_opening_prompt(
 
     pref_parts: list[str] = []
     if opening_style and opening_style in OPENING_STYLE_LABELS:
-        pref_parts.append(f"开局强度偏好：{OPENING_STYLE_LABELS[opening_style]}")
+        pref_parts.append(f"节奏偏好：{OPENING_STYLE_LABELS[opening_style]}")
     if isinstance(user_preference, list):
         pref_parts.extend([p.strip() for p in user_preference if p and p.strip()])
     elif user_preference and str(user_preference).strip():
         pref_parts.append(str(user_preference).strip())
 
-    # Bible 只作为可选参考（新流程里 2A 通常发生在骨架之前）。
+    # Bible 只作为可选参考（新流程里第 3 步发生在骨架之前）。
     if bible:
         pref_parts.append(
             "可参考的既有设定（若与 Kernel 冲突以 Kernel 为准）：\n"
@@ -240,7 +202,7 @@ def build_opening_prompt(
         OPENING_USER_PROMPT.replace("{{story_kernel_json}}", _ctx_block(kernel))
         .replace(
             "{{author_preference_or_none}}",
-            "\n".join(pref_parts) or "无特定偏好，按题材最抓人的第一幕设计。",
+            "\n".join(pref_parts) or "无特定偏好，按题材最抓人的三种切入方式设计。",
         )
         .replace("{{avoid_or_none}}", avoid_text or "无")
     )
@@ -248,36 +210,42 @@ def build_opening_prompt(
 
 
 def _fallback_opening_proposal(kernel: Any = None) -> OpeningProposal:
-    """模型失败时的兜底：仍然给出 3 张结构完整的卡，作者可以改或重抽。"""
-    core = (kernel or {}).get("protagonist_core") if isinstance(kernel, dict) else {}
-    role = str((core or {}).get("role") or "主角").strip()
-    goal = str((core or {}).get("primary_goal") or "活下去").strip()
-    premise = str((kernel or {}).get("story_premise") or "故事开场").strip()
+    """模型失败时的兜底：仍然给出 3 个节奏不同的镜头，作者可以改或重抽。"""
 
-    def _card(oid: str, label: str, place: str, pressure: str, conflict: str) -> OpeningOption:
-        return OpeningOption(
+    def _shot(oid: str, when: str, preview: str, gain: str, cost: str) -> OpeningShot:
+        return OpeningShot(
             option_id=oid,
-            label=label,
-            stage=T0Stage(location=place, era="", local_rules=[]),
-            protagonist=T0Protagonist(
-                position=f"{role}，刚进入{place}",
-                condition="尚未弄清处境",
-                holding=[],
-                knows=[f"自己的目标：{goal}"],
-            ),
-            on_stage=[],
-            immediate_pressure=pressure,
-            first_conflict=conflict,
+            when=when,
+            preview=preview,
+            pacing_gain=gain,
+            pacing_cost=cost,
             is_recommended=(oid == "A"),
-            scope=DEFAULT_T0_SCOPE,
         )
 
     return OpeningProposal(
         variation_axis="stage",
         options=[
-            _card("A", "平缓入场", "初始据点", premise[:40] or "麻烦正在靠近", "主角先察觉到不对"),
-            _card("B", "强冲突入场", "冲突现场", "麻烦已经压到面前", "主角必须立刻做出反应"),
-            _card("C", "悬念入场", "反常场景", "一个说不通的现象", "主角发现自己解释不了眼前的事"),
+            _shot(
+                "A",
+                "故事开始的第一刻",
+                "主角睁开眼，发现自己身处一个完全陌生的地方。",
+                "第一句就抛出反常，读者立刻想知道这是哪。",
+                "读者还不认识主角，共情要从零建立。",
+            ),
+            _shot(
+                "B",
+                "麻烦已经压到面前时",
+                "主角被一声巨响惊醒，眼前的东西正朝他砸下来。",
+                "第一秒就在危险里，紧张感直接拉满。",
+                "读者只看见逃命，看不到主角是谁。",
+            ),
+            _shot(
+                "C",
+                "平静被打破的前一刻",
+                "主角正在处理一件再普通不过的日常小事。",
+                "先从日常起步，读者容易代入主角。",
+                "开头偏慢，前三章必须尽快给出第一个钩子。",
+            ),
         ],
     )
 
@@ -289,74 +257,46 @@ def _clean_text(value: Any, limit: int, default: str = "") -> str:
     return text[:limit]
 
 
-def _clean_list(value: Any, limit: int, item_limit: int = 60) -> list[str]:
-    if isinstance(value, str):
-        value = [value]
-    if not isinstance(value, list):
-        return []
-    out: list[str] = []
-    for item in value[:limit]:
-        text = _clean_text(item, item_limit)
-        if text:
-            out.append(text)
-    return out
+def _clean_short(value: Any, limit: int, default: str = "") -> str:
+    """镜头字段是短句：超长直接截到句读处，而不是硬切半个词。"""
+    text = _clean_text(value, limit * 2, default)
+    if len(text) <= limit:
+        return text
+    head = text[:limit]
+    for sep in ("。", "；", "，", "、", "！", "？"):
+        idx = head.rfind(sep)
+        if idx >= limit // 2:
+            return head[: idx + 1]
+    return head.rstrip("，、 ；") + "…"
 
 
-def _coerce_option(raw: Any, index: int) -> OpeningOption | None:
+def _coerce_option(raw: Any, index: int) -> OpeningShot | None:
     if not isinstance(raw, dict):
         return None
-    stage_raw = raw.get("stage") if isinstance(raw.get("stage"), dict) else {}
-    protagonist_raw = (
-        raw.get("protagonist") if isinstance(raw.get("protagonist"), dict) else {}
+    preview = _clean_short(
+        raw.get("preview") or raw.get("opening_scene_preview") or raw.get("label"),
+        60,
     )
-    location = _clean_text(stage_raw.get("location") or raw.get("location"), 60)
-    if not location:
+    if not preview:
         return None
-
-    on_stage: list[T0Character] = []
-    for item in (raw.get("on_stage") or [])[:6]:
-        if not isinstance(item, dict):
-            continue
-        name = _clean_text(item.get("name"), 40)
-        if not name:
-            continue
-        on_stage.append(
-            T0Character(
-                name=name,
-                position=_clean_text(item.get("position"), 120),
-                condition=_clean_text(item.get("condition"), 120),
-                holding=_clean_list(item.get("holding"), 6, 40),
-            )
-        )
-
-    return OpeningOption(
+    return OpeningShot(
         option_id=_clean_text(raw.get("option_id"), 8, chr(ord("A") + index)).upper(),
-        label=_clean_text(raw.get("label"), 40, f"开局方案 {chr(ord('A') + index)}"),
-        stage=T0Stage(
-            location=location,
-            era=_clean_text(stage_raw.get("era"), 40),
-            local_rules=_clean_list(stage_raw.get("local_rules"), 4, 60),
+        when=_clean_short(raw.get("when") or raw.get("moment"), 40),
+        preview=preview,
+        pacing_gain=_clean_short(
+            raw.get("pacing_gain") or raw.get("pacing_advantage"), 80
         ),
-        protagonist=T0Protagonist(
-            position=_clean_text(protagonist_raw.get("position"), 120),
-            condition=_clean_text(protagonist_raw.get("condition"), 120),
-            holding=_clean_list(protagonist_raw.get("holding"), 6, 40),
-            knows=_clean_list(protagonist_raw.get("knows"), 6, 80),
-        ),
-        on_stage=on_stage,
-        immediate_pressure=_clean_text(raw.get("immediate_pressure"), 160),
-        first_conflict=_clean_text(raw.get("first_conflict"), 200),
+        pacing_cost=_clean_short(raw.get("pacing_cost") or raw.get("pacing_tradeoff"), 80),
         is_recommended=bool(raw.get("is_recommended")),
-        scope=_clean_text(raw.get("scope"), 200, DEFAULT_T0_SCOPE),
     )
 
 
 def normalize_opening_proposal(
     raw_payload: Any, *, manual: bool = False
 ) -> OpeningProposal:
-    """清洗与校验模型产出的开局提案。
+    """清洗与校验模型产出的开局镜头。
 
-    宁可自愈也不整体报废：三张卡里坏掉一张，仍然把另外两张交给作者，
+    宁可自愈也不整体报废：三个镜头里坏掉一个，仍然把另外两个交给作者，
     比「重试一次再说」有用得多。
     """
     parsed = raw_payload
@@ -372,16 +312,16 @@ def normalize_opening_proposal(
         try:
             parsed = json.loads(text)
         except Exception:
-            raise HardValidationFailed("开局提案: 模型返回内容不是合法 JSON，请点击重试")
+            raise HardValidationFailed("开局镜头: 模型返回内容不是合法 JSON，请点击重试")
 
     if not isinstance(parsed, dict):
-        raise HardValidationFailed("开局提案: 模型返回内容不是 JSON 对象，请点击重试")
+        raise HardValidationFailed("开局镜头: 模型返回内容不是 JSON 对象，请点击重试")
 
     raw_options = parsed.get("options")
     if isinstance(raw_options, dict):
         raw_options = [raw_options]
     if not isinstance(raw_options, list):
-        raise HardValidationFailed("开局提案: 缺少 options 列表，请点击重试")
+        raise HardValidationFailed("开局镜头: 缺少 options 列表，请点击重试")
 
     options = [
         opt
@@ -389,9 +329,9 @@ def normalize_opening_proposal(
         if (opt := _coerce_option(item, idx)) is not None
     ]
     if not options:
-        raise HardValidationFailed("开局提案: 没有一张可用的 t=0 卡，请点击重试")
+        raise HardValidationFailed("开局镜头: 没有一个可用的镜头，请点击重试")
 
-    # option_id 去重：模型偶尔三张都写 A。
+    # option_id 去重：模型偶尔三个都写 A。
     seen: set[str] = set()
     for idx, opt in enumerate(options):
         if not opt.option_id or opt.option_id in seen:
@@ -403,7 +343,7 @@ def normalize_opening_proposal(
         options[0].is_recommended = True
         return OpeningProposal(variation_axis="manual", options=options)
 
-    # 推荐位：恰好一个。模型给了多个就保留第一个，一个都没给就默认第一张。
+    # 推荐位：恰好一个。模型给了多个就保留第一个，一个都没给就默认第一个。
     recommended = [opt for opt in options if opt.is_recommended]
     if not recommended:
         options[0].is_recommended = True
@@ -412,15 +352,8 @@ def normalize_opening_proposal(
             opt.is_recommended = opt is recommended[0]
 
     declared = str(parsed.get("variation_axis") or "").strip()
-    locations = [opt.stage.location.strip() for opt in options]
-    if declared == "position" and len(set(locations)) != 1:
-        # 模型嘴上说「同舞台」，实际给了不同舞台 → 按数据说话。
-        declared = "stage"
-    elif declared == "stage" and len(set(locations)) != len(locations):
-        declared = "position"
     if declared not in {"stage", "position"}:
-        declared = "stage" if len(set(locations)) == len(locations) else "position"
-
+        declared = "stage"
     return OpeningProposal(variation_axis=declared, options=options)  # type: ignore[arg-type]
 
 
@@ -450,7 +383,7 @@ async def propose_opening_options(
     manual_opening: str | None = None,
     user_id: str | None = None,
 ) -> dict[str, Any]:
-    """生成 3 个平行 t=0 候选（或把作者手写的开局实例化成 1 张卡）。**不落库**。"""
+    """给出 3 个节奏不同的开局镜头（或把作者那一句整理成 1 个镜头）。**不落库**。"""
     is_manual = bool(manual_opening and str(manual_opening).strip())
     resolved_style = opening_style or await _load_opening_style(session, project_id)
 
@@ -465,7 +398,7 @@ async def propose_opening_options(
 
     response: GatewayResponse | None = await model_gateway.chat_completion(
         node="opening_options",
-        task_name="设计开局候选" if not is_manual else "实例化作者的开局",
+        task_name="设计开局镜头" if not is_manual else "整理作者的开局",
         messages=[
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
@@ -473,13 +406,13 @@ async def propose_opening_options(
         session=session,
         user_id=user_id,
         prompt_template="opening_options",
-        prompt_version="v3",
-        temperature=0.8,
-        max_tokens=8192,
+        prompt_version="v4",
+        temperature=0.85,
+        max_tokens=2048,
         response_format={"type": "json_object"},
     )
     if not response:
-        raise HardValidationFailed("开局提案: 模型未返回任何响应，请点击重试")
+        raise HardValidationFailed("开局镜头: 模型未返回任何响应，请点击重试")
 
     if response.provider == "fake":
         proposal = _fallback_opening_proposal(kernel)
@@ -490,7 +423,7 @@ async def propose_opening_options(
         source = "fallback"
     else:
         if not response.content and not response.parsed_json:
-            raise HardValidationFailed("开局提案: 模型返回为空，请点击重试")
+            raise HardValidationFailed("开局镜头: 模型返回为空，请点击重试")
         proposal = normalize_opening_proposal(
             response.parsed_json or response.content, manual=is_manual
         )
@@ -504,14 +437,14 @@ async def propose_opening_options(
 
 
 # ===========================================================================
-# 选中卡的存取
+# 选中镜头的存取
 # ===========================================================================
 
 
 def resolve_opening_option(document: Any) -> dict[str, Any]:
-    """取出「作者选中的那张 t=0 卡」。返回空字典表示没有可用开局。
+    """取出「作者选中的那个开局镜头」。返回空字典表示还没选开局。
 
-    下游（扩写提示词、章节规划）只认这一份：卡外的人、物、信息一律视为不存在。
+    下游（Bible 骨架、扩写提示词、章节规划）只认这一份。
     """
     doc = document
     if hasattr(doc, "model_dump"):
@@ -530,85 +463,42 @@ def resolve_opening_option(document: Any) -> dict[str, Any]:
     if chosen is None:
         chosen = options[0]
 
-    stage = chosen.get("stage") if isinstance(chosen.get("stage"), dict) else {}
-    protagonist = (
-        chosen.get("protagonist") if isinstance(chosen.get("protagonist"), dict) else {}
-    )
     return {
         "option_id": str(chosen.get("option_id") or "").strip(),
-        "label": str(chosen.get("label") or "").strip(),
-        "stage": stage,
-        "protagonist": protagonist,
-        "on_stage": [c for c in (chosen.get("on_stage") or []) if isinstance(c, dict)],
-        "immediate_pressure": str(chosen.get("immediate_pressure") or "").strip(),
-        "first_conflict": str(chosen.get("first_conflict") or "").strip(),
-        "scope": str(chosen.get("scope") or DEFAULT_T0_SCOPE).strip(),
+        "when": str(chosen.get("when") or "").strip(),
+        "preview": str(chosen.get("preview") or "").strip(),
+        "pacing_gain": str(chosen.get("pacing_gain") or "").strip(),
+        "pacing_cost": str(chosen.get("pacing_cost") or "").strip(),
+        "manual_opening": str(doc.get("manual_opening") or "").strip(),
     }
 
 
-def render_opening_card(card: dict[str, Any]) -> str:
-    """把一张 t=0 卡渲染成给模型读的文本块。下游提示词共用这一份。"""
-    if not isinstance(card, dict) or not card:
-        return "- （没有开局卡：按 Kernel 自行判断第一幕，但只写 t=0 这一刻）"
+def render_opening_shot(shot: dict[str, Any]) -> str:
+    """把选中的开局镜头渲染成给模型读的文本块。下游提示词共用这一份。"""
+    if not isinstance(shot, dict) or not shot:
+        return "- （没有开局镜头：按 Kernel 自行判断第一幕，但只写故事开始那一刻）"
 
-    stage = card.get("stage") if isinstance(card.get("stage"), dict) else {}
-    protagonist = card.get("protagonist") if isinstance(card.get("protagonist"), dict) else {}
     lines: list[str] = []
+    when = str(shot.get("when") or "").strip()
+    preview = str(shot.get("preview") or "").strip()
+    if when:
+        lines.append(f"- 切入时刻：{when}")
+    if preview:
+        lines.append(f"- 第一画面：{preview}")
+    gain = str(shot.get("pacing_gain") or "").strip()
+    cost = str(shot.get("pacing_cost") or "").strip()
+    if gain:
+        lines.append(f"- 这个切入想换来的效果：{gain}")
+    if cost:
+        lines.append(f"- 这个切入要付出的代价：{cost}")
+    manual = str(shot.get("manual_opening") or "").strip()
+    if manual:
+        lines.append(f"- 作者原话：{manual}")
 
-    label = str(card.get("label") or "").strip()
-    if label:
-        lines.append(f"- 开局卡：「{label}」")
-    location = str(stage.get("location") or "").strip()
-    if location:
-        era = str(stage.get("era") or "").strip()
-        lines.append(f"- 舞台：{location}" + (f"（{era}）" if era else ""))
-    rules = [str(r).strip() for r in (stage.get("local_rules") or []) if str(r).strip()]
-    if rules:
-        lines.append("- 此刻生效的局部规矩：\n" + "\n".join(f"  - {r}" for r in rules))
-
-    def _protagonist_line() -> str:
-        parts = [
-            str(protagonist.get(k) or "").strip()
-            for k in ("position", "condition")
-            if str(protagonist.get(k) or "").strip()
-        ]
-        holding = [str(h).strip() for h in (protagonist.get("holding") or []) if str(h).strip()]
-        knows = [str(k).strip() for k in (protagonist.get("knows") or []) if str(k).strip()]
-        text = "- 主角此刻：" + ("；".join(parts) or "在场")
-        if holding:
-            text += "。手里/身上：" + "、".join(holding)
-        if knows:
-            text += "。已知：" + "；".join(knows)
-        return text
-
-    lines.append(_protagonist_line())
-
-    on_stage = [c for c in (card.get("on_stage") or []) if isinstance(c, dict)]
-    if on_stage:
-        bullets: list[str] = []
-        for char in on_stage:
-            name = str(char.get("name") or "").strip()
-            if not name:
-                continue
-            detail = "；".join(
-                str(char.get(k) or "").strip()
-                for k in ("position", "condition")
-                if str(char.get(k) or "").strip()
-            )
-            bullets.append(f"  - {name}" + (f"：{detail}" if detail else ""))
-        if bullets:
-            lines.append("- 此刻在场（必须出现在 character_states 且为 active_on_stage）：\n" + "\n".join(bullets))
-
-    pressure = str(card.get("immediate_pressure") or "").strip()
-    if pressure:
-        lines.append(f"- 正在逼近的压力：{pressure}")
-    conflict = str(card.get("first_conflict") or "").strip()
-    if conflict:
-        lines.append(f"- 眼前的第一个冲突：{conflict}")
-
-    scope = str(card.get("scope") or DEFAULT_T0_SCOPE).strip()
-    if scope:
-        lines.append(f"- 边界声明：{scope}")
+    lines.append(
+        "- 边界：第一幕必须真的从这一刻、这一格画面起势；画面里出现的人与地，"
+        "请你给正式名字与身份；画面里没有的东西，此刻一律还没发生。"
+    )
     return "\n".join(lines)
 
 
@@ -621,12 +511,17 @@ def validate_selection(raw: Any) -> tuple[OpeningSelection, list[dict[str, str]]
 
     problems: list[dict[str, str]] = []
     if not selection.options:
-        problems.append({"field": "options", "issue": "没有任何开局候选"})
+        problems.append({"field": "options", "issue": "没有任何开局镜头"})
     elif not selection.chosen_option_id:
         selection.chosen_option_id = selection.options[0].option_id
     elif selection.chosen() is None:
         selection.chosen_option_id = selection.options[0].option_id
     return selection, problems
+
+
+# ===========================================================================
+# 落库与读取
+# ===========================================================================
 
 
 async def write_selection(

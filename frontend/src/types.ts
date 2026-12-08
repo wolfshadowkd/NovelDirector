@@ -1726,71 +1726,48 @@ export interface SandboxDesignResult {
 }
 
 // ---------------------------------------------------------------------------
-// Opening（Step 3）：平行的 t=0 开局
+// Opening（第 3 步）：开局镜头
 // ---------------------------------------------------------------------------
 // 字段名与后端 `app/schemas/opening_conditions.py` 一一对应。
 //
-// 三张卡不是同一条时间轴上的三个切点，而是**同一个主角、同一套核心机制**下
-// 的三个「第 1 秒」：只写那一刻的画面、在场的人、眼前的第一个冲突，不写后续。
+// 一个镜头只回答「故事从哪一刻、以什么画面开始」：
+//   when        切入时刻
+//   preview     第一画面（≤60 字）
+//   pacing_gain 这个节奏换来什么 / pacing_cost 要付什么代价
 //
-// 没有时间轴之后，「哪些事还没发生」靠卡上的 `scope` 声明：卡外的人、物、
-// 信息一律视为不存在或未发生。Genesis 侧再用「在场一致性」校验兜住这一点。
-//
-// 选中后一次请求生成开局包（Bible 骨架 + Genesis），落库仍是分开的三份：
-//   Bible → bibles / bible_*      Genesis → projects.genesis      卡 → projects.opening_conditions
+// 镜头里**没有**人物、地点、规矩字段——那是 Bible 骨架的活。候选里写了，
+// 骨架就只能照抄或跟它打脸。选定后一次请求生成开局包（Bible 骨架 + Genesis），
+// 落库仍是分开的三份：
+//   Bible → bibles / bible_*      Genesis → projects.genesis      镜头 → projects.opening_conditions
 
-/** 三张卡沿哪条轴变化：换舞台 / 同一舞台换处境 / 作者手写。 */
 export type OpeningVariationAxis = "stage" | "position" | "manual";
 
-export interface T0Stage {
-  /** 具象地名，如「维多利亚活体鬼宅·门厅」。 */
-  location: string;
-  /** 时代 / 世界层。 */
-  era: string;
-  /** 这个舞台此刻正在生效的局部规矩。 */
-  local_rules: string[];
-}
-
-/** 主角此刻的处境。**没有名字**：名字要到 Bible 阶段才定。 */
-export interface T0Protagonist {
-  position: string;
-  condition: string;
-  holding: string[];
-  knows: string[];
-}
-
-export interface T0Character {
-  name: string;
-  position: string;
-  condition: string;
-  holding: string[];
-}
-
-export interface OpeningOption {
+export interface OpeningShot {
   option_id: string;
-  label: string;
-  stage: T0Stage;
-  protagonist: T0Protagonist;
-  on_stage: T0Character[];
-  immediate_pressure: string;
-  first_conflict: string;
+  /** 切入时刻，如「停电后第 3 分钟」。 */
+  when: string;
+  /** 第一画面，≤60 字。 */
+  preview: string;
+  /** 这个节奏换来什么。 */
+  pacing_gain: string;
+  /** 这个节奏要付什么代价。 */
+  pacing_cost: string;
   is_recommended: boolean;
-  /** 闭合声明：本卡即 t=0 的全部事实，卡外一律视为未发生。 */
-  scope: string;
 }
 
 export interface OpeningProposal {
   opening_conditions_version?: string;
   variation_axis: OpeningVariationAxis;
-  options: OpeningOption[];
+  options: OpeningShot[];
 }
 
-/** 落 `projects.opening_conditions` 的那一份：候选 + 选中项 + 是否确认。 */
+/** 落 `projects.opening_conditions` 的那一份：镜头 + 选中项 + 是否确认。 */
 export interface OpeningSelection {
   opening_conditions_version?: string;
   variation_axis: OpeningVariationAxis;
-  options: OpeningOption[];
+  options: OpeningShot[];
   chosen_option_id: string;
+  /** 作者自己写的那一句；走手写入口时非空。 */
   manual_opening: string;
   confirmed: boolean;
 }
@@ -1803,14 +1780,14 @@ export interface OpeningProposalResponse {
 }
 
 /**
- * `POST /opening/pack` 的返回：Bible 骨架 + Genesis + 选中的卡。
+ * `POST /opening/pack` 的返回：Bible 骨架 + Genesis + 选中的镜头。
  *
  * 三份都是服务端已经落库的形状，前端直接存进草稿、接着走后面的门。
  */
 export interface OpeningPackResult {
   step: "opening";
   selection: OpeningSelection;
-  chosen: OpeningOption;
+  chosen: OpeningShot;
   bible: Record<string, unknown>;
   bible_lifecycle?: string | null;
   bible_problems: string[];
@@ -1822,7 +1799,7 @@ export interface OpeningPackResult {
 /** `GET /opening`：已落库的那一份。`chosen === null` 表示还没选开局。 */
 export interface OpeningView {
   selection: OpeningSelection | null;
-  chosen: OpeningOption | null;
+  chosen: OpeningShot | null;
   confirmed: boolean;
 }
 

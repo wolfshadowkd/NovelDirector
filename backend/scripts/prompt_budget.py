@@ -130,19 +130,16 @@ CONTRACT = {
 }
 
 OPENING = {
-    "opening_conditions_version": "3.0",
+    "opening_conditions_version": "4.0",
     "variation_axis": "stage",
     "options": [
         {
             "option_id": "A",
-            "label": "停电后的避难所",
-            "stage": {"location": "三号避难所·配电间", "era": "末世", "local_rules": ["停电后不得点明火"]},
-            "protagonist": {"position": "蹲在配电箱前", "condition": "手上全是机油", "holding": ["扳手"], "knows": ["备用电源只够一小时"]},
-            "on_stage": [{"name": "苏晚", "position": "门口", "condition": "警觉", "holding": []}],
-            "immediate_pressure": "黑雾正从通风口渗进来",
-            "first_conflict": "要么现在修好电，要么所有人摸黑",
+            "when": "停电后第 3 分钟",
+            "preview": "主角蹲在配电箱前，黑雾正从窗缝渗进来。",
+            "pacing_gain": "第一秒就在危险里，读者立刻紧张。",
+            "pacing_cost": "读者还不认识主角，共情要从零建立。",
             "is_recommended": True,
-            "scope": "本卡即 t=0 的全部事实；卡外的人、物、信息一律视为不存在或未发生。",
         }
     ],
     "chosen_option_id": "A",
@@ -282,7 +279,7 @@ def collect() -> dict[str, dict[str, object]]:
         "genesis",
         lambda: (
             GENESIS_SYSTEM_PROMPT,
-            build_genesis_prompt(kernel=KERNEL, bible=BIBLE, opening_card=OPENING["options"][0])[1],
+            build_genesis_prompt(kernel=KERNEL, bible=BIBLE, opening_shot=OPENING["options"][0])[1],
         ),
     )
 

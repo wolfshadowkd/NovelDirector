@@ -1068,7 +1068,7 @@ export const api = {
   generateOpeningPack: (
     projectId: string,
     payload: {
-      option?: import("./types").OpeningOption | null;
+      option?: import("./types").OpeningShot | null;
       manual_opening?: string | null;
       kernel?: Record<string, unknown> | null;
       opening_style?: string | null;

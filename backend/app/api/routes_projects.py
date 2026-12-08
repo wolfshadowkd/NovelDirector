@@ -667,7 +667,7 @@ async def generate_genesis_draft(
     result = await genesis_service.compile_genesis(
         kernel=kernel,
         bible=bible,
-        opening_card=card,
+        opening_shot=card,
         project_id=project_id,
         session=session,
         user_id=str(user["id"]),
