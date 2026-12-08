@@ -358,3 +358,114 @@ async def test_build_context_loads_raw_opening_from_store(client, project):
 
     assert ctx.opening_conditions, "库里明明有开局选择，却被当成没有"
     assert "黑雾正从窗缝渗进来" in ctx.initial_state_block
+
+
+# ===========================================================================
+# 6. 主角身份固定（Kernel 定身份，Bible 只定名字）
+# ===========================================================================
+
+
+_KERNEL_CORE = {
+    "protagonist_core": {
+        "role": "钟楼守夜人",
+        "primary_goal": "找回妹妹",
+        "stakes": "失败则忘记妹妹的名字",
+    }
+}
+
+
+def test_protagonist_core_is_built_from_kernel():
+    from app.schemas.opening_conditions import build_protagonist_core
+
+    core = build_protagonist_core(_KERNEL_CORE)
+    assert core is not None
+    assert core.role == "钟楼守夜人"
+    assert core.primary_goal == "找回妹妹"
+    assert core.name == ""
+
+
+def test_protagonist_core_empty_without_kernel_identity():
+    from app.schemas.opening_conditions import build_protagonist_core
+
+    assert build_protagonist_core({}) is None
+    assert build_protagonist_core({"protagonist_core": {"role": ""}}) is None
+
+
+def test_protagonist_text_marks_identity_as_immutable():
+    from app.schemas.opening_conditions import build_protagonist_core
+    from app.services import protagonist_core as pc
+
+    block = pc.protagonist_text(build_protagonist_core(_KERNEL_CORE))
+    assert "Kernel 已定，不可改写" in block
+    assert "钟楼守夜人" in block
+    assert "不得更改" in block
+    # 新增配角仍允许模型自由命名
+    assert "由你自由命名与设定" in block
+
+
+def test_identity_rewrite_is_rejected():
+    from app.schemas.opening_conditions import build_protagonist_core
+    from app.services import protagonist_core as pc
+
+    core = build_protagonist_core(_KERNEL_CORE)
+    rewritten = {
+        "characters": [
+            {"character_id": "char_mc", "name": "林澈", "role_tier": "protagonist",
+             "public_identity": "废土拾荒者"}
+        ]
+    }
+    problems = pc.protagonist_identity_problems(rewritten, core)
+    assert problems and "拾荒者" in problems[0]
+
+
+def test_identity_kept_with_detail_is_accepted():
+    from app.schemas.opening_conditions import build_protagonist_core
+    from app.services import protagonist_core as pc
+
+    core = build_protagonist_core(_KERNEL_CORE)
+    kept = {
+        "characters": [
+            {"character_id": "char_mc", "name": "林澈", "role_tier": "protagonist",
+             "public_identity": "钟楼守夜人，夜里替全城守那口停摆的钟"}
+        ]
+    }
+    assert pc.protagonist_identity_problems(kept, core) == []
+
+
+def test_missing_protagonist_is_rejected():
+    from app.schemas.opening_conditions import build_protagonist_core
+    from app.services import protagonist_core as pc
+
+    core = build_protagonist_core(_KERNEL_CORE)
+    problems = pc.protagonist_identity_problems({"characters": []}, core)
+    assert problems and "没有主角" in problems[0]
+
+
+def test_new_side_character_is_not_checked():
+    """镜头里新增的配角不在保护范围：Bible 自由命名。"""
+    from app.schemas.opening_conditions import build_protagonist_core
+    from app.services import protagonist_core as pc
+
+    core = build_protagonist_core(_KERNEL_CORE)
+    bible = {
+        "characters": [
+            {"character_id": "char_mc", "name": "林澈", "role_tier": "protagonist",
+             "public_identity": "钟楼守夜人"},
+            {"character_id": "char_butler", "name": "老周", "role_tier": "supporting",
+             "public_identity": "钟楼看守"},
+        ]
+    }
+    assert pc.protagonist_identity_problems(bible, core) == []
+
+
+def test_name_is_filled_from_bible():
+    from app.schemas.opening_conditions import build_protagonist_core, fill_protagonist_name
+
+    core = build_protagonist_core(_KERNEL_CORE)
+    filled = fill_protagonist_name(
+        core,
+        {"characters": [{"character_id": "char_mc", "name": "林澈", "role_tier": "protagonist"}]},
+    )
+    assert filled is not None and filled.name == "林澈"
+    # 身份仍来自 Kernel，不被 Bible 覆盖
+    assert filled.role == "钟楼守夜人"

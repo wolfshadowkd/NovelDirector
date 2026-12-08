@@ -478,10 +478,13 @@ async def build_opening_pack(
     from app.services import bible as bible_service
     from app.services import bible_pipeline
     from app.schemas.opening_conditions import (
+        build_protagonist_core,
+        fill_protagonist_name,
         OpeningProposal,
         OpeningSelection,
         OpeningShot,
     )
+    from app.services import protagonist_core as protagonist_service
 
     if not kernel:
         current = await kernel_service.current_kernel(session, project_id)
@@ -515,6 +518,10 @@ async def build_opening_pack(
     shot_dict["manual_opening"] = manual_text
     shot_block = opening_service.render_opening_shot(shot_dict)
 
+    # 主角身份在 Kernel 定，Bible 只定名字与外形——不把「身份」交给骨架重新创作。
+    core = build_protagonist_core(kernel)
+    core_block = protagonist_service.protagonist_text(core)
+
     # 1. Bible 骨架：把开局镜头当作硬约束喂进去——镜头里出现的人与地，骨架必须承接。
     ctx = await bible_pipeline.build_context(
         session,
@@ -523,16 +530,32 @@ async def build_opening_pack(
         constraints=(
             "## 开局镜头（Bible 骨架必须承接这一幕）\n"
             + shot_block
-            + "\n- 主角的名字、身份、外形在这里定；镜头里只写「主角」，你负责给他一个名字。\n"
+            + "\n- 镜头里只写「主角」：他是上面 Kernel 里那个人，你只负责给他起名字、写外形与性格细节。\n"
             + "- 镜头里出现的配角，你负责给他们正式名字与身份，并作为 Bible 角色存在。\n"
             + "- 镜头所在的场景必须作为 Bible 地点存在。\n"
             + "- 镜头没提到的人、物、势力、规矩都不必为了填满骨架而编：只写这个故事真正需要的。\n"
+            + ("\n" + core_block + "\n" if core_block else "")
         ),
     )
     aggregate, bible_problems = await bible_pipeline.generate_bible(
         session, project_id, ctx, user_id=user_id, blueprint_only=True
     )
-    bible_document = bible_service.normalize_bible(aggregate.to_legacy_dict())
+    # 下游（身份校验、Genesis、落库）一律用 dict：`build_context` / `skeleton_only`
+    # 读的都是字典形状，模型对象传进去会被当成"没有"。
+    bible_document = bible_service.normalize_bible(aggregate.to_legacy_dict()).model_dump(
+        mode="json"
+    )
+
+    # 骨架可能把主角换成了别人。身份与目标是作者在第 2 步确认过的东西，
+    # 这里不接受模型改写——驳回比让作者在第 5 步发现人不对要好。
+    identity_problems = protagonist_service.protagonist_identity_problems(
+        bible_document, core
+    )
+    if identity_problems:
+        raise HardValidationFailed(
+            "故事圣经把主角身份改写了：" + "；".join(identity_problems),
+            details={"field": "characters", "problems": identity_problems},
+        )
 
     # 2. Genesis：照着刚立起来的骨架推 t=0 状态。
     genesis_result = await genesis_service.compile_genesis(
@@ -552,6 +575,7 @@ async def build_opening_pack(
         options=[shot],
         chosen_option_id=shot.option_id,
         manual_opening=manual_text,
+        protagonist=fill_protagonist_name(core, bible_document),
         confirmed=True,
     )
     async with transaction(session):

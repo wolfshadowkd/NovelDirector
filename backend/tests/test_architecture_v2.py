@@ -15,13 +15,15 @@ from __future__ import annotations
 
 import json
 import uuid
+from types import SimpleNamespace
 from typing import ClassVar
 
 import pytest
 from sqlalchemy import text
 
 from app.core.errors import Conflict, NotFound
-from app.db.session import fetch_all, fetch_one
+from app.db.session import SessionLocal, fetch_all, fetch_one
+from app.services import bible_pipeline, bible_store
 from app.services.arch_v2 import (
     authority,
     documents,
@@ -577,16 +579,77 @@ def _t0_shot() -> dict:
     }
 
 
+_REAL_GENERATE_BIBLE = bible_pipeline.generate_bible
+
+
+def _pack_characters() -> list:
+    from app.schemas.bible_v3 import BibleCharacter
+
+    return [
+        BibleCharacter(
+            character_id="char_mc",
+            name="林澈",
+            role_tier="protagonist",
+            gender="男",
+            age="27",
+            public_identity="钟楼守夜人",
+            core_contrast="怕黑却守了三年夜班",
+            baseline_goal="找回妹妹",
+            narrative_value="整本书都围着他找妹妹展开",
+        ),
+        BibleCharacter(
+            character_id="char_butler",
+            name="老周",
+            role_tier="supporting",
+            gender="男",
+            age="60",
+            public_identity="钟楼看守",
+            core_contrast="嘴硬心软",
+            baseline_goal="守着钟楼",
+            narrative_value="给开局提供可互动的人",
+        ),
+    ]
+
+
+def _with_characters(identity: str = "钟楼守夜人"):
+    """测试库 fake provider 给不出骨架 JSON：把「模型那一半」换成一份可用的骨架。
+
+    流水线的另一半（提示词拼装、身份校验、落库）仍然走真实代码。
+    只在 characters 还是空的时候填，避免外层的 patch 在后续调用里再填一遍。
+    """
+
+    # patch 之后同一个模块里的名字会被换掉，所以要在 patch 之前拿到真函数。
+    real_generate = _REAL_GENERATE_BIBLE
+
+    async def _generate(session, pid, ctx, **kwargs):
+        await real_generate(session, pid, ctx, **kwargs)
+        aggregate = await bible_store.get_working_bible(session, pid)
+        if aggregate is not None and not aggregate.characters:
+            chars = _pack_characters()
+            chars[0].public_identity = identity
+            await bible_store.replace_module(
+                session, aggregate.id, "characters", chars, status="blueprint"
+            )
+            await session.commit()
+            aggregate = await bible_store.get_working_bible(session, pid)
+        return aggregate, []
+
+    return _generate
+
+
 @pytest.mark.asyncio
 async def test_opening_pack_builds_bible_and_genesis_together(client, project, session_factory):
-    """选定一张 t=0 卡后，一次生成开局包：Bible 骨架 + Genesis + 选中卡一起落库。"""
+    """选定一个开局镜头后，一次生成开局包：Bible 骨架 + Genesis + 选中镜头一起落库。"""
+    import unittest.mock as mock
+
+    from app.services import bible_pipeline as bp
+
     project_id = project["project"]["id"]
     base = f"/api/projects/{project_id}/architecture"
-
     await client.post(f"{base}/onboarding/kernel/confirm", json={"kernel": _kernel()})
-    res = await client.post(
-        f"{base}/onboarding/opening/pack", json={"option": _t0_shot()}
-    )
+
+    with mock.patch.object(bp, "generate_bible", _with_characters()):
+        res = await client.post(f"{base}/onboarding/opening/pack", json={"option": _t0_shot()})
     assert res.status_code == 200, res.text
     body = res.json()
     assert body["chosen"]["option_id"] == "A"
@@ -603,7 +666,53 @@ async def test_opening_pack_builds_bible_and_genesis_together(client, project, s
         )
     opening = stored["opening_conditions"]
     assert isinstance(opening, dict) and opening["chosen_option_id"] == "A"
-    assert stored["genesis"]["opening_label"] == "主角蹲在配电箱前，黑雾正从窗缝渗进来。"
+    assert opening["protagonist"]["role"] == "钟楼守夜人"
+    assert stored["genesis"]["opening_option_id"] == "A"
+
+
+@pytest.mark.asyncio
+async def test_opening_pack_locks_protagonist_identity_from_kernel(client, project, session_factory):
+    """主角身份以 Kernel 为准：开局包里要带上是 Kernel 那个人，名字来自 Bible。"""
+    from app.services import bible_pipeline
+
+    onboarding = SimpleNamespace(bible_pipeline=bible_pipeline)
+
+    project_id = project["project"]["id"]
+    base = f"/api/projects/{project_id}/architecture"
+    await client.post(f"{base}/onboarding/kernel/confirm", json={"kernel": _kernel()})
+
+    import unittest.mock as mock
+
+    with mock.patch.object(onboarding.bible_pipeline, "generate_bible", _with_characters()):
+        res = await client.post(f"{base}/onboarding/opening/pack", json={"option": _t0_shot()})
+    assert res.status_code == 200, res.text
+    core = res.json()["selection"]["protagonist"]
+    assert core["role"] == "钟楼守夜人"
+    assert core["primary_goal"] == "找回妹妹"
+    assert core["stakes"]
+    # 名字是 Bible 的产出，必须与骨架里的主角一致
+    assert core["name"] == "林澈"
+
+
+@pytest.mark.asyncio
+async def test_opening_pack_rejects_rewritten_protagonist(client, project):
+    """骨架把主角换成别人时必须驳回，而不是拿一份「换人」的圣经往下走。"""
+    import unittest.mock as mock
+
+    from app.services import bible_pipeline
+
+    onboarding = SimpleNamespace(bible_pipeline=bible_pipeline)
+
+    project_id = project["project"]["id"]
+    base = f"/api/projects/{project_id}/architecture"
+    await client.post(f"{base}/onboarding/kernel/confirm", json={"kernel": _kernel()})
+
+    with mock.patch.object(
+        onboarding.bible_pipeline, "generate_bible", _with_characters("废土拾荒者")
+    ):
+        res = await client.post(f"{base}/onboarding/opening/pack", json={"option": _t0_shot()})
+    assert res.status_code == 422, res.text
+    assert "主角身份被改写" in res.json()["error"]["message"]
 
 
 @pytest.mark.asyncio

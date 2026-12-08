@@ -29,6 +29,12 @@
 * 选中的镜头 / 作者原话 → `projects.opening_conditions`
 
 不新增任何数据结构。
+
+## 主角身份在 Kernel 里就定了
+
+镜头只有画面，主角是谁由 Kernel 的 `protagonist_core.role` 决定——Bible 骨架
+只负责给这个人起一个名字、写外形，**不得重新定义他的身份**。开局包里会落地
+一次校验（`protagonist_core.py`），身份被换掉直接驳回。
 """
 
 from __future__ import annotations
@@ -57,6 +63,18 @@ class OpeningShot(BaseModel):
     #: 这个节奏要付什么代价（例如「读者还不认识任何人，全靠画面硬拉」）。
     pacing_cost: str = Field(default="", max_length=80)
     is_recommended: bool = False
+
+
+class ProtagonistCore(BaseModel):
+    """Kernel 定下的主角身份与目标——Bible 只能引用，不能改写。"""
+
+    role: str = Field(default="", max_length=120, description="主角身份/职业定位")
+    primary_goal: str = Field(default="", max_length=200, description="主角的核心目标")
+    stakes: str = Field(default="", max_length=200, description="失败的代价")
+    name: str = Field(default="", max_length=40, description="主角名字：Bible 里定的，Kernel 可能没有")
+
+    def is_empty(self) -> bool:
+        return not (self.role or self.primary_goal)
 
 
 class OpeningProposal(BaseModel):
@@ -95,6 +113,9 @@ class OpeningSelection(BaseModel):
     chosen_option_id: str = ""
     #: 作者自己写的那一句（走手写入口时非空）。它本身就是一个镜头。
     manual_opening: str = ""
+    #: Kernel 定下的主角（身份/目标/代价）与 Bible 最终给的名字。
+    #: 有值时下游（Genesis、扩写、规划）一律以它为准，不再从 Bible 重新猜主角。
+    protagonist: ProtagonistCore | None = None
     confirmed: bool = False
 
     def chosen(self) -> OpeningShot | None:
@@ -120,6 +141,21 @@ class OpeningProposalResponse(BaseModel):
     problems: list[dict[str, str]] = Field(default_factory=list)
 
 
+def build_protagonist_core(kernel: Any) -> ProtagonistCore | None:
+    """从 Kernel 取主角身份；`name` 留到 Bible 落库后再回填（见 `fill_protagonist_name`）。"""
+    if not isinstance(kernel, dict):
+        return None
+    core = kernel.get("protagonist_core")
+    if not isinstance(core, dict):
+        return None
+    model = ProtagonistCore(
+        role=str(core.get("role") or "").strip(),
+        primary_goal=str(core.get("primary_goal") or "").strip(),
+        stakes=str(core.get("stakes") or "").strip(),
+    )
+    return None if model.is_empty() else model
+
+
 def document_summary(selection: OpeningSelection) -> dict[str, Any]:
     chosen = selection.chosen()
     return {
@@ -130,3 +166,30 @@ def document_summary(selection: OpeningSelection) -> dict[str, Any]:
         "options": len(selection.options),
         "confirmed": selection.confirmed,
     }
+
+
+def fill_protagonist_name(
+    core: ProtagonistCore | None, bible: Any
+) -> ProtagonistCore | None:
+    """把 Bible 里主角的**名字**回填进 `core`。
+
+    名字是 Bible 的产出（Kernel 只有身份），但身份与目标是 Kernel 的——两者放在
+    一起才是一个完整的主角。Bible 里找不到主角时原样返回（名字留空）。
+    """
+    if core is None:
+        return None
+    from app.services.character_roles import _PROTAGONIST_IDS, normalize_character_role
+
+    characters = bible.get("characters") if isinstance(bible, dict) else None
+    for char in characters or []:
+        if not isinstance(char, dict):
+            continue
+        cid = str(char.get("character_id") or "")
+        tier = str(char.get("role_tier") or char.get("role") or "")
+        if normalize_character_role(tier, character_id=cid) == "protagonist" or (
+            cid.lower() in _PROTAGONIST_IDS
+        ):
+            name = str(char.get("name") or "").strip()
+            if name:
+                return core.model_copy(update={"name": name})
+    return core

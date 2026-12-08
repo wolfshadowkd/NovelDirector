@@ -1351,10 +1351,14 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
       setBiblePipelineProblems(res.bible_problems ?? []);
       setChosenOpening(res.chosen);
       setManualOpening(res.selection?.manual_opening ?? payload.manual ?? "");
-      setOpeningProposal({
-        variation_axis: res.selection.variation_axis,
-        options: res.selection.options,
-      });
+      // 视角清单保留在草稿里，但界面上不再把它当成「候选重新出现」：
+      // 选中的镜头由 `chosenOpening` 决定，下一步的「换一批」重新抽即可。
+      setOpeningProposal((prev) =>
+        prev ?? {
+          variation_axis: res.selection.variation_axis,
+          options: res.selection.options,
+        },
+      );
       setGenesis(res.genesis as unknown as GenesisDocument);
       setGenesisProblems(
         (Array.isArray(res.problems) ? res.problems : []).map((p) =>
@@ -1389,7 +1393,12 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
       await refreshBibleEnvelope();
     });
 
-  /** 换一批镜头：把这一批的切入时刻与画面当作「已否决」传回去，避免换出同一张脸。 */
+  /**
+   * 换一批镜头：把这一批的切入时刻与画面当作「已否决」传回去，避免换出同一张脸。
+   *
+   * avoid 必须是「上一次结果里的镜头」，所以在重抽前先拼好，不能读 `openingAvoid`
+   * 之后又被 `setOpeningAvoid` 覆盖成空——那样第二次点「换一批」等于第一次。
+   */
   const regenerateOpenings = () => {
     const seen = new Set(openingAvoid);
     for (const opt of openingProposal?.options ?? []) {
@@ -1948,7 +1957,24 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
    * 说明文案原来长在页面底部那一行里，底部那行删掉后搬进 title。
    */
   const gateDocument: GateDocumentActions | undefined =
-    gate === 2 && kernel
+    gate === 3 && !chosenOpening
+      ? {
+          // 开局镜头没有版本体系（不落库），但它同样会覆盖作者眼前这批结果，
+          // 所以给同一个「重新生成」入口，避免作者以为它是只读的。
+          isRegenerating: busy === "opening",
+          regenerateDisabled: saving,
+          regenerateHint: "按已确认的内核重新设计三个节奏不同的开局镜头。",
+          onRegenerate: () => {
+            if (!openingProposal) {
+              void proposeOpening();
+              return;
+            }
+            if (window.confirm("重新生成会换掉当前这三个开局镜头。继续？")) {
+              regenerateOpenings();
+            }
+          },
+        }
+      : gate === 2 && kernel
       ? {
           pointer: kernelPointer,
           envelope: kernelEnvelope,
