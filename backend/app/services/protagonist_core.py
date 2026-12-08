@@ -8,8 +8,9 @@
 
 两块都能自圆其说，作者在第 4 步才发现人不是自己想的那个。所以：
 
-* **喂进去**：骨架提示词里把 Kernel 的主角身份列为「不可改写」的约束；
-* **收回来**：骨架落地后逐字段核对，身份/目标/代价被换掉就是硬失败。
+* **喂进去**：骨架提示词的约束槽里写明「主角是 Kernel 里那个人，身份与目标不得改写」。
+  不把身份/目标再抄一遍——Kernel 全文就在同一份提示词的上方，抄一遍只是回声；
+* **收回来**：骨架落地后核对主角仍然是同一个人（身份被换掉就是硬失败）。
 
 名字反过来：Kernel 里通常没有名字，名字是 Bible 的产出。落到开局选择里时，
 把 Bible 定下的名字回填给 `ProtagonistCore.name`，下游一律从这一份取主角。
@@ -22,38 +23,12 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from app.schemas.opening_conditions import ProtagonistCore
 from app.services.character_roles import _PROTAGONIST_IDS, normalize_character_role
 
-#: 身份字段的字面差异允许到什么程度。模型常把「钟楼守夜人」写成「守夜人」，
-#: 这种包含关系是同一个人；把「守夜人」换成「拾荒者」才是换人。
-_IDENTITY_LIMIT = 80
-
-
-def protagonist_text(core: ProtagonistCore | None) -> str:
-    """把主角身份压成一段给模型读的约束块。"""
-    if core is None or core.is_empty():
-        return ""
-    lines = ["## 主角（Kernel 已定，不可改写）"]
-    if core.name:
-        lines.append(f"- 名字：{core.name}（Kernel 没给名字时由你起）")
-    else:
-        lines.append("- 名字：由你起（他是 Kernel 里那个人，不是另一个人）")
-    if core.role:
-        lines.append(f"- 身份：{core.role}  ← 不得更改")
-    if core.primary_goal:
-        lines.append(f"- 核心目标：{core.primary_goal}  ← 不得更改")
-    if core.stakes:
-        lines.append(f"- 失败的代价：{core.stakes}  ← 不得更改")
-    lines.append(
-        "- 你只负责给他的名字、外形、性格细节补血肉；他的身份、目标、代价以这里为准。"
-    )
-    lines.append(
-        "- 镜头里出现、这里没有的人，由你自由命名与设定——本章节只约束主角。"
-    )
-    return "\n".join(lines)
 
 
 def _find_protagonist(bible: Any) -> dict[str, Any] | None:
@@ -75,8 +50,8 @@ def protagonist_identity_problems(
 ) -> list[str]:
     """Bible 里的主角是否还是 Kernel 那个人。
 
-    只核对身份与目标（代价常被扩写成心理细节，放太严只会把正常骨架驳回去）。
-    字符串包含关系算通过——「钟楼守夜人」写成「守夜人」是同一个人。
+    只核对身份（目标与代价常被扩写成心理动机，放太严只会把正常骨架驳回去）。
+    判定按「Kernel 身份的分句在 Bible 里保留了几成」，详见函数体。
     """
     if core is None or not (core.role or core.primary_goal):
         return []
@@ -90,13 +65,29 @@ def protagonist_identity_problems(
 
     if core.role:
         expected = core.role.strip()
-        same = (
-            not identity
-            or expected in identity[: _IDENTITY_LIMIT * 2]
-            or identity in expected
-        )
-        if not same:
+        actual = identity or ""
+        # 把 Kernel 的原话按标点切开，看 Bible 保留了多大比例（按字数，不按段数：
+        # 短分句「刚被」「无背景」全对上也顶不上一句身份描述）。低于三分之一就是换人。
+        # 标点（含引号）一律当分隔符：「刚被“招”进夜城」与「刚被招进夜城」是同一个人。
+        # 至少 3 字的分句才算身份描述：「刚被」「无战力」太短，凑不出身份；
+        # 只有「底层夜班跑腿」「第一晚就撞进怪谈副本」真正说明了他是谁。
+        segments = [
+            seg.strip()
+            for seg in re.split(r"[^\w]+", expected)
+            if len(seg.strip()) >= 3
+        ]
+        if not segments:
+            segments = [expected]
+        # 按子串匹配率：Kernel 原话里有多少比例出现在 Bible 身份中。
+        #   * 缩写到「刚被招进夜城的底层夜班跑腿」≈ 45%，是同一个人（只是没展开）；
+        #   * 改成「…编外跑腿，无背景、无战力、无编制」≈ 29%，也是同一个人（换了说法）；
+        #   * 整段换成「钟楼守夜人」= 0%，是换人。
+        # 三分之一这条线，是按「模型改写了措辞但保留了事实」和「换了个身份」之间的
+        # 实际分布定的；它只拦最明显的那一类，宁可放过也别把正常骨架驳回去。
+        joined = "".join(segments)
+        kept = sum(len(seg) for seg in segments if seg in actual)
+        if actual and kept * 10 < len(joined) * 3:
             problems.append(
-                f"主角身份被改写了：Kernel 定的是「{expected}」，Bible 写成了「{identity}」（{name}）"
+                f"主角身份被改写了：Kernel 定的是「{expected}」，Bible 写成了「{actual}」（{name}）"
             )
     return problems

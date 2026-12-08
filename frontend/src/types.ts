@@ -1755,6 +1755,19 @@ export interface OpeningShot {
   is_recommended: boolean;
 }
 
+/**
+ * Kernel 定下的主角：身份/目标/代价来自 Kernel，名字来自 Bible。
+ *
+ * 它是「谁是主角」的唯一来源。Bible 里的 `public_identity` 只是这个人的
+ * 一句简介，下游不该用它来判断主角是否被别人替换过。
+ */
+export interface ProtagonistCore {
+  role: string;
+  primary_goal: string;
+  stakes: string;
+  name: string;
+}
+
 export interface OpeningProposal {
   opening_conditions_version?: string;
   variation_axis: OpeningVariationAxis;
@@ -1769,6 +1782,8 @@ export interface OpeningSelection {
   chosen_option_id: string;
   /** 作者自己写的那一句；走手写入口时非空。 */
   manual_opening: string;
+  /** Kernel 定的主角（身份/目标/代价）+ Bible 定下的名字。 */
+  protagonist?: ProtagonistCore | null;
   confirmed: boolean;
 }
 

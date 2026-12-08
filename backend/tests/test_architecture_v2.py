@@ -1212,3 +1212,27 @@ async def test_confirm_bible_blocks_until_expansion_fields_are_filled(client, se
             force=True,
         )
         assert result["step"] == "bible"
+
+
+@pytest.mark.asyncio
+async def test_opening_pack_returns_both_bible_and_genesis(client, project):
+    """开局包必须同时交出骨架与初始状态：只给骨架时第 4 步会显示成「没生成」。"""
+    import unittest.mock as mock
+
+    from app.services import bible_pipeline as bp
+
+    project_id = project["project"]["id"]
+    base = f"/api/projects/{project_id}/architecture"
+    await client.post(f"{base}/onboarding/kernel/confirm", json={"kernel": _kernel()})
+
+    with mock.patch.object(bp, "generate_bible", _with_characters()):
+        res = await client.post(f"{base}/onboarding/opening/pack", json={"option": _t0_shot()})
+    body = res.json()
+
+    assert body["bible"], "开局包缺 Bible 骨架"
+    genesis = body["genesis"]
+    assert genesis and genesis.get("state"), "开局包缺 Genesis：只剩骨架，作者到第 4 步会以为没生成"
+    state = genesis["state"]
+    assert state.get("starting_location"), "Genesis 没有开局地点"
+    assert state.get("character_states"), "Genesis 没有人物初始状态"
+    assert state.get("world_conditions"), "Genesis 没有世界条件"

@@ -391,16 +391,19 @@ def test_protagonist_core_empty_without_kernel_identity():
     assert build_protagonist_core({"protagonist_core": {"role": ""}}) is None
 
 
-def test_protagonist_text_marks_identity_as_immutable():
+def test_identity_kept_when_prefix_unchanged():
+    """Bible 会在身份后面加细节（派单处、工牌号）；只要 Kernel 的身份没被换掉就算通过。"""
     from app.schemas.opening_conditions import build_protagonist_core
     from app.services import protagonist_core as pc
 
-    block = pc.protagonist_text(build_protagonist_core(_KERNEL_CORE))
-    assert "Kernel 已定，不可改写" in block
-    assert "钟楼守夜人" in block
-    assert "不得更改" in block
-    # 新增配角仍允许模型自由命名
-    assert "由你自由命名与设定" in block
+    core = build_protagonist_core(_KERNEL_CORE)
+    extended = {
+        "characters": [
+            {"character_id": "char_mc", "name": "程七", "role_tier": "protagonist",
+             "public_identity": "钟楼守夜人（城北钟楼，编外值守）"}
+        ]
+    }
+    assert pc.protagonist_identity_problems(extended, core) == []
 
 
 def test_identity_rewrite_is_rejected():

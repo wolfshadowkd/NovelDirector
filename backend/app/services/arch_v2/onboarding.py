@@ -519,8 +519,9 @@ async def build_opening_pack(
     shot_block = opening_service.render_opening_shot(shot_dict)
 
     # 主角身份在 Kernel 定，Bible 只定名字与外形——不把「身份」交给骨架重新创作。
+    # 这段约束直接拼进蓝图 USER 提示词里 `{constraints}` 那个槽位，不另起一节：
+    # Kernel 已经完整展示在提示词上方，再抄一遍身份/目标只是回声。
     core = build_protagonist_core(kernel)
-    core_block = protagonist_service.protagonist_text(core)
 
     # 1. Bible 骨架：把开局镜头当作硬约束喂进去——镜头里出现的人与地，骨架必须承接。
     ctx = await bible_pipeline.build_context(
@@ -530,11 +531,11 @@ async def build_opening_pack(
         constraints=(
             "## 开局镜头（Bible 骨架必须承接这一幕）\n"
             + shot_block
-            + "\n- 镜头里只写「主角」：他是上面 Kernel 里那个人，你只负责给他起名字、写外形与性格细节。\n"
+            + "\n- 镜头里只写「主角」：他是 Kernel 里的那个人，不是你新造的角色。\n"
+            + "- 主角的正名、外形、性格细节由你补；身份与核心目标以 Kernel 为准，不得改写。\n"
             + "- 镜头里出现的配角，你负责给他们正式名字与身份，并作为 Bible 角色存在。\n"
             + "- 镜头所在的场景必须作为 Bible 地点存在。\n"
             + "- 镜头没提到的人、物、势力、规矩都不必为了填满骨架而编：只写这个故事真正需要的。\n"
-            + ("\n" + core_block + "\n" if core_block else "")
         ),
     )
     aggregate, bible_problems = await bible_pipeline.generate_bible(

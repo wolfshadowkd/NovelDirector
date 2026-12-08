@@ -11,6 +11,7 @@ import type {
   OpeningProposal,
   OpeningStyle,
   POVMode,
+  ProtagonistCore,
   StoryContractV2,
   StoryKernel,
   StoryScale,
@@ -405,6 +406,8 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
   const [openingProposal, setOpeningProposal] = useState<OpeningProposal | null>(null);
   /** 作者选定后落进开局包的 t=0 卡；有值即「开局已定」。 */
   const [chosenOpening, setChosenOpening] = useState<OpeningShot | null>(null);
+  /** Kernel 定的主角：身份/目标/代价 + Bible 定下的名字。下游一律引用它。 */
+  const [openingProtagonist, setOpeningProtagonist] = useState<ProtagonistCore | null>(null);
   /** 作者否决过的舞台 / 冲突模式：重新生成时累积传回，避免换成同一张脸。 */
   const [openingAvoid, setOpeningAvoid] = useState<string[]>([]);
   /** 作者自己写的开局。与候选二选一，提交后实例化成一张卡。 */
@@ -525,6 +528,12 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
       }
       // 与内核同理：刷新后从服务端审计缓存恢复提示区，过期的缓存不展示。
       setBibleAudit(res.audit ?? null);
+      // 服务端那份 `projects.genesis` 才是权威：本地没有（例如上次生成失败、
+      // 或从书架点回这本书）时补回来，作者不会看到「初始状态没了」。
+      const serverGenesis = await api.getGenesis(id).catch(() => null);
+      if (serverGenesis && isGenesisDocument(serverGenesis.document)) {
+        setGenesis((prev) => prev ?? serverGenesis.document);
+      }
     } catch {
       // ignore
     }
@@ -735,7 +744,17 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
         if (typeof drafts.chapter_word_target === "number") setChapterWordTarget(drafts.chapter_word_target);
         if (drafts.opening_style) setOpeningStyle(normalizeOpeningStyle(drafts.opening_style));
         if (isKernelDocument(drafts.kernel)) setKernel(drafts.kernel);
-        if (drafts.bible) setBible(drafts.bible as NovelBibleV0);
+        // 圣经与初始状态以服务端为准：报告里带的是 bible / genesis 两步的真实文档，
+        // 而草稿里那两份可能还没写回（例如开局包刚生成、或上次请求在落草稿前失败），
+        // 只看草稿会把已经生成的内容当成「没做过」。
+        {
+          const serverBible = (state.steps as Record<string, { document?: unknown }>).bible?.document;
+          if (serverBible && typeof serverBible === "object") setBible(serverBible as NovelBibleV0);
+          else if (drafts.bible) setBible(drafts.bible as NovelBibleV0);
+          const serverGenesis = (state.steps as Record<string, { document?: unknown }>).genesis?.document;
+          if (isGenesisDocument(serverGenesis)) setGenesis(serverGenesis);
+          else if (isGenesisDocument(drafts.genesis)) setGenesis(drafts.genesis);
+        }
         if (isContractDocument(drafts.contract)) {
           setBaselineContract(drafts.contract);
         } else if (isContractV2(drafts.contract)) {
@@ -754,6 +773,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
             options?: OpeningShot[];
             chosen_option_id?: string;
             manual_opening?: string;
+            protagonist?: ProtagonistCore;
           };
           const options = selection.options ?? [];
           const chosen =
@@ -765,8 +785,10 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
           if (typeof selection.manual_opening === "string") {
             setManualOpening(selection.manual_opening);
           }
+          if (selection.protagonist && typeof selection.protagonist === "object") {
+            setOpeningProtagonist(selection.protagonist as ProtagonistCore);
+          }
         }
-        if (isGenesisDocument(drafts.genesis)) setGenesis(drafts.genesis);
         if (isArchitectureDocument(drafts.architecture)) setArchitecture(drafts.architecture);
         if (drafts.plan) setPlan(drafts.plan as OnboardingPlanResult);
         if (drafts.volume_plan) setVolumePlan(drafts.volume_plan as VolumePlanDocument);
@@ -779,6 +801,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
             stale_reason?: string | null;
             phase?: string | null;
             audit_current?: boolean;
+            document?: unknown;
           }
         >;
         const hasKernel = isKernelDocument(drafts.kernel);
@@ -1350,6 +1373,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
       setBibleModules({});
       setBiblePipelineProblems(res.bible_problems ?? []);
       setChosenOpening(res.chosen);
+      setOpeningProtagonist(res.selection?.protagonist ?? null);
       setManualOpening(res.selection?.manual_opening ?? payload.manual ?? "");
       // 视角清单保留在草稿里，但界面上不再把它当成「候选重新出现」：
       // 选中的镜头由 `chosenOpening` 决定，下一步的「换一批」重新抽即可。
@@ -1410,6 +1434,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
 
   const unlockOpening = () => {
     setChosenOpening(null);
+    setOpeningProtagonist(null);
     setGenesis(null);
     setGenesisProblems([]);
     setGateDone((prev) => ({ ...prev, 3: false, 4: false, 5: false }));
@@ -1728,7 +1753,12 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
   // 阶段化：一步之内只展开「此刻该动手的那一个」
   // -----------------------------------------------------------------------
   const openingReady = Boolean(chosenOpening && bible);
-  /** 送给下游（扩写 / 架构 / 建书）的开局选择：单卡 + 确认。 */
+  /**
+   * 送给下游（扩写 / 架构 / 建书）的开局选择：单卡 + 确认。
+   *
+   * 主角也跟着走：身份与目标来自 Kernel，名字由 Bible 回填。少这一份，下游
+   * 只能从 Bible 重新猜「谁是主角」——而 Bible 里他不一定还叫同一个身份。
+   */
   const openingSelection = chosenOpening
     ? {
         opening_conditions_version: openingProposal?.opening_conditions_version,
@@ -1736,11 +1766,18 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
         options: [chosenOpening],
         chosen_option_id: chosenOpening.option_id,
         manual_opening: manualOpening.trim(),
+        protagonist: openingProtagonist,
         confirmed: true,
       }
     : null;
 
-  const autoStage4: "opening" | "genesis" = bible ? "genesis" : "opening";
+  /**
+   * 第 4 步里「初始状态」这一阶段该不该展开。
+   *
+   * 看的是 Genesis 本身，不是 Bible：只按 Bible 判，Genesis 生成失败时页面会停在
+   * 名字是「初始世界状态」、内容是圣经骨架摘要的阶段块上，作者以为系统只生了骨架。
+   */
+  const autoStage4: "opening" | "genesis" = genesis ? "genesis" : "opening";
   const stage4 = stage4Pick ?? autoStage4;
 
   const archConfirmed = architecture?.design_status === "confirmed";
