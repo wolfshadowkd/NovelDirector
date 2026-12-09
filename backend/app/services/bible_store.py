@@ -59,6 +59,7 @@ __all__ = [
     "apply_legacy_document",
     "assert_spec_ready",
     "confirm_bible",
+    "copy_to_draft",
     "create_bible",
     "current_bible",
     "delete_version",
@@ -71,6 +72,7 @@ __all__ = [
     "get_working_bible",
     "load_document",
     "migrate_legacy_bibles",
+    "open_generation_bible",
     "replace_module",
     "save_envelope",
     "set_field_sources",
@@ -431,7 +433,11 @@ async def create_bible(
     version: int | None = None,
     dependencies: dict[str, int] | None = None,
 ) -> BibleAggregate:
-    """新建一个版本（空实体）。`version` 为空时自动取 `max(version) + 1`。"""
+    """新建一个版本（空实体）。`version` 为空时自动取 `max(version) + 1`。
+
+    生成流程别直接调它：先问 `open_generation_bible`——未确认的草稿该就地覆盖，
+    每跑一次就开一版会把版本列表堆成同一份东西的残影。
+    """
     async with transaction(session):
         if version is None:
             version = int(
@@ -476,6 +482,186 @@ async def create_bible(
         # 确认动作也会确认到旧版。管线是直接写 `bibles` 的，必须在这里对齐。
         await sync_pointer(session, project_id)
     return await _aggregate_from_main(session, row)
+
+
+async def _version_referenced(
+    session: AsyncSession, project_id: str, version: int
+) -> bool:
+    """这一版是否被下游文档当成「依据」记了下来。
+
+    Genesis 在 `projects.genesis.upstream.bible_version` 里记着它读的是哪一版，
+    `arch_v2.onboarding._genesis_step` 就靠这个数字判断「圣经变了没有」。所以
+    被引用的版本号是**内容身份**：内容一换，那份初始状态就指向了另一份骨架，
+    而这个数字却看不出来。这样的版本不能就地改写。
+    """
+    row = await fetch_one(
+        session,
+        """
+        SELECT 1 AS hit
+          FROM projects
+         WHERE id = CAST(:pid AS UUID)
+           AND genesis IS NOT NULL
+           -- 先验形状再转 int：genesis 是自由 jsonb，脏数据不该把生成打成 500。
+           AND (genesis->'upstream'->>'bible_version') ~ '^[0-9]+$'
+           AND (genesis->'upstream'->>'bible_version')::int = :ver
+         LIMIT 1
+        """,
+        pid=project_id,
+        ver=version,
+    )
+    return row is not None
+
+
+async def _reset_bible_content(
+    session: AsyncSession,
+    bible_id: str,
+    *,
+    source: str = "ai_inferred",
+    change_reason: str | None = None,
+    user_id: str | None = None,
+) -> None:
+    """把一版草稿清空重写：实体行全删，状态与审计缓存归零。"""
+    async with transaction(session):
+        for module in BIBLE_MODULES:
+            await session.execute(
+                text(f"DELETE FROM {_TABLE[module]} WHERE bible_id = :bid"),
+                {"bid": bible_id},
+            )
+        await session.execute(
+            text(
+                """
+                UPDATE bibles
+                   SET lifecycle_status = 'draft',
+                       module_status = CAST(:modules AS jsonb),
+                       common_knowledge_baseline = '[]'::jsonb,
+                       open_decisions = '[]'::jsonb,
+                       field_sources = '{}'::jsonb,
+                       dependencies = '{}'::jsonb,
+                       outdated_reason = NULL,
+                       audit_cache = NULL,
+                       snapshot_json = NULL,
+                       confirmed_at = NULL,
+                       source = :source,
+                       change_reason = :reason,
+                       created_by = COALESCE(CAST(:uid AS uuid), created_by),
+                       updated_at = now()
+                 WHERE id = :bid
+                """
+            ),
+            {
+                "bid": bible_id,
+                "modules": json_dumps({module: "pending" for module in BIBLE_MODULES}),
+                "source": source,
+                "reason": change_reason,
+                "uid": user_id,
+            },
+        )
+
+
+async def open_generation_bible(
+    session: AsyncSession,
+    project_id: str,
+    *,
+    source: str = "ai_inferred",
+    change_reason: str | None = None,
+    user_id: str | None = None,
+    rewrite_dependents: bool = False,
+) -> tuple[BibleAggregate, bool]:
+    """生成前拿到「这次要写的那一版」：草稿就地覆盖，确认过的才另起一版。
+
+    版本号是给**确认过的历史**用的。没确认的工作版本来就不算历史：再为它开一版，
+    只会让版本列表堆满同一份东西的残影（实测一个项目重跑开局包几次就是 12 版，
+    作者分不清哪版是准的）。所以：
+
+    - 当前工作版**未确认** → 就地清空重写，版本号不变；
+    - 当前工作版**已确认** → `create_bible` 开新版本，旧版留作基线。
+
+    一个例外：这一版被 Genesis 记着（`rewrite_dependents=False` 时）也不能就地
+    改写。版本号是那份初始状态的「内容身份」，就地换内容会让它静默指向另一份
+    骨架，而 `_genesis_step` 比数字只会得出「没变」。这种情况照旧开新版本。
+    开局包会连 Genesis 一起重写，所以它传 `rewrite_dependents=True`。
+
+    返回 `(aggregate, reused)`：`reused=True` 表示这一版是被就地重写的旧草稿。
+    """
+    working = await get_working_bible(session, project_id)
+    if working is not None and working.lifecycle_status != "confirmed":
+        if rewrite_dependents or not await _version_referenced(
+            session, project_id, working.version
+        ):
+            await _reset_bible_content(
+                session,
+                working.id,
+                source=source,
+                change_reason=change_reason,
+                user_id=user_id,
+            )
+            # 就地覆盖没有新建版本，指针停在原处；但它的 `confirmed_version`
+            # 可能还没对齐（例如刚被 discard 过），顺手同步一次。
+            await sync_pointer(session, project_id)
+            refreshed = await get_bible_by_id(session, working.id)
+            return (refreshed or working), True
+    return (
+        await create_bible(
+            session,
+            project_id,
+            source=source,
+            change_reason=change_reason,
+            user_id=user_id,
+        ),
+        False,
+    )
+
+
+async def copy_to_draft(
+    session: AsyncSession,
+    project_id: str,
+    *,
+    user_id: str | None = None,
+    change_reason: str | None = None,
+) -> BibleAggregate:
+    """把当前工作版复制成一份新草稿（扩写前用）。
+
+    扩写只能改草稿：确认版是契约 `source_refs` 与 Genesis 依赖边的落点，就地
+    扩写等于让历史约束失去依据。以前 `expand_bible` 只会抛一句「请先复制一版
+    草稿」，而界面上根本没有这个动作——作者要么整份重生成（把已确认的内容全
+    丢掉），要么卡死。
+
+    `field_sources` 一并复制：扩写靠它判断哪些字段是作者改过的（`user_edited`
+    的字段只能补空，不能回滚），丢了它就等于允许扩写覆盖作者的判断。
+    """
+    source = await get_working_bible(session, project_id)
+    if source is None:
+        raise ValueError("没有可复制的 Bible 版本")
+
+    draft = await create_bible(
+        session,
+        project_id,
+        change_reason=change_reason or f"从 v{source.version} 复制草稿（扩写前）",
+        user_id=user_id,
+        dependencies={"bible": source.version},
+    )
+    for module in BIBLE_MODULES:
+        entities = source.module(module)
+        # 状态跟着内容走：骨架期模块复制过来仍是 blueprint，不能一律记成
+        # expanded——那会让界面以为扩写已经跑完，补全入口再也不出现。
+        await replace_module(
+            session,
+            draft.id,
+            module,
+            entities,
+            status=source.module_status.get(
+                module, "expanded" if entities else "pending"
+            ),
+        )
+    await set_table_fields(
+        session,
+        draft.id,
+        common_knowledge_baseline=list(source.common_knowledge_baseline or []),
+        open_decisions=[d.model_dump(mode="json") for d in source.open_decisions],
+    )
+    await set_field_sources(session, draft.id, dict(source.field_sources or {}))
+    await sync_field_sources(session, draft.id, dict(source.field_sources or {}))
+    return await get_bible_by_id(session, draft.id) or draft
 
 
 async def replace_module(
@@ -600,6 +786,75 @@ async def upsert_entities(
             ),
             {"bid": bible_id, "patch": json_dumps({module: status})},
         )
+    return written
+
+
+async def insert_entities(
+    session: AsyncSession,
+    bible_id: str,
+    module: str,
+    entities: Iterable[dict[str, Any] | Any],
+    *,
+    status: str = "expanded",
+) -> int:
+    """新增实体（扩写期的 `new_*` 区块）。
+
+    与 `upsert_entities` 的分工：那个只补已有行的字段，这个只插新行。骨架是按
+    t=0 截取的，后续剧情必须的人物/场景/势力根本不在骨架里，没有插入路径，
+    Bible 就永远长不出第二个角色。已存在的 ID 一律跳过——作者编辑过的行不能
+    被同一次生成悄悄覆盖。
+    """
+    if module not in _TABLE:
+        raise KeyError(f"未知 Bible 模块：{module}")
+    table = _TABLE[module]
+    id_field = MODULE_ID_FIELD[module]
+    model_cls = MODULE_MODELS[module]
+
+    written = 0
+    async with transaction(session):
+        for raw in entities:
+            entity = raw if isinstance(raw, BaseModel) else model_cls.model_validate(raw)
+            entity_id = getattr(entity, id_field, None)
+            if not entity_id:
+                continue
+            existing = await fetch_one(
+                session,
+                f"SELECT {id_field} FROM {table} WHERE bible_id = :bid AND {id_field} = :eid",
+                bid=bible_id,
+                eid=entity_id,
+            )
+            if existing is not None:
+                continue
+            if module == "characters" and isinstance(entity, BibleCharacter):
+                entity.narrative_anchor = _derive_anchor(entity)  # type: ignore[assignment]
+            values = _row_values(module, entity)
+            values = _clip_texts(values, await _text_limits(session, module))
+            columns = [id_field, *[c for c in _columns(module) if c != id_field]]
+            columns = [c for c in columns if c in values]
+            placeholders = []
+            params: dict[str, Any] = {"bid": bible_id}
+            for column in columns:
+                if _is_json_column(module, column):
+                    placeholders.append(f"CAST(:{column} AS jsonb)")
+                else:
+                    placeholders.append(f":{column}")
+                params[column] = values.get(column)
+            await session.execute(
+                text(
+                    f"INSERT INTO {table} (bible_id, {', '.join(columns)}) "
+                    f"VALUES (:bid, {', '.join(placeholders)})"
+                ),
+                params,
+            )
+            written += 1
+        if written:
+            await session.execute(
+                text(
+                    "UPDATE bibles SET module_status = module_status || CAST(:patch AS jsonb), "
+                    "updated_at = now() WHERE id = :bid"
+                ),
+                {"bid": bible_id, "patch": json_dumps({module: status})},
+            )
     return written
 
 

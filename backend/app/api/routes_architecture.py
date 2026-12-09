@@ -227,7 +227,7 @@ async def onboarding_opening_pack(
     session: SessionDep,
     user: UserDep,
 ) -> dict:
-    """选定一张 t=0 卡后，一次生成开局包：Bible 骨架 + Genesis。"""
+    """选定一张 t=0 卡后，一次生成开局包：最小 Bible 骨架 + Genesis。"""
     await _owned(session, project_id, user)
     return await onboarding.build_opening_pack(
         session,

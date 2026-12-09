@@ -143,6 +143,7 @@ NODE_DEFAULT_TASK_NAMES: dict[str, str] = {
     "genesis": "生成开篇基线 (Genesis)",
     "opening_conditions": "设计开局切入点",
     "opening_options": "设计开局切入点",
+    "opening_pack": "生成开局舞台",
     "architecture": "构建叙事架构 (Architecture)",
     "contract": "立约叙事契约 (Contract)",
     "director": "构思剧情走向",

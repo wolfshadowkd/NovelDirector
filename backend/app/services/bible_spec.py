@@ -215,8 +215,15 @@ def build_blueprint_schema() -> dict[str, Any]:
     return _finalize(props, required, defs)
 
 
-def build_expansion_schema(modules: Iterable[str]) -> dict[str, Any]:
-    """Phase 2：增量扩写 JSON Schema，只含 ID + 本次要补的字段。"""
+def build_expansion_schema(
+    modules: Iterable[str], *, creations: dict[str, str] | None = None
+) -> dict[str, Any]:
+    """Phase 2：增量扩写 JSON Schema，只含 ID + 本次要补的字段。
+
+    `creations` 让扩写波次顺带新增实体：键是输出字段名（如 `new_characters`），
+    值是模块名。新增区块要求写全**骨架字段**——已有实体可以只补细节，新实体
+    没有骨架行可补，必须一次给全，否则落库时只能得到一行没有身份的壳。
+    """
     props: dict[str, Any] = {}
     required: list[str] = []
     defs: dict[str, Any] = {}
@@ -231,6 +238,18 @@ def build_expansion_schema(modules: Iterable[str]) -> dict[str, Any]:
         body["required"] = [id_field]
         props[module] = {"type": "array", "items": body}
         required.append(module)
+    for field_name, module in (creations or {}).items():
+        if module not in MODULE_MODELS:
+            raise KeyError(f"未知 Bible 模块：{module}")
+        body, sub = _model_schema(module, include=None)
+        # 派生字段由后端从 role_tier 算，不让模型输出。
+        body["properties"].pop("narrative_anchor", None)
+        body["required"] = [
+            name for name in skeleton_fields(module) if name in body["properties"]
+        ]
+        _merge_defs(defs, sub)
+        props[field_name] = {"type": "array", "items": body}
+        required.append(field_name)
     return _finalize(props, required, defs)
 
 

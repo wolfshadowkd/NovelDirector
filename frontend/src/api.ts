@@ -1056,11 +1056,12 @@ export const api = {
     ),
 
   /**
-   * 选定一张 t=0 卡后，一次生成开局包：Bible 骨架 + Genesis。
+   * 选定一张 t=0 卡后，一次生成开局包：最小 Bible 骨架 + Genesis。
    *
-   * 对作者是一个动作；对服务端是两次模型调用（先立 Bible 骨架，再照骨架推
-   * t=0 状态）。三份产物一起落库：Bible → `bibles` / `bible_*`；Genesis →
-   * `projects.genesis`；选中的卡 → `projects.opening_conditions`。
+   * 对作者是一个动作；对服务端也是**一次**模型调用（同一份 JSON 里先写
+   * bible、再写 genesis，Genesis 直接引用它刚写下的 ID）。三份产物一起落库：
+   * Bible → `bibles` / `bible_*`；Genesis → `projects.genesis`；
+   * 选中的卡 → `projects.opening_conditions`。
    *
    * `option` 与 `manual_opening` 二选一：传手写开局时服务端会先把它实例化成
    * 1 张卡，再走完全相同的流程。

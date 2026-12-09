@@ -3244,6 +3244,46 @@ tbody tr:last-child td {
   color: var(--muted);
 }
 
+/* 补充入口：主线跳过了圣经复核与扩写，但它们不能消失——缩一号、淡一档，
+   让人一眼看出「可做可不做」，而不是当成又一条必经步骤。 */
+.onboarding-rail-optional {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--line-soft);
+}
+
+.onboarding-rail-optional-label {
+  padding: 0 12px 2px;
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+  opacity: 0.7;
+}
+
+.onboarding-step.is-optional {
+  padding: 6px 12px;
+  opacity: 0.78;
+}
+
+.onboarding-step.is-optional .onboarding-step-num {
+  width: 16px;
+  height: 16px;
+  border-style: dashed;
+  font-size: 10px;
+}
+
+.onboarding-step.is-optional .onboarding-step-text b {
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.onboarding-step.is-optional.is-current {
+  opacity: 1;
+}
+
 .onboarding-rail-note {
   margin: 16px 12px 0;
   font-size: 11px;

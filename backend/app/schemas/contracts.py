@@ -1196,12 +1196,13 @@ class OpeningOptionsRequest(BaseModel):
 
 
 class OpeningPackRequest(BaseModel):
-    """选定一张 t=0 卡后，一次性生成开局包（Bible 骨架 + Genesis）。
+    """选定一张 t=0 卡后，一次性生成开局包（最小 Bible 骨架 + Genesis）。
 
-    对作者是**一个动作**；对工程是两次模型调用：先立 Bible 骨架（角色名、地点
-    都在这里定），再照骨架推 Genesis（character_id 必须引用骨架）。合成一次调用
-    会让模型先写 Genesis 再编 Bible，幽灵 ID 只能靠重试整包来修。
+    对作者是**一个动作**，对工程也是**一次**模型调用：同一份 JSON 里先写
+    `bible`、再写 `genesis`。骨架只覆盖 t=0 这一刻真正在场的人与开局地点，
+    Genesis 引用的 ID 就在它刚写下的那份骨架里，不必靠第二次调用来对齐。
 
+    完整的人物 / 势力 / 场景 / 谜题留到第 5 步扩写（那里允许新增实体）。
     落库仍然是分开的：Bible → `bibles` / `bible_*`；Genesis → `projects.genesis`；
     选中的卡 → `projects.opening_conditions`。
     """

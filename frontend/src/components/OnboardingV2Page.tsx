@@ -138,50 +138,53 @@ const STEPS: {
     title: "开局设计",
     hint: "切入点",
     heading: "3. 开局设计（从哪一刻开始）",
-    desc: "按已确认的内核给出三个节奏不同的切入方式：只写从哪一刻开始、第一眼看到什么。选中一个再按开始，一次铺开故事圣经与初始状态；不满意可以换一批，也可以自己写一句。",
+    desc: "按已确认的内核给出三个节奏不同的切入方式：只写从哪一刻开始、第一眼看到什么。选中一个再按开始，一次铺开故事圣经骨架与初始状态；不满意可以换一批，也可以自己写一句。看过 3B 的结果点下一步，这版圣经即被确认，直接进入创作契约。",
   },
   {
     num: 4,
     title: "故事圣经",
-    hint: "骨架 → 补全",
+    hint: "复核骨架",
     icon: "📖",
-    heading: "4. 故事圣经 (Story Bible)",
-    desc: "先按选定的开局核对世界前提、核心规则、关键人物与谜题骨架与 t=0 初始状态是否自洽；确认后进入扩写，对齐初始状态补全细节。",
+    heading: "故事圣经复核 (Story Bible)",
+    desc: "补充步骤：按选定的开局核对 t=0 在场的人物、开局地点与初始状态是否自洽。3B 已经展示过同一份数据，这里只在你想逐条核对、重新生成初始状态时进来。",
   },
   {
     num: 5,
     title: "圣经扩写",
-    hint: "对齐开局补全",
+    hint: "补齐细节",
     icon: "🌍",
-    heading: "5. 圣经扩写与终审 (Bible Expansion)",
-    desc: "基于故事内核、故事圣经骨架与已确认的初始状态，并发扩写外貌、声线、道具细节、三层揭示路径与常识基线，终审后锁定。",
+    heading: "圣经扩写与终审 (Bible Expansion)",
+    desc: "补充步骤：基于故事内核、t=0 骨架与初始状态，并发补齐世界规则与能力体系、外貌声线、势力场景、道具细节、三层揭示路径与常识基线。不跑也能建书——但契约与正文的硬门禁会薄很多。",
   },
   {
     num: 6,
     title: "创作契约",
     hint: "硬门禁与防OOC",
-    heading: "5. 创作契约（Story Contract v2.0）",
+    heading: "4. 创作契约（Story Contract v2.0）",
     desc: "将完整小说圣经与初始状态编译为时间线禁区、剧透锁与规则上限等硬约束，并提炼角色防 OOC 红线与文风防线。",
   },
   {
     num: 7,
     title: "规划与建书",
     hint: "战略架构与章节路标",
-    heading: "6. 战略架构、章节路标与建书",
+    heading: "5. 战略架构、章节路标与建书",
     desc: "推演全书因果链、单元剧情弧，以及每章里真实存在的岔口（Blueprint v3.0）。规划完成后自动受控增量同步圣经，并确定性初始化运行时状态机进入导演台。",
   },
 ];
 
 /**
- * 导航栏可见的步骤。
+ * 导航栏的**主流程**：设定 → 内核 → 开局设计 → 创作契约 → 规划建书。
  *
- * 第 3 步（骨架）与第 5 步（补全）是**同一份文档的两个阶段**：扩写要拿已确认的
- * 初始状态做对齐基准，所以流程上必须经过第 4 步；但展示上不该出现两条「圣经」，
- * 那会让作者以为是两份不同的东西。这里把 5 折进 3，标题栏按当前阶段换文案。
+ * 第 4 步（圣经复核）与第 5 步（圣经扩写）不在主线上：3B 已经全量展示了骨架与
+ * t=0，作者点「下一步」就是认可这份，圣经会被自动确认，直接进创作契约。扩写
+ * 改到建书后的「故事圣经」页补，也可以从下面的补充入口进来提前做。
  *
  * 内部 gate 号保持不变——`setup_state.drafts` 里存着 step 号，重排要迁移数据。
  */
-const RAIL_STEPS = STEPS.filter((s) => s.num !== 5);
+const RAIL_STEPS = STEPS.filter((s) => s.num !== 4 && s.num !== 5);
+
+/** 主线之外的补充入口：可选，不挡流程。 */
+const OPTIONAL_STEPS = STEPS.filter((s) => s.num === 4 || s.num === 5);
 
 /**
  * 后端 fail-closed 的「故事圣经还没补齐」。
@@ -837,16 +840,10 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
         const next = state.next_step;
         setGate(
           next === "bible"
-            ? // 骨架还没有：开局包没生成过就停在第 3 步；有了骨架但初始状态还没站住
-              // （没做过 / 圣经骨架改了 / 还是草案）就回第 4 步，只有它确实有效
-              // 才往扩写走。
-              !blueprintDone
-              ? 3
-              : !openingSettled
-                ? 3
-                : genesisDone
-                  ? 5
-                  : 4
+            ? // 服务端把「圣经还没确认」也算作 bible 这一步没做完，但确认动作现在
+              // 长在 3B 的「下一步」上：回到第 3 步看结果、再点一下才确认并进契约。
+              // 直接跳 4/5 会把作者丢进一个可选页面，主线反而断了。
+              3
             : next === "genesis"
               ? 4
               : next === "contract"
@@ -1221,6 +1218,9 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
       setBibleModules(res.module_status ?? {});
       setBiblePipelineProblems(res.problems ?? []);
       setBibleAudit(null);
+      // 扩写写的是新草稿（服务端会先把确认版复制一份），所以「已确认」这个
+      // 结论作废：第 5 步的按钮要回到「确认完整圣经」，而不是直接放行到契约。
+      setGateDone((prev) => ({ ...prev, 5: false }));
       await persist({ bible: bibleData }, 5);
       await refreshBibleEnvelope();
     });
@@ -1273,6 +1273,36 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
     (!bibleHasExpansion &&
       bible?.lifecycle_status !== "expanded" &&
       bible?.lifecycle_status !== "confirmed");
+
+  /**
+   * 第 3 步 → 创作契约：走之前把这版圣经确认掉。
+   *
+   * 3B 里已经全量展示过骨架与 t=0，作者点「下一步」就是认可这份；不确认的话，
+   * 契约与建书引用的仍是一份「未确认草稿」，版本语义和下游依赖边都对不上。
+   *
+   * 这里走**信封确认**（`confirmDocument`）而不是 `confirmArchitectureBible`：
+   * 后者会 `write_legacy_document` 另开一版、并把九个模块一律记成 `expanded`——
+   * 对最小骨架来说这是谎报（规则/势力/谜题都还没写），还会白白多出一个版本。
+   * 信封确认就地冻结当前这版，不动内容、不加版本号。
+   */
+  const confirmBibleForContract = () =>
+    run("confirm-bible", async () => {
+      if (!bible) throw new Error("还没有故事圣经可以确认。");
+      const id = await ensureDraft();
+      // 与其它确认动作同理：刷新后本地 pointer 可能还没加载完，先取一份权威的。
+      const fresh = await api.getDocumentEnvelope(id, "bible");
+      setBibleEnvelope(fresh.envelope);
+      setBiblePointer(fresh.pointer);
+      const current = (fresh.envelope?.data as unknown as NovelBibleV0) ?? bible;
+      if (fresh.envelope?.data) setBible(current);
+
+      await api.confirmDocument(id, "bible", fresh.pointer.working_version, true);
+      setBibleAudit(null);
+      setGateDone((prev) => ({ ...prev, 3: true, 4: true, 5: true }));
+      await persist({ bible: current }, 6);
+      await refreshBibleEnvelope();
+      setGate(6);
+    });
 
   const confirmBible = () =>
     run("confirm-bible", async () => {
@@ -1357,12 +1387,18 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
     });
 
   /**
-   * 作者选定后一次生成开局包：Bible 骨架 + Genesis。
+   * 作者选定后一次生成开局包：最小 Bible 骨架 + Genesis。
    *
-   * 这一步是长请求（两次模型调用）。三份产物由服务端各自落库，这里只把结果
-   * 同步进本地草稿与界面状态。
+   * 这一步是长请求，但服务端只有**一次**模型调用（同一份 JSON 里先写 bible、
+   * 再写 genesis）。三份产物由服务端各自落库，这里只把结果同步进本地草稿与
+   * 界面状态。
    */
-  const generateOpeningPack = (payload: { option?: OpeningShot; manual?: string }) =>
+  const generateOpeningPack = (
+    payload: { option?: OpeningShot; manual?: string },
+    // 首次生成与「在 3B 里重跑」发的是同一个请求，差别只在跑完停在哪：
+    // 生成完**停在 3B**：这里就是这一步的终点，结果全摊在眼前，作者点「下一步」
+    // 才会确认这份圣经并进创作契约。生成完就自动跳走，等于不让人看结果。
+  ) =>
     run("opening-pack", async () => {
       if (!kernel) throw new Error("先确认故事内核。");
       const id = await ensureDraft();
@@ -1399,8 +1435,8 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
       // Genesis 与骨架是一次生成的，旧的「需重新校验」到此解除。
       setGenesisStaleReason(null);
       setBibleAudit(null);
+      // 骨架换了一版，第 5 步的扩写结果对应的是上一版：一律标回未完成。
       setGateDone((prev) => ({ ...prev, 3: true, 4: true, 5: false }));
-      setGate(4);
 
       const payloadSelection = {
         opening_conditions_version: res.selection.opening_conditions_version,
@@ -1417,7 +1453,9 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
           opening_conditions: payloadSelection,
           genesis: res.genesis,
         },
-        4,
+        // 生成完仍站在第 3 步（3B 就是结果页），草稿也存 3：刷新后服务端会按
+        // 「圣经还没确认」把作者送回这里，两边不能一个说 3 一个说 4。
+        3,
       );
       // 骨架要以「工作草稿」的身份进版本体系，否则审计与扩写拿不到它。
       await api.resetDocumentDraft(id, "bible", bibleData as unknown as Record<string, any>);
@@ -1437,6 +1475,37 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
       if (opt.preview) seen.add(opt.preview);
     }
     void proposeOpening([...seen].slice(0, 24));
+  };
+
+  /**
+   * 在 3B 里重跑整包：切入点不变，把圣经骨架与 t=0 初始状态重生成一遍。
+   *
+   * 它和标题栏那个「重新生成」（按新开局重来，会把人踢回 3A 重选切入点）不是
+   * 一回事：这里镜头是定住的，换的只是模型这一次的手气。所以文案要说清楚覆盖
+   * 的是什么——否则作者会以为只是「再看一遍」。
+   *
+   * 版本怎么走取决于这份草稿确认过没有：没确认就地覆盖（不进历史），确认过才
+   * 另存一版。文案得跟着分叉，不能一律说「旧版还在历史里」——第 3 步的骨架
+   * 本来就没确认过，说它在历史里等于骗人。
+   */
+  const regenerateOpeningStage = () => {
+    if (!chosenOpening) return;
+    const confirmedBaseline = bibleEnvelope?.lifecycle_status === "confirmed";
+    const versionNote = confirmedBaseline
+      ? "当前这份已确认，会另存为新一版，旧版仍留在版本历史里"
+      : "当前这份还没确认，会被直接覆盖，不留历史版本";
+    if (
+      !window.confirm(
+        `重新生成会按当前切入点重跑圣经骨架与 t=0 初始状态：你手动改过的地方不会带过去，${versionNote}；第 5 步的扩写也要重新跑。继续？`,
+      )
+    ) {
+      return;
+    }
+    // 手写开局按作者那句话重跑：上次从这句话推出来的镜头只是结果，不是约束，
+    // 把它当成固定选项传回去，等于每次重跑都在抄上一版的答案。
+    void generateOpeningPack(
+      manualOpening.trim() ? { manual: manualOpening } : { option: chosenOpening },
+    );
   };
 
   const unlockOpening = () => {
@@ -1738,7 +1807,15 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
         )
       );
     }
-    if (target === 6) return gateDone[5] || Boolean(structuralContract) || Boolean(baselineContract);
+    // 第 4/5 步不在主线上：有圣经与初始状态就能直接进契约（编译只认这三样）。
+    if (target === 6) {
+      return (
+        gateDone[5] ||
+        Boolean(structuralContract) ||
+        Boolean(baselineContract) ||
+        Boolean(bible && genesis)
+      );
+    }
     if (target === 7) return gateDone[6] || Boolean(architecture) || Boolean(plan);
     return false;
   };
@@ -1754,16 +1831,21 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
   const currentStep =
     gate === 5
       ? {
-          ...(STEPS.find((s) => s.num === 4) ?? STEPS[0]),
-          heading: "4. 故事圣经 · 补全 (Bible Expansion)",
+          ...(STEPS.find((s) => s.num === 5) ?? STEPS[0]),
+          heading: "圣经扩写与终审 (Bible Expansion)",
           desc: "基于已确认的初始状态补齐外貌、声线、道具细节、三层揭示路径与常识基线，终审后锁定。",
         }
       : STEPS.find((s) => s.num === gate) ?? STEPS[0];
 
-  /** 导航栏里的序号：第 5 步折进第 4 步后，可见序号必须连续。 */
+  /**
+   * 导航栏里的序号：只数主流程。
+   *
+   * 第 4/5 步不在主线上（补充入口），它们身上没有序号——标题栏改用「补充 ·
+   * 故事圣经」这种说法，硬塞一个数字只会和旁边的「4. 创作契约」打架。
+   */
   const stepNo = (g: Gate): number => {
-    const idx = RAIL_STEPS.findIndex((s) => s.num === (g === 5 ? 4 : g));
-    return idx >= 0 ? idx + 1 : g;
+    const idx = RAIL_STEPS.findIndex((s) => s.num === g);
+    return idx >= 0 ? idx + 1 : 0;
   };
 
   // -----------------------------------------------------------------------
@@ -1909,7 +1991,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
           disabled: saving,
         };
       }
-      // 开局已定后，下一次点击就是生成整包；生成完会自动进入第 4 步。
+      // 开局已定后，下一次点击就是生成整包；生成完停在 3B 看结果。
       if (!openingReady) {
         return {
           label: busy === "opening-pack" ? "正在生成故事圣经与初始状态..." : "下一步：生成故事圣经与初始状态 →",
@@ -1917,10 +1999,12 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
           disabled: saving || !chosenOpening,
         };
       }
+      // 3B 就是这一步的终点：确认这份圣经，直接进创作契约。
+      // 第 4/5 步（复核 / 扩写）不在主线上，想提前做从左侧补充入口进。
       return {
-        label: "下一步：初始状态 →",
-        onClick: () => setGate(4),
-        disabled: false,
+        label: busy === "confirm-bible" ? "正在确认故事圣经..." : "下一步：创作契约 →",
+        onClick: confirmBibleForContract,
+        disabled: saving,
       };
     }
 
@@ -2036,28 +2120,12 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
    * 版本状态与文档级动作只属于内核与圣经这两步：其余步骤手上没有一份可审计、
    * 可回退的文档版本，标题栏就只是标题栏。
    *
-   * 重新生成会覆盖作者已经改过的数据，所以两个入口都先确认再动手；按钮上的
-   * 说明文案原来长在页面底部那一行里，底部那行删掉后搬进 title。
+   * 第 3 步（开局设计）的「重新生成」已经搬进 3B 正文：那里才看得见圣经骨架与
+   * 初始状态长什么样，按钮摆在被覆盖的东西旁边，作者不用猜它会动哪些数据。
+   * 标题栏这一步只留版本徽标与语义审计。
    */
   const gateDocument: GateDocumentActions | undefined =
-    gate === 3 && !chosenOpening
-      ? {
-          // 开局切入点没有版本体系（不落库），但它同样会覆盖作者眼前这批结果，
-          // 所以给同一个「重新生成」入口，避免作者以为它是只读的。
-          isRegenerating: busy === "opening",
-          regenerateDisabled: saving,
-          regenerateHint: "按已确认的内核重新设计三个节奏不同的开局切入点。",
-          onRegenerate: () => {
-            if (!openingProposal) {
-              void proposeOpening();
-              return;
-            }
-            if (window.confirm("重新生成会换掉当前这三个开局切入点。继续？")) {
-              regenerateOpenings();
-            }
-          },
-        }
-      : gate === 2 && kernel
+    gate === 2 && kernel
       ? {
           pointer: kernelPointer,
           envelope: kernelEnvelope,
@@ -2087,15 +2155,20 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
             isAuditing: isAuditingBible,
             regenerateHint:
               "重新生成圣经骨架会覆盖当前这份未确认的草案（包括手动修改过的字段）。",
-            onRegenerate: () => {
-              if (
-                window.confirm(
-                  "确定要重新生成小说圣经骨架草案吗？当前这份草案（包括你手动改过的部分）会被丢掉。",
-                )
-              ) {
-                regenerateBible();
-              }
-            },
+            // 第 3 步的重新生成在 3B 里（`regenerateOpeningStage`），这里不重复
+            // 给入口：同一个动作摆两处，两处的确认文案还说的不是一件事。
+            onRegenerate:
+              gate === 5
+                ? () => {
+                    if (
+                      window.confirm(
+                        "确定要重新生成小说圣经骨架草案吗？当前这份草案（包括你手动改过的部分）会被丢掉。",
+                      )
+                    ) {
+                      regenerateBible();
+                    }
+                  }
+                : undefined,
             onDiscardDraft: handleDiscardBibleDraft,
             onRunAudit: handleAuditBible,
           }
@@ -2203,7 +2276,11 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
         <div className="onboarding-head-title">
           <h2>新的立项</h2>
           <Badge tone="accent">
-            {gateDone[6] ? "立项中 · 待建书" : `立项中 · 第 ${stepNo(gate)} 步`}
+            {gateDone[6]
+              ? "立项中 · 待建书"
+              : gate === 4 || gate === 5
+                ? "补充 · 故事圣经"
+                : `立项中 · 第 ${stepNo(gate)} 步`}
           </Badge>
         </div>
         <span className={`onboarding-save is-${saveState}`}>
@@ -2215,16 +2292,10 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
       <div className="onboarding-body">
         <nav className="onboarding-rail">
           {RAIL_STEPS.map((s, railIdx) => {
-            // 第 4 步同时代表骨架与补全两个阶段：gate 5 时仍然高亮它。
-            const isBibleEntry = s.num === 4;
-            const isCurrent = gate === s.num || (isBibleEntry && gate === 5);
-            const isDone = isBibleEntry
-              ? Boolean(gateDone[3] && gateDone[4] && gateDone[5])
-              : Boolean(gateDone[s.num]);
+            const isCurrent = gate === s.num;
+            const isDone = Boolean(gateDone[s.num]);
             const isReachable = canVisit(s.num);
             const isInProgress = isReachable && !isDone;
-            // 骨架确认后，点「故事圣经」应该回到补全阶段，而不是又进骨架页。
-            const target: Gate = isBibleEntry && gateDone[5] ? 5 : s.num;
 
             const classNames = [
               "onboarding-step",
@@ -2240,7 +2311,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
               <button
                 key={s.num}
                 className={classNames}
-                onClick={() => visitStep(target)}
+                onClick={() => visitStep(s.num)}
                 disabled={!isReachable}
                 title={
                   isDone
@@ -2258,19 +2329,60 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                       <span className="onboarding-badge-progress">进行中</span>
                     )}
                   </span>
-                  <em>
-                    {isBibleEntry
-                      ? gateDone[5]
-                        ? "已补全"
-                        : gateDone[4]
-                          ? "对齐初始状态补全"
-                          : "先核对骨架"
-                      : s.hint}
-                  </em>
+                  <em>{s.hint}</em>
                 </span>
               </button>
             );
           })}
+
+          {/* 补充入口：不在主线上，但不藏起来。主线跳过了圣经复核与扩写，
+              作者想提前补细节时得有个地方点，否则只能等建书后去「故事圣经」页。 */}
+          <div className="onboarding-rail-optional">
+            <span className="onboarding-rail-optional-label">补充（可选）</span>
+            {OPTIONAL_STEPS.map((s) => {
+              const isCurrent = gate === s.num;
+              const isReachable = canVisit(s.num);
+              const done =
+                s.num === 4
+                  ? Boolean(gateDone[4])
+                  : bible && !bibleNeedsExpansion;
+              return (
+                <button
+                  key={s.num}
+                  className={[
+                    "onboarding-step",
+                    "is-optional",
+                    isCurrent ? "is-current" : "",
+                    done ? "is-done" : "",
+                    !isReachable ? "is-unstarted" : "",
+                  ]
+                    .filter(Boolean)
+                    .join(" ")}
+                  onClick={() => visitStep(s.num)}
+                  disabled={!isReachable}
+                  title={
+                    s.num === 4
+                      ? "核对 t=0 在场人物、开局地点与初始状态（不挡流程）"
+                      : "提前补齐规则、势力、谜题等扩写细节（不挡流程，建书后也能补）"
+                  }
+                >
+                  <span className="onboarding-step-num">{done ? "✓" : "·"}</span>
+                  <span className="onboarding-step-text">
+                    <b>{s.title}</b>
+                    <em>
+                      {s.num === 4
+                        ? gateDone[4]
+                          ? "已核对"
+                          : "复核骨架与 t=0"
+                        : bible && !bibleNeedsExpansion
+                          ? "已扩写"
+                          : "补齐细节（建议）"}
+                    </em>
+                  </span>
+                </button>
+              );
+            })}
+          </div>
           <p className="onboarding-rail-note">
             随时可以离开，进度会自己保存；回看不会重新生成。
           </p>
@@ -2682,8 +2794,9 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
               </div>
             )}
 
-            {/* 故事圣经：骨架（第 4 步）与补全（第 5 步）共用同一个工作区。
-                导航栏只显示一条「故事圣经」，这里按阶段换提示语。 */}
+            {/* 故事圣经：骨架复核（第 4 步）与扩写（第 5 步）共用同一个工作区。
+                两步都不在主线上了（3B 已全量展示并自动确认），从左侧「补充」入口
+                进来时按阶段换提示语。 */}
             {!loading && (gate === 4 || gate === 5) && (
               <div style={{ display: "grid", gap: 16 }}>
                 {gate === 4 && (
@@ -2702,9 +2815,9 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                       🦴 阶段 1 / 2 · 骨架
                     </span>
                     <span>
-                      这一版骨架是第 3 步按你选的开局一次生成的：世界前提、规则边界、人物与谜题。
-                      外貌、声线、道具外观、揭示路径留给阶段 2。确认骨架后去扩写，扩写会以初始状态
-                      为对齐基准。
+                      这一版骨架是第 3 步按你选的开局一次生成的：世界前提、t=0 在场的人物与开局地点。
+                      规则、能力体系、势力、谜题与外貌声线留给扩写（那一步以初始状态为对齐基准）。
+                      这一步是可选的：直接回第 3 步点「下一步」也能进创作契约。
                     </span>
                   </div>
                 )}
@@ -2926,49 +3039,93 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                   title="开局舞台"
                   status={openingReady ? "done" : chosenOpening ? "active" : "locked"}
                   summary={
-                    openingReady
-                      ? "已按切入点铺开舞台：故事圣经骨架与 t=0 初始状态已就绪，可以进入下一步"
-                      : chosenOpening
-                        ? "开场舞台正在铺开：先立故事圣经骨架，再推那一刻的世界状态"
-                        : "先在上方选定切入点，系统再铺开这片舞台"
+                    busy === "opening-pack" && openingReady
+                      ? "正在按当前切入点重跑这一包：圣经骨架与 t=0 初始状态会整体替换"
+                      : openingReady
+                        ? "已按切入点铺开舞台：故事圣经骨架与 t=0 初始状态已就绪，可以进入下一步"
+                        : chosenOpening
+                          ? "开场舞台正在铺开：一次生成故事圣经骨架与那一刻的世界状态"
+                          : "先在上方选定切入点，系统再铺开这片舞台"
                   }
                   open
                   onToggle={() => undefined}
+                  actions={
+                    // 重新生成摆在这里而不是标题栏：被覆盖的两份数据就摊在下面，
+                    // 作者点之前能看见自己会失去什么。
+                    openingReady ? (
+                      <button
+                        className="ghost"
+                        onClick={regenerateOpeningStage}
+                        disabled={saving || Boolean(busy)}
+                        title="按当前切入点重跑这一包：圣经骨架与 t=0 初始状态都会重新生成，覆盖当前工作草稿"
+                      >
+                        {busy === "opening-pack" ? "重新生成中…" : "🔄 重新生成"}
+                      </button>
+                    ) : undefined
+                  }
                 >
                   {openingReady ? (
-                    <div style={{ display: "grid", gap: 6 }}>
-                      <div style={{ fontSize: 13, lineHeight: 1.7 }}>
-                        <span style={{ color: "var(--muted)" }}>主角：</span>
-                        {openingProtagonist?.name ?? "（Bible 里待定）"}
-                        {openingProtagonist?.role ? (
-                          <span style={{ color: "var(--muted)" }}> · {openingProtagonist.role}</span>
-                        ) : null}
+                    <div style={{ display: "grid", gap: 12 }}>
+                      {busy === "opening-pack" && (
+                        <div style={{ color: "var(--muted)", fontSize: 12, lineHeight: 1.7 }}>
+                          正在按当前切入点重跑这一包：旧结果先留在下面，生成完成后整体替换。
+                        </div>
+                      )}
+                      <div style={{ display: "grid", gap: 4 }}>
+                        <div style={{ fontSize: 13, lineHeight: 1.7 }}>
+                          <span style={{ color: "var(--muted)" }}>主角：</span>
+                          {openingProtagonist?.name ?? "（Bible 里待定）"}
+                          {openingProtagonist?.role ? (
+                            <span style={{ color: "var(--muted)" }}> · {openingProtagonist.role}</span>
+                          ) : null}
+                        </div>
+                        {(() => {
+                          const where = (
+                            genesis as {
+                              state?: { starting_location?: { name?: string; environment?: string } };
+                            } | null
+                          )?.state?.starting_location;
+                          if (!where?.name) return null;
+                          return (
+                            <div style={{ fontSize: 13, lineHeight: 1.7 }}>
+                              <span style={{ color: "var(--muted)" }}>第一幕：</span>
+                              {where.name}
+                              {where.environment ? (
+                                <span style={{ color: "var(--muted)" }}> · {where.environment}</span>
+                              ) : null}
+                            </div>
+                          );
+                        })()}
                       </div>
-                      {(() => {
-                        const where = (
-                          genesis as {
-                            state?: { starting_location?: { name?: string; environment?: string } };
-                          } | null
-                        )?.state?.starting_location;
-                        if (!where?.name) return null;
-                        return (
-                          <div style={{ fontSize: 13, lineHeight: 1.7 }}>
-                            <span style={{ color: "var(--muted)" }}>第一幕：</span>
-                            {where.name}
-                            {where.environment ? (
-                              <span style={{ color: "var(--muted)" }}> · {where.environment}</span>
-                            ) : null}
-                          </div>
-                        );
-                      })()}
-                      <div style={{ color: "var(--muted)", fontSize: 12 }}>
-                        下一步可以逐项核对角色、地点与初始状态。
+                      {/* 生成结果直接铺在这里：圣经骨架与初始状态各回各家
+                          （`bibles` / `projects.genesis`），建书后在「故事圣经」
+                          与「实时状态」两个主页看同一份数据，不另存副本。 */}
+                      <div style={{ color: "var(--muted)", fontSize: 12, lineHeight: 1.7 }}>
+                        下面是刚生成的两份数据：圣经骨架会进「故事圣经」，t=0 初始状态会进
+                        「实时状态」，建书后在各自主页看。这一步的骨架只写开局那一刻真正需要的
+                        那一块——规则、能力体系、势力与谜题留到第 5 步扩写补。
                       </div>
+                      <BibleCard
+                        bible={bible as NovelBibleV0}
+                        projectId={draftId || undefined}
+                        fieldSources={bibleEnvelope?.field_sources}
+                        workingVersion={biblePointer?.working_version || 1}
+                        isConfirmedDoc={bibleEnvelope?.lifecycle_status === "confirmed"}
+                        onRefreshEnvelope={refreshBibleEnvelope}
+                        phase={biblePhase}
+                      />
+                      {genesis && (
+                        <GenesisCard
+                          document={genesis}
+                          problems={genesisProblems}
+                          characters={bible?.characters || []}
+                        />
+                      )}
                     </div>
                   ) : busy === "opening-pack" ? (
                     <div style={{ color: "var(--muted)", fontSize: 12, lineHeight: 1.7 }}>
                       按切入点「{chosenOpening?.when || chosenOpening?.preview || ""}」铺开舞台：
-                      正在立故事圣经骨架，随后推 t=0 初始状态。要跑两次模型，请稍候。
+                      正在一次生成故事圣经骨架与 t=0 初始状态，请稍候。
                     </div>
                   ) : (
                     <div style={{ color: "var(--muted)", fontSize: 12, opacity: 0.6 }}>

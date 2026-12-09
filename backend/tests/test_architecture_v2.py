@@ -611,11 +611,112 @@ def _pack_characters() -> list:
     ]
 
 
-def _with_characters(identity: str = "钟楼守夜人"):
-    """测试库 fake provider 给不出骨架 JSON：把「模型那一半」换成一份可用的骨架。
+def _opening_pack_payload(identity: str = "钟楼守夜人") -> dict:
+    """开局包一次调用的模型输出：`{bible, genesis}` 同在一个 JSON 里。
 
-    流水线的另一半（提示词拼装、身份校验、落库）仍然走真实代码。
-    只在 characters 还是空的时候填，避免外层的 patch 在后续调用里再填一遍。
+    故意只放 t=0 需要的那一小块骨架（一个世界、两个在场角色、一个地点），
+    与真实提示词要求的「最小骨架」一致——扩写期才补规则、体系、势力和谜题。
+    """
+    chars = _pack_characters()
+    chars[0].public_identity = identity
+    return {
+        "bible": {
+            "worlds": [
+                {
+                    "world_id": "world_01",
+                    "name": "雾港",
+                    "world_type": "fictional",
+                    "core_premise": "黑雾每夜吞掉一条街，只有钟声能让它退回去。",
+                    "background": "十年前港口事故后，海上的黑雾开始上岸。",
+                    "setting": "港城只剩钟楼一带还亮着灯，其余街区入夜即封。",
+                    "summary": "一座靠钟声活着的城。",
+                }
+            ],
+            "characters": [c.model_dump(mode="json") for c in chars],
+            "locations": [
+                {
+                    "location_id": "loc_clocktower",
+                    "name": "钟楼",
+                    "location_type": "据点",
+                    "strategic_value": "全城唯一还有电的地方",
+                }
+            ],
+            "items": [],
+            "rules": [],
+            "power_systems": [],
+            "factions": [],
+            "relationships": [],
+            "mysteries": [],
+            "not_applicable_modules": ["items", "factions", "relationships"],
+        },
+        "genesis": {
+            "world_conditions": [
+                "午夜之后黑雾从海面升起",
+                "钟楼是唯一还亮着灯的地方",
+            ],
+            "starting_location": {
+                "location_id": "loc_clocktower",
+                "name": "钟楼",
+                "environment": "锈蚀的齿轮与潮湿的铁锈味",
+            },
+            "character_states": [
+                {
+                    "character_id": "char_mc",
+                    "name": "林澈",
+                    "existence": "active_on_stage",
+                    "physical_condition": "手背被划开一道口子",
+                    "emotional_state": "紧绷",
+                    "immediate_goal": "修好配电箱",
+                    "current_location_id": "loc_clocktower",
+                },
+                {
+                    "character_id": "char_butler",
+                    "name": "老周",
+                    "existence": "active_on_stage",
+                    "current_location_id": "loc_clocktower",
+                },
+            ],
+            "relationship_states": [],
+            "inventory_states": [],
+            "empty_inventory_confirmed": True,
+            "knowledge_states": [],
+            "active_pressures": ["黑雾正顺着窗缝往钟楼里渗"],
+            "unresolved_items": [],
+        },
+    }
+
+
+def _with_opening_pack(identity: str = "钟楼守夜人", calls: list | None = None):
+    """把开局包那一次模型调用换成固定输出。
+
+    测试库的 fake provider 给不出这么大的 JSON，所以只替换 `_ask`（模型那一半）；
+    提示词拼装、最小骨架落库、身份校验、Genesis 归一化全都走真实代码。
+    `calls` 传一个列表进来可以数调用次数——合并成一次请求正是这一步的重点。
+    """
+    from app.services.model_gateway import GatewayResponse
+
+    payload = _opening_pack_payload(identity)
+
+    async def _ask(**kwargs):
+        if calls is not None:
+            calls.append(kwargs.get("node"))
+        return GatewayResponse(
+            content="",
+            parsed_json=payload,
+            node=str(kwargs.get("node") or "opening_pack"),
+            provider="fake",
+            model="fake-opening-pack",
+            latency_ms=0,
+        )
+
+    return _ask
+
+
+def _with_characters(identity: str = "钟楼守夜人"):
+    """旧流程（两次调用）的桩：给骨架补一份人物。
+
+    只有仍然走 `generate_bible` 的老用例需要它；开局包用例一律用
+    `_with_opening_pack`。
     """
 
     # patch 之后同一个模块里的名字会被换掉，所以要在 patch 之前拿到真函数。
@@ -639,7 +740,7 @@ def _with_characters(identity: str = "钟楼守夜人"):
 
 @pytest.mark.asyncio
 async def test_opening_pack_builds_bible_and_genesis_together(client, project, session_factory):
-    """选定一个开局镜头后，一次生成开局包：Bible 骨架 + Genesis + 选中镜头一起落库。"""
+    """选定一个开局镜头后，**一次**调用同时生成 Bible 骨架 + Genesis，并一起落库。"""
     import unittest.mock as mock
 
     from app.services import bible_pipeline as bp
@@ -648,10 +749,12 @@ async def test_opening_pack_builds_bible_and_genesis_together(client, project, s
     base = f"/api/projects/{project_id}/architecture"
     await client.post(f"{base}/onboarding/kernel/confirm", json={"kernel": _kernel()})
 
-    with mock.patch.object(bp, "generate_bible", _with_characters()):
+    calls: list[str] = []
+    with mock.patch.object(bp, "_ask", _with_opening_pack(calls=calls)):
         res = await client.post(f"{base}/onboarding/opening/pack", json={"option": _t0_shot()})
     assert res.status_code == 200, res.text
     body = res.json()
+    assert calls == ["opening_pack"], f"开局包应当只调一次模型，实际：{calls}"
     assert body["chosen"]["option_id"] == "A"
     assert body["selection"]["confirmed"] is True
     assert body["bible"], "开局包没有生成 Bible 骨架"
@@ -683,7 +786,7 @@ async def test_opening_pack_locks_protagonist_identity_from_kernel(client, proje
 
     import unittest.mock as mock
 
-    with mock.patch.object(onboarding.bible_pipeline, "generate_bible", _with_characters()):
+    with mock.patch.object(onboarding.bible_pipeline, "_ask", _with_opening_pack()):
         res = await client.post(f"{base}/onboarding/opening/pack", json={"option": _t0_shot()})
     assert res.status_code == 200, res.text
     core = res.json()["selection"]["protagonist"]
@@ -708,7 +811,7 @@ async def test_opening_pack_rejects_rewritten_protagonist(client, project):
     await client.post(f"{base}/onboarding/kernel/confirm", json={"kernel": _kernel()})
 
     with mock.patch.object(
-        onboarding.bible_pipeline, "generate_bible", _with_characters("废土拾荒者")
+        onboarding.bible_pipeline, "_ask", _with_opening_pack("废土拾荒者")
     ):
         res = await client.post(f"{base}/onboarding/opening/pack", json={"option": _t0_shot()})
     assert res.status_code == 422, res.text
@@ -1225,7 +1328,7 @@ async def test_opening_pack_returns_both_bible_and_genesis(client, project):
     base = f"/api/projects/{project_id}/architecture"
     await client.post(f"{base}/onboarding/kernel/confirm", json={"kernel": _kernel()})
 
-    with mock.patch.object(bp, "generate_bible", _with_characters()):
+    with mock.patch.object(bp, "_ask", _with_opening_pack()):
         res = await client.post(f"{base}/onboarding/opening/pack", json={"option": _t0_shot()})
     body = res.json()
 

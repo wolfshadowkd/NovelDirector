@@ -269,6 +269,19 @@ def normalize_genesis_llm_output(raw_payload: Any, bible: Any = None) -> Genesis
         if cid and cname:
             char_name_map[cid] = cname
 
+    # 道具 ID 用来自愈：开局包是一次调用同时产出 Bible 与 Genesis，模型偶尔
+    # 会在 Genesis 里引用一个自己「打算写」却没真正写进 key_items 的 ID。
+    # 对这种引用直接降级成普通物品（item_id=None），别让整包因为一条悬空
+    # 引用重来——名称还在，正文照样能写。
+    key_items = getattr(bible, "key_items", None)
+    if key_items is None and isinstance(bible, dict):
+        key_items = bible.get("key_items") or []
+    valid_item_ids = {
+        getattr(i, "item_id", None) or (i.get("item_id") if isinstance(i, dict) else "")
+        for i in (key_items or [])
+    }
+    valid_item_ids.discard("")
+
     # 1. world_conditions
     wc = parsed.get("world_conditions")
     if not isinstance(wc, list) or len(wc) < 2:
@@ -358,6 +371,8 @@ def normalize_genesis_llm_output(raw_payload: Any, bible: Any = None) -> Genesis
                 owner = fallback_cid
             name = str(item.get("item_name") or "普通物资")
             iid = _clean_str_or_none(item.get("item_id"))
+            if iid and iid not in valid_item_ids:
+                iid = None
             inventory_states.append(
                 InventoryInitItem(
                     owner_character_id=owner,
@@ -481,6 +496,47 @@ async def compile_genesis(
         "source": source,
         "problems": [],
     }
+
+
+async def compile_genesis_from_payload(
+    *,
+    payload: Any,
+    bible: Any,
+    opening_shot: dict[str, Any] | None = None,
+    session: AsyncSession,
+    project_id: str = "",
+) -> dict[str, Any]:
+    """把已经拿到的 Genesis payload 编译成 Genesis v2——不再调模型。
+
+    开局包用一次调用同时产出 `bible` 与 `genesis`；这里负责把 `genesis` 那半
+    边送进与 `compile_genesis` 完全相同的归一化 / 校验链。否则两条路径会各自
+    演化，出现「单请求开局能过、单独重推不能过」这种只有作者会撞上的差异。
+    """
+    bible = skeleton_only(bible) if isinstance(bible, dict) else bible
+    shot = opening_shot if isinstance(opening_shot, dict) else {}
+    opening_label = str(shot.get("preview") or "开局时刻")
+    opening_option_id = str(shot.get("option_id") or "")
+
+    llm_out = normalize_genesis_llm_output(payload, bible)
+    try:
+        genesis_v2 = build_genesis_with_validation(
+            llm_out=llm_out,
+            bible=bible,
+            opening_label=opening_label,
+            opening_option_id=opening_option_id,
+            opening_shot=shot,
+        )
+    except ValueError as exc:
+        # 同一份输出里先写 bible 再写 genesis，模型仍可能让两半对不上（比如
+        # 主角被写成「已死亡」）。这是可重试的生成问题，不是服务端故障：
+        # 原样抛 ValueError 会变成 500，作者只看到「请求失败」。
+        raise HardValidationFailed(
+            f"开局包的初始状态与骨架对不上：{exc}",
+            details={"step": "genesis", "problems": [str(exc)]},
+        ) from exc
+    doc_dict = genesis_v2.model_dump(mode="json")
+    doc_dict["upstream"] = await record_upstream(session, project_id)
+    return {"document": doc_dict, "source": "model", "problems": []}
 
 
 async def write_genesis(

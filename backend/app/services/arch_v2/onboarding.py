@@ -463,14 +463,14 @@ async def build_opening_pack(
     variation_axis: str = "stage",
     force: bool = False,
 ) -> dict[str, Any]:
-    """作者选定一张 t=0 卡后，一次生成开局包：Bible 骨架 + Genesis。
+    """作者选定一张 t=0 卡后，一次生成开局包：最小 Bible 骨架 + Genesis。
 
-    对作者是一个动作；对工程是两次模型调用：
+    对作者是一个动作；对工程也是**一次**模型调用（`generate_opening_pack`）。
 
-    1. 先立 Bible 骨架——主角名、配角名、地点都在这里定；
-    2. 再照骨架推 Genesis——`character_id` 必须引用骨架里的真实 ID。
-
-    合成一次调用会让模型先编 Genesis 再编 Bible，幽灵 ID 只能靠重试整包来修。
+    为什么能一次：骨架里真正被 Genesis 消费的只有「t=0 在场的人」与「开局
+    地点」，完整人物/势力/场景/谜题留到第 5 步扩写（那里允许新增实体）。于是
+    同一份 JSON 里先写 `bible`、再写 `genesis`，Genesis 引用的 ID 就在它
+    刚写下的那份骨架里，不必靠第二次调用来对齐。
 
     落库分开：Bible → `bibles` / `bible_*`；Genesis → `projects.genesis`；
     选中的卡 → `projects.opening_conditions`。没有新的数据结构。
@@ -523,7 +523,8 @@ async def build_opening_pack(
     # Kernel 已经完整展示在提示词上方，再抄一遍身份/目标只是回声。
     core = build_protagonist_core(kernel)
 
-    # 1. Bible 骨架：把开局镜头当作硬约束喂进去——镜头里出现的人与地，骨架必须承接。
+    # 1. 一次调用：最小 Bible 骨架 + t=0 初始状态。开局镜头整段当硬约束喂进去，
+    #    骨架必须承接镜头里出现的人与地。
     ctx = await bible_pipeline.build_context(
         session,
         project_id,
@@ -538,9 +539,16 @@ async def build_opening_pack(
             + "- 镜头没提到的人、物、势力、规矩都不必为了填满骨架而编：只写这个故事真正需要的。\n"
         ),
     )
-    aggregate, bible_problems = await bible_pipeline.generate_bible(
-        session, project_id, ctx, user_id=user_id, blueprint_only=True
+    pack = await bible_pipeline.generate_opening_pack(
+        session, project_id, ctx, user_id=user_id
     )
+    aggregate = pack["aggregate"]
+    if not isinstance(aggregate, bible_store.BibleAggregate):
+        raise HardValidationFailed(
+            "开局包生成失败：没有拿到 Bible 骨架，请重试",
+            details={"problems": pack.get("problems") or []},
+        )
+    bible_problems = list(pack.get("problems") or [])
     # 下游（身份校验、Genesis、落库）一律用 dict：`build_context` / `skeleton_only`
     # 读的都是字典形状，模型对象传进去会被当成"没有"。
     bible_document = bible_service.normalize_bible(aggregate.to_legacy_dict()).model_dump(
@@ -558,14 +566,17 @@ async def build_opening_pack(
             details={"field": "characters", "problems": identity_problems},
         )
 
-    # 2. Genesis：照着刚立起来的骨架推 t=0 状态。
-    genesis_result = await genesis_service.compile_genesis(
-        kernel=kernel,
+    # 2. Genesis 那半边已经在手上的 payload 里，编译而不是再调一次模型。
+    if not pack.get("genesis_payload"):
+        raise HardValidationFailed(
+            "开局包没有返回初始状态（Genesis）：请重试", details={"step": "genesis"}
+        )
+    genesis_result = await genesis_service.compile_genesis_from_payload(
+        payload=pack["genesis_payload"],
         bible=bible_document,
         opening_shot=shot_dict,
         project_id=project_id,
         session=session,
-        user_id=user_id,
     )
     genesis_document = genesis_result["document"]
     genesis_document["lifecycle_status"] = "confirmed"

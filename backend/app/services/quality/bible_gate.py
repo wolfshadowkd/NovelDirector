@@ -141,7 +141,11 @@ def _check_bible_core(
     if _needs_power_system(k):
         systems = b.get("power_systems") or []
         if not systems:
-            errs.append("核心机制需要 power_systems，当前为空（回溯/循环类故事必须有规则与代价）")
+            # 骨架阶段（开局包）刻意不写体系：它只截取 t=0 那一格，规则与体系
+            # 由第 5 步扩写补（那里允许新增）。用这条拦第 4 步，作者会被自己
+            # 刚生成的最小骨架卡死，而 Genesis 根本不消费 power_systems。
+            msg = "核心机制需要 power_systems，当前为空（回溯/循环类故事必须有规则与代价）"
+            (errs if include_expansion else warn).append(msg)
         for system in systems:
             s = _as_dict(system)
             name = _text(s.get("name")) or "未命名体系"
@@ -184,8 +188,13 @@ def _check_bible_core(
             errs.append(f"谜题「{mid}」缺少 must_hide_until_reveal，Narrator 会直接写出来")
 
     # 3) 地点：开篇必须站得住
+    #
+    # 开局包只写「t=0 那一格」需要的地点，完整开篇场景（起点/威胁来源/目标）
+    # 在第 5 步扩写时才补齐。所以「至少 3 个」属于扩写闸门；骨架闸门只要求
+    # 已有地点信息完整，否则作者在第 4 步点「重新生成初始状态」会被自己刚
+    # 生成的最小骨架卡死。
     locations = b.get("locations") or []
-    if len(locations) < 3:
+    if include_expansion and len(locations) < 3:
         errs.append(f"具名地点 {len(locations)} 个，少于 3 个（起点/威胁来源/目标）")
     for loc in locations:
         l = _as_dict(loc)
@@ -205,8 +214,13 @@ def _check_bible_core(
                 )
 
     # 5) 开篇必须有对手所属势力，否则第 1 章没有"谁在拦"
+    #
+    # 这条同样属于**扩写闸门**：最小骨架只写 t=0 在场的人，势力在第 5 步
+    # 的 wave2b 才补。骨架阶段改成提醒，否则第 4 步「重新生成初始状态」会
+    # 被一条 Genesis 用不上的要求拦死。
     if not (b.get("factions") or []):
-        errs.append("factions 为空：开篇至少需要 1 个具名对手所属势力")
+        msg = "factions 为空：开篇至少需要 1 个具名对手所属势力"
+        (errs if include_expansion else warn).append(msg)
 
     # 6) 所有人物必须有性别/年龄（骨架阶段），扩写后还需外貌
     char_attrs = ("gender", "age", "appearance") if include_expansion else ("gender", "age")

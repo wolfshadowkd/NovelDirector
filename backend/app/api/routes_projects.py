@@ -554,11 +554,11 @@ async def build_opening_pack(
     session: SessionDep,
     user: UserDep,
 ) -> dict[str, Any]:
-    """选定开局卡后，一次生成开局包：Bible 骨架 + Genesis。
+    """选定开局卡后，一次生成开局包：最小 Bible 骨架 + Genesis。
 
-    对作者是一个动作；对工程是两次模型调用（先立骨架，再照骨架推 t=0 状态）。
-    落库仍然分开：Bible → `bibles` / `bible_*`；Genesis → `projects.genesis`；
-    选中的卡 → `projects.opening_conditions`。
+    对作者是一个动作；对工程也是**一次**模型调用（同一份 JSON 里先写 bible、
+    再写 genesis）。落库仍然分开：Bible → `bibles` / `bible_*`；
+    Genesis → `projects.genesis`；选中的卡 → `projects.opening_conditions`。
     """
     await project_service.get_project(session, project_id, str(user["id"]))
     result = await arch_onboarding.build_opening_pack(

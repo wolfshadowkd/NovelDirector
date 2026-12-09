@@ -18,7 +18,7 @@ import itertools
 import json
 import logging
 from dataclasses import dataclass, field
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -28,6 +28,7 @@ from app.schemas.bible_v3 import (
     BIBLE_MODULES,
     CORE_PROFILE_FIELDS,
     MINOR_ROLE_TIERS,
+    MODULE_ID_FIELD,
     MODULE_MODELS,
     OPTIONAL_MODULES,
     OpenDecision,
@@ -38,6 +39,7 @@ from app.services.bible_spec import (
     build_blueprint_schema,
     build_expansion_schema,
     incremental_model,
+    module_status_of,
 )
 from app.services.model_gateway import GatewayResponse, model_gateway
 from app.services.platform_rules import platform_name, platform_pacing_guide
@@ -51,6 +53,7 @@ __all__ = [
     "build_context",
     "expand_bible",
     "generate_bible",
+    "generate_opening_pack",
     "run_blueprint",
     "run_expansion_waves",
 ]
@@ -61,6 +64,22 @@ WAVE_MODULES: dict[str, tuple[str, ...]] = {
     "wave2b": ("factions", "locations", "items"),
     "wave2c": ("mysteries",),
 }
+
+#: 扩写波次可以顺带新增的实体区块。骨架是按 t=0 那一刻截取的，后续剧情必需的
+#: 角色 / 场景 / 势力 / 谜题可能根本不在骨架里——扩写只补细节就永远补不出来。
+#: 键是模型输出里的字段名，值是落库模块；新增走 INSERT，绝不覆盖已有行。
+WAVE_CREATION_BLOCKS: dict[str, dict[str, str]] = {
+    "wave1": {"new_rules": "rules", "new_power_systems": "power_systems"},
+    "wave2a": {"new_characters": "characters", "new_relationships": "relationships"},
+    "wave2b": {"new_factions": "factions", "new_locations": "locations", "new_items": "items"},
+    "wave2c": {"new_mysteries": "mysteries"},
+}
+
+#: 新增实体的落库顺序：被引用者先写，引用者后写。
+_NEW_ENTITY_ORDER: tuple[str, ...] = (
+    "rules", "power_systems", "characters", "locations", "items", "factions",
+    "relationships", "mysteries",
+)
 
 #: Wave 2 的三路并发组；Wave 1 是它们共同的前置。
 WAVE2_GROUPS: tuple[str, ...] = ("wave2a", "wave2b", "wave2c")
@@ -311,6 +330,137 @@ def blueprint_system_prompt() -> str:
 
 
 # ---------------------------------------------------------------------------
+# 开局包：一次调用同时生成「最小 Bible 骨架 + Genesis」
+# ---------------------------------------------------------------------------
+#
+# 旧流程是两次调用：先立骨架（定人名/地点），再照骨架推 t=0。实测两次合计约
+# 170s，其中大头是思考 token；而骨架里真正被 Genesis 消费的只有「在场的人」
+# 和「开局地点」。所以开局这一步改成一次调用、只写最小骨架：
+#
+# * characters 只放 t=0 在场阵容（主角 + 镜头里的配角）；
+# * locations 只放开局地点与 t=0 直接需要的场景；
+# * items 只放 Genesis 会引用的道具；
+# * rules / power_systems / factions / mysteries / relationships 不为了填表而编。
+#
+# 完整的骨架在第 5 步扩写时补（`WAVE_CREATION_BLOCKS`），那一步有 Genesis 作为
+# 对齐基准，也允许新增角色与场景。
+_OPENING_PACK_RULES = """你是商业网络小说创作系统的开局包设计师（Opening Pack Architect）。
+
+## 任务
+一次输出两样东西，包在同一个 JSON 对象里：
+
+1. `bible`：**最小 Bible 骨架**——只要支撑故事开始那一刻所需的世界前提、在场人物与开局场景；
+2. `genesis`：**t=0 初始世界状态**——照着同一份骨架，实例化故事正式开始瞬间的客观状态。
+
+故事后续需要的完整人物、势力、场景、谜题，由第 5 步扩写补足；这一阶段**严禁为了填满模块而编造**。
+
+## 第一部分：最小 Bible 骨架（bible）
+1. 世界（worlds）：恰好 1 条。world_type 按题材从 realistic / fictional /
+   alternate_history / multiverse / other 里选一个；四段各写一件事，不得互相复制：
+   - core_premise：世界底层运转逻辑与最核心矛盾；
+   - background：故事开始前的来路（灾变/穿越/战争之前发生过什么）；
+   - setting：现在的地理与社会表象；
+   - summary：一句面向读者的推介语。
+2. 人物（characters）：**只写 t=0 这一刻真正在场的人**。
+   - 必须且只能有 1 名 role_tier='protagonist'，他就是 Story Kernel 里的那个人：
+     身份以 Kernel 的 protagonist_core 为准，不得改写成别的职业或身份；名字、外形、性格由你补。
+   - 镜头里出现的配角要给出正式名字与一句话身份，作为本轮在场角色写进来。
+   - 不在 t=0 场景里的人不要预先塞进来（对手、导师、路人都不行）。
+   - 每个写进来的人物都必须写全：character_id / name / role_tier / gender / age /
+     public_identity / core_contrast / baseline_goal / narrative_value。
+3. 地点（locations）：开局镜头所在的场景**必须**存在；再补 t=0 直接会用到的地方即可，
+   不要求凑够 3 个。每个地点写全 location_id / name / location_type / strategic_value。
+4. 道具（items）：只写 t=0 画面里真实出现、且 genesis 会写进 inventory_states 的物品；
+   没有就返回 []。每个道具写全 item_id / name / item_type / inherent_properties / narrative_value。
+5. 其余模块（rules / power_systems / factions / relationships / mysteries）：
+   只有当 t=0 这一幕离开它就无法成立时才写（例如开场就在使用某种超自然能力）。
+   否则返回 []，并尽量在 not_applicable_modules 里声明本书暂不需要的模块。
+6. ID 规则：所有业务 ID 在整份输出内唯一、稳定；relationships 只能引用本轮人物，
+   factions.base_location_id 只能引用本轮地点。
+7. 禁止占位符：不得输出「未知 / 未定 / 待补充 / 暂无」之类的内容；写不出就不写这一条。
+
+## 第二部分：Genesis t=0（genesis）
+1. 开局镜头就是 t=0 的全部事实：
+   - 镜头写明的主角必须出现在 character_states 里，existence='active_on_stage'，
+     且 current_location_id 等于 starting_location.location_id；
+   - 镜头以外的人、物、信息视为尚未发生：不写死亡/退婚/危机爆发、不写未来才获得的物品或能力；
+   - 不要安排「接下来会发生什么」，只交这一刻的切片。
+2. 引用必须落在本轮 bible 内：
+   - character_states / relationship_states / knowledge_states / inventory_states 的
+     character_id 必须来自 `bible.characters`；
+   - inventory_states 若引用 item_id，必须来自 `bible.items`；普通随身物 item_id 填 null；
+   - starting_location 优先引用 `bible.locations` 的 location_id。
+3. knowledge_states 只记录 t=0 真正知道的事实，不得透支谜底或后续线索。
+4. 信息未提及开局物资时，inventory_states 返回 [] 且 empty_inventory_confirmed=false。
+
+## 输出格式
+只输出一个合法 JSON 对象（首字符 `{`，尾字符 `}`，禁止 Markdown 围栏或任何解释），形状为：
+
+{
+  "bible": { ...符合下方 Bible 骨架 Schema... },
+  "genesis": { ...符合下方 Genesis Schema... }
+}
+
+除 JSON 键名与枚举值外，全部使用简体中文。"""
+
+
+def _validate_opening_pack(payload: Any) -> dict[str, Any]:
+    """网关的结构校验器：`bible` 与 `genesis` 两半都在，才算这一包成功。
+
+    合并成一次调用后，最常见的坏输出是「只写了 bible」或「genesis 被截断成
+    半个对象」。不校验的话它会被当成成功，一路走到 422 才暴露，作者只能手动
+    重试；传进 `schema_validator` 之后网关会带着具体错误回灌一次（见
+    `model_gateway` 的 schema 校验分支），把「静默半包」变成「自动补一次」。
+    """
+    if not isinstance(payload, dict):
+        raise ValueError("开局包必须是 JSON 对象")
+    missing = [
+        key
+        for key in ("bible", "genesis")
+        if not isinstance(payload.get(key), dict) or not payload.get(key)
+    ]
+    if missing:
+        raise ValueError(
+            "开局包缺少 " + "、".join(missing) + "：bible 与 genesis 必须同时给出"
+        )
+    return payload
+
+
+def opening_pack_system_prompt() -> str:
+    from app.schemas.genesis import GenesisLLMOutput
+
+    genesis_schema = GenesisLLMOutput.model_json_schema(ref_template="#/$defs/{model}")
+    return "\n\n".join(
+        [
+            _OPENING_PACK_RULES,
+            "## Bible 骨架 JSON Schema\n"
+            + json.dumps(build_blueprint_schema(), ensure_ascii=False, indent=2),
+            "## Genesis JSON Schema\n"
+            + json.dumps(genesis_schema, ensure_ascii=False, indent=2),
+        ]
+    )
+
+
+def build_opening_pack_prompt(ctx: BibleContext) -> str:
+    return f"""请根据以下已确认的 Story Kernel 与项目规格，一次生成 `bible`（最小骨架）与 `genesis`（t=0 初始状态）。
+
+## 已确认的 Story Kernel
+{render_block(ctx.kernel) if ctx.kernel else "（未提供）"}
+
+## 投放平台与体量规格
+- 首发平台：{ctx.platform_line}（{ctx.pacing_line}）
+- 全书体量：{ctx.scale_line}
+
+## 补充设定与硬性约束
+- 用户补充设定：{ctx.user_supplement.strip() or "（未提供）"}
+- 创作硬约束：{ctx.constraints.strip() or "（未提供）"}
+
+先写 `bible`，再写 `genesis`；`genesis` 只能引用 `bible` 里已经出现的 ID。
+只输出那个 JSON 对象。"""
+
+
+
+# ---------------------------------------------------------------------------
 # Phase 2：扩写
 # ---------------------------------------------------------------------------
 _COMMON_EXPANSION_RULES = """1. 绝对忠实骨架：严禁篡改骨架中已锁定的实体 ID、名称、核心前提或边界约束。
@@ -327,7 +477,7 @@ WAVE_SYSTEM: dict[str, str] = {
 ## 核心规则
 """ + _COMMON_EXPANSION_RULES + """
 5. 规则可执行化：每条规则的 conditions（生效条件）和 effects（作用结果）必须具体、可判定、可拍出画面，避免空洞抽象描述；没有合理例外时 exceptions 填 []，严禁为了凑数编造例外。
-6. 体系引用对齐：power_systems 与 rules 中的 related_rule_ids 必须严格引用骨架中已定义的合法 rule_id。若 power_systems 在骨架中为空或标记为不适用，直接返回 []。
+6. 体系引用对齐：power_systems 与 rules 中的 related_rule_ids 必须严格引用现有或本次新增的合法 rule_id。骨架里没有规则/体系时不要直接返回 []：故事依赖的硬规则写进 new_rules，体系化能力写进 new_power_systems（见下方「新增实体」一节）。
 
 ## 输出 JSON Schema
 {expansion_json_schema}
@@ -393,10 +543,38 @@ WAVE2C_TABLE_FIELDS = {
     },
 }
 
+#: 新增实体区块的提示词。扩写只补细节，补不出骨架里根本没有的人与地；
+#: 所以这里明确允许「新增」，并要求写全骨架字段。已有 ID 一律不许重复。
+_WAVE_CREATION_RULES: dict[str, str] = {
+    "wave1": """## 新增实体（new_rules / new_power_systems）
+- 骨架是按 t=0 截取的，通常还没有世界规则与能力体系。这一波允许补齐：故事赖以成立的硬规则（代价、边界、例外）写进 new_rules，体系化能力写进 new_power_systems；已存在的 rule_id / system_id 绝不重复。
+- 每条新规则写全 rule_id / name / domain / statement / scope，并给出 limitations；conditions / effects 要具体到可判定、可拍出画面。
+- 每条新体系写全 system_id / name / category / core_mechanic / benefits_or_uses / limitations_and_costs；有层级就写全 tier_system 的 requirements / capabilities / cost_or_limits。
+- related_rule_ids 只能引用现有或本次新增的合法 rule_id。
+- 这个故事确实没有超自然或体系化能力时，new_power_systems 返回 []，不要为了填表硬造。""",
+    "wave2a": """## 新增实体（new_characters / new_relationships）
+- 骨架只截取了 t=0 在场的人，后续剧情需要的人可能还不在里面。可以在 new_characters 里补人；已经存在的 character_id 绝不重复。
+- 开篇卷至少需要 1 名与主角利益直接冲突、可立即出场的具名对手（role_tier='antagonist'），以及至少 1 名普通关联人物（supporting / recurring_guest / minor）。骨架里缺谁就补谁。
+- 每个新增角色必须写全 character_id / name / role_tier / gender / age / public_identity / core_contrast / baseline_goal / narrative_value；同时尽量给出 appearance / personality / initial_abilities_or_skills / voice_profile，避免下一轮再补。
+- new_relationships 只能引用骨架或本次新增里真实存在的 character_id，两端不能是同一个人。
+- 现有阵容已经够用就返回 []，不要为了数量硬造人。""",
+    "wave2b": """## 新增实体（new_locations / new_factions / new_items）
+- 骨架可能只有一个开局场景。请把开篇卷真正会用到的场景补齐：起点、威胁来源、阶段性目标，至少 3 个具名地点；已经存在的 location_id 绝不重复。
+- 开篇需要至少 1 个具名对手所属势力（factions）。骨架里没有就在 new_factions 里补；写全 faction_id / name / faction_type / purpose / narrative_value / base_location_id。
+- new_items 只补故事真正会用到的关键道具；写全 item_id / name / item_type / inherent_properties / narrative_value。
+- 新增实体的引用只能指向现有或本次新增的合法 ID；现有阵容已够用就返回 []。""",
+    "wave2c": """## 新增实体（new_mysteries）
+- 骨架没有谜题、但这个故事需要一条贯穿开篇的悬念时，在 new_mysteries 里补 1~2 条；已经存在的 mystery_id 绝不重复。
+- 每条谜题必须写全 mystery_id / title / question / truth_summary / reveal_stage / decision_deadline_chapter，并给出 reveal_plan 与 must_hide_until_reveal。
+- 现有谜题已经够用就返回 []。""",
+}
+
 
 def _wave_schema(wave: str) -> dict[str, Any]:
     modules = list(WAVE_MODULES[wave])
-    schema = build_expansion_schema(modules)
+    schema = build_expansion_schema(
+        modules, creations=WAVE_CREATION_BLOCKS.get(wave)
+    )
     if wave == "wave2c":
         for key, spec in WAVE2C_TABLE_FIELDS.items():
             schema["properties"][key] = spec
@@ -410,9 +588,11 @@ def _wave_schema(wave: str) -> dict[str, Any]:
 
 def wave_system_prompt(wave: str) -> str:
     schema = _wave_schema(wave)
-    return WAVE_SYSTEM[wave].format(
+    prompt = WAVE_SYSTEM[wave].format(
         expansion_json_schema=json.dumps(schema, ensure_ascii=False, indent=2)
     )
+    creation_rules = _WAVE_CREATION_RULES.get(wave)
+    return f"{prompt}\n\n{creation_rules}" if creation_rules else prompt
 
 
 def _wave_user_prompt(
@@ -548,6 +728,7 @@ async def _ask(
     max_tokens: int,
     prompt_version: str,
     no_think: bool = False,
+    schema_validator: Callable[[Any], Any] | None = None,
 ) -> GatewayResponse | None:
     try:
         return await model_gateway.chat_completion(
@@ -565,6 +746,7 @@ async def _ask(
             max_tokens=max_tokens,
             response_format={"type": "json_object"},
             no_think=no_think,
+            schema_validator=schema_validator,
         )
     except Exception as exc:  # noqa: BLE001
         logger.warning("bible_pipeline: %s 调用失败：%s", task, exc)
@@ -574,14 +756,14 @@ async def _ask(
 # ---------------------------------------------------------------------------
 # 阶段执行
 # ---------------------------------------------------------------------------
-async def run_blueprint(
-    session: AsyncSession | None,
-    bible_id: str,
-    ctx: BibleContext,
-    *,
-    user_id: str | None = None,
+async def _ask_blueprint(
+    session: AsyncSession | None, ctx: BibleContext, *, user_id: str | None = None
 ) -> dict[str, Any]:
-    """Phase 1：生成骨架并落库。返回 `{problems, not_applicable_modules}`。"""
+    """骨架阶段的模型调用。
+
+    单独拎出来，是因为调用方要能**先拿到结果再决定写哪一版**：草稿是就地覆盖的，
+    模型这次没给出骨架时不该把作者手上那份清空。
+    """
     res = await _ask(
         node="bible_blueprint",
         task="生成世界设定骨架 (Bible Blueprint)",
@@ -593,9 +775,36 @@ async def run_blueprint(
         max_tokens=8192,
         prompt_version="v6-blueprint",
     )
-    payload = _payload(res)
+    return _payload(res)
+
+
+async def run_blueprint(
+    session: AsyncSession | None,
+    bible_id: str,
+    ctx: BibleContext,
+    *,
+    user_id: str | None = None,
+) -> dict[str, Any]:
+    """Phase 1：生成骨架并落库。返回 `{problems, not_applicable_modules}`。"""
+    payload = await _ask_blueprint(session, ctx, user_id=user_id)
+    return await _persist_blueprint(session, bible_id, payload, minimal=False)
+
+
+async def _persist_blueprint(
+    session: AsyncSession | None,
+    bible_id: str,
+    payload: dict[str, Any],
+    *,
+    minimal: bool = False,
+) -> dict[str, Any]:
+    """把一份骨架 payload 写进实体表。
+
+    `minimal=True` 是开局包模式：只写 t=0 需要的那一小块骨架。此时
+    「模块为空」不是失败——完整内容留给第 5 步扩写补，标成 failed 只会让
+    作者反复点重试却永远补不出东西。
+    """
     problems: list[str] = []
-    if not payload:
+    if not isinstance(payload, dict) or not payload:
         problems.append("骨架阶段没有返回可解析的 JSON")
         await bible_store.set_module_status(
             session, bible_id, {module: "failed" for module in BIBLE_MODULES}
@@ -612,18 +821,23 @@ async def run_blueprint(
             await bible_store.replace_module(session, bible_id, module, [], status="not_applicable")
             continue
         entities = _entities(module, payload.get(module))
-        if not entities:
-            # 可空模块回 `[]` 是「这本书没有」的答案，不是失败：标成 failed 会让
-            # 整份 Bible 永远停在 blueprint_ready，作者反复点重试也补不出东西。
-            if module in OPTIONAL_MODULES and module in payload:
-                await bible_store.replace_module(
-                    session, bible_id, module, [], status="not_applicable"
-                )
-                continue
-            problems.append(f"骨架缺少模块 {module}")
-            await bible_store.set_module_status(session, bible_id, {module: "failed"})
+        if entities:
+            await bible_store.replace_module(session, bible_id, module, entities, status="blueprint")
             continue
-        await bible_store.replace_module(session, bible_id, module, entities, status="blueprint")
+        if minimal:
+            # 最小骨架只覆盖 t=0：空模块是「这一步还用不上」，不是失败。
+            status = "not_applicable" if module in OPTIONAL_MODULES else "blueprint"
+            await bible_store.replace_module(session, bible_id, module, [], status=status)
+            continue
+        # 可空模块回 `[]` 是「这本书没有」的答案，不是失败：标成 failed 会让
+        # 整份 Bible 永远停在 blueprint_ready，作者反复点重试也补不出东西。
+        if module in OPTIONAL_MODULES and module in payload:
+            await bible_store.replace_module(
+                session, bible_id, module, [], status="not_applicable"
+            )
+            continue
+        problems.append(f"骨架缺少模块 {module}")
+        await bible_store.set_module_status(session, bible_id, {module: "failed"})
 
     open_decisions = [
         d if isinstance(d, dict) else d.model_dump(mode="json")
@@ -631,12 +845,14 @@ async def run_blueprint(
     ]
     await bible_store.set_table_fields(session, bible_id, open_decisions=open_decisions)
 
-    # 类目级自检：主角唯一、有具名对手、有普通人、地点够数。
-    problems.extend(_skeleton_problems(payload, not_applicable))
+    # 类目级自检。最小骨架不套「对手/普通人/3 个地点」的完整卷要求。
+    problems.extend(_skeleton_problems(payload, not_applicable, minimal=minimal))
     return {"problems": problems, "not_applicable_modules": not_applicable}
 
 
-def _skeleton_problems(payload: dict[str, Any], not_applicable: list[str]) -> list[str]:
+def _skeleton_problems(
+    payload: dict[str, Any], not_applicable: list[str], *, minimal: bool = False
+) -> list[str]:
     problems: list[str] = []
     worlds = [w for w in (payload.get("worlds") or []) if isinstance(w, dict)]
     if worlds:
@@ -673,7 +889,29 @@ def _skeleton_problems(payload: dict[str, Any], not_applicable: list[str]) -> li
             problems.append(
                 "世界的四段文案不能互相复制，以下字段内容相同：" + "；".join(duplicated)
             )
+
     chars = [c for c in (payload.get("characters") or []) if isinstance(c, dict)]
+    if minimal:
+        # 开局包只要求世界、主角与开局场景成立；对手、普通人、3 个地点
+        # 属于第一卷的完整骨架，由第 5 步扩写补。
+        if not worlds:
+            problems.append("最小骨架必须包含 1 条世界设定")
+        if not chars:
+            problems.append("最小骨架必须包含 t=0 在场阵容")
+        else:
+            if len([c for c in chars if c.get("role_tier") == "protagonist"]) != 1:
+                problems.append("最小骨架必须包含且仅包含 1 名主角（role_tier='protagonist'）")
+            for c in chars:
+                missing = [f for f in CORE_PROFILE_FIELDS if not str(c.get(f) or "").strip()]
+                if missing:
+                    name = c.get("name") or c.get("character_id")
+                    problems.append(f"角色「{name}」缺少 {', '.join(missing)}")
+        if "locations" not in not_applicable:
+            locs = [l for l in (payload.get("locations") or []) if isinstance(l, dict)]
+            if not locs:
+                problems.append("最小骨架必须包含开局地点")
+        return problems
+
     if chars:
         if len([c for c in chars if c.get("role_tier") == "protagonist"]) != 1:
             problems.append("骨架必须包含且仅包含 1 名主角（role_tier='protagonist'）")
@@ -695,15 +933,25 @@ def _skeleton_problems(payload: dict[str, Any], not_applicable: list[str]) -> li
     return problems
 
 
-def _empty_answer_status(module: str) -> str | None:
+def _empty_answer_status(
+    module: str, bible: bible_store.BibleAggregate | None = None
+) -> str | None:
     """模型明确回了 `[]` 时，这个模块算什么状态？
 
     可空模块（势力 / 关系 / 道具 / 能力体系）回 `[]` 是**答案**：这本书就是没有。
     不标 `not_applicable` 的话，它永远停在 `blueprint`，`lifecycle_status` 也就
     永远升不到 `expanded`——作者会以为扩写一直没跑完，反复点重试。
-    必填模块回 `[]` 只说明这一路没写出来，保持原状，留给重试。
+
+    必填模块（世界 / 规则 / 谜题）分两种情况：库里**本来就没有**这些实体时，
+    `[]` 同样是答案——开局包只写 t=0 那一小块，没有东西可扩写，模型也没有义务
+    凭空造规则；标成 `not_applicable` 才不会让作者永远卡在「补齐剩余扩写」。
+    库里**已有实体**却回 `[]`，只说明这一路没写出来，保持原状留给重试。
     """
-    return "not_applicable" if module in OPTIONAL_MODULES else None
+    if module in OPTIONAL_MODULES:
+        return "not_applicable"
+    if bible is not None and not (getattr(bible, module, None) or []):
+        return "not_applicable"
+    return None
 
 
 def normalize_waves(waves: Iterable[str] | None) -> tuple[str, ...]:
@@ -735,6 +983,131 @@ def wave1_context(bible: bible_store.BibleAggregate) -> dict[str, Any]:
         ]
         for module in WAVE_MODULES["wave1"]
     }
+
+
+def _module_ids(bible: bible_store.BibleAggregate, module: str) -> set[str]:
+    id_field = MODULE_ID_FIELD[module]
+    return {
+        str(getattr(entity, id_field, "") or "")
+        for entity in (getattr(bible, module, None) or [])
+    } - {""}
+
+
+def _sanitize_new_entity(module: str, entity: Any, known: dict[str, set[str]]) -> bool:
+    """把新增实体里的引用收敛到真实存在的 ID；无法成立时返回 False。
+
+    扩写区块允许新增实体，但模型仍可能顺手引用一个它刚编出来、却没有真正
+    写进本轮输出的 ID。这里直接降级/丢弃，而不是让一条悬空引用留在 Bible 里。
+    """
+    if module == "relationships":
+        party_a = str(getattr(entity, "party_a_id", "") or "")
+        party_b = str(getattr(entity, "party_b_id", "") or "")
+        if (
+            not party_a
+            or not party_b
+            or party_a == party_b
+            or party_a not in known["characters"]
+            or party_b not in known["characters"]
+        ):
+            return False
+        return True
+    if module == "factions":
+        base = getattr(entity, "base_location_id", None)
+        if base and base not in known["locations"]:
+            entity.base_location_id = None  # type: ignore[assignment]
+        return True
+    if module == "locations":
+        entity.connected_location_ids = [  # type: ignore[assignment]
+            i for i in (getattr(entity, "connected_location_ids", None) or [])
+            if i in known["locations"]
+        ]
+        entity.related_rule_ids = [  # type: ignore[assignment]
+            i for i in (getattr(entity, "related_rule_ids", None) or [])
+            if i in known["rules"]
+        ]
+        return True
+    if module == "items":
+        entity.related_rule_ids = [  # type: ignore[assignment]
+            i for i in (getattr(entity, "related_rule_ids", None) or [])
+            if i in known["rules"]
+        ]
+        return True
+    if module == "power_systems":
+        entity.related_rule_ids = [  # type: ignore[assignment]
+            i for i in (getattr(entity, "related_rule_ids", None) or [])
+            if i in known["rules"]
+        ]
+        return True
+    return True
+
+
+async def _apply_new_entities(
+    session: AsyncSession,
+    bible_id: str,
+    wave: str,
+    payload: dict[str, Any],
+    bible: bible_store.BibleAggregate,
+) -> list[str]:
+    """把扩写波次里的 `new_*` 区块写成新实体（只 INSERT，不覆盖已有行）。
+
+    骨架是按 t=0 截取的，后续剧情必需的人与地可能根本不在里面。没有这条路径，
+    `upsert_entities` 只会更新已有 ID，Bible 就永远长不出第二个角色。
+    """
+    mapping = {module: field for field, module in (WAVE_CREATION_BLOCKS.get(wave) or {}).items()}
+    if not mapping:
+        return []
+
+    # 用最新的聚合：同一批里前面已经 upsert 过字段，旧 `bible` 的 ID 集合可能过期。
+    fresh = await bible_store.get_bible_by_id(session, bible_id)
+    if fresh is not None:
+        bible = fresh
+
+    involved = set(mapping) | {"rules"}
+    if "relationships" in involved:
+        involved.add("characters")
+    if "factions" in involved:
+        involved.add("locations")
+    known = {module: _module_ids(bible, module) for module in involved}
+
+    created: list[str] = []
+    for module in _NEW_ENTITY_ORDER:
+        field = mapping.get(module)
+        if field is None:
+            continue
+        entities = _entities(module, payload.get(field))
+        if not entities:
+            continue
+        id_field = MODULE_ID_FIELD[module]
+        clean: list[Any] = []
+        for entity in entities:
+            entity_id = str(getattr(entity, id_field, "") or "")
+            if not entity_id or entity_id in known[module]:
+                # 新增区块只允许造新行；重复 ID 不能借这个通道覆盖作者已编辑的内容。
+                logger.info(
+                    "bible_pipeline: %s 新增区块出现已存在 ID，已跳过 %s/%s",
+                    wave, module, entity_id,
+                )
+                continue
+            if not _sanitize_new_entity(module, entity, known):
+                logger.info(
+                    "bible_pipeline: %s 新增实体引用不成立，已跳过 %s/%s",
+                    wave, module, entity_id,
+                )
+                continue
+            clean.append(entity)
+
+        if not clean:
+            continue
+        status = module_status_of(module, clean)
+        written = await bible_store.insert_entities(
+            session, bible_id, module, clean, status=status
+        )
+        if written:
+            known[module].update(
+                str(getattr(entity, id_field, "")) for entity in clean
+            )
+            created.append(f"{field}:{written}")
+    return created
 
 
 async def run_expansion_waves(
@@ -785,11 +1158,17 @@ async def run_expansion_waves(
                 if entities:
                     await bible_store.upsert_entities(session, bible_id, module, entities)
                 elif module in wave1_payload:
-                    status = _empty_answer_status(module)
+                    status = _empty_answer_status(module, bible)
                     if status:
                         empty[module] = status
             if empty:
                 await bible_store.set_module_status(session, bible_id, empty)
+            if "wave1" in WAVE_CREATION_BLOCKS:
+                created = await _apply_new_entities(
+                    session, bible_id, "wave1", wave1_payload, bible
+                )
+                if created:
+                    logger.info("bible_pipeline: wave1 新增实体 %s", created)
             ran.append("wave1")
 
     # --- Wave 2A / 2B / 2C（并发模型调用）---
@@ -836,11 +1215,18 @@ async def run_expansion_waves(
                 if entities:
                     await bible_store.upsert_entities(session, bible_id, module, entities)
                 elif module in payload:
-                    status = _empty_answer_status(module)
+                    status = _empty_answer_status(module, bible)
                     if status:
                         empty[module] = status
             if empty:
                 await bible_store.set_module_status(session, bible_id, empty)
+            if wave in WAVE_CREATION_BLOCKS:
+                # 扩写顺带补人/补地/补势力：骨架只是 t=0 的切片，后续角色不在里面。
+                created = await _apply_new_entities(
+                    session, bible_id, wave, payload, bible
+                )
+                if created:
+                    logger.info("bible_pipeline: %s 新增实体 %s", wave, created)
             if wave == "wave2c":
                 ckb = [
                     str(x) for x in (payload.get("common_knowledge_baseline") or [])
@@ -871,14 +1257,18 @@ async def generate_bible(
     blueprint_only: bool = False,
 ) -> tuple[bible_store.BibleAggregate, list[str]]:
     """跑完骨架阶段，并按需决定是否立即执行分波扩写。"""
-    bible = await bible_store.create_bible(
+    # 先要结果，再决定写哪一版：未确认的草稿就地重写，确认过的才开新版本
+    # （见 `open_generation_bible`）。这条路径只换圣经、不重写 Genesis，所以
+    # 被 Genesis 记着的那一版不能就地改——版本号是那份初始状态的内容身份。
+    payload = await _ask_blueprint(session, ctx, user_id=user_id)
+    bible, _reused = await bible_store.open_generation_bible(
         session,
         project_id,
         source=source,
         change_reason="仅生成骨架 (Blueprint)" if blueprint_only else "两阶段生成：骨架 + 分波扩写",
         user_id=user_id,
     )
-    blueprint = await run_blueprint(session, bible.id, ctx, user_id=user_id)
+    blueprint = await _persist_blueprint(session, bible.id, payload, minimal=False)
     if blueprint_only:
         latest = await bible_store.get_bible_by_id(session, bible.id)
         await _settle_lifecycle(session, bible.id, latest)
@@ -895,6 +1285,89 @@ async def generate_bible(
     if problems:
         logger.info("bible_pipeline: 生成完成但有 %s 处问题：%s", len(problems), problems[:5])
     return await bible_store.get_bible_by_id(session, bible.id), problems  # type: ignore[return-value]
+
+
+async def generate_opening_pack(
+    session: AsyncSession,
+    project_id: str,
+    ctx: BibleContext,
+    *,
+    user_id: str | None = None,
+) -> dict[str, Any]:
+    """开局包：**一次**模型调用同时产出最小 Bible 骨架与 Genesis。
+
+    为什么不是两次：骨架里真正被 Genesis 消费的只有「在场的人」与「开局地点」，
+    完整骨架留到第 5 步扩写时补。两次调用约 170s，合并并关掉思考后目标 45~60s；
+    而且同一份输出里 genesis 能直接引用它刚写下的 ID，不必再靠重试修幽灵 ID。
+
+    返回 `{aggregate, bible_payload, genesis_payload, problems}`。Genesis 的
+    归一化与落库由调用方负责——它需要拿到同一份 Bible 文档再校验引用。
+    """
+    # 开局包会连 Genesis 一起重写，所以被旧 Genesis 记着的那一版也可以就地覆盖：
+    # 未确认的草稿不进历史，重跑几次都只占一版（以前每跑一次就 +1 版，一个项目
+    # 十几次重跑就是十几个同一份东西的残影）。但**必须等结果到手再动库**——就地
+    # 覆盖是破坏性的，模型这次没给出骨架时，作者手上那份草稿要原样留着。
+    res = await _ask(
+        node="opening_pack",
+        task="生成开局舞台",
+        system=opening_pack_system_prompt(),
+        user=build_opening_pack_prompt(ctx),
+        session=session,
+        user_id=user_id,
+        temperature=0.55,
+        # 思考开着：这一包的难点是一致性（genesis 的 ID 必须来自 bible、主角
+        # 必须 active_on_stage、世界四段不能互相复制），值得多花 40~60s。
+        # 代价是 `response_format` 会被跳过（思考与语法遮罩在该服务上互斥），
+        # 所以结构化输出靠 `_validate_opening_pack` + 网关的带错重试兜住。
+        max_tokens=16384,
+        prompt_version="v7-opening-pack",
+        schema_validator=_validate_opening_pack,
+    )
+    payload = _payload(res)
+    bible_payload = payload.get("bible") if isinstance(payload.get("bible"), dict) else {}
+    genesis_payload = payload.get("genesis") if isinstance(payload.get("genesis"), dict) else {}
+
+    problems: list[str] = []
+    if res is None:
+        # `_ask` 把网关异常吞成 None（解析失败、超时、限流…）。这时只说「没有
+        # 返回 Bible 骨架」是在描述现象，作者分不清是模型输出坏了还是接口挂了。
+        problems.append("模型没有返回可用结果（调用失败或输出无法解析）：请重试")
+    if res is not None and res.finish_reason == "length":
+        # 合并之后一次要写两半，截断的典型症状是 genesis 那半被切掉。不说清楚
+        # 原因，作者只会看到「没有返回初始状态」，重试多少次都一样。
+        problems.append("模型输出达到 max_tokens 被截断，开局包不完整：请重试")
+
+    aggregate: bible_store.BibleAggregate | None = None
+    if bible_payload:
+        bible, _reused = await bible_store.open_generation_bible(
+            session,
+            project_id,
+            change_reason="开局包：单次生成最小骨架 + 初始状态",
+            user_id=user_id,
+            rewrite_dependents=True,
+        )
+        blueprint = await _persist_blueprint(
+            session, bible.id, bible_payload, minimal=True
+        )
+        problems.extend(blueprint["problems"])
+        latest = await bible_store.get_bible_by_id(session, bible.id)
+        await _settle_lifecycle(session, bible.id, latest)
+        aggregate = await bible_store.get_bible_by_id(session, bible.id)
+    elif res is not None:
+        # 调用成功但没写骨架：不新建版本，也不清空现有草稿——「这次没生成出来」
+        # 不该等于「你之前那份没了」。
+        problems.append("开局包没有返回 Bible 骨架")
+    if not genesis_payload:
+        problems.append("开局包没有返回初始状态（Genesis）")
+
+    if problems:
+        logger.info("bible_pipeline: 开局包生成但有 %s 处问题：%s", len(problems), problems[:5])
+    return {
+        "aggregate": aggregate,
+        "bible_payload": bible_payload,
+        "genesis_payload": genesis_payload,
+        "problems": problems,
+    }
 
 
 async def _settle_lifecycle(
@@ -945,7 +1418,12 @@ async def expand_bible(
     if bible is None:
         raise NotFound("还没有 Bible 骨架，无法扩写", details={"project_id": project_id})
     if bible.lifecycle_status == "confirmed":
-        raise Conflict("当前 Bible 已确认，扩写请先复制一版草稿")
+        # 已确认的那版是契约与 Genesis 依赖边的落点，只能读不能改。作者点
+        # 「扩写」是在说「在这一版基础上补细节」——替他复制一版草稿，比抛一句
+        # 界面上没有对应动作的「请先复制一版草稿」更接近他的意图。
+        bible = await bible_store.copy_to_draft(
+            session, project_id, user_id=user_id, change_reason="扩写前复制草稿"
+        )
     # 骨架阶段整体失败时（每个模块都还是 pending/failed），扩写只会让 Wave 2
     # 对着一片空白编细节——那不是重试，那是重新生成。直接说清楚。
     if not set(bible.module_status.values()) & {"blueprint", "expanded", "not_applicable"}:
