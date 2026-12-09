@@ -138,7 +138,7 @@ const STEPS: {
     title: "开局设计",
     hint: "切入点",
     heading: "3. 开局设计（从哪一刻开始）",
-    desc: "按已确认的内核给出三个节奏不同的切入方式：只写从哪一刻开始、第一眼看到什么。选中一个即开始铺开舞台；不满意可以换一批，也可以自己写一句。",
+    desc: "按已确认的内核给出三个节奏不同的切入方式：只写从哪一刻开始、第一眼看到什么。选中一个再按开始，一次铺开故事圣经与初始状态；不满意可以换一批，也可以自己写一句。",
   },
   {
     num: 4,
@@ -406,6 +406,11 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
   const [openingProposal, setOpeningProposal] = useState<OpeningProposal | null>(null);
   /** 作者选定后落进开局包的 t=0 卡；有值即「开局已定」。 */
   const [chosenOpening, setChosenOpening] = useState<OpeningShot | null>(null);
+  /**
+   * 当前高亮的切入点（只选中，不执行）。生成只发生在下方「开始」按钮，
+   * 点卡片或双击卡片都不会触发——作者要比较三个方案时不该误触就开跑。
+   */
+  const [openingPick, setOpeningPick] = useState<string | null>(null);
   /** Kernel 定的主角：身份/目标/代价 + Bible 定下的名字。下游一律引用它。 */
   const [openingProtagonist, setOpeningProtagonist] = useState<ProtagonistCore | null>(null);
   /** 作者否决过的舞台 / 冲突模式：重新生成时累积传回，避免换成同一张脸。 */
@@ -1339,6 +1344,8 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
         opening_style: openingStyle,
       });
       setOpeningProposal(res.proposal);
+      // 换了一批就是三张新卡：旧的选中高亮不能跟着 option_id（A/B/C）偷渡过来。
+      setOpeningPick(null);
       setOpeningAvoid(avoid);
       setOpeningProblems(
         (Array.isArray(res.problems) ? res.problems : []).map((p) =>
@@ -1433,7 +1440,17 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
   };
 
   const unlockOpening = () => {
+    // 已经铺开舞台时改选，等于按新开局重跑圣经与初始状态：先说清楚会覆盖什么。
+    if (
+      genesis &&
+      !window.confirm(
+        "换一个切入点会按新开局重新生成故事圣经与初始状态，当前这份（包括手动改过的部分）会被覆盖。继续？",
+      )
+    ) {
+      return;
+    }
     setChosenOpening(null);
+    setOpeningPick(null);
     setOpeningProtagonist(null);
     setGenesis(null);
     setGenesisProblems([]);
@@ -1770,6 +1787,35 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
         confirmed: true,
       }
     : null;
+
+  /**
+   * 开局设计里的「开始」：候选与手写二选一，最后动过的那个说了算。
+   *
+   * - 点候选卡 → 高亮这张卡，按它开始；输入框里的旧文字先留着，一点就清空太狠。
+   * - 在输入框里打字 / 聚焦输入框 → 取消候选高亮，按手写开始。
+   *
+   * 按钮文案跟着这个结论走，作者不用猜「点了会发生什么」。
+   */
+  const manualText = manualOpening.trim();
+  const pickedShot = openingProposal?.options.find((o) => o.option_id === openingPick) ?? null;
+  const startMode: "shot" | "manual" | null = pickedShot
+    ? "shot"
+    : manualText
+      ? "manual"
+      : null;
+  const startReady = startMode !== null && !chosenOpening && !busy;
+  const startLabel =
+    startMode === "shot" && pickedShot
+      ? `按照切入点 ${pickedShot.option_id} 开始`
+      : startMode === "manual"
+        ? "按照自定义切入点开始"
+        : "先选切入点或写一句";
+
+  const startOpening = () => {
+    if (!startReady) return;
+    if (pickedShot) void generateOpeningPack({ option: pickedShot });
+    else if (manualText) void generateOpeningPack({ manual: manualText });
+  };
 
   /**
    * 第 4 步里「初始状态」这一阶段该不该展开。
@@ -2751,7 +2797,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
               </div>
             )}
 
-            {/* 第 3 步：开局设计 —— 三个切入点 + 一句话输入，选中即生成整包 */}
+            {/* 第 3 步：开局设计 —— 三个切入点 + 一句话输入，按「开始」生成整包 */}
             {!loading && gate === 3 && (
               <div style={{ display: "grid", gap: 16 }}>
                 {genesisStaleReason && (
@@ -2775,13 +2821,24 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                         {chosenOpening.preview && <span> · {chosenOpening.preview}</span>}
                       </>
                     ) : (
-                      "三个节奏不同的开场；选中即按切入点开始，也可以写一句自己的"
+                      "三个节奏不同的开场；选中一个再按开始，也可以写一句自己的"
                     )
                   }
                   open={!openingReady}
                   onToggle={() => undefined}
                   actions={
-                    (openingProposal || chosenOpening) && !openingReady ? (
+                    chosenOpening ? (
+                      // 已完成时 3A 是收起的，正文里的「换一个」根本点不到：
+                      // 改选入口只能放在标题栏。
+                      <button
+                        className="ghost"
+                        onClick={unlockOpening}
+                        disabled={saving || Boolean(busy)}
+                        title="重新选一个出发点（会按新开局重新生成圣经与初始状态）"
+                      >
+                        换一个切入点
+                      </button>
+                    ) : openingProposal ? (
                       <button
                         className="ghost"
                         onClick={regenerateOpenings}
@@ -2804,7 +2861,8 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                     <OpeningConditionsCard
                       proposal={openingProposal}
                       problems={openingProblems}
-                      onChoose={(option) => generateOpeningPack({ option })}
+                      selectedId={openingPick}
+                      onSelect={(option) => setOpeningPick(option.option_id)}
                       busy={saving || Boolean(busy)}
                     />
                   ) : (
@@ -2829,15 +2887,24 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                     <form
                       onSubmit={(e) => {
                         e.preventDefault();
-                        if (!manualOpening.trim()) return;
-                        void generateOpeningPack({ manual: manualOpening });
+                        startOpening();
                       }}
-                      style={{ marginTop: 12, display: "flex", gap: 8 }}
+                      style={{ marginTop: 12, display: "flex", gap: 8, flexWrap: "wrap" }}
                     >
                       <input
                         className="ob-compose-input"
                         value={manualOpening}
-                        onChange={(e) => setManualOpening(e.target.value)}
+                        onChange={(e) => {
+                          setManualOpening(e.target.value);
+                          // 开始写自己的切入点 = 放弃候选项：三个框一律回到未选中，
+                          // 否则界面会同时显示「选了 B」和「写了自定义」，按钮该听谁的说不清。
+                          setOpeningPick(null);
+                        }}
+                        onFocus={() => {
+                          // 光标一进输入框就当作改走手写：三个候选卡同时取消选中，
+                          // 不用先打字才生效（空输入框也算表了态）。
+                          setOpeningPick(null);
+                        }}
                         placeholder="输入你自己想要的开局切入点"
                         disabled={saving || Boolean(busy)}
                         style={{ flex: 1, minWidth: 0 }}
@@ -2845,10 +2912,10 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                       <button
                         className="primary"
                         type="submit"
-                        disabled={saving || busy !== null || !manualOpening.trim()}
+                        disabled={saving || busy !== null || !startReady}
                         style={{ flex: "none", padding: "6px 16px", fontSize: 13 }}
                       >
-                        {busy === "opening-pack" ? "生成中…" : "开始"}
+                        {busy === "opening-pack" ? "生成中…" : startLabel}
                       </button>
                     </form>
                   )}

@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React from "react";
 import type { OpeningProposal, OpeningShot, OpeningVariationAxis } from "../types";
 import { Badge } from "./ui";
 
@@ -12,9 +12,19 @@ const CutCard: React.FC<{
   onSelect: () => void;
 }> = ({ shot, selected, disabled, onSelect }) => (
   <div
+    role="radio"
+    aria-checked={selected}
+    tabIndex={disabled ? -1 : 0}
     onClick={() => {
       if (disabled) return;
       onSelect();
+    }}
+    onKeyDown={(e) => {
+      if (disabled) return;
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        onSelect();
+      }
     }}
     style={{
       display: "grid",
@@ -67,11 +77,20 @@ export const OpeningConditionsCard: React.FC<{
   /** 已选中的切入点 id；有值时收起选择区，只显示选中的那个。 */
   chosenId?: string | null;
   problems?: Array<{ field?: string; issue: string }>;
-  /** 选中即开始生成：不需要额外的确认按钮。 */
-  onChoose?: (shot: OpeningShot) => void;
+  /** 当前高亮的切入点（受控）。作者在输入框里写字时传 null：候选项全部取消选中。 */
+  selectedId?: string | null;
+  onSelect?: (shot: OpeningShot) => void;
   onUnlock?: () => void;
   busy?: boolean;
-}> = ({ proposal, chosenId, problems = [], onChoose, onUnlock, busy = false }) => {
+}> = ({
+  proposal,
+  chosenId,
+  problems = [],
+  selectedId,
+  onSelect,
+  onUnlock,
+  busy = false,
+}) => {
   const options = proposal.options ?? [];
   const confirmed = Boolean(chosenId);
   const initial =
@@ -79,7 +98,7 @@ export const OpeningConditionsCard: React.FC<{
     options.find((o) => o.is_recommended) ??
     options[0] ??
     null;
-  const [selected, setSelected] = useState<OpeningShot | null>(initial);
+  const selected = options.find((o) => o.option_id === selectedId) ?? null;
 
   if (confirmed) {
     const chosen = options.find((o) => o.option_id === chosenId) ?? initial;
@@ -110,6 +129,7 @@ export const OpeningConditionsCard: React.FC<{
       <p style={{ ...MUTED, margin: 0 }}>{AXIS_HINT[proposal.variation_axis]}</p>
 
       <div
+        role="radiogroup"
         style={{
           display: "grid",
           gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))",
@@ -122,11 +142,7 @@ export const OpeningConditionsCard: React.FC<{
             shot={shot}
             selected={selected?.option_id === shot.option_id}
             disabled={busy}
-            onSelect={() => {
-              setSelected(shot);
-              // 选中即开始：多一个「就按切入点 X 开始」按钮只是多一次点击。
-              onChoose?.(shot);
-            }}
+            onSelect={() => onSelect?.(shot)}
           />
         ))}
       </div>
@@ -139,7 +155,6 @@ export const OpeningConditionsCard: React.FC<{
         </ul>
       )}
 
-      {busy && <div style={MUTED}>正在按选定的切入点生成故事圣经与初始状态...</div>}
     </div>
   );
 };
