@@ -1198,7 +1198,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
   };
 
   /**
-   * 圣经扩写与补全：基于内核、已确认的初始状态（Genesis + 开局锚点）在骨架上扩写细节。
+   * 圣经扩写与补全：基于内核、已确认的初始状态（Genesis + 开局切入点）在骨架上扩写细节。
    *
    * 传空数组时后端跑全部四波；传子集时只跑那几波。不新建版本，所以已扩写好的
    * 模块不会被重抽。
@@ -2730,7 +2730,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                             🌍 阶段 2 / 2 · 补全（初始状态已就绪）
                           </strong>
                           <div style={{ color: "var(--muted)" }}>
-                            基于 Story Kernel 与第 4 步锁定的开局锚点、Genesis 初始状态并发扩写剩余细节，不覆盖你已改过的骨架。
+                            基于 Story Kernel 与第 3 步选定的开局切入点、Genesis 初始状态并发扩写剩余细节，不覆盖你已改过的骨架。
                           </div>
                         </>
                       ) : (

@@ -14,7 +14,7 @@ const NODE_DEFAULT_TASK_NAMES: Record<string, string> = {
   kernel: "构建故事核心 (Kernel)",
   bible: "提炼世界设定 (Bible)",
   genesis: "生成开篇基线 (Genesis)",
-  opening_conditions: "设计破局条件 (Opening)",
+  opening_options: "设计开局切入点",
   architecture: "构建叙事架构 (Architecture)",
   contract: "立约叙事契约 (Contract)",
   director: "构思剧情走向 (Director)",
@@ -596,7 +596,7 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                 <option value="kernel">Kernel (构建故事核心)</option>
                 <option value="bible">Bible (提炼世界设定)</option>
                 <option value="genesis">Genesis (生成开篇基线)</option>
-                <option value="opening_conditions">Opening (设计破局条件)</option>
+                <option value="opening_options">Opening (开局切入点)</option>
                 <option value="architecture">Architecture (构建叙事架构)</option>
                 <option value="contract">Contract (立约叙事契约)</option>
                 <option value="onboarding">Onboarding (建书分析)</option>

@@ -398,7 +398,7 @@ async def propose_opening_options(
 
     response: GatewayResponse | None = await model_gateway.chat_completion(
         node="opening_options",
-        task_name="设计开局镜头" if not is_manual else "整理作者的开局",
+        task_name="设计开局切入点" if not is_manual else "整理自定义切入点",
         messages=[
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},

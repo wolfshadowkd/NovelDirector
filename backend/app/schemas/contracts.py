@@ -1156,7 +1156,7 @@ class BibleExpandRequest(BaseModel):
     kernel: dict[str, Any] | None = None
     #: 已确认的初始世界状态（Genesis v2.0）。缺省时服务端从库里取。
     genesis: dict[str, Any] | None = None
-    #: 已确认的开局锚点条件（Opening Conditions）。缺省时服务端从库里取。
+    #: 已确认的开局切入点条件（Opening Conditions）。缺省时服务端从库里取。
     opening_conditions: dict[str, Any] | None = None
     #: 作者已确认的补充信息（逐条文本）。
     user_confirmed_decisions: list[str] = Field(default_factory=list)
