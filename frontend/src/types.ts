@@ -2082,7 +2082,16 @@ export type InteractionType =
   | "character"
   | "other";
 /** `undecided` 是正经取值：作者还没决定结局，不是缺陷。 */
-export type BoundaryType = "required" | "allowed" | "prohibited" | "undecided";
+/**
+ * 结局边界。`default` 是当前倾向，必须可被用户推翻；`required` 只留给用户
+ * 已经明确拍板的结局。
+ */
+export type BoundaryType =
+  | "required"
+  | "default"
+  | "allowed"
+  | "prohibited"
+  | "undecided";
 export type DecisionPriority = "high" | "medium" | "low";
 export type ValidationVerdict = "pass" | "warning" | "fail";
 
@@ -2149,7 +2158,8 @@ export interface ArchitectureMystery {
   known_facts: string[];
   unknowns: string[];
   dependencies: string[];
-  reveal_layers: ArchitectureRevealLayer[];
+  /** 开局就能观察到的异常——三层揭示剧本归 Bible 的 reveal_plan 负责。 */
+  initial_anomaly: string | null;
   /** true = 承诺全书必须回答；这类谜题要在 required_resolutions 里有对应条目。 */
   final_answer_required: boolean;
   status: ArchitectureStatus;
@@ -2216,6 +2226,8 @@ export interface ArchitectureResolution {
 export interface ArchitectureBoundary {
   description: string | null;
   boundary_type: BoundaryType;
+  /** 用户能否在交互里走另一条路。`default` 必须为 true。 */
+  overridable_by_user: boolean;
   status: ArchitectureStatus;
   source: ArchitectureSource | null;
 }
@@ -2262,16 +2274,29 @@ export interface CharacterArcPlan {
   arc_stages: CharacterArcStage[];
 }
 
+/**
+ * 一段「幕」——只写局面，不写剧本。
+ *
+ * 刻意没有 `estimated_chapter_range`：幕是「满足退出条件才算走完」，不是
+ * 「第 1–3 章」。`current=true` 的那一幕是导演台的叙事引力，其余是后备。
+ */
 export interface StoryArcBlueprint {
   arc_id: string;
-  volume_no: number;
   arc_name: string;
-  estimated_chapter_range: string;
+  order_hint: number;
+  current: boolean;
   arc_goal: string;
   central_tension: string;
+  /** 此刻在场、可用的客观条件：有什么，怎么用留给作者。 */
+  entry_leverage: string[];
+  /** 状态级的幕结束条件，不是章号。 */
+  exit_conditions: string[];
+  target_threads: string[];
   target_character_arc_stages: string[];
   tone_and_relief_beat: string;
   exit_state_shift: string;
+  /** 软时长：`min_chapters` / `max_chapters`，不是死线。 */
+  soft_span: { min_chapters?: number; max_chapters?: number };
 }
 
 export interface WorldClockStep {

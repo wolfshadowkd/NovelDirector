@@ -55,6 +55,7 @@ from app.schemas.runtime_state import RuntimeStateV2
 from app.schemas.pressure import ChapterPressure, PressureCanon, PressureExhausted
 from app.services.actor_v2 import run_actor_preview_v2
 from app.services.beat_ledger import Beat, BeatLedger, clip_result
+from app.services.rhythm import classify_track, derive_rhythm, is_pure_pressure, rhythm_block
 from app.services.chapter_strategy import (
     build_strategy_block,
     clamp_scene_budget,
@@ -894,6 +895,39 @@ def _beat_ledger_for(ctx: dict[str, Any]) -> BeatLedger:
     return ledger
 
 
+def _rhythm_events(ctx: dict[str, Any]) -> list[dict[str, Any]]:
+    """把本章已提交的回合压成节奏器要的事件序列。
+
+    为什么从 `turn_history` 派生而不是读 `beat_performances`：那一列是跨重启的
+    审计记录，但 `chapter_execution` 的上下文里本来就已经有按顺序的回合历史，
+    再多查一次库只会让同一回合在两个来源之间对不上。
+    """
+    events: list[dict[str, Any]] = []
+    for record in ctx.get("turn_history") or []:
+        if not isinstance(record, dict):
+            continue
+        option = record.get("option") or {}
+        summary = " ".join(
+            str(part or "")
+            for part in (
+                option.get("title") if isinstance(option, dict) else "",
+                record.get("summary"),
+                record.get("cost"),
+            )
+        ).strip()
+        if not summary:
+            continue
+        events.append(
+            {
+                "summary": summary,
+                "track": classify_track(summary),
+                "pure_pressure": is_pure_pressure(option) if option else False,
+                "seeded_sidechar": bool(record.get("seeded_sidechar")),
+            }
+        )
+    return events
+
+
 def _required_new_events(ctx: dict[str, Any], ledger: BeatLedger, *, limit: int = 2) -> list[str]:
     """本回合"必须新发生"的事：尚未达成的路标目标，且没在账本里演过。
 
@@ -1436,6 +1470,8 @@ async def generate_director_turn_options(
         # 计算，否则前端显示余量 1 场、后端按余量 3 场放行，作者会被自己的界面骗。
         strategy = ensure_chapter_strategy(ctx)
         convergence = _convergence_for_ctx(ctx)
+        # 节奏温控要用本章已提交的回合序列；空序列时退回上一批方案作参考。
+        events = _rhythm_events(ctx)
         strategy_block = build_strategy_block(
             strategy,
             convergence,
@@ -1464,6 +1500,14 @@ async def generate_director_turn_options(
             # 而不是等作者选完、Narrator 渲染前才 409 拦下。
             played_beats=_beat_ledger_for(ctx).as_prompt() if _beat_ledger_for(ctx).beats else "",
             strategy_block=strategy_block,
+            # 只在还没提交任何回合时，把上一批方案拿来当参考；
+            # 有已提交事件时事件序列已经覆盖了节奏，再叠加会重复计数。
+            rhythm_block=rhythm_block(
+                derive_rhythm(
+                    events,
+                    turns=None if events else ctx.get("current_options"),
+                )
+            ),
             convergence=convergence,
             sandbox=ctx.get("sandbox"),
         )

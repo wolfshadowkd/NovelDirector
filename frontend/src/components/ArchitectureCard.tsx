@@ -60,6 +60,7 @@ const INTERACTION_LABEL: Record<string, string> = {
 
 const BOUNDARY_LABEL: Record<string, { text: string; color: string }> = {
   required: { text: "必须", color: "var(--good)" },
+  default: { text: "默认", color: "var(--warn)" },
   allowed: { text: "允许", color: "var(--accent)" },
   prohibited: { text: "禁止", color: "var(--bad)" },
   undecided: { text: "未定", color: "var(--muted)" },
@@ -193,6 +194,9 @@ const BoundaryLine: React.FC<{ boundary: ArchitectureBoundary }> = ({ boundary }
     <div style={{ ...BODY, display: "flex", gap: 6, alignItems: "baseline", marginBottom: 3 }}>
       <span style={{ color: label.color, fontSize: 10, minWidth: 28 }}>{label.text}</span>
       <span>{boundary.description || "未定"}</span>
+      {boundary.boundary_type === "default" && (
+        <span style={{ ...MUTED, fontSize: 10 }}>（倾向，读者可走另一条路）</span>
+      )}
     </div>
   );
 };
@@ -349,7 +353,7 @@ export const ArchitectureCard: React.FC<{
 
         {collapsible && !bodyOpen && (
           <div style={{ ...MUTED, marginTop: 6 }}>
-            因果链、单元剧情弧、叙事线、谜题层级与边界条件的全量条目收在「展开完整架构」后面；
+            类型杠杆、幕、叙事线、谜题与边界条件的全量条目收在「展开完整架构」后面；
             建书后在「叙事架构」页可以随时回看同一份文档。
           </div>
         )}
@@ -427,8 +431,8 @@ export const ArchitectureCard: React.FC<{
       {Boolean(document.story_arcs && document.story_arcs.length > 0) && (
         <div style={{ ...CARD, borderColor: "rgba(201, 169, 107, 0.53)" }}>
           <Section
-            title="单元剧情弧切片（Story Arcs · 第一卷阶段波浪）"
-            hint="划分 3~15 章一个单元节奏波浪，明确战役目标与情绪调剂"
+            title="幕（Story Arcs · 当前幕 + 后续后备）"
+            hint="每一幕只写「要打通什么、此刻有什么可用、满足什么条件就算走完」，不写章号，也不写解法"
           >
             <div style={{ display: "grid", gap: 10 }}>
               {document.story_arcs?.map((arc) => (
@@ -445,20 +449,46 @@ export const ArchitectureCard: React.FC<{
                     <strong style={{ color: "var(--accent)", fontSize: 13 }}>
                       {arc.arc_id}：{arc.arc_name}
                     </strong>
-                    <Badge tone="accent">第 {arc.estimated_chapter_range} 章</Badge>
+                    {arc.current ? (
+                      <Badge tone="accent">当前幕</Badge>
+                    ) : (
+                      <Badge tone="neutral">后续第 {arc.order_hint} 幕</Badge>
+                    )}
                   </div>
                   <div style={{ ...BODY, fontSize: 12, marginBottom: 4 }}>
-                    <strong>战役目标：</strong>{arc.arc_goal}
+                    <strong>要打通：</strong>{arc.arc_goal}
                   </div>
                   <div style={{ ...BODY, fontSize: 12, marginBottom: 4 }}>
-                    <strong>核心阻力：</strong>{arc.central_tension}
+                    <strong>核心张力：</strong>{arc.central_tension}
                   </div>
-                  <div style={{ ...MUTED, fontSize: 11, marginBottom: 2 }}>
-                    🎭 <strong>调剂节拍：</strong>{arc.tone_and_relief_beat}
-                  </div>
-                  <div style={{ ...MUTED, fontSize: 11 }}>
-                    🔄 <strong>不可逆位移：</strong>{arc.exit_state_shift}
-                  </div>
+                  {arc.entry_leverage.length > 0 && (
+                    <div style={{ ...MUTED, fontSize: 11, marginBottom: 2 }}>
+                      🧩 <strong>可用条件（怎么用由你决定）：</strong>
+                      {arc.entry_leverage.join("；")}
+                    </div>
+                  )}
+                  {arc.exit_conditions.length > 0 && (
+                    <div style={{ ...MUTED, fontSize: 11, marginBottom: 2 }}>
+                      🚪 <strong>幕的退出条件（满足其一即结束）：</strong>
+                      {arc.exit_conditions.join("；")}
+                    </div>
+                  )}
+                  {arc.soft_span?.max_chapters && (
+                    <div style={{ ...MUTED, fontSize: 11, marginBottom: 2 }}>
+                      ⏳ <strong>软时长：</strong>
+                      {arc.soft_span.min_chapters ?? 0}~{arc.soft_span.max_chapters} 章（提示，不是死线）
+                    </div>
+                  )}
+                  {arc.tone_and_relief_beat && (
+                    <div style={{ ...MUTED, fontSize: 11, marginBottom: 2 }}>
+                      🎭 <strong>调剂节拍：</strong>{arc.tone_and_relief_beat}
+                    </div>
+                  )}
+                  {arc.exit_state_shift && (
+                    <div style={{ ...MUTED, fontSize: 11 }}>
+                      🔄 <strong>幕末位移：</strong>{arc.exit_state_shift}
+                    </div>
+                  )}
                 </div>
               ))}
             </div>
@@ -646,37 +676,19 @@ export const ArchitectureCard: React.FC<{
                     关联谜题：<span style={MONO}>{mystery.dependencies.join("、")}</span>
                   </div>
                 )}
-                <div style={{ marginTop: 6 }}>
-                  {mystery.reveal_layers.length === 0 ? (
-                    <div style={{ ...MUTED, color: "var(--warn)", fontSize: 11 }}>
-                      没有揭露层级：读者不知道什么时候该知道什么
-                    </div>
-                  ) : (
-                    mystery.reveal_layers.map((layer, index) => (
-                      <div
-                        key={`${layer.layer}-${index}`}
-                        style={{
-                          borderLeft: "2px solid rgba(201, 169, 107, 0.333)",
-                          paddingLeft: 8,
-                          marginBottom: 4,
-                        }}
-                      >
-                        <div style={{ ...MONO, color: "var(--accent)" }}>
-                          {layer.layer || `层级 ${index + 1}`}
-                        </div>
-                        <div style={{ ...BODY, fontSize: 11 }}>
-                          读者：{layer.reader_revelation || "未定"}
-                        </div>
-                        <div style={{ ...BODY, fontSize: 11 }}>
-                          人物：{layer.character_revelation || "未定"}
-                        </div>
-                        <div style={{ ...MUTED, fontSize: 10 }}>
-                          客观真相：
-                          {layer.truth_revealed || "尚未确定（允许保持未知）"}
-                        </div>
-                      </div>
-                    ))
-                  )}
+                <div
+                  style={{
+                    borderLeft: "2px solid rgba(201, 169, 107, 0.333)",
+                    paddingLeft: 8,
+                    marginTop: 6,
+                  }}
+                >
+                  <div style={{ ...BODY, fontSize: 11 }}>
+                    开局可见异常：{mystery.initial_anomaly || "未定"}
+                  </div>
+                  <div style={{ ...MUTED, fontSize: 10 }}>
+                    三层揭示剧本由「故事圣经」的 reveal_plan 负责，这里只登记读者此刻在想什么
+                  </div>
                 </div>
               </div>
             ))

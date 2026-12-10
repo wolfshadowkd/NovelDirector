@@ -3376,7 +3376,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                       ? archConfirmed
                         ? "已确认：章节路标必须服从这份战略，不得另起主线"
                         : "草案已生成，逐项核对后确认才能规划章节"
-                      : "尚未生成：全书主线因果链、单元剧情弧、伏笔与升级时钟都在这一步定下来"
+                      : "尚未生成：类型杠杆、当前这一幕的局面、伏笔账本与压力时钟都在这一步定下来"
                   }
                   actions={
                     architecture ? (
@@ -3405,8 +3405,8 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                   {!architecture && (
                     <div style={{ display: "grid", gap: 12, justifyItems: "start" }}>
                       <div className="ob-empty-hint">
-                        依据已确认的内核、圣经、初始状态与创作契约，推演全书因果链、单元剧情弧、
-                        伏笔埋设与回收窗口、世界升级时钟。
+                        依据已确认的内核、圣经、初始状态与创作契约，推演这本书的类型杠杆（规则外的另一种读法）、
+                        当前这一幕要打通的局面与退出条件、线间耦合、伏笔账本与世界压力时钟。只给局面，不给解法。
                       </div>
                       <button
                         className="primary"
