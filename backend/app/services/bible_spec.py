@@ -74,7 +74,7 @@ BIBLE_BLUEPRINT_SPEC: dict[str, Any] = {
             "faction_id", "name", "faction_type", "purpose", "narrative_value",
             "base_location_id",
         ],
-        "locations": ["location_id", "name", "location_type", "strategic_value"],
+        "locations": ["location_id", "name", "location_type", "strategic_value", "connected_location_ids"],
         "items": ["item_id", "name", "item_type", "inherent_properties", "narrative_value"],
         "mysteries": [
             "mystery_id", "title", "question", "truth_summary",
@@ -119,9 +119,13 @@ def skeleton_fields(module: str) -> list[str]:
 
 
 def expansion_fields(module: str) -> list[str]:
-    """扩写字段 = 模型字段 − 骨架字段 − 内部/派生字段。"""
+    """扩写字段 = 模型字段 − 骨架字段 − 内部/派生字段。
+
+    `stage` 一并排除：生命周期只在骨架登记与「调度上场」两个动作里改，
+    扩写波次只补细节，不该顺带把 inactive 实体改成 active。
+    """
     model = MODULE_MODELS[module]
-    skeleton = set(skeleton_fields(module))
+    skeleton = set(skeleton_fields(module)) | {"stage"}
     derived = _DERIVED_FIELDS.get(module, frozenset())
     return [
         name
@@ -167,7 +171,7 @@ def _model_schema(module: str, *, include: Iterable[str] | None) -> tuple[dict[s
     props = schema.get("properties") or {}
     props.pop("field_sources", None)
     if include is not None:
-        keep = set(include)
+        keep = set(include) | {"stage"}
         props = {key: value for key, value in props.items() if key in keep}
     body: dict[str, Any] = {"type": "object", "properties": props}
     required = [name for name in (schema.get("required") or []) if name in props]
@@ -191,6 +195,18 @@ def build_blueprint_schema() -> dict[str, Any]:
     for module in BIBLE_MODULES:
         body, sub = _model_schema(module, include=skeleton_fields(module))
         _merge_defs(defs, sub)
+        # 骨架期每个实体都声明生命周期阶段，模型才知道 inactive 是合法答案
+        # （可选字段，缺省 active）。
+        body["properties"]["stage"] = {
+            "type": "string",
+            "enum": ["active", "inactive"],
+            "default": "active",
+            "description": (
+                "生命周期阶段。active=已登台或即将登台；"
+                "inactive=用户原始创意里已声明、但尚未登场的后期人物 / 备用反派 / 远期势力，"
+                "只填已声明字段即可，未声明字段留空，不做完整性要求。"
+            ),
+        }
         extra_required = _REQUIRED_SKELETON_FIELDS.get(module)
         if extra_required:
             # 这些字段在模型上有默认值，Pydantic 不会列进 required；骨架阶段
@@ -501,7 +517,7 @@ _LEGACY_SKELETON_KEYS: dict[str, tuple[str, ...]] = {
         "faction_id", "name", "faction_type", "purpose", "narrative_value",
         "base_location_id",
     ),
-    "locations": ("location_id", "name", "location_type", "strategic_value"),
+    "locations": ("location_id", "name", "location_type", "strategic_value", "connected_location_ids"),
     "key_items": (
         "item_id", "name", "item_type", "inherent_properties", "narrative_value",
     ),
@@ -521,10 +537,16 @@ def _project_items(items: Any, keys: tuple[str, ...]) -> list[dict[str, Any]]:
     if not isinstance(items, list):
         return []
     return [
-        {key: item[key] for key in keys if key in item}
+        # `stage` 不在骨架白名单里，但它不是扩写字段：Genesis 必须知道谁还没登台，
+        # 否则会把 inactive 的后备人物当成在场角色写进 character_states。
+        {**{key: item[key] for key in keys if key in item}, **_stage_of(item)}
         for item in items
         if isinstance(item, dict)
     ]
+
+
+def _stage_of(item: dict[str, Any]) -> dict[str, Any]:
+    return {"stage": item["stage"]} if item.get("stage") else {}
 
 
 def skeleton_only(data: dict[str, Any] | None) -> dict[str, Any]:

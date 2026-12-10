@@ -1,5 +1,7 @@
 import type { ReactNode } from "react";
 
+import { StepStatusDot } from "./StepStatusDot";
+
 /**
  * 建书页的阶段块（StageBlock）。
  *
@@ -21,7 +23,6 @@ const STATUS_META: Record<StageStatus, { label: string; tone: string; icon: stri
 };
 
 export function StageBlock({
-  code,
   title,
   summary,
   status,
@@ -31,8 +32,6 @@ export function StageBlock({
   children,
   extra,
 }: {
-  /** 阶段编号，如 "6A" —— 让作者能对得上按钮文案。 */
-  code: string;
   title: string;
   /** 收起时也要能看懂的一行摘要。 */
   summary?: ReactNode;
@@ -56,7 +55,6 @@ export function StageBlock({
           }
         }}
       >
-        <span className="stage-code">{code}</span>
         <div className="stage-title">
           <div className="stage-title-row">
             <b>{title}</b>
@@ -96,7 +94,7 @@ export function StageNav<T extends string>({
 }) {
   return (
     <nav className="stage-nav">
-      {items.map((item, idx) => (
+      {items.map((item) => (
         <button
           key={item.key}
           type="button"
@@ -110,9 +108,21 @@ export function StageNav<T extends string>({
             .join(" ")}
           onClick={() => onChange(item.key)}
           disabled={item.locked}
+          aria-current={value === item.key ? "step" : undefined}
           title={item.locked ? "前置条件未满足" : item.label}
         >
-          <span className="stage-nav-idx">{item.done ? "✓" : idx + 1}</span>
+          <StepStatusDot
+            size="small"
+            status={
+              item.done
+                ? "done"
+                : item.locked
+                  ? "locked"
+                  : value === item.key
+                    ? "current"
+                    : "pending"
+            }
+          />
           {item.label}
         </button>
       ))}

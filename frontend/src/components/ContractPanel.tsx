@@ -81,7 +81,7 @@ export function ContractPanel({
           <div className="muted small" style={{ lineHeight: 1.7 }}>
             {view.version === 0 ? (
               <>
-                这本书还没有确认过契约。契约在立项向导第 6 步编译并随建书落库；
+                这本书还没有确认过契约。契约在立项向导「创作契约」编译并随建书落库；
                 没有它就是「没做」，不是「空的」。
               </>
             ) : (

@@ -144,6 +144,12 @@ PHASE_SKELETON_RULES = """
   - world 的 core_premise / background / setting / summary 是四个不同问题：
     底层逻辑、历史成因、当前表象、读者推介语。若其中两段以上只是同一段话的复制，
     属于骨架本身没写完，应报 blocking。
+- **stage=inactive 的实体是"已声明但还没登台"的后备设定**（后期人物、备用反派、
+  远期势力），只登记了作者创意里写明的那几项，字段不全是正常状态：
+  - 不要报它们"缺少性别/年龄/外貌/手段"之类的缺失，也不要报「这个角色与主线无关」；
+  - 但可以报**硬矛盾**：inactive 实体与 active 实体的身份/位置/规则直接冲突
+    （例如两个不同 ID 其实是同一个人、后备势力地盘与当前地点互相排斥），
+    这会在它登台前就埋下错误。
 - 字段路径必须落在骨架字段上（world.name / world.core_premise / world.background /
   world.setting / world.summary / characters[*].public_identity /
   characters[*].baseline_goal / relationships[*].relation_label /
@@ -211,9 +217,10 @@ def build_bible_audit_user_prompt(
     与 Kernel 审计同样用 `indent=2` 展开：Bible 动辄上千行，一行压缩 JSON 会让
     小参数模型看漏字段；但 Bible 是审计对象本身，展开的 token 花得值。
 
-    Genesis 是 Bible 下游、正文上游的 L0 事实：骨架期它通常还没生成（Genesis
-    在骨架确认之后才推导），扩写期它已经冻结。传进来时审计必须拿它做一致性
-    对照——「Genesis 里已毁的地点被扩写写成完好」这类矛盾只能在这一步发现。
+    Genesis 是 Bible 下游、正文上游的 L0 事实：开局包生成骨架时已一并生成并
+    冻结（骨架期同样存在），扩写期亦然。传进来时审计必须拿它做一致性对照——
+    「Genesis 里已毁的地点被扩写写成完好」这类矛盾只能在这一步发现。没传
+    （尚无 Genesis 的项目）才在提示词里声明忽略 Genesis 对照。
 
     阶段写进 user prompt 的标题行，不只写在 system：模型的注意力会落在「待审计
     文档」附近，标题行是它唯一一定会读到的一行。

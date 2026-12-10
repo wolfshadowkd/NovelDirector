@@ -68,6 +68,20 @@ class Antagonist(BaseModel):
     )
     resource: str = Field(default="", description="它凭什么做得到：人 / 枪 / 电 / 情报")
     weakness: str = Field(default="", description="主角可以打的地方")
+    #: 解决后的失衡后果。
+    #:
+    #: 这个对手被击败 / 绕过后，世界不会"安静下来"——它压着的东西会翻上来，
+    #: 或者它上面的东西会下来查账。没有这一条，第一关打完就只能硬刷新敌人，
+    #: 读起来就是"打地鼠"。
+    #:
+    #: 写成「什么被打破了 → 谁/什么会因此出现」，必须具体到能当下一章的压力源。
+    aftermath_hook: str = Field(
+        default="",
+        description="它倒下或绕过后必然出现的失衡后果（具体到下一位压力来源）",
+    )
+    #: 它属于 / 受制于谁。可以是 Bible 里 inactive 的上位势力 id，也可以是本名册中的对手 id。
+    #: 用于在它倒下后挑选 aftermath_hook，也用于避免"凭空冒出新组织"。
+    patron_id: str = Field(default="", description="它背后的上位存在 id（可留空）")
 
 
 class Clock(BaseModel):

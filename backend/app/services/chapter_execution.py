@@ -99,7 +99,9 @@ from app.services.style_context import (
     STYLE_AUDITOR_PROMPT_VERSION,
     STYLE_EDITOR_PROMPT_VERSION,
 )
-from app.services.story_pressure import (    advance_clock,
+from app.services.story_pressure import (
+    activate_aftermath,
+    advance_clock,
     load_or_create_canon,
     parse_chapter_pressure,
     record as record_pressure,
@@ -1246,6 +1248,30 @@ async def _chapter_pressure_for(
     if canon is None:
         ctx["_chapter_pressure"] = None
         return None
+    # 上一章若有对手倒下，它的余波在这里接进本章：重出压力包时把它当作必须落地的新压力，
+    # 否则"打倒开局反派"之后，本章只能凭升级阶梯硬撑。
+    runtime = ctx.get("runtime_state")
+    aftermath = (
+        [str(p) for p in (runtime.world_snapshot.aftermath_pressures or []) if p]
+        if runtime is not None
+        else []
+    )
+    if aftermath:
+        try:
+            cp = await regenerate_one_chapter_pressure(
+                session,
+                canon=canon,
+                chapter_no=ctx["chapter_no"],
+                chapter_goal=getattr(ctx.get("blueprint"), "chapter_goal", "") or "",
+                chapter_conflict=getattr(ctx.get("blueprint"), "core_conflict", "") or "",
+                previous=ctx.get("_chapter_pressure_state"),
+                reason="上一章对手已下线，本章必须承接其余波：" + "；".join(aftermath),
+                user_id=user_id,
+            )
+            ctx["_chapter_pressure"] = cp
+            return cp
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("pressure: 余波承接的重出失败，沿用本章原压力包：%s", exc)
     try:
         cp = parse_chapter_pressure(
             raw,
@@ -3490,10 +3516,34 @@ async def reconcile_and_commit_chapter(
         sandbox=ctx.get("sandbox"),
     )
 
+    # 3a. 本章有对手被打倒 / 甩掉：把它的 aftermath_hook 接进下一章的压力。
+    #
+    # 这是"压力不会断档"的机械实现：余波来自对手自己登记的那条失衡后果，
+    # 不是导演台现场另刷一个反派。失败不阻断定稿——余波是叙事续航，不是正典前提。
+    try:
+        defeated = set(committed_state.world_snapshot.defeated_character_ids or [])
+        if defeated:
+            canon = await _pressure_canon_for(ctx, session, project_id, user_id)
+            if canon is not None:
+                aftermath = await activate_aftermath(
+                    session,
+                    project_id=project_id,
+                    canon=canon,
+                    defeated_ids=defeated,
+                    chapter_no=int(ctx["chapter_no"]),
+                    user_id=user_id,
+                )
+                if aftermath:
+                    committed_state.world_snapshot.aftermath_pressures = [
+                        aftermath["aftermath_hook"]
+                    ]
+                    snapshot_record["activated_aftermath"] = aftermath
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("激活余波压力失败（不影响定稿）：%s", exc)
+
     # 4. 落库 snapshot_record 到 state_snapshots
     try:
         import json
-
         # 分支号必须跟 projects.current_branch 走：写死 1 会让回滚到新分支后
         # 的章节快照仍然落在主分支，实时状态与恢复都会读到错的状态。
         branch_row = await fetch_one(

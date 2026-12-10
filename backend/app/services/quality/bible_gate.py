@@ -30,7 +30,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from app.schemas.roles import MINOR_ROLE_TIERS
+from app.schemas.roles import MINOR_ROLE_TIERS, is_core_role
 
 __all__ = ["GateReport", "check_bible", "check_bible_blueprint_report", "check_bible_report"]
 
@@ -84,6 +84,30 @@ def _text(value: Any) -> str:
     return str(value).strip()
 
 
+def _active_only(document: dict[str, Any]) -> dict[str, Any]:
+    """只保留 `stage=active` 的实体。
+
+    inactive 的后备设定（后期人物 / 备用反派）在骨架期只登记名字与作者声明的
+    几项，不该被完整性闸门追着要档案。字段缺省按 active 处理——旧数据没写过
+    这个键，它们本来就是已登台的正史。
+    """
+    out: dict[str, Any] = {}
+    for key, value in document.items():
+        if not isinstance(value, list):
+            out[key] = value
+            continue
+        kept = [
+            item
+            for item in value
+            if not (
+                isinstance(item, dict)
+                and str(item.get("stage") or "active").strip().lower() == "inactive"
+            )
+        ]
+        out[key] = kept
+    return out
+
+
 def _needs_power_system(kernel: dict[str, Any]) -> bool:
     identity = _as_dict(kernel.get("story_identity"))
     mechanisms = identity.get("narrative_mechanisms") or []
@@ -131,8 +155,13 @@ def check_bible_report(bible: Any, kernel: Any = None) -> GateReport:
 def _check_bible_core(
     bible: Any, kernel: Any = None, *, include_expansion: bool = True
 ) -> GateReport:
-    """Bible 完整性核心校验；include_expansion=False 时跳过仅在扩写阶段生成的字段。"""
-    b = _as_dict(bible)
+    """Bible 完整性核心校验；include_expansion=False 时跳过仅在扩写阶段生成的字段。
+
+    只审 `stage=active` 的实体：inactive 是骨架期从用户创意里登记的后备设定
+    （后期人物 / 备用反派 / 远期势力），只写了作者声明的那几项，字段不全是
+    正常状态。拿它们当 blocking 会让作者被迫给还没登场的角色补全档案。
+    """
+    b = _active_only(_as_dict(bible))
     k = _as_dict(kernel)
     errs: list[str] = []
     warn: list[str] = []
@@ -222,10 +251,15 @@ def _check_bible_core(
         msg = "factions 为空：开篇至少需要 1 个具名对手所属势力"
         (errs if include_expansion else warn).append(msg)
 
-    # 6) 所有人物必须有性别/年龄（骨架阶段），扩写后还需外貌
+    # 6) 档案完整度按档位分层（与 roles.py 同一口径）：核心档位必须有性别/年龄
+    #    （骨架阶段），扩写后还需外貌；次要档位（supporting 等）留空是正常答案，
+    #    不在此拦——它们的一句话身份由 6c 提醒。否则开局包按最小骨架生成的
+    #    supporting 会在这里被卡死（骨架字段扩写也补不回来）。
     char_attrs = ("gender", "age", "appearance") if include_expansion else ("gender", "age")
     for char in b.get("characters") or []:
         c = _as_dict(char)
+        if not is_core_role(c.get("role_tier")):
+            continue
         name = _text(c.get("name")) or c.get("character_id")
         for attr in char_attrs:
             if not _text(c.get(attr)):

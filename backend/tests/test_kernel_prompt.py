@@ -9,8 +9,8 @@
    模型把它们当成模板，无关创意也被拽回末日拯救死党；还要求「所有字段不得为
    空数组」，逼着模型给线性叙事硬造一个不存在的「穿越回溯」机制。
 
-这组用例锁住四件事：第一屏的每一项都进提示词、缺省项有明确文案、提示词里没有
-题材示例、`narrative_mechanisms` 允许空数组。
+这组用例锁住五件事：第一屏的每一项都进提示词、缺省项有明确文案、提示词里没有
+题材示例、`narrative_mechanisms` 允许空数组、命名归属留在 Bible 阶段。
 """
 
 from __future__ import annotations
@@ -104,6 +104,77 @@ def test_system_prompt_requires_a_benefit_and_a_cost():
 
 def test_system_prompt_forbids_field_echo():
     assert "严禁把同一句话改换语序复制到多个字段" in KERNEL_SYSTEM_PROMPT
+
+
+def test_system_prompt_leaves_naming_to_the_bible_stage():
+    """Kernel 只管身份与关系，不给人起名。
+
+    背景（2026-12-10 复盘）：作者的原始创意只有「一个异世界穿越故事」，Kernel 却
+    自己定了主角名「许问」、城市名「雾岫」、势力名「规则议会」；第 4 步的 Bible
+    只能照抄，名字从此不在作者手里。命名属于 Bible 阶段，Kernel 必须用职能称呼。
+    """
+    assert "命名纪律" in KERNEL_SYSTEM_PROMPT
+    assert "不得给人物、地点、势力、组织、道具、能力体系起专有名词" in KERNEL_SYSTEM_PROMPT
+    assert "主角」" in KERNEL_SYSTEM_PROMPT  # 指代方式要给出范例
+    assert "已经写出的人名、地名、组织名必须原样保留" in KERNEL_SYSTEM_PROMPT
+    # 书名是唯一豁免项，不能把 title 也一并禁掉
+    assert "书名不受此限" in KERNEL_SYSTEM_PROMPT
+
+
+def test_system_prompt_allows_blank_far_end_decisions():
+    """破局方向与结局走向允许留空，但留空必须有登记、有体量差异。
+
+    2026-12-10 定策：这两个字段是全书最远端的决定，模型推不出来时应该交白卷，
+    而不是替作者编一个具体终局。短篇/中篇没有终局就收不住，所以必须给方向；
+    长篇连载可以留到架构阶段。
+    """
+    assert "留白边界" in KERNEL_SYSTEM_PROMPT
+    assert "resolution_direction 与 ending_direction" in KERNEL_SYSTEM_PROMPT
+    assert "短篇与中篇必须给出 ending_direction" in KERNEL_SYSTEM_PROMPT
+    # 写的时候只写方向，不写具体情节
+    assert "只写方向" in KERNEL_SYSTEM_PROMPT
+    # 生成 Schema 自己是可空的，否则模型仍会被类型逼着填
+    assert '"resolution_direction": "string | null' in KERNEL_SYSTEM_PROMPT
+    assert '"ending_direction": "string | null' in KERNEL_SYSTEM_PROMPT
+
+
+@pytest.mark.asyncio
+async def test_propose_kernel_accepts_blank_far_end_decisions(monkeypatch):
+    """模型交白卷时不该被判成「结构不完整」而重抽。
+
+    留白是合法答案：只要其他必填项齐全，`resolution_direction` / `ending_direction`
+    为 null 就应当直接采用，并自动登记一条待决问题，而不是逼模型编一个结局。
+    """
+    calls: list[dict] = []
+    blank_ending = fallback_kernel(original_idea="一句话脑洞")
+    blank_ending["resolution_direction"] = None
+    blank_ending["ending_direction"] = None
+    blank_ending["open_questions"] = []
+
+    async def fake_completion(**kwargs):
+        calls.append(kwargs)
+        return GatewayResponse(
+            content="",
+            parsed_json=blank_ending,
+            node="kernel",
+            provider="stub",
+            model="stub",
+            latency_ms=1,
+        )
+
+    monkeypatch.setattr(kernel_service.model_gateway, "chat_completion", fake_completion)
+
+    result = await kernel_service.propose_kernel(raw_idea="一句话脑洞")
+
+    assert len(calls) == 1, "留白不是结构问题，不该触发重试"
+    assert result["kernel"]["resolution_direction"] is None
+    assert result["kernel"]["ending_direction"] is None
+    open_fields = {
+        q["related_fields"][0]
+        for q in result["kernel"]["open_questions"]
+        if q.get("related_fields")
+    }
+    assert {"resolution_direction", "ending_direction"} <= open_fields
 
 
 @pytest.mark.asyncio

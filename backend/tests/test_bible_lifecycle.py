@@ -74,6 +74,29 @@ async def test_draft_write_does_not_downgrade_blueprint_ready(project, session_f
 
 
 @pytest.mark.asyncio
+async def test_write_legacy_document_module_status_follows_content(project, session_factory):
+    """整体写入的模块状态跟着内容走：最小骨架记 blueprint，不谎报 expanded。
+
+    复现路径：第 5 步确认走 `write_legacy_document` 另开一版，以前九个模块一律
+    expanded——没跑过扩写的骨架也显示「已扩写」，补全入口就此消失。
+    """
+    project_id = project["project"]["id"]
+    async with session_factory() as session:
+        skeleton = await bible_store.write_legacy_document(
+            session, project_id, dict(_SKELETON), source="test"
+        )
+        await session.commit()
+        assert skeleton.module_status["characters"] == "blueprint"
+
+        expanded = await bible_store.write_legacy_document(
+            session, project_id, dict(_EXPANDED), source="test"
+        )
+        await session.commit()
+        assert expanded.module_status["characters"] == "expanded"
+        assert expanded.module_status["power_systems"] == "expanded"
+
+
+@pytest.mark.asyncio
 async def test_explicit_confirm_still_wins(project, session_factory):
     """反方向也要成立：`confirm_bible` 明确写 confirmed 时不许被上面的保护挡住。"""
     project_id = project["project"]["id"]

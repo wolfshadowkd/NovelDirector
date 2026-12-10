@@ -484,6 +484,28 @@ async def test_audit_sends_the_confirmed_genesis_to_the_model():
     assert "钟楼已倒塌" in user_prompt
 
 
+@pytest.mark.asyncio
+async def test_skeleton_audit_also_sends_genesis_when_present():
+    """骨架期同样带 Genesis：开局包同一次生成骨架与 Genesis，第 5 步审计时它已在库里。
+
+    以前按阶段门控（仅 expansion 才取 Genesis），未跑扩写直接确认时提示词里写着
+    「尚未生成；本次审计忽略 Genesis 对照」，模型根本没对照过初始状态。
+    """
+    report = {"passed": True, "blocking_conflicts": [], "warnings": []}
+    _, captured = await _run_audit(
+        report,
+        PHASE_SKELETON,
+        data={"world": {"core_premise": "黑雾之后只剩城邦"}},
+        genesis={
+            "genesis_version": "2.0",
+            "world_state": {"conditions": [{"value": {"subject": "钟楼已倒塌"}}]},
+        },
+    )
+    user_prompt = captured["messages"][1]["content"]
+    assert "钟楼已倒塌" in user_prompt
+    assert "尚未生成；本次审计忽略 Genesis" not in user_prompt
+
+
 def test_bible_audit_cache_invalidates_when_genesis_changes():
     """圣经原文没动、作者重推了初始状态：旧审计结论同样过期。"""
     data = {"world": {"core_premise": "黑雾之后只剩城邦"}}
@@ -512,10 +534,38 @@ def test_bible_audit_cache_invalidates_when_genesis_changes():
     assert doc_service.report_from_cache(envelope, genesis_after) is None
 
 
-def test_skeleton_audit_cache_ignores_genesis():
-    """骨架审计在上游，Genesis 还没生成；它不该因为 Genesis 变化而失效。"""
+def test_skeleton_audit_cache_tracks_genesis_when_present():
+    """骨架期缓存同样含 Genesis：开局包生成骨架时已同时冻结 Genesis。
+
+    旧口径「骨架审计在上游无 Genesis、指纹不含它」来自两段管线时代；新管线下
+    骨架期 Genesis 必定存在且是审计输入，指纹必须含它——否则作者在第 4 步
+    重推 Genesis 后，旧的骨架审计结论会被当成当前结论复用。无 Genesis 跑出的
+    旧缓存（指纹不含 Genesis）在 Genesis 出现后判过期，不冒充当前结论。
+    """
     data = {"world": {"core_premise": "黑雾之后只剩城邦"}}
+    genesis_before = {
+        "genesis_version": "2.0",
+        "world_state": {"conditions": [{"value": {"subject": "钟楼完好"}}]},
+    }
+    genesis_after = {
+        "genesis_version": "2.0",
+        "world_state": {"conditions": [{"value": {"subject": "钟楼已倒塌"}}]},
+    }
     envelope = DocumentVersionEnvelope(
+        project_id="p1",
+        doc_type="bible",
+        data=data,
+        audit_cache=AuditCacheRecord(
+            content_hash=doc_service.compute_audit_hash("bible", data, genesis_before),
+            passed=True,
+            phase=PHASE_SKELETON,
+        ),
+    )
+
+    assert doc_service.report_from_cache(envelope, genesis_before) is not None
+    assert doc_service.report_from_cache(envelope, genesis_after) is None
+
+    stale = DocumentVersionEnvelope(
         project_id="p1",
         doc_type="bible",
         data=data,
@@ -525,9 +575,7 @@ def test_skeleton_audit_cache_ignores_genesis():
             phase=PHASE_SKELETON,
         ),
     )
-
-    genesis_after = {"genesis_version": "2.0", "world_state": {"conditions": []}}
-    assert doc_service.report_from_cache(envelope, genesis_after) is not None
+    assert doc_service.report_from_cache(stale, genesis_before) is None
 
 
 @pytest.mark.asyncio

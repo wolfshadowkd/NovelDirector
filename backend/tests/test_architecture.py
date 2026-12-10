@@ -819,6 +819,75 @@ async def test_confirm_refuses_a_different_document_after_confirmation(
             await service.confirm_architecture(session, draft_id, document=changed)
 
 
+@pytest.mark.asyncio
+async def test_reopen_turns_a_confirmed_architecture_back_into_a_draft(
+    client, session_factory
+):
+    """确认后想重做，必须先退回草案；退回不会丢掉这一份内容。"""
+    draft_id = await _draft(client)
+    async with session_factory() as session:
+        await service.confirm_architecture(
+            session, draft_id, document=_document(), bible=_bible()
+        )
+        await session.commit()
+
+    async with session_factory() as session:
+        result = await service.reopen_architecture(session, draft_id)
+        assert result["confirmed"] is False
+        assert result["already"] is False
+        assert result["document"]["design_status"] == "proposed"
+        assert result["document"]["metadata"]["confirmed_at"] is None
+        assert result["document"]["metadata"]["previous_confirmed_at"]
+        assert result["document"]["metadata"]["reopened_at"]
+        # 内容没被清空：作者眼前还是那一份，改不改由他决定。
+        assert result["document"]["story_spine"]["core_causal_chain"]
+
+        # 已经是草案时再退一次是幂等：不重复记「上一次确认时间」。
+        second = await service.reopen_architecture(session, draft_id)
+        assert second["already"] is True
+        assert second["document"]["metadata"]["previous_confirmed_at"]
+
+        # 退回之后可以确认重新生成的版本。
+        again = await service.confirm_architecture(
+            session, draft_id, document=result["document"], bible=_bible()
+        )
+        assert again["confirmed"] is True
+
+
+@pytest.mark.asyncio
+async def test_reopen_is_refused_once_a_formal_plan_exists(client, session_factory):
+    """章节与正式规划都是照着架构写的，建书后不允许覆盖。"""
+    draft_id = await _draft(client)
+    async with session_factory() as session:
+        await service.confirm_architecture(
+            session, draft_id, document=_document(), bible=_bible()
+        )
+        plan_id = (
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO plan_versions (project_id, version, kind, plan_snapshot)
+                    VALUES (:pid, 1, 'initial', '{}'::jsonb)
+                    RETURNING id
+                    """
+                ),
+                {"pid": draft_id},
+            )
+        ).scalar_one()
+        await session.execute(
+            text(
+                "UPDATE projects SET current_plan_version_id = :vid WHERE id = :pid"
+            ),
+            {"vid": plan_id, "pid": draft_id},
+        )
+        await session.commit()
+
+    async with session_factory() as session:
+        with pytest.raises(HardValidationFailed) as excinfo:
+            await service.reopen_architecture(session, draft_id)
+        assert excinfo.value.details.get("gate") == "architecture_locked"
+
+
 # ---------------------------------------------------------------------------
 # 接口
 # ---------------------------------------------------------------------------
@@ -831,6 +900,30 @@ async def test_generate_requires_genesis(client):
     )
     assert response.status_code == 422, response.text
     assert response.json()["error"]["code"] == "HARD_VALIDATION_FAILED"
+
+
+@pytest.mark.asyncio
+async def test_reopen_endpoint_returns_a_draft_and_keeps_the_content(
+    client, session_factory
+):
+    draft_id = await _draft(client)
+    async with session_factory() as session:
+        await service.confirm_architecture(
+            session, draft_id, document=_document(), bible=_bible()
+        )
+        await session.commit()
+
+    response = await client.post(f"/api/projects/{draft_id}/architecture/reopen")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["confirmed"] is False
+    assert body["design_status"] == "proposed"
+    assert body["can_reopen"] is True
+    assert body["document"]["story_spine"]["core_causal_chain"]
+
+    # 再读一次：退回的状态确实落库了，而不是只改了这一份返回体。
+    after = await client.get(f"/api/projects/{draft_id}/architecture")
+    assert after.json()["confirmed"] is False
 
 
 @pytest.mark.asyncio

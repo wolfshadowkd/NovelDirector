@@ -65,8 +65,10 @@ def test_skeleton_and_expansion_fields_are_complementary():
         expansion = set(expansion_fields(module))
         assert skeleton & expansion == set(), f"{module} 的骨架与扩写字段重叠"
 
-        # 只排除两类别扭：只在内存里用的 field_sources，以及后端推导的派生字段。
-        excluded = {"field_sources"}
+        # 只排除三类别扭：只在内存里用的 field_sources、后端推导的派生字段，
+        # 以及横跨全部模块的生命周期字段 stage（它既不是「骨架内容」，也不该由
+        # 扩写波次改写；只在骨架登记与「调度上场」时设置）。
+        excluded = {"field_sources", "stage"}
         if module == "characters":
             excluded.add("narrative_anchor")
         expected = set(model.model_fields) - excluded
@@ -80,14 +82,16 @@ def test_blueprint_schema_only_carries_skeleton_fields():
     assert {"not_applicable_modules", "open_decisions"} <= set(schema["properties"])
 
     char_props = schema["properties"]["characters"]["items"]["properties"]
-    assert set(char_props) == set(skeleton_fields("characters"))
+    # 骨架字段 + 横跨所有模块的 stage（inactive 是合法答案）。 
+    assert set(char_props) == set(skeleton_fields("characters")) | {"stage"}
+    assert char_props["stage"]["enum"] == ["active", "inactive"]
     # 扩写字段绝不能出现在骨架 Schema 里，否则模型会在骨架阶段就开始写细节。
     assert "appearance" not in char_props
     assert "voice_profile" not in char_props
 
     loc_props = schema["properties"]["locations"]["items"]["properties"]
     assert "sensory_detail" not in loc_props
-    assert set(loc_props) == set(skeleton_fields("locations"))
+    assert set(loc_props) == set(skeleton_fields("locations")) | {"stage"}
 
 
 def test_blueprint_schema_requires_all_four_world_texts():
@@ -203,7 +207,7 @@ def _blueprint(**overrides):
                 "baseline_goal": "在年度考核前把亏空补平",
                 "narrative_value": "直接卡住主角查记录的唯一权限人",
             },
-            # 次要档位：同样要求完整档案。
+            # 次要档位：档案可以写全，但只强制最简字段（见下方档位用例）。
             {
                 "character_id": "char_03",
                 "name": "老周",
@@ -263,16 +267,96 @@ def test_missing_world_text_is_flagged():
     assert any("当前世界表象" in p for p in problems)
 
 
-def test_minor_characters_are_required_to_have_a_full_profile():
-    """次要角色同样要求完整档案——非重要配角的信息也必须生成。
+def test_minor_characters_only_need_a_minimal_profile():
+    """次要档位只需名字 + 一句话身份（`roles.py` 的 `MINIMAL_PROFILE_FIELDS`）。
 
     把老周的 gender / age / core_contrast / baseline_goal / narrative_value 全删掉，
-    骨架自检必须报问题。
+    只留 public_identity，骨架自检不报他缺字段——强迫一次性角色写全档案只会
+    逼模型编造。核心档位缺字段仍必须报（见下两个用例）。
     """
     payload = _blueprint()
     payload["characters"][2] = {"character_id": "char_03", "name": "老周", "role_tier": "minor", "public_identity": "配给站门口修鞋的"}
     problems = pipeline._skeleton_problems(payload, [])
-    assert any("角色「老周」缺少" in p for p in problems)
+    assert not any("角色「老周」缺少" in p for p in problems)
+
+
+def test_opening_pack_minor_on_stage_needs_only_minimal_profile():
+    """开局包（minimal）：柳四式 supporting 在场人物只给名字+身份，不报缺字段。
+
+    这是真实日志复现的形状：Schema 告诉模型次要档位留空是正常答案，而旧校验
+    对所有人套 CORE_PROFILE_FIELDS，于是同一份输出必报一条假问题。
+    """
+    payload = _blueprint()
+    payload["characters"][2] = {
+        "character_id": "chr_liu_si",
+        "name": "柳四",
+        "role_tier": "supporting",
+        "public_identity": "长明街昼夜便利店的午夜清点员",
+    }
+    problems = pipeline._skeleton_problems(payload, [], minimal=True)
+    assert not any("柳四" in p for p in problems)
+
+
+def test_opening_pack_core_tier_missing_profile_is_flagged():
+    """开局包里标成 antagonist 的人是核心档位，缺档案仍必须报。"""
+    payload = _blueprint()
+    payload["characters"][2] = {
+        "character_id": "chr_liu_si",
+        "name": "柳四",
+        "role_tier": "antagonist",
+        "public_identity": "长明街昼夜便利店的午夜清点员",
+    }
+    problems = pipeline._skeleton_problems(payload, [], minimal=True)
+    assert any("角色「柳四」缺少 gender" in p for p in problems)
+
+
+def test_bible_gate_minor_character_missing_gender_age_not_blocking():
+    """确认闸门同样分档：次要档位缺性别/年龄（扩写后缺外貌）不拦，只提醒身份。"""
+    from app.services.quality.bible_gate import (
+        check_bible_blueprint_report,
+        check_bible_report,
+    )
+
+    bible = {
+        "characters": [
+            {
+                "character_id": "chr_liu_si",
+                "name": "柳四",
+                "role_tier": "supporting",
+                "public_identity": "午夜清点员",
+            }
+        ],
+        "locations": [
+            {"location_id": "loc_01", "name": "便利店", "strategic_value": "开局现场"}
+        ],
+    }
+    for report in (check_bible_blueprint_report(bible), check_bible_report(bible)):
+        assert not any(
+            "柳四" in p and any(a in p for a in ("gender", "age", "appearance"))
+            for p in report.blocking
+        )
+
+
+def test_bible_gate_core_character_missing_gender_age_blocking():
+    """核心档位缺性别/年龄仍拦——分档放宽次要档位，不放宽贯穿全书的角色。"""
+    from app.services.quality.bible_gate import check_bible_blueprint_report
+
+    bible = {
+        "characters": [
+            {
+                "character_id": "chr_xu_wen",
+                "name": "许问",
+                "role_tier": "protagonist",
+                "public_identity": "夜班店员",
+            }
+        ],
+        "locations": [
+            {"location_id": "loc_01", "name": "便利店", "strategic_value": "开局现场"}
+        ],
+    }
+    report = check_bible_blueprint_report(bible)
+    assert any("许问" in p and "gender" in p for p in report.blocking)
+    assert any("许问" in p and "age" in p for p in report.blocking)
 
 
 def test_core_characters_missing_profile_are_flagged():

@@ -845,6 +845,40 @@ async def generate_architecture_draft(
 
 
 @router.post(
+    "/projects/{project_id}/architecture/reopen",
+    response_model=ArchitectureView,
+)
+async def reopen_architecture_document(
+    project_id: str,
+    session: SessionDep,
+    user: UserDep,
+) -> ArchitectureView:
+    """已确认的叙事架构退回草案，允许重新生成。
+
+    只允许在还没有章节、没有正式规划版本时退回。建书后拒绝：章节与规划都是
+    照着这份设计写的，覆盖等于让它们指向一份不存在的结构。
+    """
+    await project_service.get_project(session, project_id, str(user["id"]))
+    result = await architecture_service.reopen_architecture(session, project_id)
+    _, bible, contract, opening, _genesis = await _resolve_architecture_inputs(
+        session,
+        project_id,
+        kernel=None,
+        bible=None,
+        contract=None,
+        opening=None,
+        genesis=None,
+    )
+    return architecture_service.build_view(
+        result["document"],
+        bible=bible,
+        opening=opening,
+        contract=contract,
+        can_reopen=True,
+    )
+
+
+@router.post(
     "/projects/{project_id}/architecture/confirm", response_model=ArchitectureView
 )
 async def confirm_architecture_document(
@@ -903,8 +937,17 @@ async def get_architecture_view(
         opening=None,
         genesis=None,
     )
+    lock_reason = await architecture_service.architecture_lock_reason(
+        session, project_id
+    )
+    confirmed = bool(document and document.get("design_status") == "confirmed")
     return architecture_service.build_view(
-        document, bible=bible, opening=opening, contract=contract
+        document,
+        bible=bible,
+        opening=opening,
+        contract=contract,
+        can_reopen=confirmed and lock_reason is None,
+        locked_reason=lock_reason if confirmed else None,
     )
 
 

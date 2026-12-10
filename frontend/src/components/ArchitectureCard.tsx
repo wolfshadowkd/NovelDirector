@@ -204,10 +204,38 @@ export const ArchitectureCard: React.FC<{
   /** 确认草案。确认之后不再显示这个按钮。 */
   onConfirm?: () => void;
   busy?: boolean;
-}> = ({ document, problems = [], characters = [], onConfirm, busy = false }) => {
+  /**
+   * 嵌进 `StageBlock` 时只渲染内容，不渲染自己的标题头。
+   *
+   * 6A 与成书后的「叙事架构」页读的是同一份文档：外层已经给了标题与状态，
+   * 卡片再写一遍「全书的叙事架构 / 只读」就是两层标题打架。
+   */
+  embedded?: boolean;
+  /**
+   * 默认只给摘要，正文（故事骨架 / 单元弧 / 叙事线 / 谜题 / 边界…）折叠在
+   * 「展开完整架构」后面。
+   *
+   * 为什么需要：立项页的 6A 与成书后的「叙事架构」页渲染的是同一份文档、同一个
+   * 组件，展开状态下等于同一张长卡出现两次。作者在 6A 真正要做的是「确认」，
+   * 不是重读一遍几十屏细节；但完全不给他看也不行——确认一份没看过的设计，比
+   * 重复展示更糟。所以默认收成摘要，想核对时一键摊开。
+   */
+  collapsible?: boolean;
+}> = ({
+  document,
+  problems = [],
+  characters = [],
+  onConfirm,
+  busy = false,
+  embedded = false,
+  collapsible = false,
+}) => {
   const confirmed = document.design_status === "confirmed";
   /** null = 各节自己管；true/false = 全部展开/全部收起。 */
   const [expandAll, setExpandAll] = React.useState<boolean | null>(null);
+  /** `collapsible` 时正文是否摊开。默认收起，只留摘要。 */
+  const [bodyOpen, setBodyOpen] = React.useState(false);
+  const showBody = !collapsible || bodyOpen;
   const threads = document.narrative_threads ?? [];
   const mainThreads = threads.filter((thread) => thread.thread_type === "main");
   const mysteries = document.mystery_architecture?.mysteries ?? [];
@@ -230,7 +258,9 @@ export const ArchitectureCard: React.FC<{
   return (
     <ArchSectionOpenCtx.Provider value={expandAll}>
     <div style={{ display: "grid", gap: 12 }}>
-      {/* 头部 */}
+      {/* 头部：嵌进 StageBlock 时由外层承担标题与状态，避免两层标题；
+          但 `collapsible` 需要摘要，所以那种情况仍要渲染头部。 */}
+      {(!embedded || collapsible) && (
       <div
         style={{
           ...CARD,
@@ -248,16 +278,31 @@ export const ArchitectureCard: React.FC<{
           >
             全书的叙事架构
           </span>
-          <Badge tone="neutral">🔒 只读</Badge>
+          {/* 「只读」只在没有确认入口时成立：6A 拿到的是一份待确认草案，
+              给它盖「只读」的章等于告诉作者这份东西不能动。 */}
+          {!onConfirm && <Badge tone="neutral">🔒 只读</Badge>}
           <span style={{ flex: 1 }} />
-          <button
-            type="button"
-            className="ghost"
-            style={{ fontSize: 11, padding: "2px 10px" }}
-            onClick={() => setExpandAll((v) => (v === true ? false : true))}
-          >
-            {expandAll === true ? "全部收起" : "全部展开"}
-          </button>
+          {showBody && (
+            <button
+              type="button"
+              className="ghost"
+              style={{ fontSize: 11, padding: "2px 10px" }}
+              onClick={() => setExpandAll((v) => (v === true ? false : true))}
+            >
+              {expandAll === true ? "全部收起" : "全部展开"}
+            </button>
+          )}
+          {collapsible && (
+            <button
+              type="button"
+              className="ghost"
+              style={{ fontSize: 11, padding: "2px 10px" }}
+              onClick={() => setBodyOpen((v) => !v)}
+              aria-expanded={bodyOpen}
+            >
+              {bodyOpen ? "收起完整架构" : "展开完整架构"}
+            </button>
+          )}
           <Badge tone={confirmed ? "good" : "warn"}>
             {confirmed ? "架构已确认" : "架构草案"}
           </Badge>
@@ -301,7 +346,15 @@ export const ArchitectureCard: React.FC<{
             项
           </span>
         </div>
+
+        {collapsible && !bodyOpen && (
+          <div style={{ ...MUTED, marginTop: 6 }}>
+            因果链、单元剧情弧、叙事线、谜题层级与边界条件的全量条目收在「展开完整架构」后面；
+            建书后在「叙事架构」页可以随时回看同一份文档。
+          </div>
+        )}
       </div>
+      )}
 
       {problems.length > 0 && (
         <div style={{ ...CARD, borderColor: "rgba(217, 124, 109, 0.333)" }}>
@@ -317,6 +370,9 @@ export const ArchitectureCard: React.FC<{
         </div>
       )}
 
+      {/* 正文：`collapsible` 时默认收起，只留上面的摘要与下面的确认入口。 */}
+      {showBody && (
+        <>
       {/* 故事骨架 */}
       <div style={CARD}>
         <Section title="故事骨架" hint="因果推进，不是事件罗列">
@@ -831,6 +887,8 @@ export const ArchitectureCard: React.FC<{
           </div>
         )}
       </div>
+        </>
+      )}
 
       {!confirmed && onConfirm && (
         <div

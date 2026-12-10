@@ -409,6 +409,19 @@ def commit_chapter_and_rollover(
         if wp.requirement_id in verified_set:
             wp.fulfilled = True
 
+    # 3b. 对手下线：把"这一章谁被打倒 / 甩掉了"记进对账，交给压力层激活余波。
+    #
+    # 以前 `dead|missing` 只写进角色状态，没有任何人消费它——开局反派被干掉后，
+    # 下一章的压力只能凭空刷人，读起来就是打地鼠。
+    defeated_ids = {
+        str(cr.character_id)
+        for cr in reconcile.character_reconciliations
+        if str(cr.actual_end_status) in ("dead", "missing")
+    }
+    committed.world_snapshot.defeated_character_ids = sorted(
+        set(committed.world_snapshot.defeated_character_ids or []) | defeated_ids
+    )
+
     # 4. 递增版本号并保存本章正式终稿快照（用于回滚与长期记忆）
     committed.state_version += 1
     chapter_snapshot_record = {

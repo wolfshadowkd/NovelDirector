@@ -37,6 +37,18 @@ function roleTierMeta(tier?: string | null) {
   return (tier && ROLE_TIER_META[tier as RoleTier]) || UNKNOWN_TIER;
 }
 
+/**
+ * 生命周期阶段的可见标记。
+ *
+ * 为什么 `active` 也要标：作者改不了看不见的东西。只标 inactive 时，页面上
+ * 「没有徽标」既可能是 active，也可能是字段根本没写进来——两者分不开。统一标出
+ * 之后，「已登台」与「未登台 · 后备」一眼可分，作者才知道这个库分两层。
+ */
+function StageBadge({ stage }: { stage?: string | null }) {
+  if (stage === "inactive") return <Badge tone="warn">未登台 · 后备</Badge>;
+  return <Badge tone="good">已登台</Badge>;
+}
+
 function text(val: any): string {
   if (val === null || val === undefined) return "";
   if (typeof val === "string") return val;
@@ -146,7 +158,7 @@ const DeferredLine: React.FC<{ items: string[]; style?: React.CSSProperties }> =
       ...style,
     }}
   >
-    ⏳ 待第 5 步补全：{items.join(" · ")}
+    ⏳ 待「圣经扩写」补全：{items.join(" · ")}
   </div>
 );
 
@@ -441,7 +453,7 @@ export const BibleCard: React.FC<{
             {/* 骨架阶段按「模块完整度」算必然偏低（常识基线、关系网这些本来就是扩写才写），
                 摆一个 4/10 只会让人以为坏了。这里换成阶段说明。 */}
             {skeleton ? (
-              <span style={{ color: "var(--accent)" }}>🦴 骨架阶段 · 细节待第 5 步补全</span>
+              <span style={{ color: "var(--accent)" }}>🦴 骨架阶段 · 细节待「圣经扩写」补全</span>
             ) : (
               <span>
                 模块完整度 <strong style={{ color: "var(--text)" }}>{filledModules}/10</strong>
@@ -832,6 +844,7 @@ export const BibleCard: React.FC<{
                         <span style={{ fontWeight: 600, color: "var(--text)", fontSize: 13 }}>
                           {loc.name}
                         </span>
+                        <StageBadge stage={loc.stage} />
                         {loc.location_type && <Badge tone="neutral">{loc.location_type}</Badge>}
                       </div>
                       {showField(`${base}.location_type`, "地标类型", loc.location_type ?? "")}
@@ -948,6 +961,9 @@ export const BibleCard: React.FC<{
                         <Badge tone={roleTierMeta(c.role_tier).tone}>
                           {roleTierMeta(c.role_tier).label}
                         </Badge>
+                        {/* 后备设定与已登台人物必须一眼分开：两者档案完整度不同，
+                            作者若以为他也演过戏，就会在正文里找不到人。 */}
+                        <StageBadge stage={c.stage} />
                         {c.gender && <Badge tone="neutral">{c.gender}</Badge>}
                         {c.age && <Badge tone="neutral">{c.age}</Badge>}
                         {c.narrative_anchor && (
@@ -1129,10 +1145,13 @@ export const BibleCard: React.FC<{
                     <div key={`rel-${idx}`} style={ITEM}>
                       <div
                         style={{
+                          // 与核心势力同一种对齐：徽标紧跟名字，不左右分居两端。
+                          // `space-between` 会把状态徽标推到最右边，中间拉出一条
+                          // 空档，两个徽标（已登台 / 被执法者）看着像分属两栏。
                           display: "flex",
-                          justifyContent: "space-between",
                           alignItems: "center",
                           gap: 8,
+                          flexWrap: "wrap",
                           marginBottom: 4,
                           paddingBottom: 6,
                           borderBottom: "1px solid var(--line-soft)",
@@ -1141,6 +1160,7 @@ export const BibleCard: React.FC<{
                         <span style={{ fontWeight: 600, color: "var(--text)", fontSize: 13 }}>
                           {partyNames}
                         </span>
+                        <StageBadge stage={rel.stage} />
                         {rel.relation_label && <Badge tone="accent">{rel.relation_label}</Badge>}
                       </div>
                       {showField(
@@ -1392,8 +1412,8 @@ export const BibleCard: React.FC<{
                     <div key={item.item_id || `item-${idx}`} style={ITEM}>
                       <div
                         style={{
+                          // 同核心势力：左对齐连排，避免空间在名字与徽标之间被吃掉。
                           display: "flex",
-                          justifyContent: "space-between",
                           alignItems: "center",
                           gap: 8,
                           flexWrap: "wrap",
@@ -1405,6 +1425,7 @@ export const BibleCard: React.FC<{
                         <span style={{ fontWeight: 600, color: "var(--text)", fontSize: 13 }}>
                           {item.name}
                         </span>
+                        <StageBadge stage={item.stage} />
                         {item.item_type && (
                           <Badge tone="warn">{enumLabel(ITEM_TYPE_LABEL, item.item_type)}</Badge>
                         )}
@@ -1509,6 +1530,9 @@ export const BibleCard: React.FC<{
                       <span style={{ fontWeight: 600, color: "var(--text)", fontSize: 13 }}>
                         {f.name}
                       </span>
+                      {/* 势力分两层最需要显式标记：未登台的那条就是「影子上的位接口」，
+                          它管着当前阻力，阻力倒下后才派出下一位。 */}
+                      <StageBadge stage={f.stage} />
                       {f.faction_type && <Badge tone="neutral">{f.faction_type}</Badge>}
                     </div>
                     {showField(`${base}.faction_type`, "势力类型", f.faction_type ?? "")}
@@ -1624,8 +1648,8 @@ export const BibleCard: React.FC<{
                     <div key={m.mystery_id || `mys-${idx}`} style={ITEM}>
                       <div
                         style={{
+                          // 同核心势力：标题与状态徽标连排，不两头分居。
                           display: "flex",
-                          justifyContent: "space-between",
                           alignItems: "center",
                           gap: 8,
                           flexWrap: "wrap",
@@ -1638,6 +1662,7 @@ export const BibleCard: React.FC<{
                           {m.title || `谜题 ${idx + 1}`}
                         </span>
                         <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                          <StageBadge stage={m.stage} />
                           <Badge tone="neutral">
                             阶段: {enumLabel(REVEAL_STAGE_LABEL, m.reveal_stage || "mid")}
                           </Badge>

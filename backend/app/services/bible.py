@@ -250,6 +250,18 @@ def _int_or_none(value: Any) -> int | None:
     return number if number > 0 else None
 
 
+def _stage_of(item: Any) -> str:
+    """生命周期阶段（v3 `stage`）在旧形状里的读入口。
+
+    旧形状原本没有这个键，`normalize_bible` 一投影就把 inactive 全洗成 active，
+    于是调度写回 /**下游** 都以为后备实体已经登台。缺省按 active：旧数据与既有
+    写入路径都没写过它，它们本来就是已登台的正史。
+    """
+    if not isinstance(item, dict):
+        return "active"
+    return "inactive" if str(item.get("stage") or "active").strip().lower() == "inactive" else "active"
+
+
 def normalize_bible(raw: Any) -> OnboardingBibleResponse:
     """把模型给的 JSON 收敛成 Novel Bible v2.0 (Core Bible)。
     支持纯值 v2 结构，同时向下兼容旧三段式 `{value, status, source}` 结构。
@@ -336,6 +348,7 @@ def normalize_bible(raw: Any) -> OnboardingBibleResponse:
             )
 
     world = WorldSetting(
+        stage=_stage_of(world_raw),
         setting=setting_val,
         background=background_val,
         core_premise=core_premise_val,
@@ -416,6 +429,7 @@ def normalize_bible(raw: Any) -> OnboardingBibleResponse:
 
         power_systems.append(
             PowerSystem(
+                stage=_stage_of(item),
                 system_id=p_id,
                 name=p_name,
                 category=p_cat,  # type: ignore[arg-type]
@@ -444,6 +458,7 @@ def normalize_bible(raw: Any) -> OnboardingBibleResponse:
         f_inf = _extract_nullable_str(item.get("influence_scope"))
         factions.append(
             Faction(
+                stage=_stage_of(item),
                 faction_id=f_id,
                 name=f_name,
                 nature=f_nature,
@@ -467,6 +482,7 @@ def normalize_bible(raw: Any) -> OnboardingBibleResponse:
         l_ft = _extract_str(item.get("features"))
         locations.append(
             Location(
+                stage=_stage_of(item),
                 location_id=l_id,
                 name=l_name,
                 terrain_and_climate=l_tc,
@@ -497,6 +513,7 @@ def normalize_bible(raw: Any) -> OnboardingBibleResponse:
         i_lore = _extract_nullable_str(item.get("origin_lore"))
         key_items.append(
             KeyItem(
+                stage=_stage_of(item),
                 item_id=i_id,
                 name=i_name,
                 item_type=i_type,  # type: ignore[arg-type]
@@ -566,6 +583,7 @@ def normalize_bible(raw: Any) -> OnboardingBibleResponse:
         c_goal = _extract_str(item.get("baseline_goal") or item.get("core_fear"))
         characters.append(
             CharacterProfile(
+                stage=_stage_of(item),
                 character_id=c_id,
                 name=c_name,
                 role_tier=c_role,  # type: ignore[arg-type]
@@ -602,6 +620,7 @@ def normalize_bible(raw: Any) -> OnboardingBibleResponse:
         r_chem = _extract_str(item.get("interaction_chemistry"))
         relationships.append(
             RelationshipProfile(
+                stage=_stage_of(item),
                 relationship_id=r_id,
                 character_ids=cids[:2],
                 party_a_id=pa,
@@ -632,6 +651,7 @@ def normalize_bible(raw: Any) -> OnboardingBibleResponse:
         m_deadline = _int_or_none(item.get("decision_deadline_chapter"))
         mysteries.append(
             MysteryEntry(
+                stage=_stage_of(item),
                 mystery_id=m_id,
                 title=m_title,
                 question=m_q,

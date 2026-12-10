@@ -79,8 +79,12 @@ async def test_opening_pack_makes_one_model_call_and_persists_minimal_skeleton(
         "最小骨架不该被当成已扩写：那样第 5 步不会给出扩写入口"
     )
     assert [c.character_id for c in aggregate.characters] == ["char_mc", "char_butler"]
-    assert [loc.location_id for loc in aggregate.locations] == ["loc_clocktower"]
-    # 最小骨架不为了填表而编：这三块留空，等第 5 步扩写补。
+    assert [loc.location_id for loc in aggregate.locations] == ["loc_clocktower", "loc_pier"]
+    # 上位接口以 inactive 落库：后续压力从它来，但它此刻不在场。
+    assert [(f.faction_id, f.stage) for f in aggregate.factions] == [
+        ("fac_fog_tide", "inactive")
+    ]
+    # 最小骨架不为了填表而编：这两块留空，等第 5 步扩写补。
     assert aggregate.rules == []
     assert aggregate.power_systems == []
 
@@ -222,9 +226,16 @@ def test_opening_pack_prompt_states_the_single_call_contract():
     assert '"bible"' in prompt
     assert '"genesis"' in prompt
     assert "最小 Bible 骨架" in prompt
-    # 只写 t=0 在场的人：不预先塞对手与导师
-    assert "只写 t=0 这一刻真正在场的人" in prompt
+    # t=0 在场者与「已声明但未登台」分开写，后者只从原始创意抽取
+    assert "stage='active'" in prompt
+    assert "stage='inactive'" in prompt
+    assert "原始创意" in prompt
+    # 影子上的位接口必须登记，否则第一关打完没有后续压力来源
+    assert "影子上的位接口" in prompt
     assert "严禁为了填满模块而编造" in prompt
+    # 命名归属：Kernel 不给人名/地名/势力名，本阶段是全书第一次命名
+    assert "不给人名、地名、势力名" in prompt
+    assert "第一次命名" in prompt
 
 
 @pytest.mark.asyncio

@@ -291,6 +291,32 @@ def build_arc_blueprint_prompt(
             f'"target_word_count": {chapter_word_target}',
         )
 
+    # 后备库：骨架期登记、还没登台的实体。章纲可以从这里点名上场，但只能点名，
+    # 不能自己造 ID——不接这一段，后备库就是死数据，剧情需要新人时只能现编。
+    backlog_chars = [
+        c
+        for c in chars
+        if str(c.get("stage") or "active").strip().lower() == "inactive"
+    ]
+    backlog_factions = [
+        f
+        for f in ((bible or {}).get("factions") or [])
+        if isinstance(f, dict)
+        and str(f.get("stage") or "active").strip().lower() == "inactive"
+    ]
+    backlog_locations = [
+        l
+        for l in ((bible or {}).get("locations") or [])
+        if isinstance(l, dict)
+        and str(l.get("stage") or "active").strip().lower() == "inactive"
+    ]
+    backlog_line = ""
+    if backlog_chars or backlog_factions or backlog_locations:
+        backlog_line = (
+            "- 尚未登台的后备设定（可以被点名上场，但不得改它们的 ID，也不得凭空新增）："
+            f"{_ctx_line(backlog_chars)} | {_ctx_line(backlog_factions)} | {_ctx_line(backlog_locations)}\n"
+        )
+
     user_text = f"""## 本次规划目标单元
 <target_arc>
 {_ctx_block(target_arc)}
@@ -305,7 +331,7 @@ def build_arc_blueprint_prompt(
 - 人物与弧光基准：{_ctx_line(chars)} | {_ctx_line(char_arcs)}
 - 叙事线与伏笔蓝图：{_ctx_line(threads)} | {_ctx_line(mf_blueprint)}
 - 外部压力时钟：{_ctx_line(world_clock)}
-
+{backlog_line}
 ## 当前世界初始/前置状态
 <starting_state>
 {_ctx_block(state_payload)}

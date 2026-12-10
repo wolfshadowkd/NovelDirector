@@ -27,11 +27,20 @@ from app.schemas.genesis import (
     KnowledgeInitState,
     RelationshipInitState,
     StartingLocation,
+    _protagonist_id,
     build_genesis_with_validation,
 )
 from app.services.model_gateway import GatewayResponse, model_gateway
 from app.services.prompt_format import prune_bible_for_prompt, render_block
 from app.services.bible_spec import skeleton_only
+
+
+def _is_inactive(entity: Any) -> bool:
+    """`stage=inactive`：已声明但还没登台的实体，t=0 状态里不许出现。"""
+    stage = (
+        entity.get("stage") if isinstance(entity, dict) else getattr(entity, "stage", None)
+    )
+    return str(stage or "active").strip().lower() == "inactive"
 
 logger = logging.getLogger("noveldirector.genesis")
 
@@ -254,13 +263,32 @@ def normalize_genesis_llm_output(raw_payload: Any, bible: Any = None) -> Genesis
     characters = getattr(bible, "characters", None)
     if characters is None and isinstance(bible, dict):
         characters = bible.get("characters") or []
+    characters = [c for c in (characters or []) if not _is_inactive(c)]
     valid_cids = {
         getattr(c, "character_id", None) or (c.get("character_id") if isinstance(c, dict) else "")
-        for c in (characters or [])
+        for c in characters
     }
     valid_cids.discard("")
+    # 兜底优先落到真正的主角：取 set 的首个元素会落到字面量 "protagonist" 这种
+    # 不属于 Bible 的 ID 上，下游按 character_id 关联时对不上人。
+    fallback_cid = _protagonist_id(
+        [
+            {
+                "character_id": str(
+                    getattr(c, "character_id", None)
+                    or (c.get("character_id") if isinstance(c, dict) else "")
+                ),
+                "name": "",
+                "role_tier": str(
+                    getattr(c, "role_tier", None)
+                    or (c.get("role_tier") if isinstance(c, dict) else "")
+                ),
+            }
+            for c in characters
+        ]
+    )
     valid_cids.add("protagonist")
-    fallback_cid = next(iter(valid_cids), "protagonist")
+    fallback_cid = fallback_cid or "protagonist"
 
     char_name_map: dict[str, str] = {}
     for c in (characters or []):
@@ -276,9 +304,10 @@ def normalize_genesis_llm_output(raw_payload: Any, bible: Any = None) -> Genesis
     key_items = getattr(bible, "key_items", None)
     if key_items is None and isinstance(bible, dict):
         key_items = bible.get("key_items") or []
+    key_items = [i for i in (key_items or []) if not _is_inactive(i)]
     valid_item_ids = {
         getattr(i, "item_id", None) or (i.get("item_id") if isinstance(i, dict) else "")
-        for i in (key_items or [])
+        for i in key_items
     }
     valid_item_ids.discard("")
 

@@ -1182,9 +1182,20 @@ export const api = {
       { method: "POST", body: JSON.stringify(payload) },
     ),
 
+  /**
+   * 把已确认的叙事架构退回草案，允许重新生成。
+   *
+   * 只在还没有章节、没有正式规划版本时可用；建书后服务端会拒绝并说明原因。
+   * 退回只改状态、不动内容：作者眼前还是那一份，改不改由他决定。
+   */
+  reopenArchitecture: (projectId: string) =>
+    request<import("./types").ArchitectureView>(
+      `/api/projects/${projectId}/architecture/reopen`,
+      { method: "POST" },
+    ),
+
   /** 读这本书已落库的叙事架构（成书后的只读页）。 */
-  /** 当前分支正在进行的舞台；`sandbox=null` 表示旧项目，按章节目标推演。 */
-  getSandbox: (projectId: string) =>
+  /** 当前分支正在进行的舞台；`sandbox=null` 表示旧项目，按章节目标推演。 */  getSandbox: (projectId: string) =>
     request<import("./types").SandboxView>(`/api/projects/${projectId}/sandbox/current`),
   /** 设计一个舞台草案。**不落库**：作者确认后走 `confirmSandbox`。 */
   designSandbox: (projectId: string, payload: Record<string, unknown> = {}) =>

@@ -68,9 +68,10 @@ def compute_audit_hash(
 ) -> str:
     """审计缓存的指纹。
 
-    Bible 扩写期的审计会把已确认的 Genesis 发给模型做一致性对照，所以 Genesis
-    也是审计输入的一部分：作者重推了初始状态、圣经原文没动，旧结论同样过期。
-    骨架期 Genesis 还没生成（它按骨架推导），传 None 即可，指纹只由圣经内容决定。
+    Bible 审计会把已确认的 Genesis 发给模型做一致性对照，所以 Genesis 也是
+    审计输入的一部分：作者重推了初始状态、圣经原文没动，旧结论同样过期。
+    只要 Genesis 已经生成就纳入，与阶段无关——开局包在骨架期已同时生成了
+    Genesis。Genesis 还不存在时传 None，指纹只由圣经内容决定。
     其它文档没有这个上游。
     """
     if doc_type == "bible" and genesis is not None:
@@ -1209,9 +1210,10 @@ def report_from_cache(
     落在 `audit_cache` 里。内容指纹变了就说明这份结论已经过期，此时宁可清空面板，
     也不能把旧结论当成当前状态展示。
 
-    Bible 扩写期的指纹还包含 Genesis（见 `compute_audit_hash`）：调用方必须把当前
-    已确认的 Genesis 传进来，否则会被判成过期、页面上的审计面板凭空消失。骨架期
-    不传，指纹与审计输入保持一致。
+    Genesis 只要已生成就在指纹里（见 `compute_audit_hash`，与阶段无关）：调用方
+    必须把当前已确认的 Genesis 传进来，否则会被判成过期、页面上的审计面板凭空
+    消失。骨架期无 Genesis 跑出的旧缓存指纹对不上时同样判过期——宁可重审，
+    也不能拿一份没对照过 Genesis 的结论冒充当前结论。
     """
     # 已确认的版本不再恢复审计结论：确认动作本身已经回答了这份报告（带
     # `ignore_warnings` 确认 = 明确忽略）。新确认的版本会在 `confirm_document`
@@ -1221,9 +1223,8 @@ def report_from_cache(
     cache = envelope.audit_cache
     if cache is None:
         return None
-    participates = (
-        envelope.doc_type == "bible" and cache.phase == bible_spec.PHASE_EXPANSION
-    )
+    # Genesis 只要存在就参与指纹（与缓存产生时的阶段无关）：审计端同口径。
+    participates = envelope.doc_type == "bible" and genesis is not None
     content_hash = compute_audit_hash(
         envelope.doc_type, envelope.data, genesis if participates else None
     )
@@ -1255,19 +1256,20 @@ async def audit_document(
     那些地方不需要为同一份内容再付一次几分钟的模型调用。
     """
     envelope = await get_working_envelope(session, project_id, doc_type)
-    # 阶段先定：它同时决定骨架投影、审计口径，以及 Genesis 是否属于本次输入。
+    # 阶段先定：它决定骨架投影与审计口径（Genesis 是否参与只看它是否已生成）。
     phase: str | None = None
     if doc_type == "bible":
         phase = (
             await _bible_phase(session, project_id, doc_type, envelope.version)
             or bible_spec.PHASE_SKELETON
         )
-    # Genesis 只在扩写期参与审计：骨架期它还没生成（Genesis 按骨架推导），拿旧的
-    # Genesis 对照会把「骨架已改、Genesis 待重推」误报成骨架本身的冲突，作者反而
-    # 无法先确认骨架。扩写期 Genesis 已冻结，扩写不得与它矛盾。
+    # Genesis 只要已经生成就参与审计，与阶段无关：开局包在生成骨架时已同时
+    # 生成并冻结它，第 5 步确认时必定在库里——「骨架期还没生成」是旧两段管线的
+    # 前提，已不成立。阶段仍决定骨架投影与扩写字段降级（见下方）。作者在第 4/5
+    # 步改了骨架字段又没重推 Genesis，审计报出矛盾正是期望行为（或回第 4 步重推）。
     genesis_document = (
         await genesis_service.get_genesis(session, project_id)
-        if doc_type == "bible" and phase == bible_spec.PHASE_EXPANSION
+        if doc_type == "bible"
         else None
     )
     # 缓存指纹必须覆盖本次真正的审计输入，否则 Genesis 重推后圣经原文没动，
@@ -1352,9 +1354,9 @@ async def audit_document(
                 if phase == bible_spec.PHASE_SKELETON
                 else envelope.data
             )
-            # Genesis 是开篇那一刻的 L0 事实：骨架期它还没生成（第 4 步按骨架推导），
-            # 扩写期它已冻结，扩写不得与它矛盾。入口处已按阶段取好（缓存指纹也依赖
-            # 它），这里直接复用，避免同一次审计查两遍。
+            # Genesis 是开篇那一刻的 L0 事实，开局包生成骨架时已一并冻结，骨架期
+            # 同样拿它对照。入口处已取好（缓存指纹也依赖它），这里直接复用，
+            # 避免同一次审计查两遍。
             user_prompt = bible_audit.build_bible_audit_user_prompt(
                 raw_idea=original_idea,
                 constraints=_first_text(drafts.get("constraints"), user_constraints),
@@ -1473,9 +1475,11 @@ async def audit_is_current(
     cache = envelope.audit_cache
     if cache is None or not cache.passed:
         return False
-    participates = doc_type == "bible" and cache.phase == bible_spec.PHASE_EXPANSION
+    # 与 `audit_document` 同口径：Genesis 存在即参与指纹，与缓存的阶段无关。
     genesis_document = (
-        await genesis_service.get_genesis(session, project_id) if participates else None
+        await genesis_service.get_genesis(session, project_id)
+        if doc_type == "bible"
+        else None
     )
     return cache.content_hash == compute_audit_hash(
         doc_type, envelope.data, genesis_document

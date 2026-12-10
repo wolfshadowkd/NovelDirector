@@ -184,7 +184,15 @@ export function FieldRow({
   const content = textOf(value);
   if (!content) return null;
   return (
-    <div style={{ padding: "5px 8px", minWidth: 0, ...style }}>
+    <div
+      style={{
+        // 横向不留内边距：卡片本身已经有 12/14 的内边距，这里再加 8 会让字段
+        // 正文比标题更靠右——同一张卡里文字左边界不齐，读起来像两栏。
+        padding: "5px 0",
+        minWidth: 0,
+        ...style,
+      }}
+    >
       <div
         style={{
           fontSize: 11,

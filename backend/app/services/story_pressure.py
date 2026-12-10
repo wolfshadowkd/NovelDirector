@@ -18,6 +18,7 @@ from typing import Any
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.schemas.pressure import (
+    Antagonist,
     ChapterPressure,
     ClockState,
     CostEntry,
@@ -31,9 +32,11 @@ logger = logging.getLogger("noveldirector.story_pressure")
 
 __all__ = [
     "PRESSURE_CANON_SYSTEM_PROMPT",
+    "activate_aftermath",
     "advance_clock",
     "build_l1_instruction",
     "build_l2_block",
+    "defeat_event",
     "generate_pressure_canon",
     "load_or_create_canon",
     "next_available",
@@ -71,7 +74,9 @@ PRESSURE_CANON_SYSTEM_PROMPT = """你是类型小说的「压力法则设计师�
   "antagonists": [
     {"antagonist_id": "ant_01", "name": "具名的人或组织", "want": "它要什么（与主角冲突）",
      "method_pool": ["正面拦截", "提前设伏", "断退路"],
-     "resource": "它凭什么做得到", "weakness": "主角可以打的地方"}
+     "resource": "它凭什么做得到", "weakness": "主角可以打的地方",
+     "aftermath_hook": "它倒下或绕过后必然出现的失衡（谁被惊动、什么被打破）",
+     "patron_id": "它背后的上位存在 id（Bible 里的势力 id 或本名册对手 id，没有就留空）"}
   ],
   "clock_pool": [
     {"clock_id": "clk_01", "name": "断电倒计时", "total_hours": 6.0,
@@ -174,6 +179,31 @@ def _build_prompt(
             )
     tone = (((contract or {}).get("style_and_tone_guard") or {}).get("tone_rules")) or []
 
+    # 开局舞台只登台 1~2 个阻力，压力正典却要求 ≥2 名对手。缺口靠 Bible 里登记的
+    # inactive 后备实体补：它们是作者创意里已经声明的人与势力，从这里取才不是凭空造。
+    def _entity_snapshot(module: str, id_field: str, keys: tuple[str, ...], stage: str) -> list[dict[str, Any]]:
+        out = []
+        for item in (bible or {}).get(module) or []:
+            if not isinstance(item, dict):
+                continue
+            if str(item.get("stage") or "active") != stage:
+                continue
+            out.append({id_field: item.get(id_field), **{k: item.get(k) for k in keys}})
+        return out
+
+    latent_figures = _entity_snapshot(
+        "characters",
+        "character_id",
+        ("name", "role_tier", "public_identity", "baseline_goal", "narrative_value"),
+        "inactive",
+    )
+    latent_factions = _entity_snapshot(
+        "factions",
+        "faction_id",
+        ("name", "faction_type", "purpose", "narrative_value"),
+        "inactive",
+    )
+
     return f"""## 作品
 题材：{genre_primary or "（未指定）"}
 核心机制：{json.dumps(mechanics, ensure_ascii=False)}
@@ -185,6 +215,16 @@ def _build_prompt(
 
 ## 力量体系的规则与代价（压力必须与之一致，不得凭空造设定）
 {_dump(rules, 2000)}
+
+## 尚未登台的备用人物（stage=inactive）
+这些是作者原始创意里已经声明、但还没到场的人。对手不够时优先从他们里挑，
+不要另造新面孔；选中后在 antagonists 里写同一名字即可。
+{_dump(latent_figures, 2500)}
+
+## 影子上的位接口（stage=inactive 的势力）
+它们此刻管着开局的阻力，也是阻力倒下后的新压力来源。antagonist 的 patron_id
+应指向其中之一；aftermath_hook 要写清"这个势力接下来会怎么反应"。
+{_dump(latent_factions, 2000)}
 
 ## 任务
 按上面的铁律，为这本书写一份压力法则（PressureCanon）。只写法则，不写情节。"""
@@ -297,6 +337,10 @@ def validate_canon(
                 errs.append(f"对手「{a.name or a.antagonist_id}」的 {field_name} 空泛：{value!r}")
         if len(a.method_pool) < 2:
             errs.append(f"对手「{a.name}」的手段池不足 2 种，Director 的组合矩阵会退化")
+
+    if canon.antagonists and not any(a.aftermath_hook.strip() for a in canon.antagonists):
+        # 没有余波的对手倒下后，世界等于被真空吸走一块：只能硬刷下一个敌人。
+        errs.append("所有对手都没有 aftermath_hook：当前阻力消失后，新压力只能凭空出现")
 
     if len(canon.cost_table) < 3:
         errs.append(f"代价表只有 {len(canon.cost_table)} 条，至少 3 条")
@@ -727,6 +771,76 @@ def _canon_upsert_sql():
         "UPDATE projects SET pressure_canon = CAST(:canon AS jsonb), "
         "pressure_canon_version = pressure_canon_version + 1 WHERE id = :pid"
     )
+
+
+def defeat_event(
+    canon: PressureCanon,
+    *,
+    defeated_ids: set[str],
+) -> tuple[str, str] | None:
+    """本章有对手被击败 / 绕过后，返回最该激活的那条余波 `(antagonist_id, hook)`。
+
+    为什么不能"谁倒下谁翻篇"：一个对手被解决，世界不会安静下来——被它压着的
+    东西会翻上来，或者它上面的东西会下来。没有这一条，作者在第 3 章干掉开局
+    反派后，系统只能凭空刷一个新人，读起来就是打地鼠。
+
+    多条余波同时可用时挑一条，按三条优先级：
+    1. 余波里点名了当前场上仍活着的对手（最连贯，能马上接戏）；
+    2. 余波里点名了它的上位（`patron_id` 出现过的势力/对手）；
+    3. 退化到「先被击败者的余波」——确定性，便于复现。
+    """
+    candidates = [
+        a
+        for a in canon.antagonists
+        if a.antagonist_id in defeated_ids and a.aftermath_hook.strip()
+    ]
+    if not candidates:
+        return None
+
+    def _score(a: Antagonist) -> int:
+        hook = a.aftermath_hook
+        alive_named = any(
+            other.name and other.name in hook
+            for other in canon.antagonists
+            if other.antagonist_id not in defeated_ids
+        )
+        names_patron = bool(a.patron_id) and a.patron_id in hook
+        return (2 if alive_named else 0) + (1 if names_patron else 0)
+
+    best = max(candidates, key=lambda a: (_score(a), a.antagonist_id))
+    return best.antagonist_id, best.aftermath_hook
+
+
+async def activate_aftermath(
+    session: AsyncSession | None,
+    *,
+    project_id: str,
+    canon: PressureCanon,
+    defeated_ids: set[str],
+    chapter_no: int,
+    user_id: str | None = None,
+) -> dict[str, Any] | None:
+    """章节对账判定有对手倒下后，把它的余波接进下一章的压力。
+
+    做法：取回落波文案，重出下一章的 L1 压力包时把它作为"必须落地的新压力"
+    喂进去，并把 canon 里已被击败的对手标成不可再作为主对手。返回 `None` 表示
+    本章没有可见的击败事件或没有可用的余波，调用方保持原行为。
+    """
+    if session is None or not project_id:
+        return None
+    picked = defeat_event(canon, defeated_ids=defeated_ids)
+    if picked is None:
+        return None
+    antagonist_id, hook = picked
+    logger.info(
+        "pressure: 第 %s 章对手 %s 已下线，激活余波压力：%s",
+        chapter_no, antagonist_id, hook,
+    )
+    return {
+        "source_antagonist_id": antagonist_id,
+        "aftermath_hook": hook,
+        "next_chapter_no": chapter_no + 1,
+    }
 
 
 async def regenerate_chapter_pressure(

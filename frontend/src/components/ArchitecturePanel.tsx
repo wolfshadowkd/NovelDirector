@@ -60,8 +60,8 @@ export function ArchitecturePanel({
   return (
     <div style={{ display: "grid", gap: 12 }}>
       <Card
-        title="叙事架构（Narrative Architecture）"
-        subtitle="全书的结构设计：故事由哪些线构成、怎么互相推动、最后必须兑现什么。它是设计，不是状态。"
+        title="叙事架构（已确认设计）"
+        subtitle="这是你建书时确认的那一版结构设计：故事由哪些线构成、怎么互相推动、最后必须兑现什么。它是设计，不是状态；要改需回到立项阶段重新生成。"
         actions={
           <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
             <Badge tone={view.confirmed ? "good" : "neutral"}>
@@ -96,6 +96,12 @@ export function ArchitecturePanel({
               什么样的结构里。
             </div>
             <ArchitectureCard document={document} problems={view.problems} />
+            {view.locked_reason && (
+              <div className="muted small" style={{ lineHeight: 1.7, marginTop: 12 }}>
+                {view.locked_reason} 因此这一页只读：如果确实要改结构，需先处理已有规划与章节，
+                再回立项阶段重新生成。
+              </div>
+            )}
           </>
         )}
       </Card>

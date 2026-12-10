@@ -59,6 +59,8 @@ def _canon() -> PressureCanon:
                 method_pool=["正面拦截", "断退路"],
                 resource="七个人两条枪",
                 weakness="怕火",
+                aftermath_hook="刀疤一死，拾荒队收到风声，当晚就来收编他的地盘",
+                patron_id="ant_02",
             ),
             Antagonist(
                 antagonist_id="ant_02",
@@ -67,6 +69,7 @@ def _canon() -> PressureCanon:
                 method_pool=["提前设伏", "制造假象"],
                 resource="外围情报网",
                 weakness="内部不团结",
+                aftermath_hook="拾荒队被挡回去后，会往城里放出消息，引来更大的队伍",
             ),
         ],
         clock_pool=[

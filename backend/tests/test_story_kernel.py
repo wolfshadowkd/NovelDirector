@@ -352,6 +352,59 @@ def test_pending_decisions_only_track_fields_that_are_still_open():
     )
 
 
+def test_blank_far_end_decisions_are_legal_and_ask_a_readable_question():
+    """破局方向与结局走向可以留空，但必须登记成人能看懂的问题。
+
+    2026-12-10 定策：这两个字段决定全书的远端，模型推不出来时不该硬编。
+    留空后由 `open_questions` 记录「为什么还没定」，架构阶段会连同 Kernel 一起
+    读到它。问题文案不能直接暴露字段键，否则作者看到的是「如何确定
+    ending_direction？」这种英文标识符。
+    """
+    normalized, problems = kernel_service.normalize_kernel(
+        {
+            **_kernel(),
+            "resolution_direction": None,
+            "ending_direction": None,
+            "open_questions": [],
+            "pending_decisions": [],
+        }
+    )
+
+    fields = {problem["field"] for problem in problems}
+    assert "resolution_direction" not in fields
+    assert "ending_direction" not in fields
+
+    questions = {
+        q["related_fields"][0]: q["question"]
+        for q in normalized["open_questions"]
+        if q.get("related_fields")
+    }
+    assert questions["ending_direction"] == "如何确定全书的结局走向？"
+    assert questions["resolution_direction"] == "如何确定核心矛盾的破局方向？"
+
+
+def test_placeholder_words_collapse_to_blank_instead_of_becoming_content():
+    """模型把「未定」当答案时，要当成留空处理，而不是存成一句没约束的结论。"""
+    normalized, _ = kernel_service.normalize_kernel(
+        {
+            **_kernel(),
+            "resolution_direction": "未定",
+            "ending_direction": "待补充",
+            "open_questions": [],
+            "pending_decisions": [],
+        }
+    )
+
+    assert normalized["resolution_direction"] is None
+    assert normalized["ending_direction"] is None
+    open_fields = {
+        q["related_fields"][0]
+        for q in normalized["open_questions"]
+        if q.get("related_fields")
+    }
+    assert {"resolution_direction", "ending_direction"} <= open_fields
+
+
 # ---------------------------------------------------------------------------
 # 落库：草稿不升版，确认才 +1 并存快照
 # ---------------------------------------------------------------------------

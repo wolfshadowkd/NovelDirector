@@ -203,9 +203,16 @@ def _entity_field(entity: Any, name: str) -> Any:
 
 
 def _bible_characters(bible: Any) -> list[dict[str, str]]:
-    """`[{character_id, name, role_tier}]`，两种 Bible 形状都认。"""
+    """`[{character_id, name, role_tier}]`，两种 Bible 形状都认。
+
+    只收 `stage=active`：inactive 是骨架期登记的后备人物（后期反派 / 导师），
+    它们此刻不在场。若算作合法 ID，模型就能把尚未登场的角色写进 t=0 状态，
+    开局就"剧透"了一个还没出现的人。
+    """
     out: list[dict[str, str]] = []
     for raw in _bible_entities(bible, "characters", "characters"):
+        if str(_entity_field(raw, "stage") or "active").strip().lower() == "inactive":
+            continue
         cid = str(_entity_field(raw, "character_id") or "").strip()
         if not cid:
             continue

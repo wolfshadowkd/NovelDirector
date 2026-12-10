@@ -987,6 +987,7 @@ export interface PowerSystem {
 export interface Faction {
   faction_id: string;
   name: string;
+  stage?: BibleEntityStage;
   nature?: string;
   faction_type?: string;
   doctrine?: string;
@@ -1009,6 +1010,7 @@ export interface Faction {
 export interface Location {
   location_id: string;
   name: string;
+  stage?: BibleEntityStage;
   location_type?: string;
   terrain_and_climate?: string;
   strategic_value?: string;
@@ -1024,6 +1026,7 @@ export interface Location {
 export interface KeyItem {
   item_id: string;
   name: string;
+  stage?: BibleEntityStage;
   item_type?: string;
   physical_appearance?: string | null;
   inherent_properties?: string;
@@ -1054,9 +1057,18 @@ export interface VoiceProfile {
   voice_distinction?: string;
 }
 
+/**
+ * Bible 实体的生命周期阶段。
+ *
+ * `inactive` = 用户创意里已声明、但还没登台的后期人物 / 备用反派 / 远期势力：
+ * 只登记已声明字段，不做完整性要求，也不进 Genesis / 契约实例化。
+ */
+export type BibleEntityStage = "active" | "inactive";
+
 export interface CharacterProfile {
   character_id: string;
   name: string;
+  stage?: BibleEntityStage;
   role_tier?: string;
   role?: any;
   /** v3：叙事锚点（core / recurring / background），由档位派生、可显式覆盖。 */
@@ -1082,6 +1094,7 @@ export interface CharacterProfile {
 
 export interface RelationshipProfile {
   relationship_id?: string;
+  stage?: BibleEntityStage;
   character_ids: string[];
   party_a_id?: string;
   party_b_id?: string;
@@ -1097,6 +1110,7 @@ export interface RelationshipProfile {
 
 export interface MysteryEntry {
   mystery_id: string;
+  stage?: BibleEntityStage;
   title?: string;
   question: any;
   truth_status?: any;
@@ -2303,6 +2317,10 @@ export interface ArchitectureView {
   /** 还需作者决定的问题数。 */
   open_decisions: number;
   problems: Array<{ field?: string; issue: string }>;
+  /** 已确认架构能否退回草案重新生成（建书后为 false）。 */
+  can_reopen: boolean;
+  /** `can_reopen=false` 的原因，直接展示给作者。 */
+  locked_reason: string | null;
 }
 
 // ---------------------------------------------------------------------------

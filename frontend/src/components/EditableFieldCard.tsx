@@ -72,6 +72,11 @@ interface EditableFieldCardProps {
   variant?: "card" | "inline";
   style?: React.CSSProperties;
   rows?: number;
+  /**
+   * 空值时的占位文案。默认「（空，点击填写）」；对「留空本身就是合法答案」的
+   * 字段（如破局方向、结局走向），要写成「未定」，否则作者分不清是没填还是没生成。
+   */
+  emptyText?: string;
 }
 
 export const EditableFieldCard: React.FC<EditableFieldCardProps> = ({
@@ -94,6 +99,7 @@ export const EditableFieldCard: React.FC<EditableFieldCardProps> = ({
   variant = "card",
   style,
   rows = 3,
+  emptyText = "（空，点击填写）",
 }) => {
   const [editing, setEditing] = useState(false);
   const [isHovered, setIsHovered] = useState(false);
@@ -421,7 +427,7 @@ export const EditableFieldCard: React.FC<EditableFieldCardProps> = ({
         fontStyle: value ? "normal" : "italic",
       }}
     >
-      {typeof value === "string" ? value || "（空，点击填写）" : JSON.stringify(value ?? "") || "（空）"}
+      {typeof value === "string" ? value || emptyText : JSON.stringify(value ?? "") || "（空）"}
     </div>
   );
 

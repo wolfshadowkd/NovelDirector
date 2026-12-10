@@ -1798,6 +1798,7 @@ CREATE TABLE bible_worlds (
     field_sources              JSONB NOT NULL DEFAULT '{}',
     created_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),
+    stage                      VARCHAR(16) NOT NULL DEFAULT 'active',
     CONSTRAINT fk_bible_worlds_bibles FOREIGN KEY (bible_id) REFERENCES bibles(id) ON DELETE CASCADE,
     UNIQUE (bible_id, world_id)
 );
@@ -1818,6 +1819,7 @@ CREATE TABLE bible_rules (
     field_sources              JSONB NOT NULL DEFAULT '{}',
     created_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),
+    stage                      VARCHAR(16) NOT NULL DEFAULT 'active',
     CONSTRAINT fk_bible_rules_bibles FOREIGN KEY (bible_id) REFERENCES bibles(id) ON DELETE CASCADE,
     UNIQUE (bible_id, rule_id)
 );
@@ -1839,6 +1841,7 @@ CREATE TABLE bible_power_systems (
     field_sources              JSONB NOT NULL DEFAULT '{}',
     created_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),
+    stage                      VARCHAR(16) NOT NULL DEFAULT 'active',
     CONSTRAINT fk_bible_power_systems_bibles FOREIGN KEY (bible_id) REFERENCES bibles(id) ON DELETE CASCADE,
     UNIQUE (bible_id, system_id)
 );
@@ -1865,6 +1868,7 @@ CREATE TABLE bible_characters (
     field_sources              JSONB NOT NULL DEFAULT '{}',
     created_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),
+    stage                      VARCHAR(16) NOT NULL DEFAULT 'active',
     CONSTRAINT fk_bible_characters_bibles FOREIGN KEY (bible_id) REFERENCES bibles(id) ON DELETE CASCADE,
     UNIQUE (bible_id, character_id)
 );
@@ -1881,6 +1885,7 @@ CREATE TABLE bible_relationships (
     field_sources              JSONB NOT NULL DEFAULT '{}',
     created_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),
+    stage                      VARCHAR(16) NOT NULL DEFAULT 'active',
     CONSTRAINT fk_bible_relationships_bibles FOREIGN KEY (bible_id) REFERENCES bibles(id) ON DELETE CASCADE,
     UNIQUE (bible_id, relationship_id)
 );
@@ -1902,6 +1907,7 @@ CREATE TABLE bible_factions (
     field_sources              JSONB NOT NULL DEFAULT '{}',
     created_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),
+    stage                      VARCHAR(16) NOT NULL DEFAULT 'active',
     CONSTRAINT fk_bible_factions_bibles FOREIGN KEY (bible_id) REFERENCES bibles(id) ON DELETE CASCADE,
     UNIQUE (bible_id, faction_id)
 );
@@ -1922,6 +1928,7 @@ CREATE TABLE bible_locations (
     field_sources              JSONB NOT NULL DEFAULT '{}',
     created_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),
+    stage                      VARCHAR(16) NOT NULL DEFAULT 'active',
     CONSTRAINT fk_bible_locations_bibles FOREIGN KEY (bible_id) REFERENCES bibles(id) ON DELETE CASCADE,
     UNIQUE (bible_id, location_id)
 );
@@ -1943,6 +1950,7 @@ CREATE TABLE bible_items (
     field_sources              JSONB NOT NULL DEFAULT '{}',
     created_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),
+    stage                      VARCHAR(16) NOT NULL DEFAULT 'active',
     CONSTRAINT fk_bible_items_bibles FOREIGN KEY (bible_id) REFERENCES bibles(id) ON DELETE CASCADE,
     UNIQUE (bible_id, item_id)
 );
@@ -1958,6 +1966,7 @@ CREATE TABLE bible_mysteries (
     decision_deadline_chapter  INTEGER,
     reveal_plan                JSONB,
     must_hide_until_reveal     JSONB,
+    stage                      VARCHAR(16) NOT NULL DEFAULT 'active',
     field_sources              JSONB NOT NULL DEFAULT '{}',
     created_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),

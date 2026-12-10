@@ -27,11 +27,13 @@ from app.db.session import fetch_one
 from app.schemas.bible_v3 import (
     BIBLE_MODULES,
     CORE_PROFILE_FIELDS,
+    MINIMAL_PROFILE_FIELDS,
     MINOR_ROLE_TIERS,
     MODULE_ID_FIELD,
     MODULE_MODELS,
     OPTIONAL_MODULES,
     OpenDecision,
+    is_core_role,
 )
 from app.schemas.creative_config import STORY_SCALE_LABEL
 from app.services import bible_store
@@ -103,6 +105,7 @@ class BibleContext:
     genre_primary: str = ""
     user_supplement: str = ""
     constraints: str = ""
+    seed_idea: str = ""
     genesis: dict[str, Any] | None = None
     opening_conditions: dict[str, Any] | None = None
 
@@ -196,6 +199,7 @@ async def build_context(
     genre_primary: str = "",
     user_supplement: str = "",
     constraints: str = "",
+    seed_idea: str = "",
     genesis: dict[str, Any] | None = None,
     opening_conditions: dict[str, Any] | None = None,
 ) -> BibleContext:
@@ -204,6 +208,7 @@ async def build_context(
         genre_primary=genre_primary,
         user_supplement=user_supplement,
         constraints=constraints,
+        seed_idea=seed_idea,
         genesis=genesis,
         opening_conditions=opening_conditions,
     )
@@ -212,7 +217,7 @@ async def build_context(
     row = await fetch_one(
         session,
         "SELECT platform_id, story_scale, word_count_target, chapter_word_target, "
-        "genre_primary FROM projects WHERE id = :pid",
+        "genre_primary, seed_idea FROM projects WHERE id = :pid",
         pid=project_id,
     )
     row = row or {}
@@ -221,6 +226,7 @@ async def build_context(
     ctx.target_total_words = row.get("word_count_target")
     ctx.target_chapter_words = row.get("chapter_word_target")
     ctx.genre_primary = ctx.genre_primary or str(row.get("genre_primary") or "")
+    ctx.seed_idea = ctx.seed_idea or str(row.get("seed_idea") or "")
 
     # 扩写阶段若未显式传入 genesis / opening_conditions，自动从库里加载已确认的初始状态
     if ctx.genesis is None:
@@ -270,9 +276,10 @@ BLUEPRINT_SYSTEM = """你是商业网络小说创作系统的核心设定骨架�
    - 根据题材实际需要决定是否创建 power_systems 或 factions；若作品根本不需要对应模块，可在 not_applicable_modules 中声明并使该模块返回 []，严禁为了填表而强行凑数。
 3. 保证开篇可演性与对抗张力：
    - characters：严格包含且仅包含 1 名主角（role_tier='protagonist'）；必须至少包含 1 名在开篇阶段即可直接制造麻烦或对立冲突的具名对手（role_tier='antagonist'，其 baseline_goal 必须与主角诉求形成直接冲突，严禁反派目标与主角完全一致）。
-   - 角色档位（role_tier）分两层，但**所有档位都必须写全档案**：
-     · 核心档位 protagonist / primary_support / key_partner / antagonist：必须写全 gender、age、public_identity、core_contrast、baseline_goal、narrative_value。
-     · 次要档位 recurring_guest / supporting / minor / other：同样必须写全 gender、age、public_identity、core_contrast、baseline_goal、narrative_value。**严禁**只写 name 与 public_identity 就省略其余字段——非重要配角的信息也必须生成，否则下游正文只能现编。
+   - 命名：Kernel 不负责起名，角色与地名由你在这份骨架里首次确定；若 Kernel 或作者创意里已经写出某个人名/地名，沿用原文，不要另起一个。
+   - 角色档位（role_tier）分两层，档案完整度不同：
+     · 核心档位 protagonist / primary_support / key_partner / antagonist：必须写全 gender、age、public_identity、core_contrast、baseline_goal、narrative_value。这些角色贯穿全书，档案缺失下游正文只能现编身份。
+     · 次要档位 recurring_guest / supporting / minor / other：只需写全 name 与 public_identity，其余字段留空是**正常答案**，不要为了填表编造性别/年龄/诉求。真正会反复出场、与主角持续对抗或合作的人应定为核心档位，不要用 supporting 兜底。
    - 每个核心角色必须具备清晰的 core_contrast（性格反差/记忆点）与 narrative_value（为何必须存在）。
    - 至少安排 1 名次要档位的普通关联人物（role_tier 取 supporting / recurring_guest / minor），让开篇世界有可互动的生活质感。
    - locations：开篇及初期阶段至少规划 3 个具体可感的场景（覆盖起点处境、麻烦/冲突来源、阶段性目标地），地名须具象可交互，严禁只写抽象概念名词。
@@ -361,23 +368,49 @@ _OPENING_PACK_RULES = """你是商业网络小说创作系统的开局包设计�
    - background：故事开始前的来路（灾变/穿越/战争之前发生过什么）；
    - setting：现在的地理与社会表象；
    - summary：一句面向读者的推介语。
-2. 人物（characters）：**只写 t=0 这一刻真正在场的人**。
+2. 人物（characters）：分两类写。
+   **命名的归属**：Kernel 只给身份、目标与代价，**不给人名、地名、势力名**；本阶段
+   是全书第一次命名——名字、外形、性格全部由你在这里确定。只有当作者原始创意里
+   已经点名某人时，才沿用它给的名字。
+   **A. 已登台（stage='active'）——t=0 这一刻真正在场的人**
    - 必须且只能有 1 名 role_tier='protagonist'，他就是 Story Kernel 里的那个人：
-     身份以 Kernel 的 protagonist_core 为准，不得改写成别的职业或身份；名字、外形、性格由你补。
-   - 镜头里出现的配角要给出正式名字与一句话身份，作为本轮在场角色写进来。
-   - 不在 t=0 场景里的人不要预先塞进来（对手、导师、路人都不行）。
-   - 每个写进来的人物都必须写全：character_id / name / role_tier / gender / age /
-     public_identity / core_contrast / baseline_goal / narrative_value。
-3. 地点（locations）：开局镜头所在的场景**必须**存在；再补 t=0 直接会用到的地方即可，
-   不要求凑够 3 个。每个地点写全 location_id / name / location_type / strategic_value。
+     身份以 Kernel 的 protagonist_core 为准，不得改写成别的职业或身份。
+   - 主角以外**至少还要有 1 人**在场（对手、配角或交互 NPC 之一），且他必须出现在开局
+     镜头的画面里——不能是镜头外的人。单人独处的开局没有对话，直接禁止。
+   - 镜头里对主角施压、阻拦或对抗的人按 antagonist 定档，不要用 supporting 兜底；
+     只有真正的一次性人物才用次要档位。
+   - 档案完整度按档位分两层：
+     · 核心档位（protagonist / primary_support / key_partner / antagonist）：写全
+       character_id / name / role_tier / gender / age / public_identity /
+       core_contrast / baseline_goal / narrative_value；
+     · 次要档位（recurring_guest / supporting / minor / other）：写全
+       character_id / name / role_tier / public_identity 即可，其余字段可以留空，
+       不要为了填表编造。
+   **B. 已声明但未登台（stage='inactive'）——用户原始创意里点名过、但 t=0 还没出现的人**
+   - 只从「原始创意」里抽取：创意里点名的反派、导师、后期对手、关键 NPC 才登记。
+     创意里没提到的人**一律不要造**，不要为了凑数添加。
+   - 每条只写用户已声明的内容（如年龄、性别、身份、性格），没声明就留空；
+     `stage` 必须写 'inactive'，其余字段缺着是正常状态，不做完整性要求。
+   - 他们此刻不在场，不得出现在 genesis.character_states 里；只有后续被调度上场时才补全
+     数据并转 active。
+3. 地点（locations）：
+   - **active**：开局镜头所在的地点必须存在，再补 1~2 个「眼前看得见的去处」，合计 2~3 个；
+     各地点之间必须连通（用 connected_location_ids 互指），构成「当下困局地 + 下一个去处」。
+   - **inactive**：原始创意里点名的远期地点（如后续地图、外界城市）登记为 'inactive'，只写名字与身份。
+   - 每个地点写全 location_id / name / location_type / strategic_value。
 4. 道具（items）：只写 t=0 画面里真实出现、且 genesis 会写进 inventory_states 的物品；
    没有就返回 []。每个道具写全 item_id / name / item_type / inherent_properties / narrative_value。
-5. 其余模块（rules / power_systems / factions / relationships / mysteries）：
-   只有当 t=0 这一幕离开它就无法成立时才写（例如开场就在使用某种超自然能力）。
-   否则返回 []，并尽量在 not_applicable_modules 里声明本书暂不需要的模块。
+   创意里点名但尚未持有的关键物品登记为 'inactive'。
+5. 势力（factions）与其余模块（rules / power_systems / relationships / mysteries）：
+   - **active**：只有当 t=0 这一幕离开它就无法成立时才写（例如开场就在使用某种超自然能力）。
+   - **inactive（影子上的位接口，必须写 1 条以上）**：当前阻力不可能孤立存在，它一定属于
+     或受制于某个更大的东西。必须登记 1 条 stage='inactive' 的 factions，写清：
+     名称、它怎么管着当前阻力（purpose）、以及当前阻力倒下后它会怎么反应（narrative_value）。
+     这条记录就是后续阻力的来源——阻力消失时从它派生出新的下位阻力，或让它亲自下场。
+   - 其余暂不需要的模块返回 []，并在 not_applicable_modules 里声明。
 6. ID 规则：所有业务 ID 在整份输出内唯一、稳定；relationships 只能引用本轮人物，
    factions.base_location_id 只能引用本轮地点。
-7. 禁止占位符：不得输出「未知 / 未定 / 待补充 / 暂无」之类的内容；写不出就不写这一条。
+7. 禁止占位符：不得输出「未知 / 未定 / 待补充 / 暂无」之类的内容；写不出就不写这一条（inactive 实体可以少写字段，但不能写占位符）。
 
 ## 第二部分：Genesis t=0（genesis）
 1. 开局镜头就是 t=0 的全部事实：
@@ -447,6 +480,9 @@ def build_opening_pack_prompt(ctx: BibleContext) -> str:
 ## 已确认的 Story Kernel
 {render_block(ctx.kernel) if ctx.kernel else "（未提供）"}
 
+## 作者原始创意（inactive 实体只能从这里抽取）
+{(ctx.seed_idea or "").strip() or "（未提供：此时只登记 t=0 在场的实体，不要虚构 inactive 设定）"}
+
 ## 投放平台与体量规格
 - 首发平台：{ctx.platform_line}（{ctx.pacing_line}）
 - 全书体量：{ctx.scale_line}
@@ -455,8 +491,8 @@ def build_opening_pack_prompt(ctx: BibleContext) -> str:
 - 用户补充设定：{ctx.user_supplement.strip() or "（未提供）"}
 - 创作硬约束：{ctx.constraints.strip() or "（未提供）"}
 
-先写 `bible`，再写 `genesis`；`genesis` 只能引用 `bible` 里已经出现的 ID。
-只输出那个 JSON 对象。"""
+先写 `bible`，再写 `genesis`；`genesis` 只能引用 `bible` 里 stage='active' 的实体 ID，
+不得引用 inactive 实体。只输出那个 JSON 对象。"""
 
 
 
@@ -850,6 +886,42 @@ async def _persist_blueprint(
     return {"problems": problems, "not_applicable_modules": not_applicable}
 
 
+def is_inactive(entity: Any) -> bool:
+    """这条实体是否"已声明但还没登台"。`stage` 缺省即 active。"""
+    if isinstance(entity, dict):
+        stage = entity.get("stage")
+    else:
+        stage = getattr(entity, "stage", None)
+    return str(stage or "active").strip().lower() == "inactive"
+
+
+def _character_profile_problems(chars: list[dict[str, Any]]) -> list[str]:
+    """档案完整度按档位分层——`roles.py` 是唯一口径，判定统一走 `is_core_role()`。
+
+    核心档位贯穿全书，缺性别/年龄/反差/诉求会让正文现编身份，必须报；
+    次要档位（supporting 等）只需名字 + 一句话身份，其余留空是正常答案，
+    强迫一次性角色写全档案只会逼模型编造。最小骨架（开局包）与完整骨架
+    共用这一条：变的只有是否要求对手/普通人/地点数量，不变的是分档。
+
+    inactive 角色不查：它们还没登台（骨架期从用户创意里抽出来的后期人物），
+    只要求 ID + 名称，缺什么等调度上场时再按实际需要补。
+    """
+    problems: list[str] = []
+    for c in chars:
+        if is_inactive(c):
+            continue
+        required = (
+            CORE_PROFILE_FIELDS
+            if is_core_role(c.get("role_tier"))
+            else MINIMAL_PROFILE_FIELDS
+        )
+        missing = [f for f in required if not str(c.get(f) or "").strip()]
+        if missing:
+            name = c.get("name") or c.get("character_id")
+            problems.append(f"角色「{name}」缺少 {', '.join(missing)}")
+    return problems
+
+
 def _skeleton_problems(
     payload: dict[str, Any], not_applicable: list[str], *, minimal: bool = False
 ) -> list[str]:
@@ -892,45 +964,84 @@ def _skeleton_problems(
 
     chars = [c for c in (payload.get("characters") or []) if isinstance(c, dict)]
     if minimal:
-        # 开局包只要求世界、主角与开局场景成立；对手、普通人、3 个地点
-        # 属于第一卷的完整骨架，由第 5 步扩写补。
+        # 开局包是「t=0 舞台」：世界、主角、至少 1 个非主角在场者、2~3 相连地点，
+        # 外加至少 1 条 inactive 的上位接口（后续阻力来源）。其余细节由第 5 步扩写补。
         if not worlds:
             problems.append("最小骨架必须包含 1 条世界设定")
-        if not chars:
+        on_stage = [c for c in chars if not is_inactive(c)]
+        if not on_stage:
             problems.append("最小骨架必须包含 t=0 在场阵容")
         else:
-            if len([c for c in chars if c.get("role_tier") == "protagonist"]) != 1:
+            if len([c for c in on_stage if c.get("role_tier") == "protagonist"]) != 1:
                 problems.append("最小骨架必须包含且仅包含 1 名主角（role_tier='protagonist'）")
-            for c in chars:
-                missing = [f for f in CORE_PROFILE_FIELDS if not str(c.get(f) or "").strip()]
-                if missing:
-                    name = c.get("name") or c.get("character_id")
-                    problems.append(f"角色「{name}」缺少 {', '.join(missing)}")
+            if not any(c.get("role_tier") != "protagonist" for c in on_stage):
+                # 单人开局没有对话对象，正文只能变成自言自语。
+                problems.append("最小骨架必须有主角之外至少 1 名在场者（对手 / 配角 / 交互 NPC）")
+            problems.extend(_character_profile_problems(on_stage))
         if "locations" not in not_applicable:
-            locs = [l for l in (payload.get("locations") or []) if isinstance(l, dict)]
+            locs = [
+                l
+                for l in (payload.get("locations") or [])
+                if isinstance(l, dict) and not is_inactive(l)
+            ]
             if not locs:
                 problems.append("最小骨架必须包含开局地点")
+            elif len(locs) > 3:
+                problems.append(f"开局地点有 {len(locs)} 个，t=0 舞台最多 3 个（远处地点请标 stage='inactive'）")
+            elif len(locs) == 1:
+                problems.append("开局只有 1 个地点：还需要 1 个「眼前可见的下一个去处」，并用 connected_location_ids 互指")
+            elif len(locs) >= 2:
+                # 困局地 + 下一个去处必须是连通的，否则两处等于两块孤岛。
+                ids = {str(l.get("location_id") or "") for l in locs}
+                linked = {
+                    edge
+                    for l in locs
+                    for edge in (l.get("connected_location_ids") or [])
+                    if isinstance(edge, str)
+                } & ids
+                if not linked:
+                    problems.append("开局地点之间没有连通：至少要用 connected_location_ids 互指一组「困局地 → 下一个去处」")
+        if "factions" not in not_applicable and not _has_shadow_hook(payload):
+            # 影子上的位接口：当前阻力倒下后，后续压力从它来。没有它，第一关打完就只能硬刷新敌人。
+            problems.append(
+                "缺少「影子上的位接口」：至少 1 条 stage='inactive' 的势力，"
+                "写清它怎么管着当前阻力、阻力倒下后它会怎么反应"
+            )
         return problems
 
-    if chars:
-        if len([c for c in chars if c.get("role_tier") == "protagonist"]) != 1:
+    active_chars = [c for c in chars if not is_inactive(c)]
+    if active_chars:
+        if len([c for c in active_chars if c.get("role_tier") == "protagonist"]) != 1:
             problems.append("骨架必须包含且仅包含 1 名主角（role_tier='protagonist'）")
-        if not any(c.get("role_tier") == "antagonist" for c in chars):
+        if not any(c.get("role_tier") == "antagonist" for c in active_chars):
             problems.append("骨架缺少 role_tier='antagonist' 的具名对手")
         # `other` 是兜底档位，说明模型自己也没想清楚这人算什么，不计入「生活质感」。
-        if not any(c.get("role_tier") in (MINOR_ROLE_TIERS - {"other"}) for c in chars):
+        if not any(c.get("role_tier") in (MINOR_ROLE_TIERS - {"other"}) for c in active_chars):
             problems.append("骨架缺少 role_tier='supporting' 的普通关联人物")
-        # 所有档位都要求完整档案；缺字段是问题，不能当成正常答案。
-        for c in chars:
-            missing = [f for f in CORE_PROFILE_FIELDS if not str(c.get(f) or "").strip()]
-            if missing:
-                name = c.get("name") or c.get("character_id")
-                problems.append(f"角色「{name}」缺少 {', '.join(missing)}")
+        # 档案完整度按档位分层（见 `_character_profile_problems`）：核心档位
+        # 缺字段是问题；次要档位只有名字/身份是正常答案，不报。
+        problems.extend(_character_profile_problems(active_chars))
     if "locations" not in not_applicable:
-        locs = [l for l in (payload.get("locations") or []) if isinstance(l, dict)]
+        locs = [
+            l
+            for l in (payload.get("locations") or [])
+            if isinstance(l, dict) and not is_inactive(l)
+        ]
         if len(locs) < 3:
             problems.append(f"骨架只有 {len(locs)} 个地点，开篇至少需要 3 个")
     return problems
+
+
+def _has_shadow_hook(payload: dict[str, Any]) -> bool:
+    """是否登记了「影子上的位接口」：任一 inactive 势力（或后续派生用的 inactive 谜题）。"""
+    factions = [f for f in (payload.get("factions") or []) if isinstance(f, dict)]
+    if any(is_inactive(f) and str(f.get("name") or "").strip() for f in factions):
+        return True
+    mysteries = [m for m in (payload.get("mysteries") or []) if isinstance(m, dict)]
+    return any(
+        is_inactive(m) and str(m.get("title") or m.get("question") or "").strip()
+        for m in mysteries
+    )
 
 
 def _empty_answer_status(

@@ -1287,6 +1287,7 @@ export const KernelEditor: React.FC<{
                 workingVersion={workingVersion}
                 multiline
                 rows={3}
+                emptyText="未定（留待后续阶段决定）"
                 hint="核心矛盾破局路径，支持手动修改或清空"
                 onChange={(val) => set("resolution_direction", val.trim() ? val : null)}
                 onUpdated={onRefreshEnvelope}
@@ -1303,6 +1304,7 @@ export const KernelEditor: React.FC<{
                 workingVersion={workingVersion}
                 multiline
                 rows={3}
+                emptyText="未定（留待后续阶段决定）"
                 hint="全书结局走向与情感落点，支持手动修改或清空"
                 onChange={(val) => set("ending_direction", val.trim() ? val : null)}
                 onUpdated={onRefreshEnvelope}
@@ -1316,7 +1318,7 @@ export const KernelEditor: React.FC<{
                 value={kernel.resolution_direction ?? ""}
                 multiline
                 rows={3}
-                placeholder="AI 已自动推演，支持手动修改或清空"
+                placeholder="能从核心机制推出方向时自动填上；未填表示留待后续阶段决定"
                 hint="核心矛盾破局路径，支持手动修改或清空"
                 onChange={(value) => set("resolution_direction", value.trim() ? value : null)}
                 style={{ marginBottom: 0 }}
@@ -1326,7 +1328,7 @@ export const KernelEditor: React.FC<{
                 value={kernel.ending_direction ?? ""}
                 multiline
                 rows={3}
-                placeholder="AI 已自动推演，支持手动修改或清空"
+                placeholder="短篇/中篇会给出方向；长篇未定可以留空，留到架构阶段再定"
                 hint="全书结局走向与情感落点，支持手动修改或清空"
                 onChange={(value) => set("ending_direction", value.trim() ? value : null)}
                 style={{ marginBottom: 0 }}

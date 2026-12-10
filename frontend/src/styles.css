@@ -619,7 +619,9 @@ button.big {
    点击值即进入编辑，编辑态只留一个「确定」。 */
 .field-inline {
   position: relative;
-  padding: 5px 8px 6px;
+  /* 横向不留内边距：卡片本身已有 12/14，行内再缩进 8px 会让字段标签比卡片标题
+     更靠右，同一张卡里出现两条左边界。悬停背景仍靠纵向留白撑开。 */
+  padding: 5px 0 6px;
   border: 1px solid transparent;
   border-radius: 6px;
   transition: background 0.15s ease, border-color 0.15s ease;
@@ -629,11 +631,20 @@ button.big {
 .field-inline:hover {
   background: rgba(255, 255, 255, 0.025);
   border-color: var(--line-soft);
+  /* 横向归零后，悬停高亮要自己补出内缩，否则背景块会贴着卡片边缘。 */
+  padding-left: 8px;
+  padding-right: 8px;
+  margin-left: -8px;
+  margin-right: -8px;
 }
 
 .field-inline.is-editing {
   background: var(--panel-2);
   border-color: rgba(201, 169, 107, 0.45);
+  padding-left: 8px;
+  padding-right: 8px;
+  margin-left: -8px;
+  margin-right: -8px;
 }
 
 .field-inline-head {
@@ -644,7 +655,10 @@ button.big {
 }
 
 /* 「能改」的标记：卡片态常驻（一张卡一个，不吵），行内态只在悬停时出现
-   （一个人物档案有十来个字段，常驻会变成一排小铅笔）。 */
+   （一个人物档案有十来个字段，常驻会变成一排小铅笔）。
+
+   行内态用绝对定位悬在标签左侧：它平时不可见，若仍占位，就会把每个字段标签
+   往右推 15px，同一张卡里标题在 293、字段在 308，看着像整段缩进了一格。 */
 .field-pen {
   font-size: 10px;
   line-height: 1;
@@ -653,14 +667,29 @@ button.big {
   flex: 0 0 auto;
 }
 
+.field-inline {
+  position: relative;
+}
+
+.field-inline .field-inline-head {
+  position: relative;
+}
+
 .field-inline .field-pen {
+  position: absolute;
+  left: -12px;
+  top: 50%;
+  transform: translateY(-50%);
   opacity: 0;
   transition: opacity 0.15s ease;
+  pointer-events: none;
 }
 
 .field-inline:hover .field-pen,
 .field-inline.is-editing .field-pen {
   opacity: 0.6;
+  /* 悬停时会补出 8px 左内边距，铅笔跟着挪进内边距里，标签仍停在原处。 */
+  left: -12px;
 }
 
 .field-inline-label {
@@ -3144,8 +3173,8 @@ tbody tr:last-child td {
   opacity: 0.38;
 }
 
-.onboarding-step:disabled .onboarding-step-num,
-.onboarding-step.is-unstarted .onboarding-step-num {
+.onboarding-step:disabled .step-dot,
+.onboarding-step.is-unstarted .step-dot {
   border-color: #484f58;
   color: #6e7681;
 }
@@ -3165,7 +3194,7 @@ tbody tr:last-child td {
   color: var(--good);
 }
 
-.onboarding-step.is-done .onboarding-step-num {
+.onboarding-step.is-done .step-dot {
   border-color: var(--good);
   color: var(--good);
   background: rgba(63, 185, 80, 0.12);
@@ -3181,24 +3210,11 @@ tbody tr:last-child td {
   border-color: rgba(63, 185, 80, 0.35);
 }
 
-.onboarding-step.is-in-progress {
-  color: #e6edf3;
-}
-
-.onboarding-step.is-in-progress .onboarding-step-num {
-  border-color: #c9a96b;
-  color: #c9a96b;
-  background: rgba(201, 169, 107, 0.12);
-  font-weight: 700;
-}
-
-.onboarding-step.is-in-progress .onboarding-step-text b {
+.onboarding-step.is-current .onboarding-step-text b {
   color: #f0f6fc;
 }
 
-.onboarding-step.is-in-progress.is-current {
-  background: var(--accent-soft);
-  border-color: rgba(201, 169, 107, 0.45);
+.onboarding-step.is-current {
   box-shadow: 0 0 10px rgba(201, 169, 107, 0.1);
 }
 
@@ -3215,15 +3231,77 @@ tbody tr:last-child td {
   white-space: nowrap;
 }
 
-.onboarding-step-num {
+/* 步骤状态圆点：替代序号。图标只表达状态，不承载「第几个」。
+   done = 实心带勾 / current = 金色环 + 内点（呼吸）/ pending = 细空环 /
+   locked = 虚线环（由 .is-unstarted 统一压暗）。 */
+.step-dot {
+  position: relative;
   flex: none;
+  display: grid;
+  place-items: center;
   width: 20px;
   height: 20px;
   border-radius: 50%;
-  border: 1px solid currentColor;
-  display: grid;
-  place-items: center;
-  font-size: 11px;
+  border: 1.5px solid currentColor;
+  font-size: 10px;
+  line-height: 1;
+  transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
+}
+
+.step-dot.is-small {
+  width: 16px;
+  height: 16px;
+  border-width: 1px;
+}
+
+.step-dot.is-current {
+  color: #c9a96b;
+  border-color: #c9a96b;
+  background: rgba(201, 169, 107, 0.1);
+}
+
+.step-dot.is-current::after {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  animation: step-dot-pulse 2s ease-in-out infinite;
+}
+
+.step-dot.is-done {
+  border-color: var(--good);
+  color: #3fb950;
+  background: rgba(63, 185, 80, 0.14);
+}
+
+.step-dot.is-pending {
+  color: #8b949e;
+  border-color: #6e7681;
+}
+
+.step-dot.is-locked {
+  color: #6e7681;
+  border-color: #484f58;
+  border-style: dashed;
+}
+
+@keyframes step-dot-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.7);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .step-dot.is-current::after {
+    animation: none;
+  }
 }
 
 .onboarding-step-text {
@@ -3268,11 +3346,8 @@ tbody tr:last-child td {
   opacity: 0.78;
 }
 
-.onboarding-step.is-optional .onboarding-step-num {
-  width: 16px;
-  height: 16px;
+.onboarding-step.is-optional .step-dot {
   border-style: dashed;
-  font-size: 10px;
 }
 
 .onboarding-step.is-optional .onboarding-step-text b {

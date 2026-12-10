@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { api } from "../api";
 import type { Genre, ShelfBook, ShelfSort, ShelfStatus, ShelfView } from "../types";
 import { Badge, Empty, Spinner, errorText, formatTime } from "./ui";
+import { stepTitle } from "./onboarding/steps";
 
 const STATUS_OPTIONS: { value: "" | ShelfStatus; label: string }[] = [
   { value: "", label: "全部状态" },
@@ -714,7 +715,7 @@ function BookCard({
         </div>
         <Badge tone={shelfTone(book.status)}>
           {planning && book.setup_step
-            ? `立项中 · 第 ${book.setup_step} 步`
+            ? `立项中 · ${stepTitle(book.setup_step) ?? "小说设定"}`
             : book.status_label}
         </Badge>
       </div>
@@ -756,7 +757,9 @@ function BookCard({
           </button>
         ) : (
           <button className="primary" onClick={onContinue} disabled={working}>
-            {planning ? `继续建书 · 第 ${book.setup_step || 1} 步` : "继续写作"}
+            {planning
+              ? `继续建书 · ${stepTitle(book.setup_step) ?? "小说设定"}`
+              : "继续写作"}
           </button>
         )}
         <div className="shelf-menu-wrap">

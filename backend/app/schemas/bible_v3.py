@@ -48,6 +48,7 @@ __all__ = [
     "CORE_ROLE_TIERS",
     "CharacterBackground",
     "CivilizationInfo",
+    "EntityStage",
     "EnvironmentInfo",
     "EraInfo",
     "MINIMAL_PROFILE_FIELDS",
@@ -184,9 +185,28 @@ class OpenDecision(BaseModel):
 # ---------------------------------------------------------------------------
 # 实体
 # ---------------------------------------------------------------------------
+#: 实体的生命周期阶段。只有两个值——`stub` 与 `inactive` 说的是同一件事
+#: （存在于世界、但还没登台），没必要并存；`retired` 也不加：人物"死亡/退场"
+#: 是剧情事实，由运行时 `existence` / `status` 表达（体现为可被提及、不能再上场），
+#: 势力覆灭、道具销毁这类"永久离场"同样先记 inactive。
+#:
+#:   active    已登台（或正被调度、即将登台）。下游 Genesis / 契约 / 剧情调度只认它。
+#:   inactive  存在但未登场。只要求 ID + 名称（用户创意里声明了什么就存什么），
+#:             不做完整性审计；被调度上场时才补全数据并转 active。
+EntityStage = Literal["active", "inactive"]
+
+
 class _Entity(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
+    stage: EntityStage = Field(
+        default="active",
+        description=(
+            "生命周期阶段。active=已登台或即将登台；"
+            "inactive=存在但尚未登场（后续人物 / 备用反派 / 远期势力），"
+            "只需填 ID 与名称，其余字段可留空，不做完整性校验。"
+        ),
+    )
     field_sources: dict[str, str] = Field(default_factory=dict, exclude=True)
 
 
@@ -442,6 +462,7 @@ class BibleAggregate(BaseModel):
             ),
             # v3 正本字段。旧形状只留一段 background，世界名/类型/核心前提/
             # 时代/文明/空间格局都会在投影时蒸发，作者在界面上看不到也改不了。
+            "stage": world.stage if world else "active",
             "world_id": world.world_id if world else "",
             "name": world.name if world else "",
             "world_type": world.world_type if world else "other",
@@ -463,6 +484,7 @@ class BibleAggregate(BaseModel):
             "world_rules": [
                 {
                     "rule_id": r.rule_id,
+                    "stage": r.stage,
                     "name": r.name,
                     "description": r.statement,
                     "scope": r.scope,
@@ -483,6 +505,7 @@ class BibleAggregate(BaseModel):
             "power_systems": [
                 {
                     "system_id": p.system_id,
+                    "stage": p.stage,
                     "name": p.name,
                     "category": p.category,
                     "core_mechanic": p.core_mechanic,
@@ -510,6 +533,7 @@ class BibleAggregate(BaseModel):
             "factions": [
                 {
                     "faction_id": f.faction_id,
+                    "stage": f.stage,
                     "name": f.name,
                     # 老形状的 `nature` 是势力性质的一句话，对应 v3 的 doctrine。
                     "nature": f.doctrine or f.purpose or "",
@@ -531,6 +555,7 @@ class BibleAggregate(BaseModel):
             "locations": [
                 {
                     "location_id": l.location_id,
+                    "stage": l.stage,
                     "name": l.name,
                     "location_type": l.location_type,
                     "terrain_and_climate": l.terrain_and_climate or "",
@@ -547,6 +572,7 @@ class BibleAggregate(BaseModel):
             "key_items": [
                 {
                     "item_id": i.item_id,
+                    "stage": i.stage,
                     "name": i.name,
                     "item_type": i.item_type,
                     "physical_appearance": i.physical_appearance,
@@ -564,6 +590,7 @@ class BibleAggregate(BaseModel):
             "characters": [
                 {
                     "character_id": c.character_id,
+                    "stage": c.stage,
                     "name": c.name,
                     "role_tier": c.role_tier,
                     "narrative_anchor": c.narrative_anchor,
@@ -590,6 +617,7 @@ class BibleAggregate(BaseModel):
             "relationships": [
                 {
                     "relationship_id": r.relationship_id,
+                    "stage": r.stage,
                     "character_ids": [r.party_a_id, r.party_b_id],
                     "party_a_id": r.party_a_id,
                     "party_b_id": r.party_b_id,
@@ -602,6 +630,7 @@ class BibleAggregate(BaseModel):
             "mystery_registry": [
                 {
                     "mystery_id": m.mystery_id,
+                    "stage": m.stage,
                     "title": m.title,
                     "question": m.question,
                     "truth_summary": m.truth_summary,

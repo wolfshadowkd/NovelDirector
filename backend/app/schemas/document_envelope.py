@@ -122,6 +122,20 @@ class ConfirmDocRequest(BaseModel):
     ignore_warnings: bool = False
 
 
+class DispatchRequest(BaseModel):
+    """把一个未登台（`stage=inactive`）的 Bible 实体请上舞台。"""
+
+    module: str
+    entity_id: str
+
+
+class AddEntitiesRequest(BaseModel):
+    """往故事圣经里新增实体（不覆盖已有行）。"""
+
+    module: str
+    entities: list[dict[str, Any]] = Field(default_factory=list)
+
+
 class AuditReport(BaseModel):
     passed: bool
     blocking_conflicts: list[AuditIssue] = Field(default_factory=list)

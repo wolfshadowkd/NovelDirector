@@ -23,6 +23,14 @@ import type {
 } from "../types";
 import { Badge, Empty, errorText, isTaskCancelled, Notice, Spinner } from "./ui";
 import { StageBlock, StageNav } from "./onboarding/StageBlock";
+import {
+  type Gate,
+  OPTIONAL_STEPS,
+  RAIL_STEPS,
+  STEPS,
+  stepTitle,
+} from "./onboarding/steps";
+import { StepStatusDot, stepStatusLabel } from "./onboarding/StepStatusDot";
 import { ArchitectureCard, isArchitectureDocument } from "./ArchitectureCard";
 import { BibleCard } from "./BibleCard";
 import { ContractCard, isContractV2 } from "./ContractCard";
@@ -57,8 +65,6 @@ const normalizeOpeningStyle = (val: unknown): OpeningStyle => {
   if (val === "flashback" || val === "flashback_suspense") return "flashback_suspense";
   return "auto";
 };
-
-type Gate = 1 | 2 | 3 | 4 | 5 | 6 | 7;
 
 type LengthPreset = "compact" | "standard" | "rich";
 
@@ -109,82 +115,6 @@ const PLATFORM_CREATION_DEFAULTS: Record<
   },
 };
 
-const STEPS: {
-  num: Gate;
-  title: string;
-  hint: string;
-  /** 标题栏上的文档图标：只有存在可审计文档版本的步骤才配。 */
-  icon?: string;
-  heading: string;
-  desc: string;
-}[] = [
-  {
-    num: 1,
-    title: "小说设定",
-    hint: "创意与控制配置",
-    heading: "1. 小说设定（基础创意与创作控制）",
-    desc: "设定故事脑洞创意、创作硬约束、投放平台、题材类型以及人称视角、体量规划与开局切入偏好。",
-  },
-  {
-    num: 2,
-    title: "故事内核",
-    hint: "这本书是谁",
-    icon: "🧬",
-    heading: "2. 故事内核 (Story Kernel)",
-    desc: "基于小说设定提炼全书核心事实、主角行动目标与动机、核心矛盾、叙事引擎、读者承诺与戏剧回报。确认后进入小说圣经。",
-  },
-  {
-    num: 3,
-    title: "开局设计",
-    hint: "切入点",
-    heading: "3. 开局设计（从哪一刻开始）",
-    desc: "按已确认的内核给出三个节奏不同的切入方式：只写从哪一刻开始、第一眼看到什么。选中一个再按开始，一次铺开故事圣经骨架与初始状态；不满意可以换一批，也可以自己写一句。看过 3B 的结果点下一步，这版圣经即被确认，直接进入创作契约。",
-  },
-  {
-    num: 4,
-    title: "故事圣经",
-    hint: "复核骨架",
-    icon: "📖",
-    heading: "故事圣经复核 (Story Bible)",
-    desc: "补充步骤：按选定的开局核对 t=0 在场的人物、开局地点与初始状态是否自洽。3B 已经展示过同一份数据，这里只在你想逐条核对、重新生成初始状态时进来。",
-  },
-  {
-    num: 5,
-    title: "圣经扩写",
-    hint: "补齐细节",
-    icon: "🌍",
-    heading: "圣经扩写与终审 (Bible Expansion)",
-    desc: "补充步骤：基于故事内核、t=0 骨架与初始状态，并发补齐世界规则与能力体系、外貌声线、势力场景、道具细节、三层揭示路径与常识基线。不跑也能建书——但契约与正文的硬门禁会薄很多。",
-  },
-  {
-    num: 6,
-    title: "创作契约",
-    hint: "硬门禁与防OOC",
-    heading: "4. 创作契约（Story Contract v2.0）",
-    desc: "将完整小说圣经与初始状态编译为时间线禁区、剧透锁与规则上限等硬约束，并提炼角色防 OOC 红线与文风防线。",
-  },
-  {
-    num: 7,
-    title: "规划与建书",
-    hint: "战略架构与章节路标",
-    heading: "5. 战略架构、章节路标与建书",
-    desc: "推演全书因果链、单元剧情弧，以及每章里真实存在的岔口（Blueprint v3.0）。规划完成后自动受控增量同步圣经，并确定性初始化运行时状态机进入导演台。",
-  },
-];
-
-/**
- * 导航栏的**主流程**：设定 → 内核 → 开局设计 → 创作契约 → 规划建书。
- *
- * 第 4 步（圣经复核）与第 5 步（圣经扩写）不在主线上：3B 已经全量展示了骨架与
- * t=0，作者点「下一步」就是认可这份，圣经会被自动确认，直接进创作契约。扩写
- * 改到建书后的「故事圣经」页补，也可以从下面的补充入口进来提前做。
- *
- * 内部 gate 号保持不变——`setup_state.drafts` 里存着 step 号，重排要迁移数据。
- */
-const RAIL_STEPS = STEPS.filter((s) => s.num !== 4 && s.num !== 5);
-
-/** 主线之外的补充入口：可选，不挡流程。 */
-const OPTIONAL_STEPS = STEPS.filter((s) => s.num === 4 || s.num === 5);
 
 /**
  * 后端 fail-closed 的「故事圣经还没补齐」。
@@ -473,7 +403,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
   >(null);
   /** 展开的章卡。默认只开第 1 章，避免三章细纲同时摊开。 */
   const [openChapters, setOpenChapters] = useState<number[]>([1]);
-  /** 第 1 步的创作控制配置：默认收起，摘要行已交代当前取值。 */
+  /** 小说设定的创作控制配置：默认收起，摘要行已交代当前取值。 */
   const [showAdvConfig, setShowAdvConfig] = useState(false);
 
   const [loading, setLoading] = useState(false);
@@ -1267,12 +1197,14 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
    * `lifecycle_status` 在文档信封里可能缺失（旧草稿、旧信封），只认它会让
    * 「扩写已完成」的页面刷新后又退回「阶段 2 / 2：补全」，作者以为没生效。
    * 模块状态只知道某一路失败了；内容能证明扩写真的写进去了。
+   *
+   * 注意 `confirmed` 不在豁免之列：3B 的「下一步」确认的是最小骨架，确认后
+   * lifecycle 是 confirmed 但扩写字段仍全空。把 confirmed 当作扩写完成会让
+   * 左栏副标题误报「已扩写」、第 5 步主按钮跳过扩写。只认内容与 expanded。
    */
   const bibleNeedsExpansion =
     pendingBibleWaves.length > 0 ||
-    (!bibleHasExpansion &&
-      bible?.lifecycle_status !== "expanded" &&
-      bible?.lifecycle_status !== "confirmed");
+    (!bibleHasExpansion && bible?.lifecycle_status !== "expanded");
 
   /**
    * 第 3 步 → 创作契约：走之前把这版圣经确认掉。
@@ -1284,6 +1216,11 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
    * 后者会 `write_legacy_document` 另开一版、并把九个模块一律记成 `expanded`——
    * 对最小骨架来说这是谎报（规则/势力/谜题都还没写），还会白白多出一个版本。
    * 信封确认就地冻结当前这版，不动内容、不加版本号。
+   *
+   * 审计摊开在确认之前（与第 5 步 `confirmBible` 同一条防线）：以前这里直调
+   * `confirmDocument`，服务端在确认内部跑审计、警告被 `ignore_warnings=true`
+   * 吞掉、报告也不回传——作者点了「下一步」直接进契约，一条警告都没看见。
+   * 预审与服务端确认审计共用同一份缓存，总共仍只跑一次模型调用。
    */
   const confirmBibleForContract = () =>
     run("confirm-bible", async () => {
@@ -1296,6 +1233,23 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
       const current = (fresh.envelope?.data as unknown as NovelBibleV0) ?? bible;
       if (fresh.envelope?.data) setBible(current);
 
+      {
+        setIsAuditingBible(true);
+        try {
+          const audit = await api.auditDocument(id, "bible");
+          setBibleAudit(audit);
+          if (audit.blocking_conflicts.length > 0) {
+            pulseAuditPanel("bible");
+            return;
+          }
+          if (audit.warnings.length > 0) {
+            const proceed = window.confirm(`检测到提醒项：\n${audit.warnings.map((w) => w.issue).join("\n")}\n\n是否继续确认？`);
+            if (!proceed) return;
+          }
+        } finally {
+          setIsAuditingBible(false);
+        }
+      }
       await api.confirmDocument(id, "bible", fresh.pointer.working_version, true);
       setBibleAudit(null);
       setGateDone((prev) => ({ ...prev, 3: true, 4: true, 5: true }));
@@ -1496,7 +1450,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
       : "当前这份还没确认，会被直接覆盖，不留历史版本";
     if (
       !window.confirm(
-        `重新生成会按当前切入点重跑圣经骨架与 t=0 初始状态：你手动改过的地方不会带过去，${versionNote}；第 5 步的扩写也要重新跑。继续？`,
+        `重新生成会按当前切入点重跑圣经骨架与 t=0 初始状态：你手动改过的地方不会带过去，${versionNote}；「圣经扩写」那一步也要重新跑。继续？`,
       )
     ) {
       return;
@@ -1537,7 +1491,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
   const generateGenesis = () =>
     run("genesis", async () => {
       if (!kernel || !bible) throw new Error("先确认内核与圣经。");
-      if (!chosenOpening) throw new Error("开局还没选定：请先在第 3 步选一个开局。");
+      if (!chosenOpening) throw new Error("开局还没选定：请先在「开局设计」选一个开局。");
       const id = await ensureDraft();
       const res = await api.generateGenesis(id, {
         kernel: kernel as unknown as Record<string, unknown>,
@@ -1620,6 +1574,49 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
       setArchitectureProblems(Array.isArray(res.problems) ? res.problems : []);
       await persist({ architecture: res.document ?? architecture }, 6);
     });
+
+  /**
+   * 重新生成战略架构：草案直接覆盖，已确认先退回草案。
+   *
+   * 「确认即冻结」保护的是下游（细纲、卷结构、章节）。所以重新生成必须先
+   * 明确告诉作者哪些东西会作废：7B/7C 草稿会被清空，已经增量同步进圣经的
+   * 实体不会自动删除（同步只增不删），需要作者自己处理。
+   */
+  const regenerateArchitecture = () => {
+    if (busyRef.current) return;
+    const confirmed = architecture?.design_status === "confirmed";
+    const message = confirmed
+      ? "重新生成会先解锁当前已确认的战略架构。\n\n" +
+        "已生成的三章路标与卷结构草稿将作废，需要重新规划；已同步进故事圣经的实体不会自动删除（同步只增不删），需要你自行核对。\n\n继续？"
+      : "重新生成会覆盖当前草案，确定继续？";
+    if (!window.confirm(message)) return;
+    run("architecture", async () => {
+      if (!kernel || !bible || !genesis) throw new Error("先确认内核、圣经与初始状态。");
+      const id = await ensureDraft();
+      if (confirmed) {
+        await api.reopenArchitecture(id);
+        setPlan(null);
+        setVolumePlan(null);
+        setPlanWarningsDismissed(false);
+      }
+      const res = await api.generateArchitecture(id, {
+        kernel: kernel as unknown as Record<string, unknown>,
+        bible: bible as unknown as Record<string, unknown>,
+        contract: (baselineContract ?? null) as unknown as Record<string, unknown> | null,
+        opening_conditions: (openingSelection ?? {}) as unknown as Record<string, unknown>,
+        genesis: genesis as unknown as Record<string, unknown>,
+      });
+      setArchitecture(res.document);
+      setArchitectureProblems(Array.isArray(res.problems) ? res.problems : []);
+      setStage6Pick("architecture");
+      await persist(
+        confirmed
+          ? { architecture: res.document, plan: null, volume_plan: null }
+          : { architecture: res.document },
+        6,
+      );
+    });
+  };
 
   const generatePlan = () =>
     run("plan", async () => {
@@ -1831,22 +1828,11 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
   const currentStep =
     gate === 5
       ? {
-          ...(STEPS.find((s) => s.num === 5) ?? STEPS[0]),
+          ...(STEPS.find((s) => s.gate === 5) ?? STEPS[0]),
           heading: "圣经扩写与终审 (Bible Expansion)",
           desc: "基于已确认的初始状态补齐外貌、声线、道具细节、三层揭示路径与常识基线，终审后锁定。",
         }
-      : STEPS.find((s) => s.num === gate) ?? STEPS[0];
-
-  /**
-   * 导航栏里的序号：只数主流程。
-   *
-   * 第 4/5 步不在主线上（补充入口），它们身上没有序号——标题栏改用「补充 ·
-   * 故事圣经」这种说法，硬塞一个数字只会和旁边的「4. 创作契约」打架。
-   */
-  const stepNo = (g: Gate): number => {
-    const idx = RAIL_STEPS.findIndex((s) => s.num === g);
-    return idx >= 0 ? idx + 1 : 0;
-  };
+      : STEPS.find((s) => s.gate === gate) ?? STEPS[0];
 
   // -----------------------------------------------------------------------
   // 阶段化：一步之内只展开「此刻该动手的那一个」
@@ -2040,7 +2026,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
     if (gate === 5) {
       if (!bible) {
         return {
-          label: "回到第 3 步，先生成故事圣经 →",
+          label: "回到「开局设计」，先生成故事圣经 →",
           onClick: () => setGate(3),
           disabled: saving,
         };
@@ -2133,7 +2119,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
           regenerateDisabled: saving,
           isAuditing: isAuditingKernel,
           regenerateHint:
-            "基于第 1 步的原始创意与偏好重新推炼全部内核数据，并覆盖当前草稿。",
+            "基于「小说设定」的原始创意与偏好重新推炼全部内核数据，并覆盖当前草稿。",
           onRegenerate: () => {
             if (
               window.confirm(
@@ -2280,7 +2266,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
               ? "立项中 · 待建书"
               : gate === 4 || gate === 5
                 ? "补充 · 故事圣经"
-                : `立项中 · 第 ${stepNo(gate)} 步`}
+                : `立项中 · ${stepTitle(gate) ?? "小说设定"}`}
           </Badge>
         </div>
         <span className={`onboarding-save is-${saveState}`}>
@@ -2291,17 +2277,22 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
 
       <div className="onboarding-body">
         <nav className="onboarding-rail">
-          {RAIL_STEPS.map((s, railIdx) => {
-            const isCurrent = gate === s.num;
-            const isDone = Boolean(gateDone[s.num]);
-            const isReachable = canVisit(s.num);
-            const isInProgress = isReachable && !isDone;
+          {RAIL_STEPS.map((s) => {
+            const isCurrent = gate === s.gate;
+            const isDone = Boolean(gateDone[s.gate]);
+            const isReachable = canVisit(s.gate);
+            const status = isDone
+              ? "done"
+              : isCurrent
+                ? "current"
+                : isReachable
+                  ? "pending"
+                  : "locked";
 
             const classNames = [
               "onboarding-step",
               isCurrent ? "is-current" : "",
               isDone ? "is-done" : "",
-              isInProgress ? "is-in-progress" : "",
               !isReachable ? "is-unstarted" : "",
             ]
               .filter(Boolean)
@@ -2309,24 +2300,28 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
 
             return (
               <button
-                key={s.num}
+                key={s.gate}
                 className={classNames}
-                onClick={() => visitStep(s.num)}
+                onClick={() => visitStep(s.gate)}
                 disabled={!isReachable}
+                aria-current={isCurrent ? "step" : undefined}
+                aria-label={`${s.title}：${stepStatusLabel(status)}`}
                 title={
                   isDone
                     ? "已完成（点击回看，不会重新生成）"
-                    : isInProgress
-                      ? "进行中（点击进入此步骤）"
-                      : "未开始（请先完成前面的步骤）"
+                    : isCurrent
+                      ? "执行中（点击停留在此步骤）"
+                      : isReachable
+                        ? "未开始（点击进入此步骤）"
+                        : "未解锁（请先完成前面的步骤）"
                 }
               >
-                <span className="onboarding-step-num">{isDone ? "✓" : railIdx + 1}</span>
+                <StepStatusDot status={status} />
                 <span className="onboarding-step-text">
                   <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
                     <b>{s.title}</b>
-                    {isInProgress && (
-                      <span className="onboarding-badge-progress">进行中</span>
+                    {isCurrent && !isDone && (
+                      <span className="onboarding-badge-progress">执行中</span>
                     )}
                   </span>
                   <em>{s.hint}</em>
@@ -2340,15 +2335,22 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
           <div className="onboarding-rail-optional">
             <span className="onboarding-rail-optional-label">补充（可选）</span>
             {OPTIONAL_STEPS.map((s) => {
-              const isCurrent = gate === s.num;
-              const isReachable = canVisit(s.num);
+              const isCurrent = gate === s.gate;
+              const isReachable = canVisit(s.gate);
               const done =
-                s.num === 4
+                s.gate === 4
                   ? Boolean(gateDone[4])
                   : bible && !bibleNeedsExpansion;
+              const status = done
+                ? "done"
+                : isCurrent
+                  ? "current"
+                  : isReachable
+                    ? "pending"
+                    : "locked";
               return (
                 <button
-                  key={s.num}
+                  key={s.gate}
                   className={[
                     "onboarding-step",
                     "is-optional",
@@ -2358,19 +2360,21 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                   ]
                     .filter(Boolean)
                     .join(" ")}
-                  onClick={() => visitStep(s.num)}
+                  onClick={() => visitStep(s.gate)}
                   disabled={!isReachable}
+                  aria-current={isCurrent ? "step" : undefined}
+                  aria-label={`${s.title}：${stepStatusLabel(status)}`}
                   title={
-                    s.num === 4
+                    s.gate === 4
                       ? "核对 t=0 在场人物、开局地点与初始状态（不挡流程）"
                       : "提前补齐规则、势力、谜题等扩写细节（不挡流程，建书后也能补）"
                   }
                 >
-                  <span className="onboarding-step-num">{done ? "✓" : "·"}</span>
+                  <StepStatusDot status={status} size="small" />
                   <span className="onboarding-step-text">
                     <b>{s.title}</b>
                     <em>
-                      {s.num === 4
+                      {s.gate === 4
                         ? gateDone[4]
                           ? "已核对"
                           : "复核骨架与 t=0"
@@ -2424,7 +2428,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
 
             {loading && <Spinner label="读取立项进度…" />}
 
-            {/* 第 1 步：创意 → 内核 */}
+            {/* 小说设定 → 故事内核 */}
             {!loading && gate === 1 && (
               <div style={{ display: "grid", gap: 16 }}>
                 <div>
@@ -2536,7 +2540,6 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
 
                 {/* 创作控制配置（人称视角、体量、字数预算、开局偏好） */}
                 <StageBlock
-                  code="1B"
                   title="创作控制配置"
                   status="optional"
                   summary={`${POV_LABEL[povMode] ?? "第三人称有限视角"} · ${SCALE_LABEL[storyScale] ?? "长篇连载"} · 单章 ${chapterWordTarget} 字 · ${OPENING_LABEL[openingStyle] ?? "AI 智能推荐"}`}
@@ -2708,7 +2711,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                         ✓ 故事内核已生成（版本 v{kernelPointer?.working_version || 1}）
                       </div>
                       <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 2 }}>
-                        小说设定已就绪。点击下方主按钮或右侧进入【第 2 步：故事内核】查看并微调 AI 推演出的内核全要素。
+                        小说设定已就绪。点击下方主按钮或右侧进入【故事内核】查看并微调 AI 推演出的内核全要素。
                       </div>
                     </div>
                     <button
@@ -2724,12 +2727,12 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
               </div>
             )}
 
-            {/* 第 2 步：故事内核 (Story Kernel) */}
+            {/* 故事内核 (Story Kernel) */}
             {!loading && gate === 2 && (
               <div style={{ display: "grid", gap: 16 }}>
                 {!kernel && (
                   <div style={{ display: "grid", gap: 12, justifyItems: "start" }}>
-                    <Empty>还没有故事内核。请点击下方按钮由 AI 基于第 1 步的小说设定推炼故事内核。</Empty>
+                    <Empty>还没有故事内核。请点击下方按钮由 AI 基于「小说设定」推炼故事内核。</Empty>
                     <button
                       className="primary"
                       onClick={generateKernel}
@@ -2794,7 +2797,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
               </div>
             )}
 
-            {/* 故事圣经：骨架复核（第 4 步）与扩写（第 5 步）共用同一个工作区。
+            {/* 故事圣经：骨架复核与扩写共用同一个工作区（两者都在左栏「补充」组里）。
                 两步都不在主线上了（3B 已全量展示并自动确认），从左侧「补充」入口
                 进来时按阶段换提示语。 */}
             {!loading && (gate === 4 || gate === 5) && (
@@ -2812,12 +2815,12 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                     }}
                   >
                     <span style={{ color: "var(--accent)", fontWeight: 600, whiteSpace: "nowrap" }}>
-                      🦴 阶段 1 / 2 · 骨架
+                      🦴 骨架版（扩写前）
                     </span>
                     <span>
-                      这一版骨架是第 3 步按你选的开局一次生成的：世界前提、t=0 在场的人物与开局地点。
+                      这一版骨架是「开局设计」按你选的开局一次生成的：世界前提、t=0 在场的人物与开局地点。
                       规则、能力体系、势力、谜题与外貌声线留给扩写（那一步以初始状态为对齐基准）。
-                      这一步是可选的：直接回第 3 步点「下一步」也能进创作契约。
+                      这一步是可选的：直接回「开局设计」点「下一步」也能进创作契约。
                     </span>
                   </div>
                 )}
@@ -2840,10 +2843,10 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                       {bibleNeedsExpansion ? (
                         <>
                           <strong style={{ color: "var(--accent)" }}>
-                            🌍 阶段 2 / 2 · 补全（初始状态已就绪）
+                            🌍 补全版（初始状态已就绪）
                           </strong>
                           <div style={{ color: "var(--muted)" }}>
-                            基于 Story Kernel 与第 3 步选定的开局切入点、Genesis 初始状态并发扩写剩余细节，不覆盖你已改过的骨架。
+                            基于 Story Kernel 与「开局设计」选定的开局切入点、Genesis 初始状态并发扩写剩余细节，不覆盖你已改过的骨架。
                           </div>
                         </>
                       ) : (
@@ -2910,7 +2913,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
               </div>
             )}
 
-            {/* 第 3 步：开局设计 —— 三个切入点 + 一句话输入，按「开始」生成整包 */}
+            {/* 开局设计 —— 三个切入点 + 一句话输入，按「开始」生成整包 */}
             {!loading && gate === 3 && (
               <div style={{ display: "grid", gap: 16 }}>
                 {genesisStaleReason && (
@@ -2923,7 +2926,6 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                 )}
 
                 <StageBlock
-                  code="3A"
                   title="开局切入点"
                   status={openingReady ? "done" : "active"}
                   summary={
@@ -3035,7 +3037,6 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                 </StageBlock>
 
                 <StageBlock
-                  code="3B"
                   title="开局舞台"
                   status={openingReady ? "done" : chosenOpening ? "active" : "locked"}
                   summary={
@@ -3103,7 +3104,29 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                       <div style={{ color: "var(--muted)", fontSize: 12, lineHeight: 1.7 }}>
                         下面是刚生成的两份数据：圣经骨架会进「故事圣经」，t=0 初始状态会进
                         「实时状态」，建书后在各自主页看。这一步的骨架只写开局那一刻真正需要的
-                        那一块——规则、能力体系、势力与谜题留到第 5 步扩写补。
+                        那一块——规则、能力体系、势力与谜题留到「圣经扩写」补。
+                      </div>
+                      {/* 审计面板必须挂在开局设计这一步：标题栏的审计按钮在这一步同样可用
+                          （gateDocument 含 gate===3），只挂第 4/5 步时点完按钮结果
+                          存在本地状态里、页面上却看不见。面板无报告时自渲染为 null。 */}
+                      <div
+                        id="audit-panel-bible"
+                        style={{
+                          borderRadius: 10,
+                          outline: `2px solid ${auditPulse === "bible" ? "var(--bad)" : "transparent"}`,
+                          outlineOffset: 3,
+                          transition: "outline-color 0.2s ease",
+                        }}
+                      >
+                        <DocumentAuditPanel
+                          auditReport={bibleAudit}
+                          onFixWarnings={handleFixBibleWarnings}
+                          onFixConflicts={handleFixBibleConflicts}
+                          isFixingWarnings={isFixingBible}
+                          isFixingConflicts={isFixingBibleConflicts}
+                          fixResult={bibleFix}
+                          data={bible}
+                        />
                       </div>
                       <BibleCard
                         bible={bible as NovelBibleV0}
@@ -3143,7 +3166,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
               </div>
             )}
 
-            {/* 第 4 步：故事圣经骨架（3B 生成结果）与生成/复核初始状态（Genesis） */}
+            {/* 故事圣经骨架（开局设计生成的结果）与生成/复核初始状态（Genesis） */}
             {!loading && gate === 4 && (
               <div>
                 {genesisStaleReason && (
@@ -3156,40 +3179,38 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                 )}
                 <StageNav
                   items={[
-                    { key: "opening", label: "4A 故事圣经骨架", done: Boolean(bible) },
-                    { key: "genesis", label: "4B 初始世界状态", done: gateDone[4], locked: !bible },
+                    { key: "opening", label: "故事圣经骨架", done: Boolean(bible) },
+                    { key: "genesis", label: "初始世界状态", done: gateDone[4], locked: !bible },
                   ]}
                   value={stage4}
                   onChange={setStage4Pick}
                 />
 
                 <StageBlock
-                  code="4A"
                   title="故事圣经骨架"
                   status={bible ? "done" : "locked"}
                   summary={
                     bible
                       ? `已按开局「${chosenOpening?.when || chosenOpening?.preview || "开局"}」生成骨架；要调整请在下方故事圣经编辑`
-                      : "需要先在 3A 选定开局并生成故事圣经"
+                      : "需要先在开局设计里选定切入点并生成故事圣经"
                   }
                   open={stage4 === "opening"}
                   onToggle={() => setStage4Pick("opening")}
                 >
                   {!bible && (
                     <div className="ob-empty-hint">
-                      还没有故事圣经。回到第 3 步选定一个开局，系统会一次生成圣经骨架与初始状态。
+                      还没有故事圣经。回到「开局设计」选定一个切入点，系统会一次生成圣经骨架与初始状态。
                     </div>
                   )}
                   {bible && (
                     <div style={{ fontSize: 12, color: "var(--muted)", lineHeight: 1.7 }}>
-                      圣经由第 3 步的开局卡立起：主角名、在场配角、开局地点都在骨架里。要调整请直接在
+                      圣经由「开局设计」的开局卡立起：主角名、在场配角、开局地点都在骨架里。要调整请直接在
                       「故事圣经」这一步编辑；初始状态若与之冲突，下方会提示重新生成。
                     </div>
                   )}
                 </StageBlock>
 
                 <StageBlock
-                  code="4B"
                   title="初始世界基线 Genesis v2.0"
                   status={gateDone[4] ? "done" : bible ? "active" : "locked"}
                   summary={
@@ -3197,7 +3218,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                       ? "t=0 客观世界状态已生成，确认后冻结为唯一真相源"
                       : bible
                         ? "开局已选定，可以生成 t=0 的世界状态"
-                        : "需先在 4A 生成故事圣经"
+                        : "需先在上方生成故事圣经"
                   }
                   open={stage4 === "genesis"}
                   onToggle={() => setStage4Pick("genesis")}
@@ -3207,7 +3228,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                       <div className="ob-empty-hint">
                         {bible
                           ? "开局已选定。点击下方按钮生成 t=0 客观世界状态（只写开局卡上写明的事实，卡外一律视为未发生）。"
-                          : "请先在 4A 生成故事圣经。"}
+                          : "请先在上方生成故事圣经。"}
                       </div>
                       {bible && (
                         <button
@@ -3238,7 +3259,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                         className="ghost"
                         onClick={generateGenesis}
                         disabled={saving || !chosenOpening}
-                        title={chosenOpening ? "" : "先在 3A 选定开局"}
+                        title={chosenOpening ? "" : "先在开局设计里选定切入点"}
                         style={{ padding: "4px 12px", fontSize: 12 }}
                       >
                         {busy === "genesis" ? "重新推导中..." : "重新生成草案"}
@@ -3252,7 +3273,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
               </div>
             )}
 
-            {/* 第 6 步：创作契约 (Baseline Contract) */}
+            {/* 创作契约 (Baseline Contract) */}
             {!loading && gate === 6 && (
               <div style={{ display: "grid", gap: 16 }}>
                 <div
@@ -3324,32 +3345,31 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                       {busy === "compile-contract" ? "重新编译中..." : "重新编译契约"}
                     </button>
                     <span style={{ fontSize: 11, color: "var(--muted)", lineHeight: 1.7 }}>
-                      确认后进入第 7 步（叙事架构与细纲规划）。后续规划中若引入新实体，将触发增量 Bible 同步与契约升级。
+                      确认后进入「规划与建书」（叙事架构与细纲）。后续规划中若引入新实体，将触发增量 Bible 同步与契约升级。
                     </span>
                   </div>
                 )}
               </div>
             )}
 
-            {/* 第 7 步：规划与建书 */}
-            {/* 第 7 步：战略架构（7A） → 章节路标（7B） → 建书（7C） */}
+            {/* 规划与建书 */}
+            {/* 规划与建书：战略架构 → 章节路标 → 卷结构 → 建书 */}
             {!loading && gate === 7 && (
               <div>
                 <StageNav
                   items={[
-                    { key: "architecture", label: "7A 战略架构", done: archConfirmed },
-                    { key: "plan", label: "7B 黄金三章", done: Boolean(plan), locked: !archConfirmed },
-                    { key: "volume", label: "7C 卷结构", done: Boolean(volumePlan), locked: !plan },
-                    { key: "build", label: "7D 建书入库", done: gateDone[7], locked: !plan },
+                    { key: "architecture", label: "战略架构", done: archConfirmed },
+                    { key: "plan", label: "黄金三章", done: Boolean(plan), locked: !archConfirmed },
+                    { key: "volume", label: "卷结构", done: Boolean(volumePlan), locked: !plan },
+                    { key: "build", label: "建书入库", done: gateDone[7], locked: !plan },
                   ]}
                   value={stage6}
                   onChange={setStage6Pick}
                 />
 
-                {/* 6A 全书战略架构 */}
+                {/* 战略架构：生成 → 审阅 → 确认 → 规划三章 */}
                 <StageBlock
-                  code="6A"
-                  title="全书战略架构（因果链 · 剧情弧 · 伏笔）"
+                  title="战略架构（因果链 · 剧情弧 · 伏笔）"
                   status={archConfirmed ? "done" : "active"}
                   summary={
                     architecture
@@ -3357,6 +3377,27 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                         ? "已确认：章节路标必须服从这份战略，不得另起主线"
                         : "草案已生成，逐项核对后确认才能规划章节"
                       : "尚未生成：全书主线因果链、单元剧情弧、伏笔与升级时钟都在这一步定下来"
+                  }
+                  actions={
+                    architecture ? (
+                      <button
+                        className="ghost"
+                        onClick={regenerateArchitecture}
+                        disabled={saving}
+                        style={{ padding: "4px 12px", fontSize: 12 }}
+                        title={
+                          archConfirmed
+                            ? "解锁已确认架构并重新生成；三章路标与卷结构草稿会作废"
+                            : "覆盖当前草案，重新推演全书结构"
+                        }
+                      >
+                        {busy === "architecture"
+                          ? "重新生成中..."
+                          : archConfirmed
+                            ? "解锁并重新生成"
+                            : "重新生成"}
+                      </button>
+                    ) : undefined
                   }
                   open={stage6 === "architecture"}
                   onToggle={() => setStage6Pick("architecture")}
@@ -3385,21 +3426,18 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                       characters={bible?.characters || []}
                       onConfirm={archConfirmed ? undefined : confirmArchitecture}
                       busy={busy === "confirm-architecture"}
+                      embedded
+                      // 与成书后的「叙事架构」页是同一份文档：这里默认只摊摘要，
+                      // 全量条目折在「展开完整架构」后面，避免同一张长卡出现两次。
+                      collapsible
                     />
                   )}
 
                   {architecture && !archConfirmed && (
                     <div className="ob-actions">
-                      <button
-                        className="ghost"
-                        onClick={generateArchitecture}
-                        disabled={saving}
-                        style={{ padding: "4px 12px", fontSize: 12 }}
-                      >
-                        {busy === "architecture" ? "重新生成中..." : "重新生成草案（会丢掉当前这份）"}
-                      </button>
                       <span className="ob-note">
                         确认后才能生成前三章章节路标：路标不能另起主线，也不能替你决定结局。
+                        确认后若想大改，可用阶段标题右侧的「解锁并重新生成」。
                       </span>
                     </div>
                   )}
@@ -3407,7 +3445,6 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
 
                 {/* 6B 黄金三章路标蓝图 */}
                 <StageBlock
-                  code="6B"
                   title="黄金三章路标蓝图（Blueprint v3.0）"
                   status={plan ? "done" : archConfirmed ? "active" : "locked"}
                   summary={
@@ -3415,14 +3452,14 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                       ? `${plan.volume_title} · ${plan.chapters.length} 章 · 每章 2~4 处可撞上的岔口`
                       : archConfirmed
                         ? "围绕开篇单元规划前三章的岔口、回合预算与章末钩子"
-                        : "需先在 6A 确认战略架构"
+                        : "需先确认战略架构"
                   }
                   open={stage6 === "plan"}
                   onToggle={() => setStage6Pick("plan")}
                 >
                   {!plan && !archConfirmed && (
                     <div className="ob-empty-hint">
-                      🔒 请先在 6A 确认全书战略架构，确认锁定后系统才开放章节路标规划。
+                      🔒 请先确认全书战略架构，确认锁定后系统才开放章节路标规划。
                     </div>
                   )}
 
@@ -3622,7 +3659,6 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
 
                 {/* 6C 卷结构与第一卷章节骨架 */}
                 <StageBlock
-                  code="6C"
                   title="卷结构与第一卷章节骨架"
                   status={
                     volumePlan ? "done" : plan ? "active" : "locked"
@@ -3840,11 +3876,13 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                   )}
                 </StageBlock>
 
-                {/* 6D 建书入库 */}
+                {/* 建书入库 */}
                 <StageBlock
-                  code="6D"
                   title="建书入库"
-                  status={plan ? (gateDone[6] ? "done" : "active") : "locked"}
+                  // `gateDone[6]` 是「创作契约已确认」，建书前就已经是 true；
+                  // 建书完成记在 `gateDone[7]`。用错索引会让这一块在还没建书时
+                  // 就显示「已完成」，作者以为书已经进书架了。
+                  status={plan ? (gateDone[7] ? "done" : "active") : "locked"}
                   summary={
                     plan
                       ? volumePlan

@@ -63,6 +63,7 @@ KERNEL_AUDIT_SYSTEM = """你是商业网络小说故事核心（Story Kernel）�
 - 违背用户意象或基调：例如擅自删改用户明确要求的元素，或向轻松向创意中强行塞入未要求的沉重悲情、绝症倒计时等压抑设定；
 - 跨字段自相矛盾：例如 creative_boundaries.must_avoid 禁止的内容，却出现在 protagonist_core、story_premise 或 central_conflict 中；或 protagonist_core.role / primary_goal 与 story_premise、ending_direction 描述不一致（含局部修改后残留的旧设定）；
 - 核心机制无正反馈：narrative_engine.core_mechanism 只有惩罚/代价，没有写出主角可主动利用的破局收益或爽点；
+- 越权命名：未经作者原始创意点名，就给人、地点、势力、组织或道具起了专有名词；命名是 Bible 阶段的产出，Kernel 只能用「主角」「当地执法机构」这类职能称呼；
 - 体量不匹配：全书规划为长篇连载，但核心矛盾是一次性解决即完结的短篇结构，缺乏持续推进空间；
 - 存在“未知/未定/暂无/...”等占位符，或书名直接使用宽泛题材大类词、带冒号的拼接标题。
 2. warnings（非阻塞优化建议，供作者参考）：
@@ -70,7 +71,7 @@ KERNEL_AUDIT_SYSTEM = """你是商业网络小说故事核心（Story Kernel）�
 - 存在“在A中感受B、在B中感受A”等空洞车轱辘话；
 - story_identity.narrative_mechanisms 在不需要特殊叙事结构时强行填入了未在正文中使用的多余机制；
 - 人物行动动机、幽默/风格落点过于抽象，缺少可落地抓手；
-- 结局方向过于模棱两可。
+- 结局或破局方向写了却左右摇摆、同时给出多个互斥落点。
 
 ## 核心原则
 0. 字段路径必须精确到具体子项：数组元素用下标定位（如 core_payoffs[1]、open_questions[0]、story_identity.narrative_mechanisms[0]，不是 core_payoffs）；嵌套对象用点号（如 protagonist_core.stakes）。不要只写一层模块名。
@@ -80,7 +81,8 @@ KERNEL_AUDIT_SYSTEM = """你是商业网络小说故事核心（Story Kernel）�
    - 写清「保留哪一处、把哪一处往哪个方向改」（如「保留主角身份，把 story_premise 里的旧身份同步掉」）；
    - 一条问题牵连多个字段时，就在同一段里分别说明，不要硬凑一个单字段的替换值；
    - 涉及宏观方向需作者自行拍板、或该字段属于用户原文事实时，只描述方向，不要替作者写定稿；确实没有方案就填 null。
-4. 只输出合法 JSON 对象（首字符为 {，末字符为 }），纯简体中文输出（JSON 键名和字段路径除外），禁止 Markdown 代码块或任何额外解释。
+4. 分辨留白与含糊：resolution_direction / ending_direction 为 null 属于合法留白，不报任何问题；把它们写成「或A或B」「最终如何尚未可知」这种既要又要的句子，才是应该报的缺陷。
+5. 只输出合法 JSON 对象（首字符为 {，末字符为 }），纯简体中文输出（JSON 键名和字段路径除外），禁止 Markdown 代码块或任何额外解释。
    字符串内部不要使用英文双引号（"）：需要引述原文或术语时用「」。裸引号会被 JSON 语法当成字符串结束，`issue` 会只剩半句。
 
 ## 输出 JSON Schema

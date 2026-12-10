@@ -7,12 +7,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import UserDep
 from app.db.session import get_session
 from app.schemas.document_envelope import (
+    AddEntitiesRequest,
     AiReviseRequest,
     ApplyRevisionRequest,
     AuditReport,
     ConfirmDocRequest,
     DecisionProposeRequest,
     DecisionProposeResponse,
+    DispatchRequest,
     DocType,
     FieldPatchRequest,
     ResetDraftRequest,
@@ -206,6 +208,112 @@ async def fix_document_conflicts(
         "pointer": pointer.model_dump(),
         "envelope": envelope.model_dump(),
         "fix": result.model_dump(),
+    }
+
+
+@router.get("/{doc_type}/dispatch")
+async def list_dispatch_candidates(
+    project_id: str,
+    doc_type: DocType,
+    user: UserDep,
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    """列出「已声明但还没登台」的实体，供导演台/作者把它们请上台。
+
+    只对 Bible 有意义：其它文档没有生命周期概念。
+    """
+    from app.services import bible_dispatch, bible_store
+
+    await project_service.get_project(session, project_id, str(user["id"]))
+    if doc_type != "bible":
+        return {"modules": {}}
+    document = await bible_store.load_document(session, project_id)
+    return {
+        "modules": {
+            module: bible_dispatch.inactive_entities(document, module)
+            for module in bible_dispatch.DISPATCHABLE_MODULES
+        }
+    }
+
+
+@router.post("/{doc_type}/dispatch")
+async def dispatch_entity(
+    project_id: str,
+    doc_type: DocType,
+    req: DispatchRequest,
+    user: UserDep,
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    """把一个未登台的实体请上舞台（补全 → 审计 → 落库）。
+
+    审计有硬冲突时**不上场**：实体保持 inactive，结论原样返回给作者看。
+    这是"新增/修改必须过审计"在调度入口上的落实。
+    """
+    from app.services import bible_dispatch
+
+    await project_service.get_project(session, project_id, str(user["id"]))
+    if doc_type != "bible":
+        from app.core.errors import HardValidationFailed
+
+        raise HardValidationFailed("只有故事圣经支持实体调度")
+    result = await bible_dispatch.schedule(
+        session,
+        project_id,
+        module=req.module,
+        entity_id=req.entity_id,
+        user_id=str(user["id"]),
+    )
+    await session.commit()
+    envelope = await doc_service.get_working_envelope(session, project_id, doc_type)
+    pointer = await doc_service.get_or_create_pointer(session, project_id, doc_type)
+    return {
+        "ok": result["ok"],
+        "missing": result["missing"],
+        "audit": result["audit"].model_dump() if result["audit"] else None,
+        "envelope": envelope.model_dump() if envelope else None,
+        "pointer": pointer.model_dump(),
+    }
+
+
+@router.post("/{doc_type}/entities")
+async def add_entities_endpoint(
+    project_id: str,
+    doc_type: DocType,
+    req: AddEntitiesRequest,
+    user: UserDep,
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    """往故事圣经里**新增**实体（不改任何已有行）。
+
+    新增直接写工作版本、不复制新版本；设计详见 `bible_dispatch.add_entities`。
+    有硬冲突时整批撤回，结论原样返回。
+    """
+    from app.core.errors import HardValidationFailed
+    from app.services import bible_dispatch
+
+    await project_service.get_project(session, project_id, str(user["id"]))
+    if doc_type != "bible":
+        raise HardValidationFailed("只有故事圣经支持新增实体")
+    result = await bible_dispatch.add_entities(
+        session,
+        project_id,
+        module=req.module,
+        entities=[e.model_dump(mode="json") if hasattr(e, "model_dump") else dict(e) for e in req.entities],
+        user_id=str(user["id"]),
+    )
+    await session.commit()
+    pointer = await doc_service.get_or_create_pointer(session, project_id, doc_type)
+    envelope = await doc_service.get_envelope_version(
+        session, project_id, doc_type, pointer.working_version
+    )
+    return {
+        "ok": result["ok"],
+        "written": result["written"],
+        "missing": result["missing"],
+        "audit": result["audit"].model_dump() if result["audit"] else None,
+        "stale": result["stale"],
+        "envelope": envelope.model_dump() if envelope else None,
+        "pointer": pointer.model_dump(),
     }
 
 

@@ -1174,6 +1174,12 @@ def _split_text_list(value: Any) -> list[str]:
     return []
 
 
+def _stage(item: dict[str, Any]) -> str:
+    """旧形状里的生命周期阶段；缺省 active（旧数据与既有写入都没写过这个键）。"""
+    value = str(item.get("stage") or "active").strip().lower()
+    return "inactive" if value == "inactive" else "active"
+
+
 def from_legacy_document(document: dict[str, Any]) -> dict[str, list[Any]]:
     """把旧 `NovelBibleV2` 形状拆成 9 组 v3 实体。
 
@@ -1214,6 +1220,7 @@ def from_legacy_document(document: dict[str, Any]) -> dict[str, list[Any]]:
     )
     worlds = [
         BibleWorld(
+            stage=_stage(world_raw),
             world_id=str(world_raw.get("world_id") or "world_01"),
             name=str(world_raw.get("name") or "主世界"),
             world_type=str(world_raw.get("world_type") or "other"),
@@ -1249,6 +1256,7 @@ def from_legacy_document(document: dict[str, Any]) -> dict[str, list[Any]]:
 
     rules = [
         BibleRule(
+            stage=_stage(item),
             rule_id=str(item.get("rule_id") or f"rule_{idx:02d}"),
             name=str(item.get("name") or f"世界规则_{idx}"),
             statement=str(item.get("description") or ""),
@@ -1265,6 +1273,7 @@ def from_legacy_document(document: dict[str, Any]) -> dict[str, list[Any]]:
 
     power_systems = [
         BiblePowerSystem(
+            stage=_stage(item),
             system_id=str(item.get("system_id") or f"sys_{idx:02d}"),
             name=str(item.get("name") or f"力量体系_{idx}"),
             category=str(item.get("category") or "other"),
@@ -1294,6 +1303,7 @@ def from_legacy_document(document: dict[str, Any]) -> dict[str, list[Any]]:
 
     characters = [
         BibleCharacter(
+            stage=_stage(item),
             character_id=str(item.get("character_id") or f"char_{idx:02d}"),
             name=str(item.get("name") or ""),
             role_tier=str(item.get("role_tier") or "supporting"),
@@ -1332,6 +1342,7 @@ def from_legacy_document(document: dict[str, Any]) -> dict[str, list[Any]]:
 
     relationships = [
         BibleRelationship(
+            stage=_stage(item),
             relationship_id=str(item.get("relationship_id") or f"rel_{idx:02d}"),
             party_a_id=str(item.get("party_a_id") or ""),
             party_b_id=str(item.get("party_b_id") or ""),
@@ -1345,6 +1356,7 @@ def from_legacy_document(document: dict[str, Any]) -> dict[str, list[Any]]:
 
     factions = [
         BibleFaction(
+            stage=_stage(item),
             faction_id=str(item.get("faction_id") or f"fac_{idx:02d}"),
             name=str(item.get("name") or ""),
             # 老形状的 `nature` 是一句人话（"由回廊之主驱动…"），不是势力类型；
@@ -1372,6 +1384,7 @@ def from_legacy_document(document: dict[str, Any]) -> dict[str, list[Any]]:
 
     locations = [
         BibleLocation(
+            stage=_stage(item),
             location_id=str(item.get("location_id") or f"loc_{idx:02d}"),
             name=str(item.get("name") or ""),
             location_type=str(item.get("location_type") or "场景"),
@@ -1388,6 +1401,7 @@ def from_legacy_document(document: dict[str, Any]) -> dict[str, list[Any]]:
 
     items = [
         BibleItem(
+            stage=_stage(item),
             item_id=str(item.get("item_id") or f"item_{idx:02d}"),
             name=str(item.get("name") or ""),
             item_type=str(item.get("item_type") or "artifact"),
@@ -1405,6 +1419,7 @@ def from_legacy_document(document: dict[str, Any]) -> dict[str, list[Any]]:
 
     mysteries = [
         BibleMystery(
+            stage=_stage(item),
             mystery_id=str(item.get("mystery_id") or f"mys_{idx:02d}"),
             title=str(item.get("title") or ""),
             question=str(item.get("question") or ""),
@@ -1470,7 +1485,15 @@ async def write_legacy_document(
             user_id=user_id,
         )
         for module in BIBLE_MODULES:
-            await replace_module(session, bible.id, module, groups[module], status="expanded")
+            # 状态跟着内容走（与 `save_envelope(replace=True)` 同口径）：最小骨架
+            # 经确认路径整体写入时记 blueprint，无条件 expanded 会谎报扩写已跑完。
+            await replace_module(
+                session,
+                bible.id,
+                module,
+                groups[module],
+                status=module_status_of(module, groups[module]),
+            )
         await set_table_fields(
             session,
             bible.id,
@@ -1535,6 +1558,7 @@ async def migrate_legacy_bibles(
 _LEGACY_FIELD_MAP: dict[str, dict[str, str]] = {
     "worlds": {
         "name": "name",
+        "stage": "stage",
         "world_type": "world_type",
         "core_premise": "core_premise",
         "background": "background",
@@ -1548,6 +1572,7 @@ _LEGACY_FIELD_MAP: dict[str, dict[str, str]] = {
     "rules": {
         "rule_id": "rule_id",
         "name": "name",
+        "stage": "stage",
         "description": "statement",
         "scope": "scope",
         "absolute_limits": "limitations",
@@ -1560,6 +1585,7 @@ _LEGACY_FIELD_MAP: dict[str, dict[str, str]] = {
     "power_systems": {
         "system_id": "system_id",
         "name": "name",
+        "stage": "stage",
         "category": "category",
         "core_mechanic": "core_mechanic",
         "benefits_or_uses": "benefits_or_uses",
@@ -1573,6 +1599,7 @@ _LEGACY_FIELD_MAP: dict[str, dict[str, str]] = {
     "characters": {
         "character_id": "character_id",
         "name": "name",
+        "stage": "stage",
         "role_tier": "role_tier",
         "gender": "gender",
         "age": "age",
@@ -1588,6 +1615,7 @@ _LEGACY_FIELD_MAP: dict[str, dict[str, str]] = {
     },
     "relationships": {
         "relationship_id": "relationship_id",
+        "stage": "stage",
         "party_a_id": "party_a_id",
         "party_b_id": "party_b_id",
         "relation_label": "relation_label",
@@ -1597,6 +1625,7 @@ _LEGACY_FIELD_MAP: dict[str, dict[str, str]] = {
     "factions": {
         "faction_id": "faction_id",
         "name": "name",
+        "stage": "stage",
         # 老形状的 `nature` 是「势力性质的一句话」，投影时它就是 doctrine
         # （`to_legacy_dict` 里 `"nature": f.doctrine or f.purpose`），不是类型。
         # 原来映射到 `faction_type`，整段话被塞进 varchar(64)，审计写回直接 500：
@@ -1618,6 +1647,7 @@ _LEGACY_FIELD_MAP: dict[str, dict[str, str]] = {
     "locations": {
         "location_id": "location_id",
         "name": "name",
+        "stage": "stage",
         "location_type": "location_type",
         "terrain_and_climate": "terrain_and_climate",
         "strategic_value": "strategic_value",
@@ -1630,6 +1660,7 @@ _LEGACY_FIELD_MAP: dict[str, dict[str, str]] = {
     "items": {
         "item_id": "item_id",
         "name": "name",
+        "stage": "stage",
         "item_type": "item_type",
         "physical_appearance": "physical_appearance",
         "abnormal_detail": "abnormal_detail",
@@ -1642,6 +1673,7 @@ _LEGACY_FIELD_MAP: dict[str, dict[str, str]] = {
     },
     "mysteries": {
         "mystery_id": "mystery_id",
+        "stage": "stage",
         "title": "title",
         "question": "question",
         "truth_summary": "truth_summary",

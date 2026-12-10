@@ -377,6 +377,8 @@ class WorldRule(BaseModel):
 
     rule_id: str
     name: str = ""
+    #: 生命周期阶段（v3 `bible_rules.stage`）。
+    stage: str = "active"
     description: str
     scope: Any = "universal"
     absolute_limits: str | None = None
@@ -403,6 +405,8 @@ class WorldRule(BaseModel):
 
 
 class WorldSetting(BaseModel):
+    #: 生命周期阶段（v3 `bible_worlds.stage`）。
+    stage: str = "active"
     background: str = ""
     setting: str = ""
     summary: str | None = None
@@ -477,6 +481,8 @@ class PowerTier(BaseModel):
 class PowerSystem(BaseModel):
     system_id: str
     name: str
+    #: 生命周期阶段（v3 `bible_power_systems.stage`）。
+    stage: str = "active"
     category: PowerCategory = "supernatural"
     #: 核心运转机制与底层逻辑。
     core_mechanic: str = ""
@@ -517,6 +523,8 @@ class PowerSystem(BaseModel):
 class Faction(BaseModel):
     faction_id: str
     name: str
+    #: 生命周期阶段（v3 `bible_factions.stage`）：inactive = 影子上的位接口。
+    stage: str = "active"
     nature: str = ""
     faction_type: str = "organization"
     #: 核心宗旨、利益诉求或行事准则。
@@ -546,6 +554,8 @@ class Faction(BaseModel):
 class Location(BaseModel):
     location_id: str
     name: str
+    #: 生命周期阶段（v3 `bible_locations.stage`）：inactive = 尚未登场的地点。
+    stage: str = "active"
     location_type: str = "scene"
     terrain_and_climate: str = ""
     strategic_value: str = ""
@@ -571,6 +581,8 @@ class Location(BaseModel):
 class KeyItem(BaseModel):
     item_id: str
     name: str
+    #: 生命周期阶段（v3 `bible_items.stage`）：inactive = 尚未持有的关键物。
+    stage: str = "active"
     item_type: ItemType = "artifact"
     physical_appearance: str | None = None
     #: 道具身上一个独特的异常细节（磨损、裂纹、不该出现的刻度…），
@@ -660,6 +672,9 @@ class VoiceProfile(BaseModel):
 class CharacterProfile(BaseModel):
     character_id: str
     name: str
+    #: 生命周期阶段（v3 `bible_characters.stage`）。旧形状只作为读/写往返的载体：
+    #: inactive 的角色存在于世界但还没登场，下游调度据此区分。
+    stage: str = "active"
     role_tier: RoleTier = "supporting"
     gender: str = ""
     age: str = ""
@@ -706,6 +721,8 @@ class CharacterProfile(BaseModel):
 
 class RelationshipProfile(BaseModel):
     relationship_id: str = ""
+    #: 生命周期阶段（v3 `bible_relationships.stage`）。
+    stage: str = "active"
     character_ids: list[str] = Field(default_factory=list)
     party_a_id: str = ""
     party_b_id: str = ""
@@ -756,6 +773,8 @@ class RelationshipProfile(BaseModel):
 class MysteryEntry(BaseModel):
     mystery_id: str
     title: str = ""
+    #: 生命周期阶段（v3 `bible_mysteries.stage`）。
+    stage: str = "active"
     question: str = ""
     truth_summary: str | None = None
     reveal_stage: RevealStage = "mid"

@@ -304,6 +304,10 @@ class ArchitectureMetadata(BaseModel):
     story_id: str = ""
     source_versions: dict[str, str] = Field(default_factory=dict)
     confirmed_at: str | None = None
+    #: 作者把已确认架构退回草案时留下的一次审计痕迹。没有「修订版本」之前，
+    #: 这是唯一能回答「这份设计什么时候被动过」的地方。
+    previous_confirmed_at: str | None = None
+    reopened_at: str | None = None
 
 
 # ==================== Architecture v2.1 增量模型 ====================
@@ -518,6 +522,11 @@ class ArchitectureView(BaseModel):
     open_decisions: int = 0
     #: 自检结论（GET 也会重跑，不只是生成时）。
     problems: list[ArchitectureProblem] = Field(default_factory=list)
+    #: 已确认架构能否退回草案重新生成。建书后为 false——
+    #: 章节已经照着这份设计写了，覆盖它等于让细纲指向一份不存在的设计。
+    can_reopen: bool = False
+    #: `can_reopen=false` 的原因，直接展示给作者，别让他对着灰按钮猜。
+    locked_reason: str | None = None
 
 
 def document_summary(document: ArchitectureDocument) -> dict[str, Any]:

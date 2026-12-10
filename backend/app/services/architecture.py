@@ -939,6 +939,8 @@ def normalize_architecture(payload: Any) -> tuple[dict[str, Any], list[dict[str,
             "story_id": str(raw_meta.get("story_id") or ""),
             "source_versions": versions,
             "confirmed_at": raw_meta.get("confirmed_at"),
+            "previous_confirmed_at": raw_meta.get("previous_confirmed_at"),
+            "reopened_at": raw_meta.get("reopened_at"),
         },
         "story_spine": {
             "central_dramatic_question": _item(spine.get("central_dramatic_question")),
@@ -2339,6 +2341,90 @@ async def confirm_architecture(
     return {"document": payload, "problems": problems, "confirmed": True, "already": False}
 
 
+async def architecture_lock_reason(
+    session: AsyncSession, project_id: str
+) -> str | None:
+    """已确认架构还能不能退回草案。
+
+    「确认即冻结」保护的是下游：细纲、卷结构、章节都是照这份设计写的。
+    所以只要已经有章节或正式规划版本，覆盖它就等于让下游指向一份不存在的设计。
+    立项期（只有 7B/7C 草稿）不在此列——那些草稿本来就会跟着重跑。
+    """
+    row = await fetch_one(
+        session,
+        """
+        SELECT p.current_plan_version_id,
+               (SELECT count(*) FROM chapters c WHERE c.project_id = p.id) AS chapter_count
+          FROM projects p
+         WHERE p.id = :pid
+        """,
+        pid=project_id,
+    )
+    if not row:
+        return None
+    chapter_count = int(row.get("chapter_count") or 0)
+    if chapter_count:
+        return (
+            f"这本书已经有 {chapter_count} 章：章节是照着这份架构写的，"
+            "覆盖设计等于让正文指向一份不存在的结构。"
+        )
+    if row.get("current_plan_version_id"):
+        return "这本书已经生成了正式规划：要改结构必须先处理已有规划，不能直接覆盖。"
+    return None
+
+
+async def reopen_architecture(
+    session: AsyncSession, project_id: str
+) -> dict[str, Any]:
+    """把已确认的叙事架构退回草案，交给作者重新生成。
+
+    只改状态，不动内容：作者眼前还是那一份，改不改由他决定。已建书的项目
+    直接拒绝——`architecture_lock_reason` 会给出原因。
+    """
+    stored = await get_architecture(session, project_id)
+    if not stored:
+        raise HardValidationFailed(
+            "还没有叙事架构可以退回：请先生成一份草案。",
+            details={"project_id": project_id},
+        )
+    if stored.get("design_status") != "confirmed":
+        # 已经是草案：幂等返回，不重复记审计时间。
+        return {
+            "document": stored,
+            "problems": [],
+            "confirmed": False,
+            "already": True,
+        }
+
+    reason = await architecture_lock_reason(session, project_id)
+    if reason:
+        raise HardValidationFailed(reason, details={"gate": "architecture_locked"})
+
+    payload = json.loads(json.dumps(stored))
+    metadata = payload.setdefault("metadata", {})
+    metadata["previous_confirmed_at"] = metadata.get("confirmed_at")
+    metadata["confirmed_at"] = None
+    metadata["reopened_at"] = _now_iso()
+    payload["design_status"] = "proposed"
+    async with transaction(session):
+        await session.execute(
+            text(
+                """
+                UPDATE projects
+                   SET narrative_architecture = CAST(:doc AS JSONB), updated_at = now()
+                 WHERE id = :pid
+                """
+            ),
+            {"doc": json.dumps(payload, ensure_ascii=False), "pid": project_id},
+        )
+    return {
+        "document": payload,
+        "problems": [],
+        "confirmed": False,
+        "already": False,
+    }
+
+
 def enforce_confirmed(
     document: ArchitectureDocument | dict[str, Any],
 ) -> ArchitectureDocument:
@@ -2366,10 +2452,12 @@ def build_view(
     bible: dict[str, Any] | None = None,
     opening: dict[str, Any] | None = None,
     contract: dict[str, Any] | None = None,
+    can_reopen: bool = False,
+    locked_reason: str | None = None,
 ) -> ArchitectureView:
     """`GET /architecture` 的返回体。自检每次都重跑，不只生成时跑一次。"""
     if not document:
-        return ArchitectureView()
+        return ArchitectureView(can_reopen=False, locked_reason=locked_reason)
     model, problems = validate_document(
         document, bible=bible, opening=opening, contract=contract
     )
@@ -2383,11 +2471,14 @@ def build_view(
         mystery_count=len(model.mystery_architecture.mysteries),
         open_decisions=len(model.unresolved_decisions),
         problems=problems,
+        can_reopen=can_reopen,
+        locked_reason=locked_reason,
     )
 
 
 __all__ = [
     "ARCHITECTURE_SYSTEM_PROMPT",
+    "architecture_lock_reason",
     "architecture_problems",
     "assign_local_keys",
     "build_architecture_prompt",
@@ -2400,6 +2491,7 @@ __all__ = [
     "fill_metadata",
     "get_architecture",
     "normalize_architecture",
+    "reopen_architecture",
     "strict_json_schema",
     "strip_self_confirmed",
     "validate_document",

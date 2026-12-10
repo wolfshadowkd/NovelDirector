@@ -12,9 +12,13 @@
 `confirmed`，模型不参与决定。于是下游拿到的永远是一份可以直接读的 JSON，不必
 在每个字段上先判断「这句算不算数」。
 
-作者没定、现阶段也不该拍板的两项（书名、结局方向）取值为 `null`，并必须在
-`pending_decisions` 里登记原因。`normalize_kernel` 双向守这条约定：null 必须
+作者没定、现阶段也不该拍板的三项（书名、破局方向、结局走向）取值为 `null`，并
+必须在 `open_questions` 里登记原因。`normalize_kernel` 双向守这条约定：null 必须
 有登记，登记了却已经有值的条目视为过期、直接丢掉。
+
+其中结局走向多一条体量规则：短篇与中篇必须给出方向级落点，长篇连载允许留空，
+留给叙事架构阶段结合作者意见再定。破局方向则反过来——能从核心机制与核心矛盾
+推出来就写，推不出来才留空。这两个字段只写「往哪儿走」，不写具体桥段。
 
 ## 草稿与确认
 
@@ -104,6 +108,20 @@ AUTO_PENDING_REASONS: dict[str, str] = {
     "resolution_direction": "核心矛盾解决方向尚未明确，留待后续阶段确定",
     "ending_direction": "作者尚未指定结局走向，留待后续阶段决定",
 }
+
+#: 留白字段在待办问题里的中文名。直接用字段键会生成「如何确定 ending_direction？」，
+#: 作者在界面上看到的是一串英文标识符，看不出这是哪一项没定。
+AUTO_PENDING_LABELS: dict[str, str] = {
+    "title": "书名",
+    "primary_genre": "主要题材",
+    "core_motivation": "主角核心动机",
+    "resolution_direction": "核心矛盾的破局方向",
+    "ending_direction": "全书的结局走向",
+}
+
+#: 模型偶尔把「不知道」写成占位词而不是 null。留白合法之后，这类词必须收敛成 null，
+#: 否则它会绕过「留空并登记原因」的流程，变成一条看起来有值的废字段。
+_PLACEHOLDER_VALUES = ("未知", "未定", "待定", "待补充", "暂无", "不详", "...")
 
 #: 结构化字段在文档里的嵌套路径。
 FIELD_PATHS: dict[str, tuple[str, ...]] = {
@@ -265,8 +283,16 @@ def _field_text(raw: Any, limit: int = TEXT_LIMIT) -> str:
 
 
 def _nullable_text(raw: Any, limit: int = TEXT_LIMIT) -> str | None:
-    """允许留白的单值字段：空值收敛成 null，不写成「未知」这类占位文本。"""
-    return _field_text(raw, limit) or None
+    """允许留白的单值字段：空值与占位词一律收敛成 null。
+
+    「未知 / 未定 / 待补充」在语义上就是没有值。留成字符串会骗过下游——它看起来
+    像一句结论，却给不出任何约束，还会让「留空必须在 open_questions 登记」的
+    机制失效。
+    """
+    text = _field_text(raw, limit)
+    if not text or text in _PLACEHOLDER_VALUES:
+        return None
+    return text
 
 
 def _strings(
@@ -354,7 +380,7 @@ def _open_question(raw: Any, index: int = 1) -> dict[str, Any] | None:
         related = _strings(raw.get("related_fields"), limit=6, chars=64)
         if not question and raw.get("field"):
             field = _field_text(raw.get("field"), 64)
-            question = f"如何确定 {field}？"
+            question = f"如何确定{AUTO_PENDING_LABELS.get(field, field)}？"
             if not related:
                 related = [field]
         if not question:
@@ -395,7 +421,7 @@ def _open_questions(raw: Any, kernel: dict[str, Any], pending_raw: Any = None) -
             if not reason:
                 continue
             seen_fields.add(field)
-            q_text = f"如何确定 {field}？"
+            q_text = f"如何确定{AUTO_PENDING_LABELS.get(field, field)}？"
             if q_text not in seen:
                 seen.add(q_text)
                 out.append({
@@ -421,7 +447,7 @@ def _open_questions(raw: Any, kernel: dict[str, Any], pending_raw: Any = None) -
     for field in NULLABLE_FIELDS:
         if field not in seen_fields and _is_empty_field(kernel, field):
             reason = AUTO_PENDING_REASONS.get(field, "留待后续阶段确定")
-            q_text = f"如何确定 {field}？"
+            q_text = f"如何确定{AUTO_PENDING_LABELS.get(field, field)}？"
             if q_text not in seen:
                 seen.add(q_text)
                 out.append({
@@ -642,11 +668,22 @@ Story Kernel 为后续设定集、叙事架构与正文创作提供源头依据�
    - story_identity.title：若用户未指定书名，须拟定一个具有商业网文辨识度、能体现核心卖点或反差感的书名；严禁直接使用宽泛的题材大类词作为书名，严禁使用"主题：副标题"这种带冒号的拼接命名。
    - story_identity.narrative_mechanisms：仅当故事明确依赖特殊叙事结构（如多线交织、非线性叙事、循环结构等）时填写 1~2 项；每条不超过 60 字，写清「结构怎么运转 + 它对叙事的作用」，不要只丢一个名词；若为常规线性叙事，必须输出空数组 []，严禁为了填满而硬造机制。
    - creative_boundaries.must_avoid：结合用户避雷项与该类网文常见的节奏、人设或战力失衡雷区，给出 1~3 条具体可执行的禁忌。
-5. 思考与输出收敛：
+5. 命名纪律（本阶段不起名）：
+   - 不得给人物、地点、势力、组织、道具、能力体系起专有名词。Kernel 只描述功能与关系，具体名字由后续 Bible 阶段确定；在这里写死，下游只能照抄或与作者的选择打架。
+   - 指代一律用职能称呼：主角写作「主角」；其余写「主角所在公司的直属上级」「这座城」「当地执法机构」这类功能描述，不要给它们安名字。
+   - 唯一例外：作者在「故事创意」或「创作硬约束」里已经写出的人名、地名、组织名必须原样保留，并记入 creative_boundaries.must_preserve。
+   - 书名不受此限：story_identity.title 按第 4 条照常拟定。
+6. 留白边界（只有两处允许为空）：
+   - resolution_direction 与 ending_direction 是全书最远端的决定，只写方向：不写具体桥段、不写谁死谁活、不写最后一章发生什么。
+   - 作者创意已经明确写出，或能从核心机制与核心矛盾强推出来时，才写；推不出来就填 null，并在 open_questions 里登记「为什么还没定、留待哪个阶段决定」。
+   - 短篇与中篇必须给出 ending_direction 的方向级落点；长篇连载允许留空，交给叙事架构阶段结合作者意见再定。
+   - 这两处留白不等于可以少写别的：central_conflict、dramatic_question、core_payoffs、protagonist_core 一个都不能空。
+7. 思考与输出收敛：
    - 内部思考紧扣核心矛盾、爽点闭环与体量匹配，采用精炼要点推演，控制在 1500~2500 字以内，严禁在思考过程中复述指令或起草完整 JSON 草稿。
    - 思考结束后直接输出合法 JSON 对象（首字符为 {，末字符为 }），不使用 Markdown 代码块，不附带任何解释。除 JSON 键名、枚举值及必要的英文标识外，全部使用简体中文。
 
 ## 输出 JSON Schema
+以下所有字段同样遵守第 5 条命名纪律：人物只写职能称呼（「主角」「对手」「上级」），不出现未经作者指定的人名、地名、组织名。
 {
   "kernel_version": "1.0",
   "story_identity": {
@@ -683,8 +720,8 @@ Story Kernel 为后续设定集、叙事架构与正文创作提供源头依据�
       "completion_criteria": ["string（可检查的兑现标准）"]
     }
   ],
-  "resolution_direction": "string（核心矛盾的破局路径与解决方向）",
-  "ending_direction": "string（全书终局走向与明确的情感/结果落点，避免模棱两可的「或A或B」）",
+  "resolution_direction": "string | null（核心矛盾的破局路径与解决方向；作者未指定且无法从机制强推时填 null，并在 open_questions 登记原因）",
+  "ending_direction": "string | null（全书终局走向与情感落点，只写方向；短篇/中篇必须给方向，长篇连载可填 null 并登记原因）",
   "creative_boundaries": {
     "must_preserve": ["string（必须严格保留的用户创意事实、核心机制与基调要求，至少1项）"],
     "must_avoid": ["string（用户明确禁止的内容，以及此类网文必须规避的毒点与失衡风险，1~3项）"]
@@ -1196,7 +1233,7 @@ async def propose_kernel(
             "顶层字段必须与 System Prompt 里的 Schema 完全一致：story_identity、"
             "story_premise、protagonist_core、central_conflict、dramatic_question、"
             "narrative_engine、reader_promise、core_payoffs、resolution_direction、"
-            "ending_direction、creative_boundaries、open_questions 一个都不能少；"
+            "ending_direction（这两项允许填 null）、creative_boundaries、open_questions 一个都不能少；"
             "core_payoffs 至少 1 项，包含 payoff_id, payoff, category, reader_expectation, completion_criteria。"
         ),
     )

@@ -639,15 +639,35 @@ def _opening_pack_payload(identity: str = "钟楼守夜人") -> dict:
                     "name": "钟楼",
                     "location_type": "据点",
                     "strategic_value": "全城唯一还有电的地方",
-                }
+                    "connected_location_ids": ["loc_pier"],
+                },
+                {
+                    # 开局舞台要求「困局地 + 眼前看得见的下一处」，两处必须连通。
+                    "location_id": "loc_pier",
+                    "name": "沉船坞",
+                    "location_type": "港口",
+                    "strategic_value": "钟楼停电后唯一的备用电源，隔着一条铁桥",
+                    "connected_location_ids": ["loc_clocktower"],
+                },
             ],
             "items": [],
             "rules": [],
             "power_systems": [],
-            "factions": [],
+            "factions": [
+                {
+                    # 影子上的位接口：inactive，当前阻力倒下后从这里派生新压力。
+                    "faction_id": "fac_fog_tide",
+                    "name": "潮汐议会",
+                    "faction_type": "教会",
+                    "purpose": "每晚按配额收割黑雾，钟楼的钟声只是它们留下的乐子",
+                    "narrative_value": "钟声一旦停三天，议会就会派人下来查账，届时真正的阻力到场",
+                    "base_location_id": None,
+                    "stage": "inactive",
+                }
+            ],
             "relationships": [],
             "mysteries": [],
-            "not_applicable_modules": ["items", "factions", "relationships"],
+            "not_applicable_modules": ["items", "relationships"],
         },
         "genesis": {
             "world_conditions": [

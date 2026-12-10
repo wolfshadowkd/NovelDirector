@@ -90,7 +90,13 @@ fi
 echo ""
 echo "🚀 启动开发服务："
 echo "   - 后端 API: http://127.0.0.1:8000 (文档: http://127.0.0.1:8000/docs)"
-echo "   - 前端页面: http://127.0.0.1:5173"
+# 前端实际地址以 vite 启动日志为准：不带 --host 时只监听 localhost，
+# 带 --host 时会多打印局域网地址。这里不写死，避免提示与真实监听不符。
+if printf '%s\n' "$@" | grep -q -- '--host'; then
+  echo "   - 前端页面: http://localhost:5173（已开放局域网，局域网地址见下方 vite 日志）"
+else
+  echo "   - 前端页面: http://localhost:5173（仅本机；要开放局域网请用 npm run dev -- --host）"
+fi
 echo "按 Ctrl+C 可同时停止前后端服务。"
 echo ""
 
@@ -108,6 +114,14 @@ trap cleanup SIGINT SIGTERM EXIT
 (cd backend && .venv/bin/uvicorn app.main:app --reload --host 127.0.0.1 --port 8000) &
 
 # 启动前端
-(cd frontend && npm run dev) &
+#
+# 参数必须原样转发给 vite：`npm run dev` 在这个仓库里执行的是 `bash dev.sh`，
+# 而不是 `vite`。不转发的话，`npm run dev -- --host` 里的 `--host` 只会挂到
+# 末尾的 `wait` 上——脚本照旧起一个只绑回环地址的 vite，日志里也照样提示
+# 「use --host to expose」，作者会以为参数没生效。
+#
+# 默认行为保持不变：不带参数时只监听本机。只有显式传 `--host`（或 `--open` 等
+# vite 自带参数）才把端口开给局域网——公开 Wi-Fi 下这是有风险的，必须有意识地开。
+(cd frontend && npm run dev -- "$@") &
 
 wait

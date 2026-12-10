@@ -70,6 +70,13 @@ class WorldSnapshotCore(BaseModel):
     knowledge_states: dict[str, CharacterKnowledgeState] = Field(default_factory=dict)      # key = character_id
     faction_states: dict[str, dict[str, Any]] = Field(default_factory=dict)
     active_pressures: list[str] = Field(default_factory=list)
+    #: 已被击败 / 甩掉、不再作为主对手登场的实体 id。
+    #:
+    #: 压力层据此激活它登记过的 `aftermath_hook`，并在挑主对手时跳过它。
+    #: 人物本身仍留在 Bible 与正典里（尸体可以被提及），只是不能再上场。
+    defeated_character_ids: list[str] = Field(default_factory=list)
+    #: 当前生效的余波压力（来自某个已下线对手的 aftermath_hook），与新压力同源。
+    aftermath_pressures: list[str] = Field(default_factory=list)
     world_flags: dict[str, Any] = Field(default_factory=dict)  # 如规则例外标记、时间重置次数等
 
 

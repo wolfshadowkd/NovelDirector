@@ -89,11 +89,21 @@ def test_system_prompt_has_no_thinking_directive():
 
 
 def test_system_prompt_covers_every_blocking_criterion():
-    """五类硬伤一条都不能少，否则模型只挑好抓的报。"""
-    for phrase in ("违背用户意象或基调", "跨字段自相矛盾", "核心机制无正反馈", "体量不匹配", "占位符"):
+    """六类硬伤一条都不能少，否则模型只挑好抓的报。"""
+    for phrase in (
+        "违背用户意象或基调",
+        "跨字段自相矛盾",
+        "核心机制无正反馈",
+        "体量不匹配",
+        "越权命名",
+        "占位符",
+    ):
         assert phrase in KERNEL_AUDIT_SYSTEM
     # 兜底规则：有硬冲突就必须 passed=false
     assert "blocking_conflicts 非空，passed 必须为 false" in KERNEL_AUDIT_SYSTEM
+    # 留白合法：null + 已登记原因不能被当成「结局含糊」
+    assert "属于合法留白，不报任何问题" in KERNEL_AUDIT_SYSTEM
+    assert "同时给出多个互斥落点" in KERNEL_AUDIT_SYSTEM
 
 
 @pytest.mark.asyncio
