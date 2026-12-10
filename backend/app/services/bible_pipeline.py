@@ -37,6 +37,11 @@ from app.schemas.bible_v3 import (
 )
 from app.schemas.creative_config import STORY_SCALE_LABEL
 from app.services import bible_store
+from app.services.bible_ids import (
+    ID_CONVENTION_RULE,
+    canonicalize_pack,
+    canonicalize_wave,
+)
 from app.services.bible_spec import (
     build_blueprint_schema,
     build_expansion_schema,
@@ -286,7 +291,8 @@ BLUEPRINT_SYSTEM = """你是商业网络小说创作系统的核心设定骨架�
    - power_systems（若启用）：必须同时写清 benefits_or_uses（主角可主动利用的优势与爽点）与 limitations_and_costs（使用代价或触发限制），严禁写成纯负反馈机制。
    - mysteries：truth_summary 必须给出具备反转张力或深层因果的真实答案（严禁同义反复复述问题）。仅 reveal_stage 为 late 或 climax 时可暂填 null，并必须填写 decision_deadline_chapter。
 4. 跨实体引用严谨：
-   - 所有实体 ID 在全局内唯一且稳定（如 world_01, rule_01, sys_01, char_protagonist, fac_01, loc_01, item_01, rel_01, mys_01）。
+   - 所有实体 ID 在全局内唯一且稳定。{id_convention}
+   - 前缀之后的部分用名称拼音或英文短语（如 char_xuwen、loc_night_shop），不要用 char_01 这种序号——序号在重写时会错位到别人身上。
    - relationships 中的 party_a_id / party_b_id、factions 中的 base_location_id 必须严格引用本骨架内已声明的合法 ID。
 5. 世界四字段各司其职（严禁互相复制，四段内容必须能回答四个不同问题）：
    - core_premise：这个世界的底层运转逻辑与最核心矛盾，高度概括，不铺陈历史。
@@ -332,7 +338,8 @@ def build_blueprint_prompt(ctx: BibleContext) -> str:
 def blueprint_system_prompt() -> str:
     schema = build_blueprint_schema()
     return BLUEPRINT_SYSTEM.format(
-        blueprint_json_schema=json.dumps(schema, ensure_ascii=False, indent=2)
+        blueprint_json_schema=json.dumps(schema, ensure_ascii=False, indent=2),
+        id_convention=ID_CONVENTION_RULE,
     )
 
 
@@ -408,8 +415,9 @@ _OPENING_PACK_RULES = """你是商业网络小说创作系统的开局包设计�
      名称、它怎么管着当前阻力（purpose）、以及当前阻力倒下后它会怎么反应（narrative_value）。
      这条记录就是后续阻力的来源——阻力消失时从它派生出新的下位阻力，或让它亲自下场。
    - 其余暂不需要的模块返回 []，并在 not_applicable_modules 里声明。
-6. ID 规则：所有业务 ID 在整份输出内唯一、稳定；relationships 只能引用本轮人物，
-   factions.base_location_id 只能引用本轮地点。
+6. ID 规则：所有业务 ID 在整份输出内唯一、稳定。@ID_CONVENTION@
+   前缀之后用名称拼音或英文短语（char_xuwen、loc_night_shop），不要用 char_01 这类序号；
+   relationships 只能引用本轮人物，factions.base_location_id 只能引用本轮地点。
 7. 禁止占位符：不得输出「未知 / 未定 / 待补充 / 暂无」之类的内容；写不出就不写这一条（inactive 实体可以少写字段，但不能写占位符）。
 
 ## 第二部分：Genesis t=0（genesis）
@@ -465,7 +473,9 @@ def opening_pack_system_prompt() -> str:
     genesis_schema = GenesisLLMOutput.model_json_schema(ref_template="#/$defs/{model}")
     return "\n\n".join(
         [
-            _OPENING_PACK_RULES,
+            # 规则里留了 `@ID_CONVENTION@` 标记而不是 format 占位：这段文字本身
+            # 带 JSON 示例的大括号，走 format 会被当成字段名。
+            _OPENING_PACK_RULES.replace("@ID_CONVENTION@", ID_CONVENTION_RULE),
             "## Bible 骨架 JSON Schema\n"
             + json.dumps(build_blueprint_schema(), ensure_ascii=False, indent=2),
             "## Genesis JSON Schema\n"
@@ -811,7 +821,11 @@ async def _ask_blueprint(
         max_tokens=8192,
         prompt_version="v6-blueprint",
     )
-    return _payload(res)
+    payload = _payload(res)
+    # 模型偶尔会把 char_ 缩成 ch_；不收敛的话同一个角色在两次生成之间换主键，
+    # 指向旧 ID 的契约与架构就静默悬空了。
+    canonicalize_pack(payload)
+    return payload
 
 
 async def run_blueprint(
@@ -1168,6 +1182,12 @@ async def _apply_new_entities(
     if not mapping:
         return []
 
+    # 新增实体同样走一遍前缀归一化：这里若放过 `ch_xxx`，下一次扩写引用的
+    # 就是它，等于在 Bible 里埋了一个与骨架不同命名体系的角色。
+    id_fixes = canonicalize_wave(WAVE_CREATION_BLOCKS.get(wave) or {}, payload)
+    if id_fixes:
+        logger.info("bible_pipeline: %s 新增实体 ID 已归一化：%s", wave, id_fixes[:6])
+
     # 用最新的聚合：同一批里前面已经 upsert 过字段，旧 `bible` 的 ID 集合可能过期。
     fresh = await bible_store.get_bible_by_id(session, bible_id)
     if fresh is not None:
@@ -1435,6 +1455,11 @@ async def generate_opening_pack(
         schema_validator=_validate_opening_pack,
     )
     payload = _payload(res)
+    # Bible 与 Genesis 在同一包里，ID 归一化必须**在拆分之前**做一次：先拆再改
+    # 就会出现「骨架叫 char_xuwen、初始状态还引用 ch_xuwen」的错位。
+    id_fixes = canonicalize_pack(payload)
+    if id_fixes:
+        logger.info("bible_pipeline: 开局包 ID 已归一化：%s", id_fixes[:6])
     bible_payload = payload.get("bible") if isinstance(payload.get("bible"), dict) else {}
     genesis_payload = payload.get("genesis") if isinstance(payload.get("genesis"), dict) else {}
 
