@@ -174,28 +174,24 @@ DIRECTOR_SYSTEM_PROMPT = """你是商业网文共创系统的场景导演节点�
 }"""
 
 
-def _chapter_range_bounds(raw: str) -> tuple[int, int] | None:
-    """从 "1-3" / "第4~10章" / "1—3" 这类写法里取出章节区间。"""
-    nums = [int(n) for n in re.findall(r"\d+", raw or "")]
-    if len(nums) < 2:
-        return None
-    return nums[0], nums[-1]
-
-
 def resolve_active_arc(
     architecture: dict[str, Any] | None,
     chapter_no: int,
     chapter_blueprint: ChapterBlueprint | dict[str, Any] | None = None,
     target_arc_id: str | None = None,
 ) -> dict[str, Any] | None:
-    """找出当前章节所属的 story_arc。
+    """找出当前这一幕（story_arcs 里 `current=true` 的那一条）。
+
+    幕不再带章节区间：它是「满足退出条件才算走完」，不是「第 1–3 章」。所以
+    只能按显式 id 或 `current` 标记来找，**不能**再按章号反查——按章号反查
+    等于承认预设的章数，而那正是要拆掉的东西。
 
     优先级：显式 target_arc_id → chapter_blueprint 里带的 target_arc_id →
-    章节号落在 estimated_chapter_range 内 → 全书只有一个 arc 时直接用它。
+    `current=true` 的那一幕 → `order_hint` 最小的那一幕。
 
-    这个函数存在的理由：Director 之前只拿到 threads / foreshadows / clock，
-    拿不到「这一章在整条弧里要往哪走」，于是三案容易在局部很好看、整体漂移。
+    `chapter_no` 保留在签名里只为兼容调用方；它不再参与选择。
     """
+    del chapter_no
     arcs = list((architecture or {}).get("story_arcs") or [])
     if not arcs:
         return None
@@ -217,65 +213,79 @@ def resolve_active_arc(
                 return arc
 
     for arc in normalized:
-        bounds = _chapter_range_bounds(str(arc.get("estimated_chapter_range") or ""))
-        if bounds and bounds[0] <= chapter_no <= bounds[1]:
+        if arc.get("current"):
             return arc
 
     if len(normalized) == 1:
         return normalized[0]
-    return None
+    return min(
+        normalized,
+        key=lambda arc: (int(arc.get("order_hint") or 0), str(arc.get("arc_id") or "")),
+    )
 
 
 def build_arc_gravity_block(
     arc: dict[str, Any] | None,
     *,
-    volume_arcs: list[dict[str, Any]] | None = None,
+    sibling_arcs: list[dict[str, Any]] | None = None,
 ) -> str:
-    """把单元级目标渲染成一段「叙事引力」。
+    """把当前幕渲染成一段「叙事引力」。
 
-    刻意只给方向、不给情节：具体场景仍由导演台设计，这里只回答
-    「这一章为什么必须存在」「什么冲突在推着它走」「单元收束时世界必须变成什么样」。
+    刻意只给局面、不给情节：
+    - arc_goal 是这一幕要打通的局部局面；
+    - entry_leverage 是此刻在场、可用的客观条件——**怎么用**留给用户；
+    - exit_conditions 是**状态级**的结束条件，不是章数。
 
-    `volume_arcs` 是同一卷内的全部单元（按章节区间排序）。给出来时多一句
-    「本卷第 K/M 个单元」——这句话让模型知道还有几个单元要走，不会把本卷的
-    收束戏提前演完（提前演完 = 后面几个单元无事可做）。
+    读起来像「你要解决什么问题」，而不是「你该怎么打这一场」。
+
+    `sibling_arcs` 是其余幕（按 order_hint 排序）。给出来时多一句「后面还有
+    K 幕」——这句话让模型知道不会从来没有后续，不会把后续幕的收束提前演完。
     """
     if not arc:
         return ""
     arc_id = arc.get("arc_id") or "?"
     arc_name = arc.get("arc_name") or ""
-    rng = arc.get("estimated_chapter_range") or ""
-    volume_no = arc.get("volume_no") or 1
     goal = (arc.get("arc_goal") or "").strip()
     tension = (arc.get("central_tension") or "").strip()
+    leverage = [
+        str(item).strip() for item in (arc.get("entry_leverage") or []) if str(item).strip()
+    ]
+    exit_conditions = [
+        str(item).strip()
+        for item in (arc.get("exit_conditions") or [])
+        if str(item).strip()
+    ]
     exit_shift = (arc.get("exit_state_shift") or "").strip()
     relief = (arc.get("tone_and_relief_beat") or "").strip()
-    if not (goal or tension or exit_shift):
+    if not (goal or tension or exit_shift or exit_conditions):
         return ""
 
-    position = ""
-    siblings = volume_arcs or []
-    if len(siblings) > 1:
-        ids = [s.get("arc_id") for s in siblings]
-        if arc_id in ids:
-            position = f"，本卷第 {ids.index(arc_id) + 1}/{len(ids)} 个单元"
+    later = [s for s in (sibling_arcs or [])]
+    position = f"，后面还有 {len(later)} 幕" if later else ""
 
     lines = [
-        "## 叙事引力（本单元的方向，不是情节清单）",
-        f"- 所属单元：第 {volume_no} 卷 · {arc_id}「{arc_name}」（章节区间 {rng}{position}）",
+        "## 叙事引力（当前这一幕的局面，不是情节清单）",
+        f"- 当前幕：{arc_id}「{arc_name}」（顺序 {arc.get('order_hint', '?')}{position}）",
     ]
     if goal:
-        lines.append(f"- 单元目标（arc_goal）：{goal}")
+        lines.append(f"- 这一幕要打通：{goal}")
     if tension:
-        lines.append(f"- 核心张力（central_tension）：{tension}")
+        lines.append(f"- 核心张力：{tension}")
+    if leverage:
+        lines.append(
+            "- 此刻在场的客观条件（怎么用由作者决定，不是剧本）：" + "；".join(leverage)
+        )
+    if exit_conditions:
+        lines.append("- 幕的退出条件（满足任意一条，这一幕就结束）：" + "；".join(exit_conditions))
     if exit_shift:
-        lines.append(f"- 单元收束时应发生的变化（exit_state_shift）：{exit_shift}")
+        lines.append(f"- 幕结束时世界应发生的位移：{exit_shift}")
     if relief:
-        lines.append(f"- 单元基调与调剂节拍：{relief}")
+        lines.append(f"- 基调与调剂节拍：{relief}")
     lines.append(
-        "- 使用约束：三个方案都必须让本章向「单元目标」实质推进一步；"
+        "- 使用约束：三个方案都必须让局面朝「这一幕要打通」实质推进一步；"
         "不得另起与「核心张力」无关的新主线或新反派；"
-        "在到达单元收束之前，不得提前兑现「单元收束时应发生的变化」。"
+        "在满足退出条件之前，不得提前兑现「幕结束时世界应发生的位移」。"
+        "但**怎么推进、先碰哪一块**由作者选，不要假定某一条解法是对的。"
     )
     return "\n".join(lines)
 
@@ -298,6 +308,8 @@ def build_director_user_prompt(
     target_arc_id: str | None = None,
     chapter_pressure: ChapterPressure | None = None,
     strategy_block: str = "",
+    #: 节奏温控块（见 `services/rhythm.py`）。为空时整段不出现。
+    rhythm_block: str = "",
     sandbox: Any = None,
 ) -> str:
     """构建 Director v3.0 User Prompt
@@ -464,17 +476,19 @@ def build_director_user_prompt(
     arc_block = ""
     active_arc = resolve_active_arc(architecture, chapter_no, cb_dict, target_arc_id)
     if active_arc:
-        same_volume = [
+        later_arcs = [
             a
             for a in (architecture or {}).get("story_arcs", [])
             if isinstance(a, dict)
-            and (a.get("volume_no") or 1) == (active_arc.get("volume_no") or 1)
+            and a.get("arc_id")
+            and a.get("arc_id") != active_arc.get("arc_id")
         ]
-        arc_block = build_arc_gravity_block(active_arc, volume_arcs=same_volume)
+        arc_block = build_arc_gravity_block(active_arc, sibling_arcs=later_arcs)
 
     sandbox_block = _sandbox_block(sandbox)
 
-    return f"""{arc_block + chr(10) + chr(10) if arc_block else ""}{(strategy_block.strip() + chr(10) + chr(10)) if strategy_block.strip() else ""}{sandbox_block}## 回合调度坐标
+    rhythm_section = (rhythm_block.strip() + chr(10) + chr(10)) if rhythm_block.strip() else ""
+    return f"""{arc_block + chr(10) + chr(10) if arc_block else ""}{(strategy_block.strip() + chr(10) + chr(10)) if strategy_block.strip() else ""}{rhythm_section}{sandbox_block}## 回合调度坐标
 - 当前进度：第 {chapter_no} 章《{chapter_title}》 | Turn {current_turn} / {estimated_turns}
 - 本章自由发挥空间：{freedom_space}
 - 本章预期钩子：{render_inline(exit_hook)}
@@ -777,6 +791,8 @@ async def generate_director_options_v3(
     strategy_block: str = "",
     convergence: ConvergenceState | None = None,
     sandbox: Any = None,
+    #: 节奏温控块（见 `services/rhythm.py`）。传空串等同于没有节奏提示。
+    rhythm_block: str = "",
 ) -> DirectorOptionsOutputV3:
     """生成 Director v3.0 三大差异化推进方案。
 
@@ -803,6 +819,7 @@ async def generate_director_options_v3(
         target_arc_id=target_arc_id,
         chapter_pressure=chapter_pressure,
         strategy_block=strategy_block,
+        rhythm_block=rhythm_block,
         sandbox=sandbox,
     )
 

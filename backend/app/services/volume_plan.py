@@ -135,23 +135,22 @@ def build_volume_plan_prompt(
         clock = architecture.get("world_escalation_clock") or []
         ending = architecture.get("ending_requirements") or {}
 
-    # 只有架构真的分过卷，才把 volume_no 写进弧清单——否则它会把模型锚死在 1 卷。
-    numbers = {int(a.get("volume_no") or 1) for a in arcs}
-    show_vol = len(numbers) > 1
-
     arc_lines = []
     for arc in arcs:
-        vol_tag = f"（架构里标为第 {arc.get('volume_no', 1)} 卷）" if show_vol else ""
+        current_tag = "（当前幕）" if arc.get("current") else ""
         arc_lines.append(
-            "- {aid}{vol_tag}｜{name}｜章节区间 {rng}\n"
-            "    目标：{goal}\n    张力：{tension}\n    收束：{exit}".format(
+            "- {aid}{current_tag}｜{name}｜顺序 {order}\n"
+            "    目标：{goal}\n    张力：{tension}\n    可用条件：{leverage}\n"
+            "    退出条件：{exit}\n    收束：{shift}".format(
                 aid=arc.get("arc_id", "?"),
-                vol_tag=vol_tag,
+                current_tag=current_tag,
                 name=arc.get("arc_name", ""),
-                rng=arc.get("estimated_chapter_range", ""),
+                order=arc.get("order_hint", "?"),
                 goal=arc.get("arc_goal", ""),
                 tension=arc.get("central_tension", ""),
-                exit=arc.get("exit_state_shift", ""),
+                leverage="；".join(arc.get("entry_leverage") or []),
+                exit="；".join(arc.get("exit_conditions") or []),
+                shift=arc.get("exit_state_shift", ""),
             )
         )
 
@@ -169,19 +168,14 @@ def build_volume_plan_prompt(
         "long_50w_plus": "长篇连载：4~8 卷",
     }.get(story_scale, "长篇连载：4~8 卷")
 
-    # 架构里的 `volume_no` 可能全是默认值 1（模型的占位输出）。如果不点破，
-    # 卷规划会老老实实照抄「全书一卷」——实测过一次：50 万字被规划成
-    # 1 卷 1-250 章，卷目标直接写成了全书结局。这里显式区分「有意义的分卷」
-    # 与「占位默认值」。
-    volume_numbers = {int(a.get("volume_no") or 1) for a in arcs}
-    placeholder_note = ""
-    if len(volume_numbers) <= 1:
-        placeholder_note = (
-            "\n## ⚠ 关于架构里的 volume_no\n"
-            "架构里所有单元弧的 `volume_no` 都是 1——那是规划架构时的**占位默认值**，"
-            "不代表全书只有一卷。请按上面的体量档位与弧的规模**重新划分卷**，"
-            "把弧分配到各卷；不要因为架构写了 1 就只输出 1 卷。\n"
-        )
+    # 架构现在只给幕的先后（order_hint），不再给卷号；卷的划分完全由这里决定。
+    # 必须点破，否则卷规划会照抄「全书一卷」——实测过一次：50 万字被规划成
+    # 1 卷 1-250 章，卷目标直接写成了全书结局。
+    placeholder_note = (
+        "\n## ⚠ 关于分卷\n"
+        "架构只给幕的先后顺序（没有卷号）。请按上面的体量档位与幕的规模**自行划分卷**，"
+        "把幕按顺序分配到各卷；不要输出 1 卷装下全书。\n"
+    )
 
     user_prompt = f"""## 全书体量
 - 档位：{story_scale}（建议 {scale_hint}）
@@ -190,9 +184,9 @@ def build_volume_plan_prompt(
 
 ## 全书战略（已确认，不可改）
 - 核心戏剧问题：{(spine or {}).get("central_dramatic_question", {}).get("content") if isinstance((spine or {}).get("central_dramatic_question"), dict) else (spine or {}).get("central_dramatic_question") or "（未定）"}
-- 因果链：{_dump((spine or {}).get("core_causal_chain") or [])}
+- 类型杠杆（每一环是「规则 → 另一种读法 → 可达反制层级」）：{_dump((spine or {}).get("core_causal_chain") or [])}
 
-## 单元剧情弧（必须全部分配到卷）
+## 幕清单（按顺序全部分配到卷；标注了「当前幕」的是眼下正在演的那一幕）
 {chr(10).join(arc_lines) if arc_lines else "（架构里还没有 story_arcs，请按因果链自行划分 2~4 个阶段作为弧的替身）"}
 
 ## 外部压力升级时钟
@@ -281,33 +275,46 @@ def _numbers(text: str) -> list[str]:
 
 
 def _backfill_stub_arcs(doc: VolumePlanDocument, architecture: Any) -> VolumePlanDocument:
-    """用架构里的章节区间给每根骨架定弧，不信模型自报的 `arc_id`。
+    """给没分到幕的骨架补一个最可能的归属。
 
-    真实输出里模型经常把 `arc_id` 写成 null——于是骨架与弧脱钩，
-    下游（导演台按章取弧引力、按弧查伏笔窗口）全都拿不到东西。
-    弧的 `estimated_chapter_range` 是架构确认过的、且首尾相接铺满章节空间，
-    按章号反查比让模型复述一遍可靠得多。
+    幕已不再携带章节区间，「按章号反查」不再可行。改按**卷内顺序**推：每一卷
+    的骨架依次归属该卷登记的幕，同一幕至少吸收 `soft_span.min_chapters`
+    章（没有 soft_span 时按 3 章），骨架多于幕时多出来的归最后一幕。
+    只在模型没写 `arc_id` 时补，不覆盖模型给出的判断。
     """
-    ranges: list[tuple[int, int, str]] = []
-    for arc in _arcs(architecture):
-        bounds = _numbers(str(arc.get("estimated_chapter_range") or ""))
-        if len(bounds) >= 2 and arc.get("arc_id"):
-            ranges.append((int(bounds[0]), int(bounds[-1]), str(arc["arc_id"])))
-    if not ranges:
+    arcs = _arcs(architecture)
+    if not arcs:
         return doc
-
-    for stub in doc.volume_one_chapters:
-        for start, end, arc_id in ranges:
-            if start <= stub.chapter_no <= end:
-                if stub.arc_id != arc_id:
-                    logger.info(
-                        "volume_plan: 第 %s 章的 arc_id 由 %r 校正为 %s（按架构章节区间）",
-                        stub.chapter_no,
-                        stub.arc_id,
-                        arc_id,
-                    )
-                    stub.arc_id = arc_id
-                break
+    by_id = {str(arc.get("arc_id")): arc for arc in arcs if arc.get("arc_id")}
+    # 只看第一卷：`volume_one_chapters` 里只有第一卷的骨架，拿第二卷的弧去补
+    # 会补出「第 4 章写着 arc_03」这种错位。
+    target_volumes = [doc.volumes[0]] if doc.volumes else []
+    for vol in target_volumes:
+        vol_arcs = [by_id[aid] for aid in vol.arc_ids if aid in by_id]
+        stubs = [s for s in doc.volume_one_chapters if not s.arc_id]
+        if not vol_arcs or not stubs:
+            continue
+        cursor = 0
+        for stub in stubs:
+            arc = vol_arcs[min(cursor, len(vol_arcs) - 1)]
+            stub.arc_id = str(arc.get("arc_id") or "")
+            span = arc.get("soft_span") or {}
+            min_chapters = 0
+            if isinstance(span, dict):
+                try:
+                    min_chapters = max(1, int(span.get("min_chapters") or 0))
+                except (TypeError, ValueError):
+                    min_chapters = 0
+            min_chapters = min_chapters or 3
+            taken = sum(1 for s in stubs if s.arc_id == arc.get("arc_id"))
+            if taken >= min_chapters:
+                cursor = min(cursor + 1, len(vol_arcs) - 1)
+            if stub.arc_id:
+                logger.info(
+                    "volume_plan: 第 %s 章的 arc_id 由空补为 %s（按卷内顺序）",
+                    stub.chapter_no,
+                    stub.arc_id,
+                )
     return doc
 
 
@@ -322,11 +329,8 @@ def _fallback_volume_plan(
     作者至少能看到弧是怎么分组的，再决定要不要重试。
     """
     arcs = _arcs(architecture)
-    grouped: dict[int, list[dict[str, Any]]] = {}
-    for arc in arcs:
-        grouped.setdefault(int(arc.get("volume_no") or 1), []).append(arc)
-    if not grouped:
-        grouped = {1: []}
+    # 幕已不带卷号：兜底只分一卷，把所有幕按顺序放进去，由作者再决定拆不拆。
+    grouped: dict[int, list[dict[str, Any]]] = {1: list(arcs)}
 
     volumes: list[VolumePlanItem] = []
     for idx, vol_no in enumerate(sorted(grouped), start=1):
@@ -345,7 +349,7 @@ def _fallback_volume_plan(
                 goal=(goal or "推进主线，完成本阶段目标")[:300],
                 central_conflict=(tension or "外部压力与内部代价的拉扯")[:300],
                 arc_ids=[str(a.get("arc_id")) for a in items if a.get("arc_id")],
-                chapter_range=str(items[0].get("estimated_chapter_range", "")) if items else "",
+                chapter_range="",
                 exit_state=(exit_state or "")[:300],
             )
         )

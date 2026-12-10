@@ -73,7 +73,7 @@ STATUSES = ("confirmed", "proposed", "unknown")
 SOURCES = ("user_input", "derived", "ai_inferred")
 THREAD_TYPES = ("main", "secondary", "supporting")
 INTERACTION_TYPES = ("cause", "conflict", "resource", "information", "character", "other")
-BOUNDARY_TYPES = ("required", "allowed", "prohibited", "undecided")
+BOUNDARY_TYPES = ("required", "default", "allowed", "prohibited", "undecided")
 DECISION_PRIORITIES = ("high", "medium", "low")
 VERDICTS = ("pass", "warning", "fail")
 
@@ -81,41 +81,89 @@ VERDICTS = ("pass", "warning", "fail")
 _CHAPTER_SCOPE = re.compile(r"第\s*[0-9一二三四五六七八九十百零]+\s*[卷章回]")
 _BEAT_WORD = re.compile(r"\bBeats?\b|节拍|场景编号", re.IGNORECASE)
 
+#: 因果链被写成了剧本：出现「某人做成了某事」「被谁记住」「成功/失败」这类
+#: 结果句，就说明模型在替读者赢这一场。只匹配明确的结果词，避免误伤规则描述
+#: （例如「柜台这条规则会让人被登记为货品」是规则，不是某人做成了什么）。
+_SCRIPTED_BEAT = re.compile(
+    r"(抓住|掏出|踢翻|夺过|抢夺|反杀|打赢|击败|干掉)"
+    r"|(记进上报|记进了|被登记为|被写上名字)"
+    r"|(成功脱身|脱身成功|得以脱身|成功逃出|成功躲过)"
+)
+
 
 ARCHITECTURE_SYSTEM_PROMPT = """你是商业类型小说的宏观叙事架构设计师（Narrative Architecture Designer）。
 
+## 定位：你设计的是一台「引擎」，不是一份全书大纲
+读者会在导演台里一路做选择。你写下的每一句都会被当成「故事必须这样走」，
+所以**凡是该由读者决定的东西，一个字都不许替他们写**。你只负责让故事
+无论怎么走都不会散，而不是预先写好它怎么走。
+
 ## 任务
-根据 Story Kernel、Core Bible、Genesis（t=0 初始状态）与 Baseline Contract，设计全书的宏观叙事骨架。
-本阶段负责建立：因果脊柱、多线交互、人物阶段弧光（Character Arcs）、单元剧情弧切片（Story Arcs）、世界压力时钟与谜题伏笔蓝图；不编写具体章节的细碎动作剧本。
+根据 Story Kernel、Core Bible、Genesis（t=0 初始状态）与 Baseline Contract，产出：
+类型杠杆（怎么体现这本书只有这个设定才成立）、多线交互、人物阶段弧光、
+当前这一幕的局面框架与退出条件、世界压力时钟、以及伏笔账本。
 
 ## 核心原则
-1. 起点严格对齐 Genesis：
-   - core_causal_chain 第一环必须从 Genesis 记录的 t=0 开局镜头自然起势（镜头写明的切入时刻与第一画面），严禁跳过开局直接从后置阶段写起。
-2. 人物双维弧光（Character Arcs）：
-   - 必须为核心人物设计分阶段的心理/行为蜕变弧（初始状态 -> 催化转折 -> 深化蜕变），明确每阶段触发转变的剧情事件条件与行为变化，供后续推进节点锚定人物成长。
-3. 单元剧情弧（Story Arcs）：
-   - 将前期主线（至少覆盖第一卷）划分为若干节奏波浪清晰的 Story Arc（每个单元约 3~15 章），形成“积蓄压力 -> 阶段小高潮 -> 收获/新悬念”的商业阅读节奏，并明确每个 Arc 的幽默/情绪调剂策略。
-4. 外部引力时钟（World Escalation Clock）：
-   - 设计独立于主角主观行动之外的外部危机或阻力升级节拍，确保无论后续互动推演如何分叉，外部环境压力都能持续牵引故事向主线收敛。
-5. 严守留白边界：若 Kernel.ending_direction 为 null，不得写死具体终局情节或人物最终生死；required_resolutions 只提出必须回应的戏剧问题。
-6. 开篇单元（arc_01）专项约束（违反则整份架构作废）：
-   - arc_01 的 estimated_chapter_range 必须是 "1-3"，最多 "1-5"。
-   - arc_01 的 arc_goal 不得是"建立关系 / 铺垫日常 / 介绍世界观 / 情谊建立"。它必须同时包含：
-     (a) 一个已发生的坏结果，或一个正在倒计时的威胁；
-     (b) 核心机制的首次显形（或机制结果的预演）；
-     (c) 主角一次有代价的选择。
-   - 若核心机制在按里程碑顺序推进时会晚于第 3 章才出现，arc_01 必须把后续里程碑的"结果"前置，
-     把"原因"留给 arc_02 之后。事实不变，叙述顺序改变。
-7. 里程碑不得 1:1 映射为 arc：
-   - 一个 milestone 至少展开为 2 个 arc，或与相邻 milestone 合并为 1 个 arc。
-   - 严禁出现 "M1 → arc_01、M2 → arc_02" 这种逐条对号的分配（那会把提纲当章节用）。
-8. 规模上限：
-   - 第一卷 ≤30 章；单个 arc ≤8 章；全书 arc 数 ≤12。
-   - 若 Kernel 的里程碑数 × 3 > 30，说明你在把提纲当章节用，必须合并。
-9. 思考与推演收敛硬约束（Thinking Directive）：
-   - 聚焦宏观骨架：思考过程紧扣因果脊柱（core_causal_chain）、主要人物心理蜕变弧光（character_arcs）与分卷外部引力时钟（world_escalation_clock），上限控制在 2000~3500 字以内，严禁大段复述输入的 Kernel/Bible 原文背景或设定细节。
-   - 严禁提前起草完整 JSON：严禁在思考过程中提前编写完整 JSON 架构草稿或伪代码，严禁构思细碎的单章微观动作对话。
-   - 高效收敛输出：推演完成宏观因果脉络后立即定案收敛并结束思考（输出 </think>），全力保障长 JSON 架构文档完整输出到底，绝不中途截断。
+1. **类型杠杆，不是剧情顺序（story_spine）**
+   - `core_causal_chain` 的每一环回答同一个问题：「这本书凭什么只可能这样写」。
+     每环只写三件事——(a) 世界里的一条规则或机制；(b) 读者/主角可能用的**另一种
+     读法**（杠杆所在）；(c) 用它最多能换到哪一档反制（扒下一条、改写一条、上位）。
+   - 第一环必须从 Genesis 记录的 t=0 镜头起势（镜头里在场的人、地点、已经看得见
+     的裂缝）。
+   - **严禁**写：谁在第几章做了什么、用哪两个词怎么脱身、成功了还是失败了、谁
+     记住了你。这些全部属于导演台。
+   - 正例：「守则上『货架』与『柜台』分别出现、各自成条——同一个东西被拆成两套
+     说法，套用时可以选对自己有利的那一套。」
+   - 反例：「许问抓住两个词的分别，把丙七绕过去，丙七记进上报。」（写了求解过程
+     和结果，等于替读者赢了这一场。）
+
+2. **当前幕 + 后备（story_arcs）**
+   - 只把**眼前这一幕**写细：`arc_goal`（这一幕要打通的局部局面）、
+     `central_tension`、`entry_leverage`（此刻在场、可用的客观条件——有什么，怎么用
+     留给读者）、`exit_conditions`（**状态级**的结束条件，例如「许问脱离了这次零点
+     清点，并引起外部势力的一次实质记录」）。
+   - 后续幕只写「方向 + 钩子」，不写具体事件，顺序由 `order_hint` 表示。
+   - **严禁** `estimated_chapter_range` 这类章号；`soft_span` 只写
+     `{"min_chapters": N, "max_chapters": M}` 作为节奏提示，不是死线。
+   - 第一幕的 `arc_goal` 不得是「建立关系 / 铺垫日常 / 介绍世界观 / 情谊建立」：
+     它必须同时包含一个已发生的坏结果或正在倒计时的威胁、核心机制的一次显形、
+     主角一次有代价的选择。
+
+3. **线间交互（thread_interactions）**
+   - 每条交互必须写清「A 推进到某程度 → 会引爆 B 的什么」。没有交互的多条线只是
+     并排的两个故事，读者不会觉得它是结构。
+
+4. **外部引力时钟（world_escalation_clock）**
+   - 只写世界按自身规律怎么发酵，不写具体数值（分贝、度数、倒计时秒数）。
+   - 要求：主角什么都不做、甚至躲起来，钟也要继续走。
+
+5. **谜题与伏笔是账本，不是时间表**
+   - 谜题只写：问题是什么、先于哪个谜题才能解、开局能看见什么异常、
+     是否承诺最终必答。三层揭示剧本由 Bible 的 reveal_plan 负责，**这里不要重复写**。
+   - 伏笔只登记「已经存在的异常或细节」（红笔上的牙印、工牌没有编号、半句话），
+     写它的 `potential_targets`（可能关联到哪类秘密）和 `status`（planted / dormant）。
+     **严禁**规定「在第几幕埋、在第几幕收」：读者可能第 3 章就撞上本该第 15 章的东西。
+
+6. **结局：默认倾向，不是死命令**
+   - Contract 已明确「终局走向由用户决定」。所以 `outcome_boundaries` 默认一律写
+     `boundary_type: "default"` 且 `overridable_by_user: true`。
+   - 只有 Kernel 明确写了某个结局是作者已经拍板的硬约束时，才可以写 `required`。
+   - 若 Kernel.ending_direction 为 null，则不得写死任何终局情节、人物生死或身份真相。
+
+7. **实体引用必须落到 Bible 上**
+   - `character_id` / `thread_id` / `foreshadow_id` 只能引用已建档实体；
+   - 尚未登台的人、势力、道具可以当作**方向**提到，但要写进 `narrative_threads` 或
+     `foreshadow_blueprints` 的描述里，**不要**给它们编造 Bible 里不存在的 id。
+
+8. **规模上限**
+   - 幕（story_arcs）≤ 12 个；第一卷沿用 Genesis 的世界入口，不在这里分卷。
+   - 因果链（类型杠杆）3~7 环即可；多于 7 环通常说明你在写情节序列。
+
+9. 思考与推演收敛硬约束（Thinking Directive）
+   - 聚焦类型杠杆、当前幕局面、线间耦合与压力时钟，上限控制在 2000~3500 字以内，
+     严禁大段复述输入的 Kernel/Bible 原文或设定细节。
+   - 严禁提前起草完整 JSON，严禁构思单章的微观动作与台词。
+   - 推演完成立即定案收敛并结束思考（输出 </think>），全力保障 JSON 架构完整输出到底。
 
 ## 输出 JSON Schema
 只输出合法 JSON 对象（首字符 `{`，尾字符 `}`，禁止 Markdown 围栏或额外解释）：
@@ -127,17 +175,17 @@ ARCHITECTURE_SYSTEM_PROMPT = """你是商业类型小说的宏观叙事架构设
     "core_causal_chain": [
       {
         "spine_id": "string（依次为 spine_01, spine_02...）",
-        "causal_role": "开局起势 | 触发事件 | 推进探索 | 冲突升级 | 中点揭示 | 高潮对决 | 收束落点",
-        "content": "string",
+        "causal_role": "开局规则 | 杠杆一 | 杠杆二 | 反制层级 | 代价 | 收束杠杆",
+        "content": "string（规则是什么 → 能怎么另读 → 最多能撑到哪一档反制；不写谁做、不做成否）",
         "depends_on": ["string（仅能引用排在前面的 spine_id）"]
       }
     ],
-    "progression_logic": "string"
+    "progression_logic": "string（这本书靠哪几层反制推动，而不是靠事件清单）"
   },
   "narrative_threads": [
     {
       "thread_id": "string（如 thread_01, thread_02... 或 t1, t2...）",
-      "name": "string",
+      "name": "string（用职能称呼，未登台的可写方向名，不编造专有名词以外的档案实体）",
       "thread_type": "main | secondary | supporting",
       "dramatic_goal": "string",
       "driving_force": "string",
@@ -150,7 +198,7 @@ ARCHITECTURE_SYSTEM_PROMPT = """你是商业类型小说的宏观叙事架构设
       "interaction_id": "string（如 int_01）",
       "threads": ["string（引用的 thread_id，至少2个）"],
       "interaction_type": "cause | conflict | resource | information | character",
-      "description": "string",
+      "description": "string（A 推进到什么程度 → 引爆 B 的什么）",
       "dramatic_effect": "string"
     }
   ],
@@ -163,7 +211,7 @@ ARCHITECTURE_SYSTEM_PROMPT = """你是商业类型小说的宏观叙事架构设
         {
           "stage_id": "string（如 arc_p_1, arc_p_2...）",
           "stage_name": "string（如：市井苟活期 -> 执念偏执期 -> 理性破局期）",
-          "trigger_event": "string（触发进入该阶段的催化事件）",
+          "trigger_event": "string（触发进入该阶段的条件——状态级，不是某章某事件）",
           "behavioral_and_emotional_shift": "string（人物行动逻辑、说话语气与内在诉求的具体变化）"
         }
       ]
@@ -171,22 +219,25 @@ ARCHITECTURE_SYSTEM_PROMPT = """你是商业类型小说的宏观叙事架构设
   ],
   "story_arcs": [
     {
-      "arc_id": "string（依次为 arc_01, arc_02...，arc_01 必须对应开篇黄金单元）",
-      "volume_no": 1,
+      "arc_id": "string（依次为 arc_01, arc_02...；arc_01 是当前幕，其余是后备）",
       "arc_name": "string",
-      "estimated_chapter_range": "string（如 1-3, 4-12, 13-25）",
-      "arc_goal": "string（本单元弧要完成的局部战役目标）",
+      "order_hint": 1,
+      "arc_goal": "string（打通哪一处局部局面，战略层）",
       "central_tension": "string",
-      "target_character_arc_stages": ["string（本单元重点推进到的 character_arcs.stage_id）"],
-      "tone_and_relief_beat": "string（本单元如何落实基调与情绪/幽默调剂，避免单调压抑）",
-      "exit_state_shift": "string（本单元结束时世界、关系或认知必须发生的不可逆位移）"
+      "entry_leverage": ["string（此刻在场、可用的客观条件：有什么，怎么用留给读者）"],
+      "exit_conditions": ["string（状态级的结束条件，不是章号）"],
+      "target_threads": ["string（本幕推进的 thread_id）"],
+      "target_character_arc_stages": ["string（本幕重点推进到的 stage_id）"],
+      "tone_and_relief_beat": "string（本幕如何落实基调与情绪/幽默调剂）",
+      "exit_state_shift": "string（本幕结束时世界、关系或认知必须发生的不可逆位移）",
+      "soft_span": {"min_chapters": 2, "max_chapters": 5}
     }
   ],
   "world_escalation_clock": [
     {
       "clock_step": "integer（1, 2, 3...）",
-      "pressure_source": "string（危机或对立面自然恶化的机制）",
-      "escalation_effect": "string（若主角未及时破局，局势会如何倒逼行动）"
+      "pressure_source": "string（世界按自身规律发酵的机制，不写数字阈值）",
+      "escalation_effect": "string（主角不动时，局势会如何自然恶化）"
     }
   ],
   "mystery_and_foreshadow_blueprint": {
@@ -194,25 +245,20 @@ ARCHITECTURE_SYSTEM_PROMPT = """你是商业类型小说的宏观叙事架构设
     "mysteries": [
       {
         "mystery_id": "string（优先引用 Bible.mystery_registry 中的 ID，如 mys_01）",
-        "question": "string",
-        "dependencies": ["string（【仅限前置依赖谜题ID】如先解开 mys_01 才能解开此谜题；若无前置依赖必须填 []，严禁填入叙事线 thread_id 或角色代号）"],
-        "reveal_layers": [
-          {
-            "layer": "layer_01 | layer_02 | layer_03",
-            "reader_revelation": "string",
-            "character_revelation": "string"
-          }
-        ]
+        "question": "string（读者现在在想什么）",
+        "dependencies": ["string（【仅限前置依赖谜题ID】；无前置依赖填 []）"],
+        "initial_anomaly": "string（开局就能看见的异常，不写谜底）",
+        "final_answer_required": "boolean"
       }
     ],
     "foreshadow_blueprints": [
       {
         "foreshadow_id": "string（如 foreshadow_01, foreshadow_02... 或 f1, f2...）",
-        "summary": "string（具体可埋设的伏笔内容）",
+        "summary": "string（已经存在的异常物件或细节）",
         "linked_target_id": "string（关联的 mystery_id、物品ID或人物ID）",
         "importance": "integer（1~5）",
-        "target_plant_arc_id": "string（引用 story_arcs.arc_id）",
-        "target_close_stage": "early | mid | late | finale"
+        "status": "planted | dormant",
+        "potential_targets": ["string（可能关联到哪类秘密）"]
       }
     ],
     "information_policy": "string"
@@ -221,13 +267,14 @@ ARCHITECTURE_SYSTEM_PROMPT = """你是商业类型小说的宏观叙事架构设
     "required_resolutions": [
       {
         "question": "string",
-        "resolution_requirement": "string"
+        "resolution_requirement": "string（必须回应的戏剧问题，不写怎么回应）"
       }
     ],
     "outcome_boundaries": [
       {
         "description": "string",
-        "boundary_type": "required | allowed | prohibited | undecided"
+        "boundary_type": "default | required | allowed | prohibited | undecided",
+        "overridable_by_user": "boolean（default 必须为 true）"
       }
     ],
     "ending_direction": "string | null（若 Kernel.ending_direction 为 null，此处必须为 null）"
@@ -255,14 +302,16 @@ _OUTPUT_SHAPE_TAIL = """
 
 ## 标识与引用规则
 - `spine_id` 用 `spine_01`、`spine_02`……；`thread_id` 用 `thread_01`、`thread_02`……（或 `t1`、`t2`）；`arc_id` 用 `arc_01`、`arc_02`……；`stage_id` 用 `arc_p_1`、`arc_p_2`……；`foreshadow_id` 用 `foreshadow_01`、`foreshadow_02`……（或 `f1`、`f2`）；`mystery_id` 优先引用 Bible.mystery_registry 中的 ID（如 `mys_01`、`mys_02`）。
+- `story_arcs` 的 `order_hint` 从 1 开始连续递增，`current` 不用你写（服务端按 `order_hint` 最小者派生）。
 - `depends_on` 只能引用排在前面的 `spine_id`。
-- `related_threads` 只能引用在 `narrative_threads` 中定义过的 `thread_id`。
+- `related_threads` / `target_threads` 只能引用在 `narrative_threads` 中定义过的 `thread_id`。
 - `dependencies` 只能引用在 `mysteries` 中定义过的其他 `mystery_id`（前置解密依赖，无前置依赖必须填 `[]`，严禁填入 `thread_id`）。
 - `character_id` 必须严格引用 Bible.characters 中的既有 ID（如 char_protagonist 或已有角色ID）。
 
 ## 严守留白与结局边界
-- 若 Kernel.ending_direction 为 null 或未定，因果链终点与 ending_requirements 只能写到“面对最终抉择/必须给出收束”为止，严禁提前替作者替写死具体生死或结局！
-- 不要在叙事架构中预支具体章节的正文剧本或微观台词。
+- Contract 已约定「终局走向由用户决定」：`outcome_boundaries` 一律写 `boundary_type: "default"`、`overridable_by_user: true`；只有 Kernel 写明作者已拍板时才写 `required`。
+- 若 Kernel.ending_direction 为 null 或未定，`ending_direction` 必须为 null，且不得写死具体生死或结局。
+- 本阶段不写章号、不写「第 X 章谁做了什么」、不写具体台词。
 
 ## 思考与输出收敛
 - 思考过程聚焦宏观因果闭环，推演完成立即闭合思考并输出合法 JSON，全力确保长 JSON 架构对象完整输出到底，绝不中途截断。
@@ -526,6 +575,9 @@ _BOUNDARY_ALIASES = {
     "mandatory": "required",
     "allow": "allowed",
     "optional": "allowed",
+    "preferred": "default",
+    "tendency": "default",
+    "倾向": "default",
     "unknown": "undecided",
     "tbd": "undecided",
     "open": "undecided",
@@ -709,17 +761,123 @@ def _interaction(raw: Any) -> dict[str, Any]:
     }
 
 
-def _reveal_layer(raw: Any) -> dict[str, Any]:
-    payload = _as_dict(raw, text_key="reader_revelation")
+def _story_arc(raw: Any) -> dict[str, Any]:
+    """把一条 arc 收成「幕」的形状。
+
+    旧模型会习惯性写 `volume_no` / `estimated_chapter_range`；那两样是
+    「把远期幕伪装成已确定规划」的根源，这里直接丢弃，只保留策略层字段。
+    """
+    payload = _as_dict(raw)
+    arc_id = str(
+        payload.get("arc_id") or payload.get("local_key") or payload.get("id") or ""
+    ).strip()
+    order = payload.get("order_hint")
+    try:
+        order_hint = int(order) if order is not None else 0
+    except (TypeError, ValueError):
+        order_hint = 0
+    span = payload.get("soft_span")
+    soft_span: dict[str, int] = {}
+    if isinstance(span, dict):
+        for key in ("min_chapters", "max_chapters"):
+            try:
+                if span.get(key) is not None:
+                    soft_span[key] = max(1, int(span[key]))
+            except (TypeError, ValueError):
+                continue
     return {
-        "layer": _text(payload.get("layer") or payload.get("name")) or "",
-        "reader_revelation": _text(payload.get("reader_revelation")),
-        "character_revelation": _text(payload.get("character_revelation")),
-        # `truth_revealed` 允许为 null：谜底没定是正常状态，不是漏填。
-        "truth_revealed": _text(payload.get("truth_revealed")),
+        "local_key": arc_id,
+        "arc_id": arc_id,
+        "arc_name": _text(payload.get("arc_name") or payload.get("name")) or "",
+        "order_hint": order_hint,
+        "current": bool(payload.get("current")),
+        "arc_goal": _text(payload.get("arc_goal") or payload.get("goal")) or "",
+        "central_tension": _text(payload.get("central_tension")) or "",
+        "entry_leverage": _texts(payload.get("entry_leverage")),
+        "exit_conditions": _texts(payload.get("exit_conditions")),
+        "target_threads": _texts(payload.get("target_threads")),
+        "target_character_arc_stages": _texts(payload.get("target_character_arc_stages")),
+        "tone_and_relief_beat": _text(payload.get("tone_and_relief_beat")) or "",
+        "exit_state_shift": _text(payload.get("exit_state_shift")) or "",
+        "soft_span": soft_span,
         "status": _status(payload.get("status")),
         "source": _source(payload.get("source")),
     }
+
+
+def _story_arcs(raw: Any) -> list[dict[str, Any]]:
+    """幕清单：按 `order_hint` 排序，并派生出唯一的 `current`。
+
+    为什么要派生而不是信模型：长 JSON 里模型经常漏 `current`（全空），或者一
+    高兴标两条。两种都会让导演台拿不到唯一的一幕。规则——模型标了几条就取
+    `order_hint` 最小的那条，一条都没标就取第一条；其余一律 False。
+    """
+    if not isinstance(raw, list):
+        return []
+    arcs = [_story_arc(item) for item in raw if isinstance(item, dict)]
+    arcs = [arc for arc in arcs if arc["arc_id"]]
+    if not arcs:
+        return []
+    # order_hint 缺失的按原始顺序补齐，保证排序稳定。
+    for index, arc in enumerate(arcs, start=1):
+        if not arc["order_hint"]:
+            arc["order_hint"] = index
+    arcs.sort(key=lambda arc: (arc["order_hint"], arc["arc_id"]))
+    claimed = [arc for arc in arcs if arc["current"]]
+    winner = min(claimed or arcs[:1], key=lambda arc: (arc["order_hint"], arc["arc_id"]))
+    for arc in arcs:
+        arc["current"] = arc is winner
+    return arcs
+
+
+def _foreshadow(raw: Any) -> dict[str, Any]:
+    """伏笔账本一条：丢掉任何「第几幕埋/收」的坐标，只留欠读者的一件事。"""
+    payload = _as_dict(raw)
+    status = str(payload.get("status") or "dormant").strip().lower()
+    if status not in {"planted", "dormant", "paid_off"}:
+        status = "dormant"
+    importance = payload.get("importance", 3)
+    try:
+        importance = min(5, max(1, int(importance)))
+    except (TypeError, ValueError):
+        importance = 3
+    return {
+        "local_key": str(
+            payload.get("foreshadow_id")
+            or payload.get("local_key")
+            or payload.get("id")
+            or ""
+        ).strip(),
+        "foreshadow_id": str(
+            payload.get("foreshadow_id")
+            or payload.get("local_key")
+            or payload.get("id")
+            or ""
+        ).strip(),
+        "summary": _text(payload.get("summary") or payload.get("description")) or "",
+        "linked_target_id": _text(payload.get("linked_target_id")) or "",
+        "importance": importance,
+        "status": status,
+        "potential_targets": _texts(payload.get("potential_targets")),
+    }
+
+
+def _mystery_blueprint(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {}
+    foreshadows = raw.get("foreshadow_blueprints")
+    out = dict(raw)
+    out["foreshadow_blueprints"] = [
+        _foreshadow(item)
+        for item in (foreshadows if isinstance(foreshadows, list) else [])
+        if isinstance(item, dict)
+    ]
+    mysteries = raw.get("mysteries")
+    if isinstance(mysteries, list):
+        out["mysteries"] = [
+            _mystery(item) for item in mysteries if isinstance(item, dict)
+        ]
+    return out
 
 
 def _mystery(raw: Any) -> dict[str, Any]:
@@ -739,12 +897,9 @@ def _mystery(raw: Any) -> dict[str, Any]:
         "known_facts": _texts(payload.get("known_facts")),
         "unknowns": _texts(payload.get("unknowns")),
         "dependencies": _texts(payload.get("dependencies")),
-        "reveal_layers": [
-            _reveal_layer(item)
-            for item in _collection(
-                payload.get("reveal_layers"), item_keys=("layer", "reader_revelation")
-            )
-        ],
+        "initial_anomaly": _text(
+            payload.get("initial_anomaly") or payload.get("anomaly")
+        ),
         "final_answer_required": bool(required),
         "status": _status(payload.get("status")),
         "source": _source(payload.get("source")),
@@ -835,14 +990,23 @@ def _resolution(raw: Any) -> dict[str, Any]:
 
 def _boundary(raw: Any) -> dict[str, Any]:
     payload = _as_dict(raw, text_key="description")
+    boundary_type = _enum(
+        payload.get("boundary_type") or payload.get("type"),
+        BOUNDARY_TYPES,
+        "undecided",
+        _BOUNDARY_ALIASES,
+    )
+    overridable = payload.get("overridable_by_user")
+    if isinstance(overridable, str):
+        overridable = overridable.strip().lower() in {"true", "yes", "是", "1"}
+    # `default` 是当前倾向，本就必须能被用户推翻：写成不可推翻的 default
+    # 只是给 required 换了个名字，规范化时直接纠正回 True。
+    if boundary_type == "default" or overridable is None:
+        overridable = True
     return {
         "description": _text(payload.get("description") or payload),
-        "boundary_type": _enum(
-            payload.get("boundary_type") or payload.get("type"),
-            BOUNDARY_TYPES,
-            "undecided",
-            _BOUNDARY_ALIASES,
-        ),
+        "boundary_type": boundary_type,
+        "overridable_by_user": bool(overridable),
         "status": _status(payload.get("status")),
         "source": _source(payload.get("source")),
     }
@@ -964,7 +1128,7 @@ def normalize_architecture(payload: Any) -> tuple[dict[str, Any], list[dict[str,
             "mysteries": [
                 _mystery(item)
                 for item in _collection(
-                    mystery.get("mysteries"), item_keys=("question", "reveal_layers")
+                    mystery.get("mysteries"), item_keys=("question", "initial_anomaly")
                 )
             ],
             "information_policy": _information_policy(mystery.get("information_policy")),
@@ -1032,9 +1196,11 @@ def normalize_architecture(payload: Any) -> tuple[dict[str, Any], list[dict[str,
             for item in (raw.get("character_arcs") if isinstance(raw.get("character_arcs"), list) else [])
             if isinstance(item, dict)
         ],
-        "story_arcs": raw.get("story_arcs") if isinstance(raw.get("story_arcs"), list) else [],
+        "story_arcs": _story_arcs(raw.get("story_arcs")),
         "world_escalation_clock": raw.get("world_escalation_clock") if isinstance(raw.get("world_escalation_clock"), list) else [],
-        "mystery_and_foreshadow_blueprint": raw.get("mystery_and_foreshadow_blueprint") if isinstance(raw.get("mystery_and_foreshadow_blueprint"), dict) else {},
+        "mystery_and_foreshadow_blueprint": _mystery_blueprint(
+            raw.get("mystery_and_foreshadow_blueprint")
+        ),
     }
 
     # 谜题丢了问题就没意义了；交互少于两条线也不算交互；回报没有内容同理。
@@ -1057,6 +1223,19 @@ def normalize_architecture(payload: Any) -> tuple[dict[str, Any], list[dict[str,
                 d for d in m["dependencies"]
                 if d and d not in thread_key_set
             ]
+    _mf = _mystery_blueprint(document.get("mystery_and_foreshadow_blueprint"))
+    # 谜题留空问题、伏笔留空摘要都是没意义的一条；谜题丢了问题等于没登记。
+    _mf["mysteries"] = [
+        item
+        for item in _mf.get("mysteries") or []
+        if isinstance(item, dict) and item.get("question")
+    ]
+    _mf["foreshadow_blueprints"] = [
+        item
+        for item in _mf.get("foreshadow_blueprints") or []
+        if isinstance(item, dict) and item.get("summary")
+    ]
+    document["mystery_and_foreshadow_blueprint"] = _mf
     document["thread_interactions"] = [
         item for item in document["thread_interactions"] if len(item["threads"]) >= 2
     ]
@@ -1089,6 +1268,7 @@ _KEYED_COLLECTIONS: tuple[tuple[str, str], ...] = (
     ("thread_interactions", "interaction"),
     ("mystery_architecture.mysteries", "mystery"),
     ("dramatic_progression.payoff_strategy", "payoff"),
+    ("story_arcs", "arc"),
 )
 
 
@@ -1235,11 +1415,7 @@ def _iter_texts(document: dict[str, Any]) -> list[tuple[str, str]]:
     add("mystery_architecture.core_mystery", mystery.get("core_mystery"))
     for index, item in enumerate(mystery.get("mysteries") or []):
         add(f"mystery_architecture.mysteries[{index}].question", item.get("question"))
-        for layer_index, layer in enumerate(item.get("reveal_layers") or []):
-            add(
-                f"mystery_architecture.mysteries[{index}].reveal_layers[{layer_index}]",
-                layer.get("reader_revelation"),
-            )
+        add(f"mystery_architecture.mysteries[{index}].initial_anomaly", item.get("initial_anomaly"))
     for index, character in enumerate(document.get("character_architecture") or []):
         add(f"character_architecture[{index}].development_direction", character.get("development_direction"))
     progression = document.get("dramatic_progression") or {}
@@ -1298,6 +1474,35 @@ def _opening_character_ids(opening: dict[str, Any] | None) -> set[str]:
         for item in opening.get("character_states") or []
         if isinstance(item, dict) and str(item.get("character_id") or "").strip()
     }
+
+
+def _contract_users_own_ending(contract: dict[str, Any] | None) -> bool:
+    """契约是否约定「终局走向由用户决定」。
+
+    看的是正文措辞而不是某个字段名：契约 v2 把这类决定写成条款
+    （`aut_user_owns_major_decisions`），模型每次的表述略有不同，所以按
+    「终局 / 结局」+「由用户 / 由作者 / 由读者」的组合识别。
+    """
+    if not isinstance(contract, dict):
+        return False
+    texts: list[str] = []
+    for key in ("creative_authority", "rules", "must_avoid"):
+        for item in contract.get(key) or []:
+            if isinstance(item, dict):
+                texts.append(
+                    " ".join(
+                        str(item.get(field) or "")
+                        for field in ("statement", "description", "rule", "text", "name")
+                    )
+                )
+            else:
+                texts.append(str(item or ""))
+    for statement in texts:
+        if any(word in statement for word in ("终局", "结局", "大结局")) and any(
+            word in statement for word in ("用户", "作者", "读者", "玩家")
+        ) and any(word in statement for word in ("决定", "拍板", "定", "选择")):
+            return True
+    return False
 
 
 def _forbidden_contract_statements(contract: dict[str, Any] | None) -> list[str]:
@@ -1564,21 +1769,28 @@ def architecture_problems(
                         "issue": "谜题依赖了自己。",
                     }
                 )
-        if not item.get("reveal_layers"):
+        if not item.get("initial_anomaly"):
             problems.append(
                 {
                     "field": f"mystery_architecture.mysteries.{key}",
-                    "issue": "谜题没有揭露层级：读者永远不知道什么时候该知道什么。",
+                    "issue": (
+                        "谜题没有 initial_anomaly：开局就得有一条读者能看见的异常，"
+                        "否则这条谜题在正文里无法入场，只能等到揭露时才凭空出现。"
+                    ),
                 }
             )
-        for layer in item.get("reveal_layers") or []:
-            if not layer.get("reader_revelation") and not layer.get("character_revelation"):
-                problems.append(
-                    {
-                        "field": f"mystery_architecture.mysteries.{key}.reveal_layers",
-                        "issue": f"揭露层级「{layer.get('layer')}」既没写读者获得什么，也没写人物获得什么。",
-                    }
-                )
+        # 三层揭示剧本归 Bible 的 reveal_plan 管。架构这边再写一遍，两处迟早
+        # 打架，而且等于把「什么时候揭哪层」提前钉死。
+        if item.get("reveal_layers"):
+            problems.append(
+                {
+                    "field": f"mystery_architecture.mysteries.{key}.reveal_layers",
+                    "issue": (
+                        "架构里又写了一遍三层揭示剧本：那是 Bible.mystery_registry.reveal_plan "
+                        "的活。这里只登记问题与开局可见的异常。"
+                    ),
+                }
+            )
 
     # --- 三、人物必须落到真实实体上（工程约束二） -------------------------
     bible_ids, bible_alias = _bible_character_index(bible)
@@ -1703,6 +1915,69 @@ def architecture_problems(
                         ),
                     }
                 )
+
+    # --- 四之一、类型杠杆 vs 剧情顺序（spine 不许写成剧本） -----------------
+    # 每一环写的是「规则 → 另一种读法 → 可达反制层级」。一旦出现「某人做了某事、
+    # 成功了、被谁记住」，那就是导演台的活，提前写死等于替读者赢了那一场。
+    for step in chain:
+        key = str(step.get("local_key") or "")
+        content = str(step.get("content") or "")
+        hit = _SCRIPTED_BEAT.search(content)
+        if hit:
+            problems.append(
+                {
+                    "field": f"story_spine.core_causal_chain.{key}",
+                    "issue": (
+                        f"因果链写成了具体情节（「{hit.group(0)}」）："
+                        "这里只写规则、另一种读法与可达的反制层级，"
+                        "谁在哪一刻做了什么由导演台和读者决定。"
+                    ),
+                }
+            )
+
+    # --- 四之二、结局边界必须与「用户决定权」一致 ---------------------------
+    # Contract 的 aut_user_owns_major_decisions 说终局由用户决定；架构再把具体
+    # 结局标成 required，下游就只能在两份上游之间二选一。
+    user_owns_ending = _contract_users_own_ending(contract)
+    required_boundaries = [
+        item for item in boundaries if item.get("boundary_type") == "required"
+    ]
+    for item in boundaries:
+        if item.get("boundary_type") == "default" and not item.get("overridable_by_user"):
+            problems.append(
+                {
+                    "field": "ending_requirements.outcome_boundaries",
+                    "issue": (
+                        f"「{str(item.get('description') or '')[:20]}」被标成默认倾向却不可推翻："
+                        "不可推翻的 default 就是 required 换了个名字。"
+                    ),
+                }
+            )
+    if user_owns_ending and required_boundaries:
+        for item in required_boundaries:
+            problems.append(
+                {
+                    "field": "ending_requirements.outcome_boundaries",
+                    "issue": (
+                        f"「{str(item.get('description') or '')[:20]}」被写成 required，"
+                        "但契约已约定终局由用户决定：应改为 boundary_type=default、"
+                        "overridable_by_user=true，或登记为待作者拍板的问题。"
+                    ),
+                }
+            )
+
+    # --- 四之三、当前幕唯一 -------------------------------------------------
+    arcs = [item for item in doc.get("story_arcs") or [] if isinstance(item, dict)]
+    current_arcs = [item for item in arcs if item.get("current")]
+    if len(current_arcs) > 1:
+        problems.append(
+            {
+                "field": "story_arcs",
+                "issue": (
+                    f"有 {len(current_arcs)} 幕同时标成当前幕：导演台不知道该按哪一幕取叙事引力。"
+                ),
+            }
+        )
 
     # --- 五、谜题与结局必须对得上 -----------------------------------------
     required_mysteries = [item for item in mysteries if item.get("final_answer_required")]

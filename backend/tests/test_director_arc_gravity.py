@@ -1,11 +1,15 @@
-"""Director 的「叙事引力」注入（v4.1 step 0）。
+"""Director 的「叙事引力」注入（v4.1 step 0 / 交互式重写 v4.2）。
 
 背景：Director 之前只拿到 threads / foreshadows / clock，拿不到「这一章在整条弧里
-要往哪走」，于是三案容易在局部好看、整体漂移。这一组测试钉住三件事：
+要往哪走」，于是三案容易在局部好看、整体漂移。
 
-1. 能按章节区间认出当前所属的 story_arc；
-2. arc_goal / central_tension / exit_state_shift 真的进了 prompt；
-3. 没有 arc 数据时 prompt 里不会多出一个空标题。
+v4.2 起幕不再带章号（`estimated_chapter_range` 已删除）：幕是「满足退出条件才算
+走完」，只能按 `current` 标记来找，不再按第几章反查。这一组测试钉住四件事：
+
+1. 能按 `current` / 显式 id 认出当前幕，章号不再参与选择；
+2. arc_goal / central_tension / entry_leverage / exit_conditions 真的进了 prompt；
+3. 没有 arc 数据时 prompt 里不会多出一个空标题；
+4. prompt 里**不再出现**「第 1–3 章」这类章号——那是把预设剧情钉死的入口。
 """
 
 from __future__ import annotations
@@ -20,23 +24,34 @@ from app.services.director_v3 import (
 
 ARC_01 = {
     "arc_id": "arc_01",
-    "volume_no": 1,
     "arc_name": "逃亡与回溯初现",
-    "estimated_chapter_range": "1-3",
-    "arc_goal": "林澈在追捕中激活锚点手表并付出第一笔代价",
+    "order_hint": 1,
+    "current": True,
+    "arc_goal": "林澈打通逃生窗口，并让追捕方第一次记下他的名字",
     "central_tension": "想活下去 vs 每次回溯都要失去一段记忆",
+    "entry_leverage": [
+        "钟表店的后门没锁，但门框上贴着一张写着「营业至七点」的旧告示",
+        "追兵只知道林澈的面孔，不知道他此刻穿的是店员的衣服",
+    ],
+    "exit_conditions": [
+        "林澈成功脱离本次追捕，且外部势力对他的注意力实质上升一档",
+    ],
+    "target_threads": ["thread_escape"],
     "target_character_arc_stages": ["stage_01"],
     "tone_and_relief_beat": "高压追逃中留一处黑色幽默的旧同事对话",
     "exit_state_shift": "林澈从被追杀的猎物变成主动布局的猎手",
+    "soft_span": {"min_chapters": 2, "max_chapters": 5},
 }
 
 ARC_02 = {
     "arc_id": "arc_02",
-    "volume_no": 1,
     "arc_name": "第一次反击",
-    "estimated_chapter_range": "第4~10章",
+    "order_hint": 2,
+    "current": False,
     "arc_goal": "林澈用回溯反设陷阱，扳倒第一个中层执行者",
     "central_tension": "复仇冲动 vs 记忆残损带来的判断失真",
+    "entry_leverage": [],
+    "exit_conditions": ["林澈拿到那名执行者的调度账本"],
     "tone_and_relief_beat": "",
     "exit_state_shift": "林澈掌握对手的组织结构图",
 }
@@ -70,14 +85,16 @@ RUNTIME = {
 
 
 class TestResolveActiveArc:
-    def test_matches_by_chapter_range(self):
+    def test_picks_the_arc_marked_current(self):
         assert resolve_active_arc(ARCH, 2)["arc_id"] == "arc_01"
 
-    def test_matches_chinese_range_notation(self):
-        assert resolve_active_arc(ARCH, 7)["arc_id"] == "arc_02"
+    def test_chapter_no_no_longer_selects_the_arc(self):
+        """第 99 章也拿当前幕：幕不是按章号切的。"""
+        assert resolve_active_arc(ARCH, 99)["arc_id"] == "arc_01"
 
-    def test_outside_every_range_returns_none(self):
-        assert resolve_active_arc(ARCH, 99) is None
+    def test_falls_back_to_the_lowest_order_hint(self):
+        arcs = [dict(ARC_02, current=False), dict(ARC_01, current=False)]
+        assert resolve_active_arc({"story_arcs": arcs}, 1)["arc_id"] == "arc_01"
 
     def test_explicit_target_arc_id_wins(self):
         assert resolve_active_arc(ARCH, 2, target_arc_id="arc_02")["arc_id"] == "arc_02"
@@ -95,18 +112,34 @@ class TestResolveActiveArc:
 
 
 class TestArcGravityBlock:
-    def test_block_carries_the_three_anchors(self):
+    def test_block_carries_the_situation_anchors(self):
         block = build_arc_gravity_block(ARC_01)
         assert "arc_01" in block
         assert ARC_01["arc_goal"] in block
         assert ARC_01["central_tension"] in block
         assert ARC_01["exit_state_shift"] in block
-        assert "第 1 卷" in block
+        assert ARC_01["entry_leverage"][0] in block
+        assert ARC_01["exit_conditions"][0] in block
+
+    def test_block_has_no_chapter_numbers(self):
+        block = build_arc_gravity_block(ARC_01)
+        assert "章节区间" not in block
+        assert "第 1 卷" not in block
+        assert "1-3" not in block
 
     def test_block_states_the_no_drift_constraint(self):
         block = build_arc_gravity_block(ARC_01)
         assert "不得另起与「核心张力」无关的新主线" in block
         assert "不得提前兑现" in block
+
+    def test_block_tells_the_user_owns_the_how(self):
+        block = build_arc_gravity_block(ARC_01)
+        assert "怎么用由作者决定" in block
+        assert "不要假定某一条解法是对的" in block
+
+    def test_siblings_are_counted(self):
+        block = build_arc_gravity_block(ARC_01, sibling_arcs=[ARC_02])
+        assert "后面还有 1 幕" in block
 
     def test_empty_arc_renders_nothing(self):
         assert build_arc_gravity_block(None) == ""
@@ -144,23 +177,26 @@ class TestPromptInjection:
         assert prompt.startswith("## 回合调度坐标")
 
     def test_wrong_arc_for_this_chapter_is_not_injected(self):
-        """第 2 章不该看到 arc_02 的目标——那正是「提前剧透单元收束」的入口。"""
+        """指定 arc_02 时不该再看到 arc_01 的目标——那正是「提前剧透当前幕」的入口。"""
         prompt = self._prompt(ARCH, target_arc_id="arc_02")
         assert ARC_02["arc_goal"] in prompt
         assert ARC_01["arc_goal"] not in prompt
 
+    def test_rhythm_block_is_injected_before_coordinates(self):
+        prompt = self._prompt(
+            ARCH, rhythm_block="## 节奏温控（当前连载状态）\n- 换轨\n"
+        )
+        assert "## 节奏温控" in prompt
+        assert prompt.index("## 节奏温控") < prompt.index("## 回合调度坐标")
 
-@pytest.mark.parametrize(
-    "raw,expected",
-    [
-        ("1-3", (1, 3)),
-        ("第4~10章", (4, 10)),
-        ("1—5", (1, 5)),
-        ("1 至 3 章", (1, 3)),
-        ("暂定", None),
-    ],
-)
-def test_chapter_range_parsing(raw, expected):
-    from app.services.director_v3 import _chapter_range_bounds
+    def test_empty_rhythm_block_adds_nothing(self):
+        prompt = self._prompt(ARCH, rhythm_block="")
+        assert "## 节奏温控" not in prompt
 
-    assert _chapter_range_bounds(raw) == expected
+
+@pytest.mark.parametrize("raw", ["1-3", "第4~10章", "1—5"])
+def test_chapter_range_parsing_is_gone(raw):
+    """幕不再按章号切：按章号反查的函数已经删掉了。"""
+    import app.services.director_v3 as director
+
+    assert not hasattr(director, "_chapter_range_bounds")

@@ -54,11 +54,17 @@ ARC_PLANNER_SYSTEM_PROMPT = """你是商业网络小说系统的单元剧情弧�
    - Contract 中尚未解锁的 timeline_guards（开局未发生事件），必须在具体的某一章的某一个 waypoint 中通过 unlocks_timeline_guard 显式触发解锁，在此之前的章节与路标绝不允许使用该事件的结果。
 4. 弧光、基调与伏笔落地：
    - 必须体现本 Arc 目标推进的 character_arc_stage，并在相关路标中落实风格/幽默调剂要求（tone_checkpoint）。
-   - 严禁超越 Architecture 规定的当前谜题揭露层级（layer_01）。
+   - 谜题只许让读者看见 Architecture 登记的 initial_anomaly，不要提前揭示谜底：
+     三层揭示由 Bible 的 reveal_plan 管，不在这里写。
+   - 伏笔来自 Architecture 的伏笔账本：可以挑账本里未兑现的一条在本卷埋下或回收，
+     但不得新增账本外的伏笔 ID，也不得替读者规定「必须在第几章收」。
    - 若引入需要跨章追踪的新具名人物或新场景，给予清晰语义 ID（如 char_xxx, loc_xxx），供后续 Bible Sync 建档。
-5. 严禁透支后续剧情弧（Arc）且保证完整单元规划：
-   - 本次蓝图仅为指定的 target_arc_id（黄金前三章开篇单元）编写章节规划，绝不允许提前兑现全书后续大高潮、终极大谜底或后续卷册的重大战役！
-   - 必须完整规划出本单元的所有章节（黄金开篇单元 arc_01 至少规划 3 章，即第 1、2、3 章；严禁只输出 1 章应付！）。
+5. 幕内的章节规划（不是全书规划）：
+   - 本蓝图只为当前这一幕（target_arc_id）排卷内章节，绝不允许提前兑现全书后续大高潮、终极大谜底或后续幕的重大战役！
+   - 章节数由这一幕的局面决定：先看 `exit_conditions` 是否满足，再决定要排几章；
+     默认至少 3 章（黄金开篇单元不得少于 3 章），但不要为了凑数把同一件事拆成两章。
+   - 幕的退出条件是**状态级**的（例如「主角脱离本次危机并被外部势力记录」），
+     不要把某章某事件写成退出条件本身。
 6. 路标目标（objective）主谓清晰：
    - 必须包含明确的行为主体（人物真实姓名）与可感知的物理动作或情境推进（例如：“某角色利用环境中的障碍物摆脱追击，在危机彻底爆发前潜入安全区域”，而非主语缺失的“探查线索”或抽象套话）。
 7. 思考与推演收敛硬约束（Thinking Directive）：
@@ -84,7 +90,7 @@ ARC_PLANNER_SYSTEM_PROMPT = """你是商业网络小说系统的单元剧情弧�
 
 ## 输出 JSON Schema
 只输出合法 JSON 对象（首字符 `{`，尾字符 `}`，禁止 Markdown 围栏或额外解释）。
-下面的 `chapters` 是**数组**：arc_01 必须放 3 个对象，chapter_no 依次为 1、2、3。
+下面的 `chapters` 是**数组**：至少 3 章，chapter_no 从第 1 章起连续递增（当前幕的章节从 1 开始）。
 
 {
   "blueprint_version": "3.0",
@@ -93,8 +99,8 @@ ARC_PLANNER_SYSTEM_PROMPT = """你是商业网络小说系统的单元剧情弧�
   "arc_summary": "string（本单元核心战略目标与情绪波峰概括）",
   "foreshadow_windows": [
     {
-      "foreshadow_id": "string（引用 Architecture.foreshadow_blueprints）",
-      "description": "string",
+      "foreshadow_id": "string（引用 Architecture.foreshadow_blueprints 里已有的一条）",
+      "description": "string（本卷怎么用这一条：在哪一带出、埋到什么程度）",
       "plant_by_chapter": 1,
       "no_reveal_before_chapter": 2,
       "close_by_chapter": null
@@ -187,16 +193,22 @@ def build_arc_blueprint_prompt(
 
     target_arc = next((a for a in story_arcs if (a.get("arc_id") if isinstance(a, dict) else getattr(a, "arc_id", None)) == target_arc_id), None)
     if not target_arc:
+        # 当前幕不在架构里时给一个中性兜底：只描述眼前要打通的局面，
+        # 不预设章数（约 3 章由 soft_span 表达，是提示不是死线）。
         target_arc = {
             "arc_id": target_arc_id,
-            "volume_no": 1,
-            "arc_name": "黄金前三章开篇单元",
-            "estimated_chapter_range": "1-3",
+            "arc_name": "开篇单元",
+            "order_hint": 1,
+            "current": True,
             "arc_goal": "迅速展现核心世界危机与金手指机制，建立生存紧迫感",
             "central_tension": "有限资源/时间下的生死抉择",
+            "entry_leverage": ["开局镜头的现场：在场者、可用的物件与还没关上的规则缝隙"],
+            "exit_conditions": ["主角脱离本次开局危机，并引起外部势力的一次实质记录"],
+            "target_threads": [],
             "target_character_arc_stages": ["arc_p_1"],
             "tone_and_relief_beat": "严峻危机中穿插黑色幽默或人性暖色，释放紧张",
             "exit_state_shift": "主角确立首个阶段生存目标，建立核心盟友信任",
+            "soft_span": {"min_chapters": 3, "max_chapters": 5},
         }
 
     # 提取上游字段
@@ -590,6 +602,67 @@ def _opening_gate_errors(
     )
 
 
+def _current_arc(architecture: Any, target_arc_id: str) -> dict[str, Any] | None:
+    """取当前幕（或指定幕）的字典形态。"""
+    if isinstance(architecture, dict):
+        arcs = architecture.get("story_arcs") or []
+    else:
+        arcs = getattr(architecture, "story_arcs", None) or []
+    normalized = []
+    for arc in arcs:
+        if isinstance(arc, dict):
+            normalized.append(arc)
+        elif hasattr(arc, "model_dump"):
+            normalized.append(arc.model_dump(mode="json"))
+    for arc in normalized:
+        if arc.get("arc_id") == target_arc_id:
+            return arc
+    for arc in normalized:
+        if arc.get("current"):
+            return arc
+    return normalized[0] if normalized else None
+
+
+def _soft_max(arc: dict[str, Any] | None) -> int:
+    span = (arc or {}).get("soft_span") or {}
+    try:
+        return int(span.get("max_chapters") or 0) if isinstance(span, dict) else 0
+    except (TypeError, ValueError):
+        return 0
+
+
+def _expand_soft_span(arc: dict[str, Any] | None) -> dict[str, int] | None:
+    """把 `soft_span` 拆成「本幕还可用的章节预算」。
+
+    还没写过一章时返回整段区间；写过 N 章时退回剩余部分。这里不知道作者
+    实际写到第几章，所以只做「扩张后回填」——调用方若有更准的信息可以覆盖。
+    """
+    span = (arc or {}).get("soft_span") or {}
+    if not isinstance(span, dict):
+        return None
+    try:
+        lo = int(span.get("min_chapters") or 0)
+        hi = int(span.get("max_chapters") or 0)
+    except (TypeError, ValueError):
+        return None
+    if hi <= 0:
+        return None
+    return {"min_chapters": max(0, lo), "max_chapters": hi}
+
+
+def _format_span(arc: dict[str, Any] | None) -> str:
+    span = (arc or {}).get("soft_span") or {}
+    if not isinstance(span, dict):
+        return "未定义"
+    lo = span.get("min_chapters")
+    hi = span.get("max_chapters")
+    if lo and hi:
+        return f"{lo}~{hi} 章"
+    if hi:
+        return f"最多 {hi} 章"
+    return "未定义"
+
+
 async def generate_arc_blueprint_v3(
     session: AsyncSession,
     *,
@@ -624,6 +697,18 @@ async def generate_arc_blueprint_v3(
     )
     if pressure_canon is not None and pressure_canon.antagonists:
         user_prompt = user_prompt + "\n\n" + build_l1_instruction(pressure_canon)
+
+    current_arc = _current_arc(architecture, target_arc_id)
+    soft_max = _soft_max(current_arc)
+    soft_pair = _expand_soft_span(current_arc) if soft_max else None
+    if soft_pair:
+        user_prompt += (
+            "\n\n## 幕长上限（硬提醒）\n"
+            f"当前幕的 soft_span 写的是 {_format_span(current_arc)}。"
+            f"若这一幕还没满足退出条件，最多再排 {soft_max} 章就必须把场面推到退出条件附近，"
+            "不要再加新的支线；超出这一章数仍走不完，说明这一幕的目标与张力写大了，"
+            "请把它收束成一个可交付的过渡局面，剩下的交给下一幕。"
+        )
 
     # 三次而不是两次：章数不足和开篇契约是两道独立的闸，各留一次修正机会。
     # 一次带思考的蓝图调用约 20~40 秒，三次封顶两分钟；比起让作者对着

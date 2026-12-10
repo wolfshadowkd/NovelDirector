@@ -47,7 +47,6 @@ Architecture 是**设计**而不是**状态**：它不参与 `S_n = Genesis + Σ
 
 from __future__ import annotations
 
-import re
 from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field, model_validator
@@ -66,8 +65,15 @@ ArchitectureLifecycle = Literal["proposed", "confirmed", "superseded"]
 ThreadType = Literal["main", "secondary", "supporting"]
 #: 线间交互方式。没有交互的多条线只是并排的两个故事。
 InteractionType = Literal["cause", "conflict", "resource", "information", "character", "other"]
-#: 结局边界。`undecided` 是正经取值：作者还没决定，不是缺陷。
-BoundaryType = Literal["required", "allowed", "prohibited", "undecided"]
+#: 结局边界。
+#:
+#: - `default` 是**当前倾向**，不是命令：它必须能被用户在导演台推翻
+#:   （见 `ArchitectureBoundary.overridable_by_user`）。Contract 的
+#:   `aut_user_owns_major_decisions` 说的是「终局走向由用户决定」，
+#:   这里再写成 `required` 就是上游自相矛盾。
+#: - `required` 只留给「用户已经明确拍板」的那一条结局。
+#: - `undecided` 是正经取值：作者还没决定，不是缺陷。
+BoundaryType = Literal["required", "default", "allowed", "prohibited", "undecided"]
 #: 未决事项的优先级。
 DecisionPriority = Literal["high", "medium", "low"]
 #: 自评结论。
@@ -256,10 +262,16 @@ class ArchitectureBoundary(BaseModel):
 
     `prohibited` 是硬约束：它和 `payoff_strategy` 撞车时，说明设计在自相矛盾
     （一边禁止某个结局、一边承诺兑现它），自检会报出来。
+
+    `default` 是「默认倾向」：导演台按它来推，但用户选择别的路时不报错。
+    所以 `overridable_by_user` 必须为 true——一个不可推翻的 `default`
+    其实就是 `required` 换了个名字。只有 `required` 允许是 false。
     """
 
     description: str | None = None
     boundary_type: BoundaryType = "undecided"
+    #: 用户能否在交互里走另一条路。`default` 必须为 True。
+    overridable_by_user: bool = True
     status: ArchitectureStatus = "proposed"
     source: ArchitectureSource | None = None
 
@@ -340,15 +352,38 @@ class CharacterArcPlan(BaseModel):
 
 
 class StoryArcBlueprint(BaseModel):
+    """一段「幕」——只写局面，不写剧本。
+
+    刻意**没有** `estimated_chapter_range`：幕是「满足退出条件就结束」，不是
+    「第 1–3 章」。写成章号会让远期幕伪装成已确定的规划，逼下游把用户往
+    预设节点上赶。
+
+    只有 `current=True` 的那一幕会作为导演台的叙事引力；其余是打开着的
+    后备（backlog），等前一幕的退出条件满足后由规划抬上来。
+    """
+
     arc_id: str
-    volume_no: int = 1
     arc_name: str
-    estimated_chapter_range: str
+    #: 在 backlog 里的大致先后。服务端据此派生 `current`，模型不自己标。
+    order_hint: int = Field(default=1, ge=1)
+    #: 是否当前幕。规范化时按 `order_hint` 最小者派生，作者可在面板里改。
+    current: bool = False
+    #: 这一幕要打赢的局部战役目标（战略层，不是情节清单）。
     arc_goal: str
     central_tension: str
+    #: 眼下能用的客观条件：在场的人、可用的词/物件、还没关上的缝隙。
+    #: 写「有什么可利用」，「怎么利用」留给用户在导演台决定。
+    entry_leverage: list[str] = Field(default_factory=list)
+    #: 幕的退出条件（状态级，不是章号）：满足任意一条，这一幕就算走完。
+    exit_conditions: list[str] = Field(default_factory=list)
+    #: 这一幕推进的主要叙事线（引用 narrative_threads.thread_id）。
+    target_threads: list[str] = Field(default_factory=list)
     target_character_arc_stages: list[str] = Field(default_factory=list)
-    tone_and_relief_beat: str
-    exit_state_shift: str
+    tone_and_relief_beat: str = ""
+    #: 幕结束时世界 / 关系 / 认知必须发生的不可逆位移（人读用）。
+    exit_state_shift: str = ""
+    #: 软时长：留空则不按章数设限。达到 max 时规划强制结算本幕出过渡章。
+    soft_span: dict[str, int] = Field(default_factory=dict)
 
 
 class WorldClockStep(BaseModel):
@@ -358,12 +393,22 @@ class WorldClockStep(BaseModel):
 
 
 class ForeshadowBlueprint(BaseModel):
+    """伏笔账本的一条。
+
+    刻意**没有** `target_plant_arc_id` / `target_close_stage`：那是在开局就替用户
+    决定「第几幕埋、第几幕收」。真实推进里用户可能第 3 章就撞上本该第 15 章
+    才出现的东西，整张时间表会全部错位。这里只登记「欠读者一件事」和它可能
+    关联到什么，何时兑现由导演台在推进时按到期程度抓取。
+    """
+
     foreshadow_id: str
     summary: str
     linked_target_id: str = ""
     importance: int = Field(default=3, ge=1, le=5)
-    target_plant_arc_id: str = ""
-    target_close_stage: str = "mid"
+    #: 账本状态。开局只允许 planted / dormant；paid_off 由运行时写入。
+    status: Literal["planted", "dormant", "paid_off"] = "dormant"
+    #: 这一笔可能指向哪类秘密（mystery_id、势力 id 或一句分类描述）。
+    potential_targets: list[str] = Field(default_factory=list)
 
 
 class MysteryRevealLayerV2(BaseModel):
@@ -373,13 +418,23 @@ class MysteryRevealLayerV2(BaseModel):
 
 
 class MysteryBlueprintV2(BaseModel):
+    """开局可见的谜题。
+
+    这里**不重写**三层揭示剧本：Bible 的 `mystery_registry.reveal_plan` 已经是
+    那一层的主人，架构再写一遍只会两处打架。架构只负责回答「读者现在在想
+    什么」「它能不能先于哪个谜题解开」，以及开局能看见的异常表现。
+    """
+
     mystery_id: str
     question: str
     dependencies: list[str] = Field(
         default_factory=list,
         description="前置依赖的谜题 local_key 列表（必须先解开该前置谜题才能解开本谜题，严禁填入叙事线ID）",
     )
-    reveal_layers: list[MysteryRevealLayerV2] = Field(default_factory=list)
+    #: 开局就能观察到的异常表现——伏笔挂靠点。不写谜底。
+    initial_anomaly: str = ""
+    #: true = 承诺全书必须回答；这类谜题要在 required_resolutions 里有对应条目。
+    final_answer_required: bool = False
 
 
 class MysteryAndForeshadowBlueprint(BaseModel):
@@ -416,37 +471,32 @@ class NarrativeArchitectureV2_1(BaseModel):
             for s_id in arc.target_character_arc_stages:
                 if s_id and all_stage_ids and s_id not in all_stage_ids:
                     raise ValueError(f"StoryArc {arc.arc_id} 的 target_character_arc_stages 包含未定义的 stage_id: {s_id}")
-        all_arc_ids = {a.arc_id for a in self.story_arcs if a.arc_id}
-        for fb in self.mystery_and_foreshadow_blueprint.foreshadow_blueprints:
-            if fb.target_plant_arc_id and all_arc_ids and fb.target_plant_arc_id not in all_arc_ids:
-                raise ValueError(f"Foreshadow {fb.foreshadow_id} 的 target_plant_arc_id 引用了不存在的 story_arc: {fb.target_plant_arc_id}")
+        # 当前幕必须唯一：导演台按它取叙事引力，两条同时声称「我是当前幕」
+        # 时没人知道该听谁的。一条都没有时退回 order_hint 最小者（见
+        # `story_arcs.normalize_arcs`），所以这里只拦「多于一条」。
+        current = [arc for arc in self.story_arcs if arc.current]
+        if len(current) > 1:
+            raise ValueError(
+                "story_arcs 里同时有 "
+                f"{len(current)} 条 current=true（{', '.join(a.arc_id for a in current)}）："
+                "当前幕只能有一个。"
+            )
         return self
 
     @model_validator(mode="after")
     def validate_opening_arc(self):
-        """开篇单元硬约束（v4.0）。
+        """开篇幕硬约束（v4.0）。
 
         日志证据：arc_01 曾被规划成 1-5 章「废墟同行·情谊建立」，于是全书唯一的卖点
-        （时间回溯）要等第 11 章才出现，黄金三章全是铺垫。这三条把开篇单元钉死。
+        （时间回溯）要等第 11 章才出现，黄金三章全是铺垫。章数上下限改由
+        `soft_span` 表达后，这里只钉「第一幕不许只做铺垫」与规模上限。
         """
         if not self.story_arcs:
             return self
         first = self.story_arcs[0]
-        rng = (first.estimated_chapter_range or "").strip()
-        # 模型会写 "1-3"、"第1~3章"、"1—3"、"1 至 3 章"，统一取数字
-        nums = [int(n) for n in re.findall(r"\d+", rng)]
-        if len(nums) < 2:
-            raise ValueError(f"arc_01 的 estimated_chapter_range 需写成 \"1-3\" 这类区间，当前为 {rng!r}")
-        start, end = nums[0], nums[-1]
-        if start != 1:
-            raise ValueError(f"arc_01 必须从第 1 章起算，当前为 {rng!r}")
-        if end > 5:
-            raise ValueError(
-                f"arc_01 不得超过 5 章（当前 {rng}）：开篇单元过长会让核心机制延迟显形"
-            )
         goal = first.arc_goal or ""
         if any(w in goal for w in _OPENING_BAN_WORDS) and "机制" not in goal:
-            raise ValueError(f"arc_01 的目标不得只做铺垫：{goal!r}")
+            raise ValueError(f"第一幕的目标不得只做铺垫：{goal!r}")
         if len(self.story_arcs) > 12:
             raise ValueError(f"arc 数 {len(self.story_arcs)} 超过上限 12（一卷不该有 10 个单元）")
         return self

@@ -58,17 +58,6 @@ SCHEMA_KEYS = {
 # ---------------------------------------------------------------------------
 # 夹具：设计文档 §4 的真实输出
 # ---------------------------------------------------------------------------
-def _layer(name: str, reader: str, character: str) -> dict:
-    return {
-        "layer": name,
-        "reader_revelation": reader,
-        "character_revelation": character,
-        "truth_revealed": None,
-        "status": "proposed",
-        "source": "ai_inferred",
-    }
-
-
 def _document(**overrides) -> dict:
     document = {
         "schema_version": "1.0",
@@ -83,48 +72,48 @@ def _document(**overrides) -> dict:
             "core_causal_chain": [
                 {
                     "local_key": "spine_01",
-                    "content": "主角与好友在末世中共同求生。",
-                    "causal_role": "起始状态",
+                    "content": "末世里用以物换物的日常伦理维持秩序：交换是明面上的契约，一个人能不能「被算成物」取决于谁先抬头看账本。",
+                    "causal_role": "开局规则",
                     "depends_on": [],
                     "status": "confirmed",
                     "source": "user_input",
                 },
                 {
                     "local_key": "spine_02",
-                    "content": "一次危险事件中，好友为救主角而牺牲。",
-                    "causal_role": "核心触发事件，建立拯救动机",
+                    "content": "危险来临时牺牲可以被「记账」：救人不算事实，只有被写进账本的牺牲才会被接续承认。",
+                    "causal_role": "杠杆一",
                     "depends_on": ["spine_01"],
                     "status": "confirmed",
                     "source": "user_input",
                 },
                 {
                     "local_key": "spine_03",
-                    "content": "主角逃亡途中获得一块手表，并发现其具有时间回溯能力。",
-                    "causal_role": "核心叙事机制引入",
+                    "content": "一块旧表在手里可以反复拨回几分钟：每次拨回都折旧一次它的外壳，能换到的是重来一次，不是回到更早。",
+                    "causal_role": "杠杆二",
                     "depends_on": ["spine_02"],
                     "status": "confirmed",
                     "source": "user_input",
                 },
                 {
                     "local_key": "spine_04",
-                    "content": "主角多次利用手表尝试拯救好友，但现阶段仍无法改变结果。",
-                    "causal_role": "建立持续性冲突",
+                    "content": "反复拨表会磨损拨回能力本身：同一个窗口内能重来几次有上限，越用越钝。",
+                    "causal_role": "代价",
                     "depends_on": ["spine_03"],
                     "status": "confirmed",
                     "source": "user_input",
                 },
                 {
                     "local_key": "spine_05",
-                    "content": "主角在反复回溯中逐渐发现末世真相的线索。",
-                    "causal_role": "推动悬疑主线",
+                    "content": "账本与真相之间存在对不上的条目：追查这些条目就能拆掉一条已成立的解释层级。",
+                    "causal_role": "反制层级",
                     "depends_on": ["spine_04"],
                     "status": "confirmed",
                     "source": "user_input",
                 },
                 {
                     "local_key": "spine_06",
-                    "content": "主角逐步理解好友死亡、时间回溯与末世真相之间的关联。",
-                    "causal_role": "汇总因果关系并解决核心问题",
+                    "content": "一旦看穿记账的人是谁，就能反过来在账本里写下对自己有利的一条——这是从被记账到记账者的唯一通道。",
+                    "causal_role": "收束杠杆",
                     "depends_on": ["spine_05"],
                     "status": "proposed",
                     "source": "derived",
@@ -191,11 +180,7 @@ def _document(**overrides) -> dict:
                     "known_facts": ["好友为救主角而牺牲。", "主角获得回溯能力后多次尝试救援。"],
                     "unknowns": ["好友死亡的客观原因。", "救援失败的具体机制。"],
                     "dependencies": ["mystery_watch", "mystery_apocalypse"],
-                    "reveal_layers": [
-                        _layer("reveal_01_anomaly", "认识到死亡是持续出现的核心异常。", "确认现阶段无法改变结果。"),
-                        _layer("reveal_02_pattern", "发现死亡与其他异常存在规律性联系。", "开始形成关于死亡原因的假设。"),
-                        _layer("reveal_03_explanation", "理解死亡背后的真实原因。", "获得重新判断救援可能性的信息。"),
-                    ],
+                    "initial_anomaly": "好友的尸体在同一个位置出现第二次，伤口却与第一次不同。",
                     "final_answer_required": True,
                     "status": "confirmed",
                     "source": "user_input",
@@ -206,10 +191,7 @@ def _document(**overrides) -> dict:
                     "known_facts": ["主角在逃亡途中获得手表。", "手表具有时间回溯能力。"],
                     "unknowns": ["手表的来源。", "回溯的触发条件、范围和代价。"],
                     "dependencies": ["mystery_friend_death", "mystery_apocalypse"],
-                    "reveal_layers": [
-                        _layer("reveal_01_capability", "认识手表的时间回溯能力。", "逐步确认手表能够回溯。"),
-                        _layer("reveal_03_significance", "理解手表与好友死亡及末世真相的关系。", "理解手表在因果链中的意义。"),
-                    ],
+                    "initial_anomaly": "表盘背面刻着一行被指甲反复刮过的旧字，但数字已经看不清。",
                     "final_answer_required": True,
                     "status": "proposed",
                     "source": "ai_inferred",
@@ -220,10 +202,7 @@ def _document(**overrides) -> dict:
                     "known_facts": ["故事发生在已经出现的末世环境中。"],
                     "unknowns": ["末世的客观成因。", "末世与手表之间的具体关系。"],
                     "dependencies": ["mystery_friend_death", "mystery_watch"],
-                    "reveal_layers": [
-                        _layer("reveal_01_clues", "获得能够质疑既有末世认知的线索。", "发现末世现象中尚未解释的规律。"),
-                        _layer("reveal_03_integrated_truth", "理解末世真相的完整关联。", "理解三个谜题的共同因果关系。"),
-                    ],
+                    "initial_anomaly": "城里每块告示牌上的生效日期都写着同一天。",
                     "final_answer_required": True,
                     "status": "confirmed",
                     "source": "user_input",
@@ -334,8 +313,9 @@ def _document(**overrides) -> dict:
                     "source": "user_input",
                 },
                 {
-                    "description": "拯救好友与调查真相必须保持双主线地位，并交替推进。",
-                    "boundary_type": "required",
+                    "description": "拯救好友与调查真相作为默认双主线，由用户选择先推哪一条。",
+                    "boundary_type": "default",
+                    "overridable_by_user": True,
                     "status": "confirmed",
                     "source": "user_input",
                 },
@@ -533,6 +513,107 @@ def test_dangling_dependency_is_reported():
     raw = _document()
     raw["story_spine"]["core_causal_chain"][2]["depends_on"] = ["spine_99"]
     assert any("不在因果链里" in issue for issue in _issues(raw))
+
+
+def test_spine_written_as_scripted_beat_is_reported():
+    """因果链写成「谁在第几章抓住了什么」，等于替读者赢了这一场。"""
+    raw = _document()
+    raw["story_spine"]["core_causal_chain"][0]["content"] = (
+        "主角抓住告示牌上两个词的区别，把自己从「未登记者即货品」里摘出来，守卫记进上报。"
+    )
+    issues = _issues(raw)
+    assert any("写成了具体情节" in issue for issue in issues)
+
+
+def test_spine_leverage_phrasing_is_not_flagged():
+    """只写规则与另一种读法不算写情节——这是新 schema 想要的写法。"""
+    raw = _document()
+    raw["story_spine"]["core_causal_chain"][0]["content"] = (
+        "告示牌上的两条规则把同一个东西拆成两套说法，套用时可以选对自己有利的那一套。"
+    )
+    assert not any("写成了具体情节" in issue for issue in _issues(raw))
+
+
+def test_required_ending_boundary_conflicts_with_user_ownership():
+    """契约说终局由用户决定，架构再写 required 就是上游自相矛盾。"""
+    raw = _document()
+    raw["ending_requirements"]["outcome_boundaries"][0] = {
+        "description": "主角必须留在雾里当修订者。",
+        "boundary_type": "required",
+        "status": "confirmed",
+        "source": "user_input",
+    }
+    contract = {
+        "rules": [
+            {
+                "statement": "规则层级跃迁的时点与终局走向由用户决定。",
+                "severity": "blocking",
+            }
+        ]
+    }
+    issues = _issues(raw, contract=contract)
+    assert any("终局由用户决定" in issue for issue in issues)
+    # 没有契约时同一份文档不该被这条检查误伤。
+    assert not any("终局由用户决定" in issue for issue in _issues(raw))
+
+
+def test_default_boundary_must_stay_overridable():
+    raw = _document()
+    raw["ending_requirements"]["outcome_boundaries"].append(
+        {
+            "description": "默认结局是主角逃回现实。",
+            "boundary_type": "default",
+            "overridable_by_user": False,
+            "status": "proposed",
+            "source": "ai_inferred",
+        }
+    )
+    assert any("不可推翻" in issue for issue in _issues(raw))
+
+
+def test_multiple_current_arcs_are_reported():
+    raw = _document()
+    raw["story_arcs"] = [
+        {"arc_id": "arc_01", "order_hint": 1, "current": True, "arc_goal": "x", "central_tension": "y"},
+        {"arc_id": "arc_02", "order_hint": 2, "current": True, "arc_goal": "x", "central_tension": "y"},
+    ]
+    issues = _issues(raw)
+    assert any("同时标成当前幕" in issue for issue in issues)
+
+
+def test_story_arcs_pick_a_single_current_by_order_hint():
+    """模型没标 current 时服务端派生唯一的当前幕，不让导演台没幕可用。"""
+    raw = _document()
+    raw["story_arcs"] = [
+        {"arc_id": "arc_02", "order_hint": 2, "arc_goal": "x", "central_tension": "y"},
+        {"arc_id": "arc_01", "order_hint": 1, "arc_goal": "z", "central_tension": "w"},
+    ]
+    normalized, _ = service.normalize_architecture(raw)
+    arcs = normalized["story_arcs"]
+    assert [arc["arc_id"] for arc in arcs] == ["arc_01", "arc_02"]
+    assert [arc["current"] for arc in arcs] == [True, False]
+
+
+def test_foreshadow_blueprint_drops_arc_coordinates():
+    """伏笔不许在开局就钉死「第几幕埋、第几幕收」。"""
+    raw = _document()
+    raw["mystery_and_foreshadow_blueprint"] = {
+        "foreshadow_blueprints": [
+            {
+                "foreshadow_id": "f1",
+                "summary": "红笔上的牙印。",
+                "target_plant_arc_id": "arc_02",
+                "target_close_stage": "mid",
+                "status": "planted",
+            }
+        ]
+    }
+    normalized, _ = service.normalize_architecture(raw)
+    item = normalized["mystery_and_foreshadow_blueprint"]["foreshadow_blueprints"][0]
+    assert "target_plant_arc_id" not in item
+    assert "target_close_stage" not in item
+    assert item["status"] == "planted"
+    assert item["potential_targets"] == []
 
 
 def test_causal_cycle_is_reported():

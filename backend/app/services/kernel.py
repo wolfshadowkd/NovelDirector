@@ -675,6 +675,7 @@ Story Kernel 为后续设定集、叙事架构与正文创作提供源头依据�
    - 书名不受此限：story_identity.title 按第 4 条照常拟定。
 6. 留白边界（只有两处允许为空）：
    - resolution_direction 与 ending_direction 是全书最远端的决定，只写方向：不写具体桥段、不写谁死谁活、不写最后一章发生什么。
+   - **结局走向的最终决定权在作者与读者手里**（创作契约已如此约定）。Kernel 写下的 ending_direction 只是「当前倾向」，叙事架构会把它标成 default（可被推翻），不得写成「必须兑现」的硬约束；如果你认为某个结局不可更改，把它写进 open_questions 请作者拍板，而不是直接写死在字段里。
    - 作者创意已经明确写出，或能从核心机制与核心矛盾强推出来时，才写；推不出来就填 null，并在 open_questions 里登记「为什么还没定、留待哪个阶段决定」。
    - 短篇与中篇必须给出 ending_direction 的方向级落点；长篇连载允许留空，交给叙事架构阶段结合作者意见再定。
    - 这两处留白不等于可以少写别的：central_conflict、dramatic_question、core_payoffs、protagonist_core 一个都不能空。

@@ -15,7 +15,6 @@ from app.schemas.architecture import (
     ForeshadowBlueprint,
     MysteryAndForeshadowBlueprint,
     MysteryBlueprintV2,
-    MysteryRevealLayerV2,
     NarrativeArchitectureV2_1,
     StoryArcBlueprint,
     WorldClockStep,
@@ -163,14 +162,17 @@ def test_narrative_architecture_v2_1_validation():
     story_arcs = [
         StoryArcBlueprint(
             arc_id="arc_01",
-            volume_no=1,
             arc_name="避难所破局",
-            estimated_chapter_range="第1~3章",
-            arc_goal="找出第一重循环出口",
+            order_hint=1,
+            current=True,
+            arc_goal="打通第一重循环的出口",
             central_tension="时间倒计时 vs 怪物破门",
+            entry_leverage=["过滤机阀门的编号与门禁记录对不上"],
+            exit_conditions=["主角确认自身处于时间循环并离开避难所"],
             target_character_arc_stages=["stage_01"],
             tone_and_relief_beat="惊悚压抑中夹带一丝智力博弈",
             exit_state_shift="主角确认自身处于时间循环",
+            soft_span={"min_chapters": 2, "max_chapters": 5},
         )
     ]
 
@@ -187,20 +189,15 @@ def test_narrative_architecture_v2_1_validation():
             MysteryBlueprintV2(
                 mystery_id="myst_01",
                 question="是谁启动了怀表？",
-                reveal_layers=[
-                    MysteryRevealLayerV2(
-                        layer="layer_01",
-                        reader_revelation="表盘刻度倒流",
-                        character_revelation="发现时间异常",
-                    )
-                ],
+                initial_anomaly="表盘刻度在无风时自己倒流了一格。",
             )
         ],
         foreshadow_blueprints=[
             ForeshadowBlueprint(
                 foreshadow_id="fs_01",
                 summary="怀表暗纹",
-                target_plant_arc_id="arc_01",
+                status="planted",
+                potential_targets=["mys_01"],
             )
         ],
     )
@@ -411,7 +408,7 @@ def test_schema_block_says_chapters_is_three_objects():
         kernel={}, bible=bible, genesis={}, contract=contract, architecture={}
     )
     assert "chapters` 是**数组**" in system
-    assert "chapter_no 依次为 1、2、3" in system
+    assert "chapter_no 从第 1 章起连续递增" in system
 
 
 def _chapter_payload(no: int, *, chapter_one: bool) -> dict:

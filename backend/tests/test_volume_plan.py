@@ -32,29 +32,34 @@ ARCH: dict[str, Any] = {
     "story_arcs": [
         {
             "arc_id": "arc_01",
-            "volume_no": 1,
             "arc_name": "逃亡与回溯初现",
-            "estimated_chapter_range": "1-3",
-            "arc_goal": "激活手表",
+            "order_hint": 1,
+            "current": True,
+            "arc_goal": "打通逃生窗口并被外部记下名字",
             "central_tension": "活命 vs 失忆",
+            "entry_leverage": ["钟表店后门没锁"],
+            "exit_conditions": ["林澈脱离追捕并被记录"],
             "exit_state_shift": "从猎物变猎手",
+            "soft_span": {"min_chapters": 2, "max_chapters": 5},
         },
         {
             "arc_id": "arc_02",
-            "volume_no": 1,
             "arc_name": "第一次反击",
-            "estimated_chapter_range": "4-10",
+            "order_hint": 2,
+            "current": False,
             "arc_goal": "扳倒中层",
             "central_tension": "复仇 vs 失真",
+            "exit_conditions": ["拿到调度账本"],
             "exit_state_shift": "拿到组织结构图",
         },
         {
             "arc_id": "arc_03",
-            "volume_no": 2,
             "arc_name": "真相的代价",
-            "estimated_chapter_range": "11-20",
+            "order_hint": 3,
+            "current": False,
             "arc_goal": "揭开真相",
             "central_tension": "真相 vs 身边的人",
+            "exit_conditions": ["真相对外公开"],
             "exit_state_shift": "世界规则改写",
         },
     ],
@@ -220,65 +225,57 @@ class TestValidation:
         assert not any("至少应分" in e for e in errors)
 
 
-class TestPlaceholderVolumeNo:
-    """架构里 volume_no 全是 1 是占位值，不能让卷规划照抄成「全书一卷」。"""
+class TestNoVolumeNoInArcs:
+    """幕只给先后（order_hint），不给卷号：卷的划分完全由卷规划决定。"""
 
-    def test_prompt_warns_when_all_volume_no_are_one(self):
-        # 用户真实架构就是这样：5 个弧全被标成 volume_no=1。
-        flat = {
-            "story_arcs": [
-                {**a, "volume_no": 1} for a in ARCH["story_arcs"]
-            ]
-        }
-        _, user = vp.build_volume_plan_prompt(architecture=flat, planned_chapters=PLANNED)
-        assert "占位默认值" in user
-        # 也不该在弧清单里逐条写「第 1 卷」，那会把模型锚死在一卷
+    def test_prompt_always_tells_the_model_to_split_volumes_itself(self):
+        _, user = vp.build_volume_plan_prompt(architecture=ARCH, planned_chapters=PLANNED)
+        assert "自行划分卷" in user
+        # 弧清单里不该再出现「第 1 卷」这种卷号锚
         assert "架构里标为第 1 卷" not in user
 
-    def test_prompt_keeps_volume_tags_when_architecture_really_has_volumes(self):
-        arch = {
-            "story_arcs": [
-                {**ARCH["story_arcs"][0]},
-                {**ARCH["story_arcs"][2]},
-            ]
-        }
-        _, user = vp.build_volume_plan_prompt(architecture=arch, planned_chapters=PLANNED)
-        assert "占位默认值" not in user
-        assert "架构里标为第 2 卷" in user
+    def test_prompt_marks_the_current_arc(self):
+        _, user = vp.build_volume_plan_prompt(architecture=ARCH, planned_chapters=PLANNED)
+        assert "（当前幕）" in user
+        assert "退出条件" in user
+
+    def test_prompt_does_not_carry_chapter_ranges(self):
+        _, user = vp.build_volume_plan_prompt(architecture=ARCH, planned_chapters=PLANNED)
+        assert "章节区间 1-3" not in user
 
 
 class TestStubArcBackfill:
-    """模型经常把 arc_id 写成 null；弧的章节区间是权威的，按章号反查。"""
+    """模型经常把 arc_id 写成 null；幕不带章号了，改按卷内顺序补。"""
 
-    def test_null_arc_id_is_filled_from_range(self):
+    def test_null_arc_id_is_filled_in_volume_order(self):
         doc = _doc()
         for stub in doc.volume_one_chapters:
             stub.arc_id = ""
         filled = vp._backfill_stub_arcs(doc, ARCH)
-        # 第 4、5 章都落在 arc_02（4-10）
+        # 第一卷登记的是 arc_01、arc_02；两章够不上 arc_01 的 min_chapters=2？
+        # 够（2 >= 2），所以两章都先归 arc_01，符合「先跑够一幕再换下一幕」。
+        assert [s.arc_id for s in filled.volume_one_chapters] == ["arc_01", "arc_01"]
+
+    def test_model_given_arc_id_is_kept(self):
+        doc = _doc()  # 模型已给 arc_02
+        filled = vp._backfill_stub_arcs(doc, ARCH)
         assert [s.arc_id for s in filled.volume_one_chapters] == ["arc_02", "arc_02"]
 
-    def test_wrong_arc_id_is_corrected(self):
+    def test_ignores_unknown_volume_arc_ids(self):
         doc = _doc()
-        doc.volume_one_chapters[0].arc_id = "arc_03"  # 第 4 章不可能属于 11-20
+        doc.volumes[0].arc_ids = ["arc_99"]
+        doc.volume_one_chapters[0].arc_id = ""
         filled = vp._backfill_stub_arcs(doc, ARCH)
-        assert filled.volume_one_chapters[0].arc_id == "arc_02"
-
-    def test_out_of_range_stub_is_left_alone(self):
-        doc = _doc()
-        doc.volume_one_chapters.append(
-            ChapterStub(chapter_no=99, title="越界", goal="越界", arc_id="arc_03")
-        )
-        filled = vp._backfill_stub_arcs(doc, ARCH)
-        assert filled.volume_one_chapters[-1].arc_id == "arc_03"
+        # 第一卷登记的全是不存在的弧：不凭空猜，留空
+        assert filled.volume_one_chapters[0].arc_id == ""
 
 
 class TestFallback:
-    def test_groups_arcs_by_volume_no(self):
+    def test_falls_back_to_a_single_volume_with_all_arcs(self):
         doc = vp._fallback_volume_plan(ARCH, planned_chapters=PLANNED)
-        assert [v.volume_no for v in doc.volumes] == [1, 2]
-        assert doc.volumes[0].arc_ids == ["arc_01", "arc_02"]
-        assert doc.volumes[1].arc_ids == ["arc_03"]
+        # 幕不再带卷号：兜底不替作者分卷，全部放进一卷由作者再拆
+        assert [v.volume_no for v in doc.volumes] == [1]
+        assert doc.volumes[0].arc_ids == ["arc_01", "arc_02", "arc_03"]
         # 兜底不编造章节骨架
         assert doc.volume_one_chapters == []
         assert "重新生成" in doc.notes
@@ -327,8 +324,8 @@ class TestGenerate:
         )
         assert len(prompts) == 2
         assert "【重试】" in prompts[1] and "arc_03" in prompts[1]
-        # 两次都不合格 → 确定性兜底，而不是抛异常
-        assert doc.volumes[0].arc_ids == ["arc_01", "arc_02"]
+        # 两次都不合格 → 确定性兜底（全部幕放进一卷），而不是抛异常
+        assert doc.volumes[0].arc_ids == ["arc_01", "arc_02", "arc_03"]
 
     @pytest.mark.asyncio
     async def test_fake_provider_uses_fallback(self, monkeypatch):
@@ -339,7 +336,7 @@ class TestGenerate:
         doc = await vp.generate_volume_plan(
             None, architecture=ARCH, planned_chapters=PLANNED, story_scale="medium_15_50w"
         )
-        assert doc.volumes[0].arc_ids == ["arc_01", "arc_02"]
+        assert doc.volumes[0].arc_ids == ["arc_01", "arc_02", "arc_03"]
 
     @pytest.mark.asyncio
     async def test_no_arcs_raises_with_actionable_message(self):

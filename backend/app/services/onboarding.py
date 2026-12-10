@@ -474,7 +474,7 @@ async def generate_world_bible(
             lines.append(f"- 解决方向：{kernel['resolution_direction']}")
         if kernel.get("ending_direction"):
             lines.append(
-                "- 结局方向（叙事引力，只给方向不写具体结局）："
+                "- 结局方向（当前倾向，非死命令：最终由作者与读者决定，不要把它当成必须兑现的硬约束）："
                 f"{kernel['ending_direction']}"
             )
         kernel_block = (
@@ -1023,7 +1023,11 @@ def _architecture_block(architecture: dict[str, Any] | None) -> str:
         role = str(step.get("causal_role") or "").strip()
         chain.append(f"{content}（{role}）" if role else content)
     if chain:
-        lines.append("- 因果链（按此顺序推进，不得倒置）：" + " → ".join(chain))
+        lines.append(
+            "- 类型杠杆（每一环是「规则 → 另一种读法 → 可达的反制层级」，"
+            "至少踩到一环，读者才感觉得到这本书的类型味；具体怎么做由本单元决定）："
+            + " → ".join(chain)
+        )
 
     progression = _item(spine.get("progression_logic"))
     if progression:
@@ -1052,17 +1056,13 @@ def _architecture_block(architecture: dict[str, Any] | None) -> str:
         item for item in mystery_block.get("mysteries") or [] if isinstance(item, dict)
     ]
     if mysteries:
-        lines.append("- 谜题与揭露节奏（这三章只能放最前面那一层，不许提前抖底）：")
+        lines.append("- 谜题与开局可见异常（这三章只能让读者看见异常，不许提前抖底）：")
         for item in mysteries:
             must = "必须最终回答" if item.get("final_answer_required") else "可以保留"
-            layers = [
-                str(layer.get("layer") or "").strip()
-                for layer in item.get("reveal_layers") or []
-                if isinstance(layer, dict)
-            ]
+            anomaly = str(item.get("initial_anomaly") or "").strip()
             lines.append(
                 f"  · {item.get('question') or item.get('local_key')}"
-                f"（{must}；揭露层级：{'、'.join([name for name in layers if name]) or '未定'}）"
+                f"（{must}；开局异常：{anomaly or '未定'}）"
             )
 
     characters = [
@@ -1094,6 +1094,20 @@ def _architecture_block(architecture: dict[str, Any] | None) -> str:
     prohibited = [text for text in prohibited if text]
     if prohibited:
         lines.append("- 禁止的结局方向（硬约束）：" + "；".join(prohibited))
+
+    # 默认倾向只是「往这边推」，不是「必须这样收」。把它标成硬约束会让
+    # 规划师替读者把结局定死。
+    defaults = [
+        str(item.get("description") or "").strip()
+        for item in ending.get("outcome_boundaries") or []
+        if isinstance(item, dict) and item.get("boundary_type") == "default"
+    ]
+    defaults = [text for text in defaults if text]
+    if defaults:
+        lines.append(
+            "- 默认倾向（读者可以在导演台走另一条路，不要把它当成必须兑现的硬约束）："
+            + "；".join(defaults)
+        )
 
     open_items = [
         str(item.get("question") or "").strip()
