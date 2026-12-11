@@ -1007,6 +1007,18 @@ def test_string_items_do_not_crash_normalisation():
 # ---------------------------------------------------------------------------
 # 落库与确认
 # ---------------------------------------------------------------------------
+def test_empty_view_is_a_supported_state():
+    """架构不存在（新书立项期 / 旧数据已清空）时返回空视图，不报错。
+
+    `GET /architecture` 对 `document=null` 的处理是设计内状态：面板要能说
+    「还没生成」，而不是把作者挡在一个 500 前面。
+    """
+    view = service.build_view(None)
+    assert view.document is None
+    assert view.confirmed is False
+    assert view.problems == []
+
+
 def test_enforce_confirmed_rejects_a_draft():
     with pytest.raises(HardValidationFailed):
         service.enforce_confirmed(_document())

@@ -181,3 +181,24 @@ def test_init_runtime_state_v2(mock_genesis, mock_bible, mock_contract):
     # 验证正文防复读上下文
     assert state.editorial_context.last_beat_ending_state is None
     assert state.editorial_context.recent_phrase_frequency == {}
+
+
+def test_init_without_architecture_falls_back_to_a_default_thread(
+    mock_genesis, mock_bible, mock_contract
+):
+    """没有架构的书（新书立项期 / 旧数据已清空）也要能开局。
+
+    `init_runtime_state_v2` 从架构继承叙事线与人物弧光；架构为 None 时不能
+    崩，退化出一条默认主线，后续章节再由规划补上。
+    """
+    state = init_runtime_state_v2(
+        story_id="proj_no_arch",
+        genesis=mock_genesis,
+        bible=mock_bible,
+        contract=mock_contract,
+        architecture=None,
+    )
+
+    assert state.state_version == 0
+    assert list(state.narrative_tracker.threads) == ["t1"]
+    assert state.narrative_tracker.threads["t1"].thread_type == "main"
