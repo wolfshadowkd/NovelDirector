@@ -881,18 +881,28 @@ def _mystery_blueprint(raw: Any) -> dict[str, Any]:
 
 
 def _mystery(raw: Any) -> dict[str, Any]:
+    """一条谜题。`local_key` 与 `mystery_id` 必须同时给出且相等。
+
+    两处都用到这个形状：`mystery_architecture.mysteries` 用 `local_key` 互相
+    引用（`ArchitectureMystery`），`mystery_and_foreshadow_blueprint.mysteries`
+    用 `mystery_id` 作主键（`MysteryBlueprintV2.mystery_id` 是**必填**）。
+    只写一个，另一处就变成「字段缺失」——2026-12-10 就是这么在生成 200 秒后
+    500 的：蓝图里每条只剩 `local_key`，响应模型校验直接抛 ValidationError。
+    """
     payload = _as_dict(raw)
     required = payload.get("final_answer_required")
     if isinstance(required, str):
         required = required.strip().lower() in {"true", "yes", "是", "1"}
+    key = str(
+        payload.get("local_key")
+        or payload.get("mystery_id")
+        or payload.get("id")
+        or payload.get("key")
+        or ""
+    ).strip()
     return {
-        "local_key": str(
-            payload.get("local_key")
-            or payload.get("mystery_id")
-            or payload.get("id")
-            or payload.get("key")
-            or ""
-        ).strip(),
+        "local_key": key,
+        "mystery_id": key,
         "question": _text(payload.get("question") or payload.get("name")),
         "known_facts": _texts(payload.get("known_facts")),
         "unknowns": _texts(payload.get("unknowns")),
@@ -1287,6 +1297,49 @@ def _keyed_items(document: dict[str, Any]) -> list[tuple[str, list[dict[str, Any
     return out
 
 
+def _assign_keys(
+    items: list[dict[str, Any]],
+    *,
+    prefix: str,
+    path: str,
+    key_fields: tuple[str, ...] = ("local_key",),
+) -> list[dict[str, str]]:
+    """给一组条目补齐并去重主键，同时写进 `key_fields` 里的每个字段。
+
+    `key_fields` 多于一个时它们被强制取同一个值：同一批条目在两处被引用
+    （`local_key` 与 `mystery_id`），两个值一旦不一致，引用就指向不存在的东西。
+    """
+    problems: list[dict[str, str]] = []
+    seen: dict[str, int] = {}
+    for index, item in enumerate(items, start=1):
+        raw_key = ""
+        for field in key_fields:
+            raw_key = str(item.get(field) or "").strip()
+            if raw_key:
+                break
+        key = re.sub(r"\s+", "_", raw_key).replace("-", "_")
+        if not key:
+            key = f"{prefix}_{index:02d}"
+        if key in seen:
+            seen[key] += 1
+            renamed = f"{key}_{seen[key]}"
+            problems.append(
+                {
+                    "field": f"{path}.{key_fields[0]}",
+                    "issue": (
+                        f"`{key}` 重复出现，第 {index} 条已改名为 `{renamed}`："
+                        "引用它的地方仍指向第一条，请确认那是你要的。"
+                    ),
+                }
+            )
+            key = renamed
+        else:
+            seen[key] = 1
+        for field in key_fields:
+            item[field] = key
+    return problems
+
+
 def assign_local_keys(document: dict[str, Any]) -> list[dict[str, str]]:
     """补齐并去重 `local_key`（§工程约束一）。
 
@@ -1296,31 +1349,27 @@ def assign_local_keys(document: dict[str, Any]) -> list[dict[str, str]]:
 
     去重规则：第一次出现保留原 key，后续加 `_2`、`_3`。**引用仍指向第一次
     出现的那条**——这是唯一不猜的选择，并且会在自检里报出来让作者看见。
+
+    `mystery_and_foreshadow_blueprint.mysteries` 单独走一遍：它的主键叫
+    `mystery_id`（`MysteryBlueprintV2.mystery_id` 必填），不在这张 keyed 表里，
+    漏补就只剩 `local_key`，响应模型直接拒收。
     """
     problems: list[dict[str, str]] = []
     for path, items, prefix in _keyed_items(document):
-        seen: dict[str, int] = {}
-        for index, item in enumerate(items, start=1):
-            raw_key = str(item.get("local_key") or "").strip()
-            key = re.sub(r"\s+", "_", raw_key).replace("-", "_")
-            if not key:
-                key = f"{prefix}_{index:02d}"
-            if key in seen:
-                seen[key] += 1
-                renamed = f"{key}_{seen[key]}"
-                problems.append(
-                    {
-                        "field": f"{path}.local_key",
-                        "issue": (
-                            f"`{key}` 重复出现，第 {index} 条已改名为 `{renamed}`："
-                            "引用它的地方仍指向第一条，请确认那是你要的。"
-                        ),
-                    }
-                )
-                key = renamed
-            else:
-                seen[key] = 1
-            item["local_key"] = key
+        problems.extend(_assign_keys(items, prefix=prefix, path=path))
+    blueprint = document.get("mystery_and_foreshadow_blueprint")
+    if isinstance(blueprint, dict):
+        blueprint_items = [
+            item for item in blueprint.get("mysteries") or [] if isinstance(item, dict)
+        ]
+        problems.extend(
+            _assign_keys(
+                blueprint_items,
+                prefix="mystery",
+                path="mystery_and_foreshadow_blueprint.mysteries",
+                key_fields=("mystery_id", "local_key"),
+            )
+        )
     return problems
 
 
@@ -2143,6 +2192,43 @@ def strict_json_schema() -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # 模型调用
 # ---------------------------------------------------------------------------
+def _close_unterminated_strings(text: str) -> str | None:
+    """把「字符串里出现裸换行」补成合法 JSON；没有这种错误就返回 None。
+
+    本地模型在长输出里偶发：`"decision_priority": "high` 直接换行，下一行接
+    `},`。JSON 不允许字符串跨行，`json.loads` 于是整段失败——三万多字、跑了两
+    分钟的架构就此作废。这里只在**已经确定非法**的文本上动手：遇到字符串内部
+    的换行就补一个闭合引号。补完解析不通过就放弃，不猜内容。
+    """
+    out: list[str] = []
+    in_string = False
+    escaped = False
+    changed = False
+    for char in text:
+        if in_string:
+            if escaped:
+                out.append(char)
+                escaped = False
+            elif char == "\\":
+                out.append(char)
+                escaped = True
+            elif char == '"':
+                out.append(char)
+                in_string = False
+            elif char in "\r\n":
+                out.append('"')
+                in_string = False
+                changed = True
+                out.append(char)
+            else:
+                out.append(char)
+            continue
+        if char == '"':
+            in_string = True
+        out.append(char)
+    return "".join(out) if changed else None
+
+
 def _parse_json_text(raw: Any) -> Any:
     if isinstance(raw, (dict, list)):
         return raw
@@ -2157,13 +2243,21 @@ def _parse_json_text(raw: Any) -> Any:
     try:
         return json.loads(text)
     except json.JSONDecodeError:
-        start = text.find("{")
-        end = text.rfind("}")
-        if start != -1 and end > start:
-            try:
-                return json.loads(text[start : end + 1])
-            except json.JSONDecodeError:
-                return None
+        pass
+    # 裸换行落进字符串：先补引号再试一次，别让一个手滑吞掉整份输出。
+    repaired = _close_unterminated_strings(text)
+    if repaired is not None:
+        try:
+            return json.loads(repaired)
+        except json.JSONDecodeError:
+            pass
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end > start:
+        try:
+            return json.loads(text[start : end + 1])
+        except json.JSONDecodeError:
+            return None
     return None
 
 

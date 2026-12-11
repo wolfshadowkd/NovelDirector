@@ -616,6 +616,91 @@ def test_foreshadow_blueprint_drops_arc_coordinates():
     assert item["potential_targets"] == []
 
 
+def _blueprint(raw_mysteries: list[dict]) -> dict:
+    document = _document()
+    document["mystery_and_foreshadow_blueprint"] = {
+        "core_mystery": "账本上到底是谁在记。",
+        "mysteries": raw_mysteries,
+        "foreshadow_blueprints": [],
+        "information_policy": "只给异常，不给解释。",
+    }
+    return document
+
+
+def test_blueprint_mystery_keeps_mystery_id():
+    """蓝图里的谜题主键叫 `mystery_id`，规范化不许把它丢掉。
+
+    2026-12-10 线上 500：`_mystery()` 只输出 `local_key`，而
+    `MysteryBlueprintV2.mystery_id` 是必填——生成跑完 200 秒，响应模型
+    校验直接抛 ValidationError。
+    """
+    document = _blueprint(
+        [
+            {
+                "mystery_id": "mys_01",
+                "question": "丙七念到一半为什么停住？",
+                "initial_anomaly": "登记簿上那半句被划掉了。",
+            }
+        ]
+    )
+    normalized, _ = service.normalize_architecture(document)
+    item = normalized["mystery_and_foreshadow_blueprint"]["mysteries"][0]
+    assert item["mystery_id"] == "mys_01"
+    # 两处引用同一批谜题，两个 key 必须一致，否则引用指向不存在的东西。
+    assert item["local_key"] == item["mystery_id"]
+
+
+def test_blueprint_mystery_without_id_gets_one():
+    """模型漏写 key 时补一个，而不是留空字符串让下游无从引用。"""
+    document = _blueprint([{"question": "那半句是什么？"}])
+    normalized, _ = service.normalize_architecture(document)
+    service.assign_local_keys(normalized)
+    item = normalized["mystery_and_foreshadow_blueprint"]["mysteries"][0]
+    assert item["mystery_id"] == "mystery_01"
+    assert item["local_key"] == "mystery_01"
+
+
+def test_blueprint_mystery_ids_are_deduped():
+    """重号要改名并报出来——两条谜题共用一个 id，引用就分不清指哪条。"""
+    document = _blueprint(
+        [
+            {"mystery_id": "mys_01", "question": "第一问？"},
+            {"mystery_id": "mys_01", "question": "第二问？"},
+        ]
+    )
+    normalized, _ = service.normalize_architecture(document)
+    problems = service.assign_local_keys(normalized)
+    items = normalized["mystery_and_foreshadow_blueprint"]["mysteries"]
+    assert [item["mystery_id"] for item in items] == ["mys_01", "mys_01_2"]
+    assert all(item["local_key"] == item["mystery_id"] for item in items)
+    assert any(
+        problem["field"] == "mystery_and_foreshadow_blueprint.mysteries.mystery_id"
+        for problem in problems
+    )
+
+
+def test_normalized_document_passes_response_model():
+    """生成结果必须能过响应模型——这是这次 500 的直接复现点。"""
+    from app.schemas.architecture import ArchitectureDocument
+
+    document = _blueprint(
+        [
+            {
+                "mystery_id": "mys_01",
+                "question": "丙七念到一半为什么停住？",
+                "dependencies": [],
+                "initial_anomaly": "登记簿上那半句被划掉了。",
+                "final_answer_required": True,
+            }
+        ]
+    )
+    normalized, _ = service.normalize_architecture(document)
+    service.assign_local_keys(normalized)
+    service.fill_metadata(normalized, project_id="p1")
+    model = ArchitectureDocument.model_validate(normalized)
+    assert model.mystery_and_foreshadow_blueprint.mysteries[0].mystery_id == "mys_01"
+
+
 def test_causal_cycle_is_reported():
     raw = _document()
     raw["story_spine"]["core_causal_chain"][0]["depends_on"] = ["spine_06"]
@@ -811,6 +896,25 @@ def test_envelope_is_unwrapped():
     payload = service._coerce_payload([raw])
     assert payload is not None
     assert "narrative_threads" in payload
+
+
+def test_raw_newline_inside_a_string_does_not_discard_the_whole_output():
+    """裸换行落进字符串时补一个引号，而不是把整份架构作废。
+
+    2026-12-10 的真实输出：两万多字的 JSON 里只有
+    `"decision_priority": "high` 后面直接换行，`json.loads` 整段失败，
+    一次 132 秒的生成被丢掉重跑。
+    """
+    broken = (
+        '{"narrative_threads": [{"name": "主线"}], '
+        '"unresolved_decisions": [{"question": "结局？", '
+        '"impact": "决定落点", "decision_priority": "high\n    }]}'
+    )
+    with pytest.raises(json.JSONDecodeError):
+        json.loads(broken)
+    payload = service._coerce_payload(broken)
+    assert payload is not None
+    assert payload["unresolved_decisions"][0]["decision_priority"] == "high"
 
 
 def test_string_items_do_not_crash_normalisation():

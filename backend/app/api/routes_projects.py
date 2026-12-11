@@ -4,7 +4,7 @@ import logging
 from typing import Any
 
 from fastapi import APIRouter, Query
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 logger = logging.getLogger(__name__)
@@ -839,7 +839,25 @@ async def generate_architecture_draft(
         # 用模型再收一次：`normalize_architecture` 负责收成合法值，这里负责
         # 「收完之后必须长成这样」，坏字段过不了这一关。
         repaired_result, _ = align_dict_to_schema(result, ArchitectureGenerateResponse)
-        return ArchitectureGenerateResponse.model_validate(repaired_result)
+        try:
+            return ArchitectureGenerateResponse.model_validate(repaired_result)
+        except ValidationError as exc:
+            # 裸 `model_validate` 落到全局 handler 就是 500：作者等了三分多钟，
+            # 只拿到一句「服务内部错误」，也看不出该重试还是该改输入。
+            # 这次什么都没写库，属于「可以失败但必须说清楚」，用 422 + 缺失清单。
+            missing = [
+                ".".join(str(part) for part in err["loc"]) or "(root)"
+                for err in exc.errors()
+            ]
+            logger.warning(
+                "architecture: 生成结果过不了响应模型，missing=%s", missing
+            )
+            raise HardValidationFailed(
+                "叙事架构生成结果不完整（缺少 "
+                + "、".join(missing[:5])
+                + "），请重试一次；这次没有写入任何数据。",
+                details={"missing_fields": missing, "label": "Narrative Architecture"},
+            ) from exc
     finally:
         _IN_FLIGHT_PROJECT_TASKS.discard(task_key)
 
