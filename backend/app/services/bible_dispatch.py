@@ -40,11 +40,15 @@ from app.schemas.bible_v3 import CORE_PROFILE_FIELDS, MODULE_ID_FIELD, is_core_r
 logger = logging.getLogger("noveldirector.bible_dispatch")
 
 __all__ = [
+    "DEEP_LORE_FIELDS",
     "DISPATCHABLE_MODULES",
+    "PERFORMANCE_CORE_FIELDS",
     "add_entities",
     "dispatch_problems",
     "inactive_entities",
     "is_active",
+    "performance_gaps",
+    "performance_problems",
     "pick_candidates",
     "schedule",
     "stage_patch",
@@ -58,6 +62,89 @@ DISPATCHABLE_MODULES: tuple[str, ...] = (
     "factions",
     "items",
 )
+
+#: 「最小演出卡」字段：**本章正式上场**的实体必须当场一次性补齐的层。
+#:
+#: 分两层的理由：外貌、声线、感官细节一旦缺席，正文里的写手会自己现编——
+#: 第 1 章「瘦脏的无赖相」，第 5 章变成「斯文体面」，前后打架且无法回改。
+#: 而童年、内部派系、来历这类深层设定，提前写死只会限制后面的交互，触发到再补。
+#:
+#: 与 `CORE_PROFILE_FIELDS` 的分工：后者管「这个人是谁」（身份、诉求、叙事价值），
+#: 是骨架期的完整性检查；这里是「这一场怎么演」，按出场时机补。
+PERFORMANCE_CORE_FIELDS: dict[str, tuple[str, ...]] = {
+    "characters": (
+        "appearance",
+        "voice_profile.speech_style",
+        "voice_profile.catchphrase",
+        "stable_traits",
+    ),
+    "locations": ("sensory_detail", "stable_features", "access_conditions"),
+    "items": ("physical_appearance", "abnormal_detail"),
+    "factions": (),
+}
+
+#: 深层履历：**不**在上场时补，触发到相应剧情/调查再补。
+DEEP_LORE_FIELDS: dict[str, tuple[str, ...]] = {
+    "characters": (
+        "background.origin",
+        "background.key_history",
+        "personality",
+        "initial_abilities_or_skills",
+    ),
+    "locations": ("terrain_and_climate", "connected_location_ids"),
+    "items": ("origin", "usage_conditions"),
+    "factions": ("structure", "doctrine", "methods", "limitations"),
+}
+
+
+def performance_problems(detail: dict[str, Any], module: str) -> list[str]:
+    """本章要上台的实体，演出卡上还缺什么。
+
+    只查 `PERFORMANCE_CORE_FIELDS`：深层履历留白是**正常答案**，不是缺漏。
+    龙套（次要档位且不在本章出场清单里）由调用方先滤掉，不在这里判。
+    """
+    missing: list[str] = []
+    for path in PERFORMANCE_CORE_FIELDS.get(module, ()):
+        value: Any = detail
+        for part in path.split("."):
+            value = value.get(part) if isinstance(value, dict) else None
+        if isinstance(value, (list, tuple)):
+            filled = any(str(v or "").strip() for v in value)
+        else:
+            filled = bool(str(value or "").strip()) if value is not None else False
+        if not filled:
+            missing.append(path)
+    return missing
+
+
+def performance_gaps(document: Any, modules: Iterable[str]) -> list[dict[str, Any]]:
+    """已 active、但演出卡不完整的实体清单（只报告，不改数据）。
+
+    返回值每项：`{module, entity_id, name, missing[]}`。空列表表示可以直接开写。
+    """
+    from app.schemas.bible_v3 import MODULE_ID_FIELD as _ID
+
+    if not isinstance(document, dict):
+        return []
+    gaps: list[dict[str, Any]] = []
+    for module in modules:
+        if module not in PERFORMANCE_CORE_FIELDS:
+            continue
+        id_field = _ID.get(module, f"{module[:-1]}_id")
+        for item in document.get(module) or []:
+            if not isinstance(item, dict) or not is_active(item):
+                continue
+            missing = performance_problems(item, module)
+            if missing:
+                gaps.append(
+                    {
+                        "module": module,
+                        "entity_id": str(item.get(id_field) or ""),
+                        "name": str(item.get("name") or ""),
+                        "missing": missing,
+                    }
+                )
+    return gaps
 
 
 def inactive_entities(document: Any, module: str) -> list[dict[str, Any]]:

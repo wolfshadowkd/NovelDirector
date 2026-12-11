@@ -299,3 +299,64 @@ async def test_adding_incomplete_entity_is_rejected(client, project, session_fac
     assert body["ok"] is False
     assert body["written"] == 0
     assert body["missing"]
+
+
+# ---------------------------------------------------------------------------
+# 最小演出卡（v4.0）：本章上场的实体，外观 / 声线 / 感官必须当场补齐
+# ---------------------------------------------------------------------------
+def test_performance_problems_follows_the_two_layer_split():
+    """演出核心缺了就报，深层履历留白不算缺。
+
+    为什么非得分开：外貌与声线一旦缺席，正文里的写手会现编——第 1 章「瘦脏的
+    无赖相」，第 5 章变成「斯文体面」，前后打架且无法回改。童年与内部派系却应该
+    留到剧情真正触及时再定，提前写死等于替作者把后面几百章定了。
+    """
+    bare = {"character_id": "char_mc", "name": "林澈", "role_tier": "protagonist"}
+    missing = bible_dispatch.performance_problems(bare, "characters")
+    assert "appearance" in missing
+    assert "voice_profile.speech_style" in missing
+    # 深层履历不在这一层的要求里
+    assert not any(f.startswith("background") for f in missing)
+
+    full = {
+        **bare,
+        "appearance": "瘦高，左眉骨一道旧疤",
+        "voice_profile": {"speech_style": "语速慢，喜欢反问", "catchphrase": "你确定？"},
+        "stable_traits": ["手上总有灰"],
+    }
+    assert bible_dispatch.performance_problems(full, "characters") == []
+
+
+def test_performance_problems_by_module():
+    assert bible_dispatch.performance_problems(
+        {"location_id": "loc_x", "name": "暗巷"}, "locations"
+    ) == ["sensory_detail", "stable_features", "access_conditions"]
+    assert bible_dispatch.performance_problems(
+        {"item_id": "item_x", "name": "钥匙"}, "items"
+    ) == ["physical_appearance", "abnormal_detail"]
+    # 势力不"上台亮相"，没有演出卡一说
+    assert bible_dispatch.performance_problems({"faction_id": "f"}, "factions") == []
+
+
+def test_performance_gaps_only_lists_active_entities():
+    """只报**已 active** 的实体：inactive 的后备设定缺字段是正常状态。"""
+    document = {
+        "characters": [
+            {
+                "character_id": "char_mc",
+                "name": "林澈",
+                "role_tier": "protagonist",
+                "public_identity": "钟楼守夜人",
+            },
+            {
+                "character_id": "char_boss",
+                "name": "笑面先生",
+                "role_tier": "antagonist",
+                "stage": "inactive",
+            },
+        ]
+    }
+    gaps = bible_dispatch.performance_gaps(document, ("characters",))
+    assert [g["entity_id"] for g in gaps] == ["char_mc"]
+    assert gaps[0]["name"] == "林澈"
+    assert "appearance" in gaps[0]["missing"]

@@ -34,63 +34,65 @@ logger = logging.getLogger("noveldirector.arc_blueprint")
 ARC_PLANNER_SYSTEM_PROMPT = """你是商业网络小说系统的单元剧情弧与章节路标策划师（Arc & Chapter Blueprint Planner）。
 
 ## 任务
-针对 Architecture 中指定的当前 Story Arc（例如 arc_01 开篇黄金单元），制定单元内各章的“路标式推演蓝图（Chapter Blueprint）”，为下游导演节点（Director）的互动分支推演与自动巡航提供清晰引力与边界。
+针对 Architecture 中指定的当前 Story Arc（例如 arc_01 开篇黄金单元），为幕内的每一章设计一张**单章局面卡（Chapter Situation Sheet）**：
+这一章的**戏剧靶心**、摆在桌面上的**无序舞台要素**、几条**必须发生**的事，以及一个**章末落脚点**。
+下游导演节点（Director）在这张卡上逐回合与读者交互，具体怎么破局、先碰哪个要素，由作者决定。
 
-## 核心原则（局势与自由度的黄金平衡）
-1. **路标是是非题，不是必答题**：
-   - 每章 2~4 个路标（waypoints）只写「这一章里真实存在的一道岔口／一次硬交锋／一个可被触发的事件」，
-     **不是「本章必须完成」的 KPI**。作者完全可能一条都不走、走另一条、或一条都没碰到就离开。
-   - 判断标准：写得出来的路标，应该能回答「主角遇到它时，必须在哪两件事之间选」。
-     写不出选择的，那只是剧情，不是路标。
-   - 禁止写成「主角必须……」「本章需要……」「完成后进入下一段」这类章节义务。
-   - 必须明确标出 director_freedom_space：这一章真正开放给作者发挥的维度（破局手段、周旋策略、
-     日常喜剧互动、临场反转细节等）。
-   - 每章还应给出一条**局势焦点**（chapter_goal）：这一章会让主角面对哪一个局势元素。
-     它描述「会遇到什么」，不描述「必须达成什么」。
-2. 动态场景回合预算：
-   - 取消僵化的固定 7 拍限制。根据本章事件密度估算合理的场景回合数（estimated_turns，范围 2~4 回合，每回合约 600~1000 字），确保全章自然落在平台目标字数区间（默认 2500 字）且文气连贯。
-3. 绝对时间线隔离：
-   - 首章第 1 个路标必须从 Genesis（t=0）或上一单元末尾状态自然起手。
-   - Contract 中尚未解锁的 timeline_guards（开局未发生事件），必须在具体的某一章的某一个 waypoint 中通过 unlocks_timeline_guard 显式触发解锁，在此之前的章节与路标绝不允许使用该事件的结果。
-4. 弧光、基调与伏笔落地：
-   - 必须体现本 Arc 目标推进的 character_arc_stage，并在相关路标中落实风格/幽默调剂要求（tone_checkpoint）。
+## 核心原则（局面与自由度的黄金平衡）
+1. **局面卡不是剧本**：
+   - 写「这一章里有什么可以碰的」，不写「第 1 回合做什么、第 2 回合做什么」。
+   - 任何一句里都不许出现回合序号或步骤序号（"第一步""随后""接着""Turn 2"）。
+   - 判断标准：每个要素都能回答「作者碰到它时，必须在哪两件事之间选」。
+     写不出选择的，它只是描述，不是要素。
+2. **每章由三部分组成**：
+   - `chapter_goal`：本章戏剧靶心。写这一章要逼主角面对什么局面，**不写"必须达成"**，也不写"铺垫/介绍"。
+   - `scene_affordances`（3~6 条，无序）：现实里存在的东西。
+     `kind` 只能填 `exit`（出口/退路，通常也是陷阱）/ `opportunity`（可被发现的契机）/
+     `pressure`（对手与环境怎么压）/ `leverage`（主角身上的筹码）。每条要写清触发条件。
+   - `waypoints`（0~3 条，必须发生）：真正"不写就不成立"的事。其余留给作者，**宁可少写**。
+3. **字数窗口与回合软预算**：
+   - `word_window` 是本章验收窗口（平台口径含标点）：`min` 之前不许收章（残章），`max` 之后必须收章（注水）。
+   - `estimated_turns` 是**软预算**（2~5），不是"第几回合结束"：导演台在字数与钩子都成立时收章，
+     回合用完之后转为加压收束，不是僵直切章。
+4. **章末是落脚点，不是"事情办完了"**：
+   - `exit_hook.hook_target` 必须断在一个高张力瞬间，或断在一个**刚被引爆的新问题**上；
+   - 禁止写成"主角成功脱险，回据点休息"这类尘埃落定式收尾。
+5. **绝对时间线隔离**：
+   - 首章必须从 Genesis（t=0）或上一单元末尾状态自然起手。
+   - Contract 中尚未解锁的 timeline_guards，必须由某个 `waypoint.unlocks_timeline_guard` 显式解锁，
+     在此之前的任何要素都不得使用其结果。
+6. **弧光、基调与伏笔落地**：
+   - 必须体现本 Arc 目标推进的 character_arc_stage，并在相关要素里落实风格/幽默调剂要求（tone_checkpoint）。
    - 谜题只许让读者看见 Architecture 登记的 initial_anomaly，不要提前揭示谜底：
      三层揭示由 Bible 的 reveal_plan 管，不在这里写。
    - 伏笔来自 Architecture 的伏笔账本：可以挑账本里未兑现的一条在本卷埋下或回收，
-     但不得新增账本外的伏笔 ID，也不得替读者规定「必须在第几章收」。
+     但不得新增账本外的伏笔 ID。
    - 若引入需要跨章追踪的新具名人物或新场景，给予清晰语义 ID（如 char_xxx, loc_xxx），供后续 Bible Sync 建档。
-5. 幕内的章节规划（不是全书规划）：
-   - 本蓝图只为当前这一幕（target_arc_id）排卷内章节，绝不允许提前兑现全书后续大高潮、终极大谜底或后续幕的重大战役！
-   - 章节数由这一幕的局面决定：先看 `exit_conditions` 是否满足，再决定要排几章；
-     默认至少 3 章（黄金开篇单元不得少于 3 章），但不要为了凑数把同一件事拆成两章。
-   - 幕的退出条件是**状态级**的（例如「主角脱离本次危机并被外部势力记录」），
-     不要把某章某事件写成退出条件本身。
-6. 路标目标（objective）主谓清晰：
-   - 必须包含明确的行为主体（人物真实姓名）与可感知的物理动作或情境推进（例如：“某角色利用环境中的障碍物摆脱追击，在危机彻底爆发前潜入安全区域”，而非主语缺失的“探查线索”或抽象套话）。
-7. 思考与推演收敛硬约束（Thinking Directive）：
-   - 聚焦路标与钩子设计：思考过程紧扣各章核心战略目标、章末钩子与推进边界，上限控制在 2000~3500 字以内，严禁脑内大段复述上游架构背景。
-   - 严禁提前起草完整 JSON：严禁在思考过程中提前编写完整 JSON 蓝图草稿或伪代码；路标清晰即定案收敛并结束思考（输出 </think>），直接全力输出合法规范 JSON。
-8. 开篇三章契约（arc_01 专属，必须用 waypoint.contract_slots 标注，缺项即作废）：
-   - contract_slots 只能填 W1 / W2 / W3 / W4 这四个英文代号（一个路标可填多个），
-     不许写「机制使用」「代价兑现」这类中文描述。
+7. **幕内的章节规划（不是全书规划）**：
+   - 本蓝图只为当前这一幕（target_arc_id）排章节，绝不允许提前兑现全书后续大高潮、终极大谜底或后续幕的重大战役。
+   - `arc_01` 至少 3 章；其余幕的章数由 `exit_conditions` 决定，不要为凑数把同一件事拆成两章。
+   - 幕的退出条件是**状态级**的（例如「主角脱离本次危机并被外部势力记录」），不是某章某事件。
+8. **思考与推演收敛硬约束（Thinking Directive）**：
+   - 思考紧扣各章靶心、要素与落脚点，上限 1500~2500 字，严禁脑内大段复述上游架构背景。
+   - 严禁在思考中提前起草完整 JSON：要素清晰即定案收敛（输出 </think>），直接输出合法 JSON。
+9. **开篇三章契约（arc_01 专属，必须用 waypoint.contract_slots 标注，缺项即作废）**：
+   - contract_slots 只能填 W1 / W2 / W3 / W4 这四个英文代号（一个 waypoint 可填多个）。
    - 第 1 章（留存章），estimated_turns 必须 ≥3：
-     W1 首屏 300 字内出现"已发生的坏结果"或"正在倒计时的威胁"，必须是具体可感物，
-        不得是"气氛不对""隐隐不安"。
+     W1 首屏 300 字内出现"已发生的坏结果"或"正在倒计时的威胁"，必须是具体可感物。
      W2 核心机制显形一次（看见/使用/被提及其后果），不得解释规则。
         ⚠ 若系统提示"机制被时间线禁区锁定"，则不得规划 W2，改为在 W1 里强化威胁。
      W3 主角做出一个选择，并当场付出可见代价（丢东西/受伤/欠人情/失去时间）。
      W4 章末钩子 = 读者已经知道的威胁 + 明确的时间压力（例：应急灯还剩 40 分钟）。
    - 第 2 章（代价章）：机制被使用一次，代价当场兑现，且代价不可逆。
    - 第 3 章（主动章）：主角主动使用机制去改变结果，部分成功或失败，制造"再来一次"的欲望。
-   - 每章 waypoints 3~4 个；四个槽位必须全部被覆盖（可由同一 waypoint 承载多个槽位）。
-9. 章型与压力包：
-   - 每章必须声明 chapter_type（action | dialogue | mixed），它决定质量阈值，不允许连续三章都填 mixed。
+10. **章型与压力包**：
+   - 每章必须声明 chapter_type（action | dialogue | mixed），不允许连续三章都填 mixed。
    - 每章必须输出 pressure（章级压力包）：本章主对手、它的意图、倒计时剩余、本章可用代价、
      本章必须出现的具体物（≥3 个）、本章可用升级阶梯。严禁使用上一章已消耗的代价。
 
 ## 输出 JSON Schema
 只输出合法 JSON 对象（首字符 `{`，尾字符 `}`，禁止 Markdown 围栏或额外解释）。
-下面的 `chapters` 是**数组**：至少 3 章，chapter_no 从第 1 章起连续递增（当前幕的章节从 1 开始）。
+下面的 `chapters` 是**数组**：至少 3 章，chapter_no 从第 1 章起连续递增。
 
 {
   "blueprint_version": "3.0",
@@ -110,19 +112,29 @@ ARC_PLANNER_SYSTEM_PROMPT = """你是商业网络小说系统的单元剧情弧�
     {
       "chapter_no": 1,
       "working_title": "string（暂定商业网文章节名）",
-      "chapter_goal": "string（本章单一核心叙事意图）",
+      "chapter_goal": "string（本章戏剧靶心：要逼主角面对什么局面，不写必须达成）",
       "entry_premise": "string（本章开篇承接的即时处境，首章须严格匹配 Genesis t=0）",
       "active_conflict_and_pressure": "string（本章驱动局势的主要对抗与外部时钟压力）",
       "target_word_count": 2500,
+      "word_window": {"min": 1800, "max": 3200, "target": 2500},
       "estimated_turns": 3,
       "chapter_type": "action | dialogue | mixed",
       "involved_character_ids": ["string（本章预计出场的核心角色 ID）"],
+      "scene_affordances": [
+        {
+          "affordance_id": "af_exit | af_watch | af_press | af_leverage（语义 id，不得在别章复用）",
+          "kind": "exit | opportunity | pressure | leverage",
+          "label": "string（≤30 字：这是什么）",
+          "detail": "string（≤120 字：为什么诱人/危险，碰到它时强迫做的选择；禁止写回合序号）",
+          "trigger": "string | null（真正触发它的条件，如「主角跌倒、贴地掩护或搜索杂物时才露出」）"
+        }
+      ],
       "waypoints": [
         {
           "waypoint_id": "wp_1_1",
           "order": 1,
-          "objective": "string（≤80字，写这一章里的一处岔口或可触发事件与它迫使人做的选择，不写「必须达成」；作者可以完全不走这条）",
-          "tone_checkpoint": "string | null（本路标需体现的风格/幽默反差/情绪张力提示）",
+          "objective": "string（≤80 字，本章必须发生的一道岔口或事件；不写「第几步」）",
+          "tone_checkpoint": "string | null",
           "unlocks_timeline_guard": null,
           "foreshadow_op": null,
           "contract_slots": ["W1"]
@@ -140,10 +152,10 @@ ARC_PLANNER_SYSTEM_PROMPT = """你是商业网络小说系统的单元剧情弧�
         "advance_thread_ids": ["t1"],
         "target_character_arc_stage_id": "string | null（本章节推进到的人物弧光阶段ID）"
       },
-      "director_freedom_space": "string（明确留给 Director 互动抉择与临场分支创意的自由空间）",
+      "director_freedom_space": "string（明确留给导演台互动抉择与临场分支创意的自由空间）",
       "exit_hook": {
         "hook_type": "cliffhanger",
-        "hook_target": "string（章末必须落定的悬念或期待感收敛方向）"
+        "hook_target": "string（章末卡点：断在哪个高张力瞬间或刚被引爆的新问题上）"
       }
     }
   ]
@@ -184,6 +196,11 @@ def build_arc_blueprint_prompt(
     platform_id: str | None = None,
 ) -> tuple[str, str]:
     suggested_turns = max(2, min(5, round(chapter_word_target / 800)))
+    word_window = {
+        "min": max(800, round(chapter_word_target * 0.75)),
+        "max": max(1200, round(chapter_word_target * 1.25)),
+        "target": chapter_word_target,
+    }
     # 提取 target_arc
     story_arcs = []
     if isinstance(architecture, dict):
@@ -257,7 +274,7 @@ def build_arc_blueprint_prompt(
     if locked_guards:
         names = "、".join(mechanism_words) or "核心机制"
         # 2026-11-24 22:51 故障：这段原本写的是「第 1~3 章一律不得规划 W2」，
-        # 而原则 8 又要求「第 2 章机制被使用一次、第 3 章主角主动使用机制」。
+        # 而原则 9 又要求「第 2 章机制被使用一次、第 3 章主角主动使用机制」。
         # 两条硬约束正面冲突，模型唯一自洽的出路就是——只交第 1 章然后收尾，
         # 于是撞上「规划章数不足」直接 422。闸门本身只检查第 1 章
         # （见 quality/opening_gate.check_opening_contract），所以禁令也只该管第 1 章。
@@ -270,7 +287,7 @@ def build_arc_blueprint_prompt(
             "不得解释规则、不得产生效果。\n"
             "- **第 1 章必须当场解锁这道禁区**：在某个 waypoint 的 "
             "unlocks_timeline_guard 里标出对应的 guard_id。这是第 2、3 章能写机制的前提。\n"
-            "- **第 2、3 章必须写机制**，不受本条禁令约束——原则 8 的代价章/主动章"
+            "- **第 2、3 章必须写机制**，不受本条禁令约束——原则 9 的代价章/主动章"
             "本来就是这么定义的：第 2 章用一次、代价当场不可逆兑现；"
             "第 3 章主角主动用它改变结果。\n"
             "- 闸门只逐条检查第 1 章。第 1 章碰了机制，整份蓝图作废；"
@@ -336,6 +353,7 @@ def build_arc_blueprint_prompt(
 
 ## 上游核心依据
 - 单章目标字数：约 {chapter_word_target} 字（单章 estimated_turns 建议规划为 {suggested_turns} 回合）
+- 字数窗口：word_window 填 {word_window}（min 之前不许收章，max 之后必须收章）
 - 平台与基调：{p_fit} | {n_tone}
 - 平台写作倾向：{platform_pref}
 - 基调落地要求：{t_exec}
@@ -752,7 +770,10 @@ async def generate_arc_blueprint_v3(
         # 每回合预算、字数硬校验的唯一来源——钉到作者设定的值，不留第二真相源。
         bp_obj = _align_chapter_targets(bp_obj, chapter_word_target)
 
-        if target_arc_id == "arc_01" and len(bp_obj.chapters) < 3 and response is not None and response.provider != "fake":
+        # 第 1、2、3 章必须出满：`arc_01` 是黄金开篇单元，缺章等于给作者一份假三章细纲；
+        # 其余幕的章数由 exit_conditions 决定，不在这里设下限。
+        needs_three = target_arc_id == "arc_01"
+        if needs_three and len(bp_obj.chapters) < 3 and response is not None and response.provider != "fake":
             # 2026-11-24 22:51 真实故障：模型交了一章完整路标（3 个 waypoint + 章末钩子）
             # 就干净收尾，这里当场 422。页面只显示「规划章数不足，请点击重新生成」，
             # 作者点一次错一次——因为提示词里的矛盾没解决，重跑还是同一份输出。

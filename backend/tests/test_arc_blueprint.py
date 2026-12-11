@@ -8,6 +8,7 @@ from app.schemas.arc_blueprint import (
     ChapterWaypoint,
     ExitHookSpec,
     GravityPull,
+    SceneAffordance,
 )
 from app.schemas.architecture import (
     CharacterArcPlan,
@@ -59,8 +60,9 @@ def test_chapter_blueprint_waypoint_ordering_validation():
     )
     assert len(chap.waypoints) == 3
 
-    # Invalid ordering: discontinuous or non 1..N sequence
-    invalid_waypoints = [
+    # v4.0：路标不再表达顺序，`order` 只作稳定标识——乱序不再让整份蓝图作废，
+    # 而是按位置重排。为一条旧字段丢掉一次 20 秒的生成没有意义。
+    unordered = [
         ChapterWaypoint(
             waypoint_id="wp_01",
             order=1,
@@ -74,19 +76,65 @@ def test_chapter_blueprint_waypoint_ordering_validation():
             tone_checkpoint="激变",
         ),
     ]
+    loose = ChapterBlueprint(
+        chapter_no=1,
+        working_title="乱序测试",
+        chapter_goal="测试异常排序",
+        entry_premise="起点",
+        active_conflict_and_pressure="冲突压力",
+        waypoints=unordered,
+        gravity_pull=GravityPull(advance_thread_ids=["t1"]),
+        estimated_turns=2,
+        director_freedom_space="自由空间",
+        exit_hook=ExitHookSpec(hook_type="cliffhanger", hook_target="悬念目标"),
+    )
+    assert [w.order for w in loose.waypoints] == [1, 2]
+
+    # 真正该拦的是「同一章两条一模一样的路标」：那不是顺序问题，是内容重复。
     with pytest.raises(ValidationError):
         ChapterBlueprint(
             chapter_no=1,
-            working_title="错误测试",
-            chapter_goal="测试异常排序",
+            working_title="重复测试",
+            chapter_goal="测试重复路标",
             entry_premise="起点",
             active_conflict_and_pressure="冲突压力",
-            waypoints=invalid_waypoints,
+            waypoints=[
+                ChapterWaypoint(waypoint_id="wp_a", order=1, objective="主角在避难所完成初步检查，确认周围暂无威胁"),
+                ChapterWaypoint(waypoint_id="wp_b", order=2, objective="主角在避难所完成初步检查，确认周围暂无威胁"),
+            ],
             gravity_pull=GravityPull(advance_thread_ids=["t1"]),
             estimated_turns=2,
             director_freedom_space="自由空间",
             exit_hook=ExitHookSpec(hook_type="cliffhanger", hook_target="悬念目标"),
         )
+
+
+def test_chapter_blueprint_accepts_affordance_only_chapter():
+    """v4.0 局面卡：可以一条路标都没有，只要桌面上有要素。
+
+    旧版要求 2~4 条有序路标，等于逼着模型在建书期把「第 1 步做什么」写死。
+    只有要素时，锚点全部无顺序、整章可碰。
+    """
+    chap = ChapterBlueprint(
+        chapter_no=2,
+        working_title="第二章 断墙带",
+        chapter_goal="在围追堵截中拿到旧军表",
+        entry_premise="追兵从两侧压近",
+        active_conflict_and_pressure="时间与地形的双重挤压",
+        estimated_turns=4,
+        scene_affordances=[
+            SceneAffordance(affordance_id="af_exit", kind="exit", label="半塌窄道石缝", detail="余震中随时合拢"),
+            SceneAffordance(affordance_id="af_watch", kind="opportunity", label="排水沟里的反光物件"),
+            SceneAffordance(affordance_id="af_press", kind="pressure", label="稽核队从另一侧压近"),
+        ],
+        gravity_pull=GravityPull(advance_thread_ids=["t1"]),
+        director_freedom_space="先碰哪张要素",
+        exit_hook=ExitHookSpec(hook_type="cliffhanger", hook_target="应急灯只剩 40 分钟"),
+    )
+    assert chap.waypoints == []
+    assert chap.has_affordances
+    window = chap.effective_word_window
+    assert window.min <= window.effective_target <= window.max
 
 
 def test_chapter_waypoint_coerces_string_foreshadow_op_and_short_objective():
@@ -104,7 +152,7 @@ def test_chapter_waypoint_coerces_string_foreshadow_op_and_short_objective():
 
 
 def test_chapter_waypoint_normalises_slot_labels_the_model_writes_in_chinese():
-    """模型会把原则 8 的描述抄进 contract_slots（实测：「机制使用」「代价兑现」）。
+    """模型会把原则 9 的描述抄进 contract_slots（实测：「机制使用」「代价兑现」）。
 
     这些不是 W1~W4 代号，旧的 Literal 校验会让整份蓝图报废，作者只能重新生成。
     现在按语义归一；认不出的丢掉，但不影响其余字段。
@@ -355,7 +403,7 @@ def test_foreshadow_window_spec_alias_tolerance_and_blueprint_repair():
 # ---------------------------------------------------------------------------
 # 「只输出 1 章」回归：2026-11-24 22:51 实测，模型交了完整的一章就收尾，
 # 这里当场 422，页面提示「规划章数不足，请点击重新生成」，点一次错一次。
-# 根因是提示词自相矛盾：机制锁定提示把 W2 禁到了第 3 章，而原则 8 又要求
+# 根因是提示词自相矛盾：机制锁定提示把 W2 禁到了第 3 章，而原则 9 又要求
 # 第 2、3 章必须用机制。下面三条锁住修复。
 # ---------------------------------------------------------------------------
 
@@ -384,7 +432,7 @@ def _locked_bible_and_contract():
 
 
 def test_lock_note_bans_w2_only_in_chapter_one():
-    """机制锁定只该管第 1 章：第 2、3 章按原则 8 本来就该用机制。"""
+    """机制锁定只该管第 1 章：第 2、3 章按原则 9 本来就该用机制。"""
     from app.services.arc_blueprint import build_arc_blueprint_prompt
 
     bible, contract = _locked_bible_and_contract()
@@ -392,7 +440,7 @@ def test_lock_note_bans_w2_only_in_chapter_one():
         kernel={}, bible=bible, genesis={}, contract=contract, architecture={}
     )
 
-    # 旧写法把禁令铺到第 3 章，直接和原则 8 打架
+    # 旧写法把禁令铺到第 3 章，直接和原则 9 打架
     assert "第 1~3 章一律" not in user
     assert "第 2、3 章必须写机制" in user
     assert "第 1 章必须当场解锁" in user
