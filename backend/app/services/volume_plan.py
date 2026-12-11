@@ -186,7 +186,9 @@ def build_volume_plan_prompt(
 - 核心戏剧问题：{(spine or {}).get("central_dramatic_question", {}).get("content") if isinstance((spine or {}).get("central_dramatic_question"), dict) else (spine or {}).get("central_dramatic_question") or "（未定）"}
 - 类型杠杆（每一环是「规则 → 另一种读法 → 可达反制层级」）：{_dump((spine or {}).get("core_causal_chain") or [])}
 
-## 幕清单（按顺序全部分配到卷；标注了「当前幕」的是眼下正在演的那一幕）
+## 幕与升级层级（按顺序分配到卷；标注了「当前幕」的是眼下正在演的那一幕）
+- 「当前幕」写细，按 `soft_span` 约束近端章数；其余是升级层级：只给压力方向，
+  一个层级可以覆盖多卷，不要把它当成一章一幕。
 {chr(10).join(arc_lines) if arc_lines else "（架构里还没有 story_arcs，请按因果链自行划分 2~4 个阶段作为弧的替身）"}
 
 ## 外部压力升级时钟

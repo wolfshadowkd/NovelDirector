@@ -193,7 +193,9 @@ def test_prompt_budget_within_limits():
     from scripts.prompt_budget import collect
 
     budgets = {
-        "architecture": 4200,
+        # 幕改成「1 条当前幕 + 至多 4 条升级层级」：写清了升级层级不该带
+        # entry_leverage / soft_span，并拒绝把全书章数摊到各幕里。
+        "architecture": 4700,
         # 骨架提示词新增：生命周期 stage（active/inactive）、后备实体抽取规则、
         # 2~3 连通地点、影子上的位接口。开局舞台硬性构成变多，预算跟着上调。
         "bible_blueprint": 7800,

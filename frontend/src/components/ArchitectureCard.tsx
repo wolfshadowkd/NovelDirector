@@ -431,8 +431,8 @@ export const ArchitectureCard: React.FC<{
       {Boolean(document.story_arcs && document.story_arcs.length > 0) && (
         <div style={{ ...CARD, borderColor: "rgba(201, 169, 107, 0.53)" }}>
           <Section
-            title="幕（Story Arcs · 当前幕 + 后续后备）"
-            hint="每一幕只写「要打通什么、此刻有什么可用、满足什么条件就算走完」，不写章号，也不写解法"
+            title="幕（Story Arcs · 当前幕 + 升级层级）"
+            hint="当前幕只写「要打通什么、此刻有什么可用、满足什么条件就算走完」；后续只给宏观压力方向，不排章数、不写解法"
           >
             <div style={{ display: "grid", gap: 10 }}>
               {document.story_arcs?.map((arc) => (
@@ -452,7 +452,7 @@ export const ArchitectureCard: React.FC<{
                     {arc.current ? (
                       <Badge tone="accent">当前幕</Badge>
                     ) : (
-                      <Badge tone="neutral">后续第 {arc.order_hint} 幕</Badge>
+                      <Badge tone="neutral">升级层级 {arc.order_hint}</Badge>
                     )}
                   </div>
                   <div style={{ ...BODY, fontSize: 12, marginBottom: 4 }}>
@@ -461,7 +461,7 @@ export const ArchitectureCard: React.FC<{
                   <div style={{ ...BODY, fontSize: 12, marginBottom: 4 }}>
                     <strong>核心张力：</strong>{arc.central_tension}
                   </div>
-                  {arc.entry_leverage.length > 0 && (
+                  {arc.current && arc.entry_leverage.length > 0 && (
                     <div style={{ ...MUTED, fontSize: 11, marginBottom: 2 }}>
                       🧩 <strong>可用条件（怎么用由你决定）：</strong>
                       {arc.entry_leverage.join("；")}
@@ -469,14 +469,14 @@ export const ArchitectureCard: React.FC<{
                   )}
                   {arc.exit_conditions.length > 0 && (
                     <div style={{ ...MUTED, fontSize: 11, marginBottom: 2 }}>
-                      🚪 <strong>幕的退出条件（满足其一即结束）：</strong>
+                      🚪 <strong>{arc.current ? "幕的退出条件（满足其一即结束）：" : "走到这一档的状态条件："}</strong>
                       {arc.exit_conditions.join("；")}
                     </div>
                   )}
-                  {arc.soft_span?.max_chapters && (
+                  {arc.current && arc.soft_span?.max_chapters && (
                     <div style={{ ...MUTED, fontSize: 11, marginBottom: 2 }}>
                       ⏳ <strong>软时长：</strong>
-                      {arc.soft_span.min_chapters ?? 0}~{arc.soft_span.max_chapters} 章（提示，不是死线）
+                      {arc.soft_span.min_chapters ?? 0}~{arc.soft_span.max_chapters} 章（本幕节奏上限，不是全书预算）
                     </div>
                   )}
                   {arc.tone_and_relief_beat && (

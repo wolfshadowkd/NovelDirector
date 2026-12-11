@@ -40,7 +40,12 @@ Architecture 是设计文档，不是状态：它不参与 `S_n = Genesis + Σ D
 Outputs。`strict_json_schema()` 从 pydantic 模型导出标准 Schema 并补上
 `additionalProperties: false` + 全字段 `required`，供支持该接口的 provider
 使用；提示语里仍用紧凑模板（本地模型读长 Schema 会漏字段）。
-两边的一致性由测试钉住：顶层键集合必须相同。
+
+**模型输出清单与落库形状是两份东西**。提示语与重试提示词都只认
+`MODEL_OUTPUT_FIELDS`（System Prompt 里那张 10 字段 Schema）；`ArchitectureDocument`
+负责落库形状，多出的服务端字段（`schema_version` / `stage` / `design_status`）
+和 v2.0 兼容字段（`mystery_architecture` / `dramatic_progression` 等）不能
+反过来要求模型填写。两边的一致性由测试钉住。
 """
 
 from __future__ import annotations
@@ -76,6 +81,12 @@ INTERACTION_TYPES = ("cause", "conflict", "resource", "information", "character"
 BOUNDARY_TYPES = ("required", "default", "allowed", "prohibited", "undecided")
 DECISION_PRIORITIES = ("high", "medium", "low")
 VERDICTS = ("pass", "warning", "fail")
+
+#: 幕的设计上限：1 条当前幕 + 至多 4 条升级层级。
+#: 再多就是把全书提前切成段，而中间几百章本该由导演台逐步长出来。
+#: 这是**非阻断**自检：草案照常可读，作者想留就留，只是要把问题说出来。
+MAX_ARC_TIERS = 4
+MAX_STORY_ARCS = MAX_ARC_TIERS + 1
 
 #: 越界检查：这一阶段不许出现卷/章/Beat 级设计（§二.8）。
 _CHAPTER_SCOPE = re.compile(r"第\s*[0-9一二三四五六七八九十百零]+\s*[卷章回]")
@@ -117,14 +128,24 @@ ARCHITECTURE_SYSTEM_PROMPT = """你是商业类型小说的宏观叙事架构设
    - 反例：「许问抓住两个词的分别，把丙七绕过去，丙七记进上报。」（写了求解过程
      和结果，等于替读者赢了这一场。）
 
-2. **当前幕 + 后备（story_arcs）**
-   - 只把**眼前这一幕**写细：`arc_goal`（这一幕要打通的局部局面）、
+2. **当前幕 + 升级层级（story_arcs）**
+   - 全书只写**一条当前幕 + 3~4 条升级层级**（Escalation Tier），总条数不超过 5。
+     写满 9 幕、连 arc_05~arc_08 怎么推进都写出来，等于又在预写全书。
+   - 当前幕（`order_hint: 1`）写细：`arc_goal`（这一幕要打通的局部局面）、
      `central_tension`、`entry_leverage`（此刻在场、可用的客观条件——有什么，怎么用
      留给读者）、`exit_conditions`（**状态级**的结束条件，例如「许问脱离了这次零点
-     清点，并引起外部势力的一次实质记录」）。
-   - 后续幕只写「方向 + 钩子」，不写具体事件，顺序由 `order_hint` 表示。
-   - **严禁** `estimated_chapter_range` 这类章号；`soft_span` 只写
-     `{"min_chapters": N, "max_chapters": M}` 作为节奏提示，不是死线。
+     清点，并引起外部势力的一次实质记录」）、`soft_span`（这一幕的节奏上限，
+     通常 5~15 章）。
+   - 升级层级（`order_hint: 2~5`）只写宏观方向：`arc_name`（这一档换了什么处境，如
+     「从被清点者变成清点者」）、`arc_goal`（压力层级：谁在追、什么资源变稀缺、规则
+     被推到哪一步）、`central_tension`（对抗形式怎么升级）、`exit_conditions`
+     （什么状态算走完这一档 / 进入下一档）、`target_threads`。
+     不写 `entry_leverage`、`target_character_arc_stages`、`soft_span`：那些是
+     「走到那里以后才知道」的东西，现在写出来只是伪造细节。
+   - 升级层级不是「第 2 幕、第 3 幕」，也不是排好的章节计划；中间几百章怎么走，
+     由导演台逐步长出来。
+   - **严禁** `estimated_chapter_range` 这类章号。`soft_span` 只在当前幕出现，是
+     这一幕的节奏提示，不是全书章数预算——不要把全书章数摊到各条里凑数。
    - 第一幕的 `arc_goal` 不得是「建立关系 / 铺垫日常 / 介绍世界观 / 情谊建立」：
      它必须同时包含一个已发生的坏结果或正在倒计时的威胁、核心机制的一次显形、
      主角一次有代价的选择。
@@ -156,7 +177,8 @@ ARCHITECTURE_SYSTEM_PROMPT = """你是商业类型小说的宏观叙事架构设
      `foreshadow_blueprints` 的描述里，**不要**给它们编造 Bible 里不存在的 id。
 
 8. **规模上限**
-   - 幕（story_arcs）≤ 12 个；第一卷沿用 Genesis 的世界入口，不在这里分卷。
+   - 幕（story_arcs）总条数 ≤ 5：1 条当前幕 + 至多 4 条升级层级；第一卷沿用 Genesis
+     的世界入口，不在这里分卷。
    - 因果链（类型杠杆）3~7 环即可；多于 7 环通常说明你在写情节序列。
 
 9. 思考与推演收敛硬约束（Thinking Directive）
@@ -219,7 +241,7 @@ ARCHITECTURE_SYSTEM_PROMPT = """你是商业类型小说的宏观叙事架构设
   ],
   "story_arcs": [
     {
-      "arc_id": "string（依次为 arc_01, arc_02...；arc_01 是当前幕，其余是后备）",
+      "arc_id": "arc_01（当前幕：只写这一条，写细）",
       "arc_name": "string",
       "order_hint": 1,
       "arc_goal": "string（打通哪一处局部局面，战略层）",
@@ -230,7 +252,17 @@ ARCHITECTURE_SYSTEM_PROMPT = """你是商业类型小说的宏观叙事架构设
       "target_character_arc_stages": ["string（本幕重点推进到的 stage_id）"],
       "tone_and_relief_beat": "string（本幕如何落实基调与情绪/幽默调剂）",
       "exit_state_shift": "string（本幕结束时世界、关系或认知必须发生的不可逆位移）",
-      "soft_span": {"min_chapters": 2, "max_chapters": 5}
+      "soft_span": {"min_chapters": 5, "max_chapters": 15}
+    },
+    {
+      "arc_id": "arc_02（升级层级：3~4 条宏观方向，不写细节）",
+      "arc_name": "string（这一档换了什么处境，如「从被清点者变成清点者」）",
+      "order_hint": 2,
+      "arc_goal": "string（压力层级：谁在追、什么资源变稀缺、规则被推到哪一步）",
+      "central_tension": "string（对抗形式怎么升级）",
+      "exit_conditions": ["string（什么状态算走完这一档 / 进入下一档）"],
+      "target_threads": ["string（这一档主要推动的 thread_id）"],
+      "soft_span": {}
     }
   ],
   "world_escalation_clock": [
@@ -290,19 +322,42 @@ ARCHITECTURE_SYSTEM_PROMPT = """你是商业类型小说的宏观叙事架构设
 """
 
 
+#: 模型输出**必须**出现的顶层字段：System Prompt 的 Schema、末尾收口段与重试
+#: 提示词共用这一份清单。
+#:
+#: 不要改成 `ArchitectureDocument.model_fields`：那是落库形状，混着服务端字段
+#: （`schema_version` / `stage` / `design_status`）和 v2.0 兼容字段
+#: （`mystery_architecture` / `character_architecture` / `dramatic_progression` /
+#: `architecture_validation`）。重试提示词一旦要求这些，模型遵守 System Prompt
+#: 反而被判「少字段」——2026-12-10 实测：132 秒的完整输出被整段作废重跑。
+MODEL_OUTPUT_FIELDS: tuple[str, ...] = (
+    "architecture_version",
+    "story_spine",
+    "narrative_threads",
+    "thread_interactions",
+    "character_arcs",
+    "story_arcs",
+    "world_escalation_clock",
+    "mystery_and_foreshadow_blueprint",
+    "ending_requirements",
+    "unresolved_decisions",
+)
+
 #: 追加在 user message **末尾**的收口段。实测：约束放最后一段，比放 system
 #: prompt 有效得多（同一个模型、同样的措辞，位置换一下结果就变了）。
 _OUTPUT_SHAPE_TAIL = """
 
 ## 最后一步：只输出一个 JSON 对象
 - 第一个字符是 `{`，最后一个字符是 `}`；**不要数组、不要代码块、不要额外解释**。
-- 严格输出上述 Schema 规定的顶层字段（story_spine, narrative_threads, thread_interactions, character_arcs, story_arcs, world_escalation_clock, mystery_and_foreshadow_blueprint, ending_requirements, unresolved_decisions）。
+- 严格且只输出上述 Schema 规定的这 @COUNT@ 个顶层字段：@TOP_LEVEL@。少一个都算不合格，Schema 之外也不要加字段。
 - **所有文字用简体中文**（JSON 键名与枚举值除外）。
 - 每个说明与描述聚焦核心戏剧意图，不要写冗长空洞段落。
+
 
 ## 标识与引用规则
 - `spine_id` 用 `spine_01`、`spine_02`……；`thread_id` 用 `thread_01`、`thread_02`……（或 `t1`、`t2`）；`arc_id` 用 `arc_01`、`arc_02`……；`stage_id` 用 `arc_p_1`、`arc_p_2`……；`foreshadow_id` 用 `foreshadow_01`、`foreshadow_02`……（或 `f1`、`f2`）；`mystery_id` 优先引用 Bible.mystery_registry 中的 ID（如 `mys_01`、`mys_02`）。
 - `story_arcs` 的 `order_hint` 从 1 开始连续递增，`current` 不用你写（服务端按 `order_hint` 最小者派生）。
+- `story_arcs` 总共 1 条当前幕 + 3~4 条升级层级（≤ 5 条）。升级层级只写方向，不写 `entry_leverage` / `target_character_arc_stages` / `soft_span`。
 - `depends_on` 只能引用排在前面的 `spine_id`。
 - `related_threads` / `target_threads` 只能引用在 `narrative_threads` 中定义过的 `thread_id`。
 - `dependencies` 只能引用在 `mysteries` 中定义过的其他 `mystery_id`（前置解密依赖，无前置依赖必须填 `[]`，严禁填入 `thread_id`）。
@@ -315,7 +370,9 @@ _OUTPUT_SHAPE_TAIL = """
 
 ## 思考与输出收敛
 - 思考过程聚焦宏观因果闭环，推演完成立即闭合思考并输出合法 JSON，全力确保长 JSON 架构对象完整输出到底，绝不中途截断。
-"""
+""".replace("@TOP_LEVEL@", "、".join(MODEL_OUTPUT_FIELDS)).replace(
+    "@COUNT@", str(len(MODEL_OUTPUT_FIELDS))
+)
 
 
 # ---------------------------------------------------------------------------
@@ -369,7 +426,11 @@ def build_architecture_prompt(
         }
         scale_desc = scale_names.get(story_scale, "商业长篇")
         target_str = f"，全书目标约 {word_count_target} 字" if word_count_target else ""
-        scale_line = f"6. 创作体量匹配：全书规划体量为【{scale_desc}{target_str}】，主线因果链与卷规划必须严格匹配该体量，避免篇幅与节奏错位。"
+        scale_line = (
+            f"6. 创作体量匹配：全书规划体量为【{scale_desc}{target_str}】。"
+            "这个体量只用来说明「后面还有很多卷、很多幕」：分卷在下游规划里做，"
+            "不要在这里把全书拆成 N 幕，也不要让各幕 soft_span 相加去凑全书章数。"
+        )
 
     exec_reqs = [
         "1. 只使用上述输入及其明确支持的信息。",
@@ -762,10 +823,11 @@ def _interaction(raw: Any) -> dict[str, Any]:
 
 
 def _story_arc(raw: Any) -> dict[str, Any]:
-    """把一条 arc 收成「幕」的形状。
+    """把一条 arc 收成「幕 / 升级层级」的形状。
 
     旧模型会习惯性写 `volume_no` / `estimated_chapter_range`；那两样是
     「把远期幕伪装成已确定规划」的根源，这里直接丢弃，只保留策略层字段。
+    升级层级的 `soft_span` 也由 `normalize_architecture` 统一剥掉。
     """
     payload = _as_dict(raw)
     arc_id = str(
@@ -1103,6 +1165,29 @@ def normalize_architecture(payload: Any) -> tuple[dict[str, Any], list[dict[str,
             {"field": "narrative_threads", "issue": "模型没有给出任何叙事线。"}
         )
 
+    arcs = _story_arcs(raw.get("story_arcs"))
+    # 升级层级只写方向：`soft_span` 一旦落到非当前幕，就等于给全书排好了章数。
+    # 这里直接剥掉（不只是提示），否则下游会把它当节奏预算来用。
+    tier_budgets = [
+        arc["arc_id"] or "未命名幕"
+        for arc in arcs
+        if not arc["current"] and arc["soft_span"]
+    ]
+    for arc in arcs:
+        if not arc["current"]:
+            arc["soft_span"] = {}
+    if tier_budgets:
+        problems.append(
+            {
+                "field": "story_arcs",
+                "issue": (
+                    "升级层级不该带 soft_span（"
+                    + "、".join(tier_budgets)
+                    + "）：章数预算只对当前幕有意义，这些数值已忽略。"
+                ),
+            }
+        )
+
     document = {
         "schema_version": str(raw.get("schema_version") or ARCHITECTURE_VERSION),
         "stage": STAGE,
@@ -1206,7 +1291,7 @@ def normalize_architecture(payload: Any) -> tuple[dict[str, Any], list[dict[str,
             for item in (raw.get("character_arcs") if isinstance(raw.get("character_arcs"), list) else [])
             if isinstance(item, dict)
         ],
-        "story_arcs": _story_arcs(raw.get("story_arcs")),
+        "story_arcs": arcs,
         "world_escalation_clock": raw.get("world_escalation_clock") if isinstance(raw.get("world_escalation_clock"), list) else [],
         "mystery_and_foreshadow_blueprint": _mystery_blueprint(
             raw.get("mystery_and_foreshadow_blueprint")
@@ -2027,6 +2112,17 @@ def architecture_problems(
                 ),
             }
         )
+    if len(arcs) > MAX_STORY_ARCS:
+        problems.append(
+            {
+                "field": "story_arcs",
+                "issue": (
+                    f"story_arcs 有 {len(arcs)} 条：当前幕 1 条 + 升级层级最多 "
+                    f"{MAX_ARC_TIERS} 条。写到第 6 幕以后，等于又在预写全书分幕——"
+                    "中间几百章应该由导演台逐步长出来。"
+                ),
+            }
+        )
 
     # --- 五、谜题与结局必须对得上 -----------------------------------------
     required_mysteries = [item for item in mysteries if item.get("final_answer_required")]
@@ -2324,6 +2420,29 @@ def _salvage_truncated(text: str) -> str | None:
     return None
 
 
+def _retry_json_directive() -> str:
+    """第二次尝试追加的收口指令。
+
+    字段清单只能来自 `MODEL_OUTPUT_FIELDS`（= System Prompt 里那张 Schema）。
+    从 `ArchitectureDocument.model_fields` 取会把服务端字段（schema_version /
+    stage / design_status）和 v2.0 兼容字段（mystery_architecture /
+    character_architecture / dramatic_progression / architecture_validation）
+    一起列出来：模型「照做」就得写一堆没人读的块，不照做就被判少字段。
+    """
+    return (
+        "\n\n【重试】上一次的输出不合格。只输出一个 JSON **对象**："
+        "第一个字符必须是 `{`，不能是 `[`；不要代码块、不要说明文字。"
+        f"顶层必须同时有这 {len(MODEL_OUTPUT_FIELDS)} 个字段："
+        f"{'、'.join(MODEL_OUTPUT_FIELDS)}。"
+        "story_arcs 只写 1 条当前幕 + 3~4 条升级层级（≤ 5 条），升级层级不写 "
+        "entry_leverage / target_character_arc_stages / soft_span。"
+        "narrative_threads 至少两条、其中至少一条 thread_type=main，"
+        "每个 local_key 唯一且被引用的 key 必须存在。"
+        "输出要紧凑：每条 content 控制在 40 字以内，不要写长段落——"
+        "上一次有可能是太长被截断的，而截断丢掉的正好是结尾要求那一整块。"
+    )
+
+
 async def compile_architecture(
     *,
     kernel: dict[str, Any] | None,
@@ -2385,22 +2504,9 @@ async def compile_architecture(
             logger.warning("architecture: 模型调用失败或返回非 JSON：%s", exc)
             return None
 
-    top_keys = "、".join(
-        key
-        for key in ArchitectureDocument.model_fields
-        if key not in {"metadata"}
-    )
     attempts = (
         "",
-        (
-            "\n\n【重试】上一次的输出不合格。只输出一个 JSON **对象**："
-            "第一个字符必须是 `{`，不能是 `[`；不要代码块、不要说明文字。"
-            f"顶层必须同时有这些字段：{top_keys}。"
-            "narrative_threads 至少两条、其中至少一条 thread_type=main，"
-            "每个 local_key 唯一且被引用的 key 必须存在。"
-            "输出要紧凑：每条 content 控制在 40 字以内，不要写长段落——"
-            "上一次有可能是太长被截断的，而截断丢掉的正好是结尾要求那一整块。"
-        ),
+        _retry_json_directive(),
     )
 
     def _finish(

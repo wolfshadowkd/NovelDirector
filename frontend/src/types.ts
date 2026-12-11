@@ -2278,7 +2278,8 @@ export interface CharacterArcPlan {
  * 一段「幕」——只写局面，不写剧本。
  *
  * 刻意没有 `estimated_chapter_range`：幕是「满足退出条件才算走完」，不是
- * 「第 1–3 章」。`current=true` 的那一幕是导演台的叙事引力，其余是后备。
+ * 「第 1–3 章」。`current=true` 的是当前幕，也是导演台唯一的叙事引力；
+ * 其余是升级层级：只说明「走到那里时压力会变成什么样」，不写细节、不排章数。
  */
 export interface StoryArcBlueprint {
   arc_id: string;
@@ -2295,7 +2296,7 @@ export interface StoryArcBlueprint {
   target_character_arc_stages: string[];
   tone_and_relief_beat: string;
   exit_state_shift: string;
-  /** 软时长：`min_chapters` / `max_chapters`，不是死线。 */
+  /** 软时长：只对当前幕有意义，`min_chapters` / `max_chapters` 不是死线。 */
   soft_span: { min_chapters?: number; max_chapters?: number };
 }
 

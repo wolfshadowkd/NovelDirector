@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import json
+import re
 
 import pytest
 from sqlalchemy import text
@@ -396,21 +397,48 @@ def test_top_level_keys_match_the_prompt_schema():
 
 
 def test_prompt_template_covers_every_top_level_key():
-    """提示语里的模板必须描述所有要求的结构。"""
+    """提示语里的模板必须描述所有要求的结构，而且只描述这些。"""
     prompt = service.ARCHITECTURE_SYSTEM_PROMPT
-    prompt_keys = {
-        "story_spine",
-        "narrative_threads",
-        "thread_interactions",
-        "character_arcs",
-        "story_arcs",
-        "world_escalation_clock",
-        "mystery_and_foreshadow_blueprint",
-        "ending_requirements",
-        "unresolved_decisions",
-    }
-    for key in prompt_keys:
+    for key in service.MODEL_OUTPUT_FIELDS:
         assert f'"{key}"' in prompt, key
+    # 落库形状里的服务端字段与 v2.0 兼容字段不该出现在模型输出清单里。
+    for legacy in (
+        "schema_version",
+        "stage",
+        "design_status",
+        "mystery_architecture",
+        "character_architecture",
+        "dramatic_progression",
+        "architecture_validation",
+    ):
+        assert legacy not in service.MODEL_OUTPUT_FIELDS, legacy
+
+
+def test_retry_directive_matches_the_system_prompt_fields():
+    """重试提示词只能要求 System Prompt 里已有的字段。
+
+    2026-12-10 的回归：重试清单取自 `ArchitectureDocument.model_fields`，
+    多出 7 个模型从没被要求写的字段，遵守 System Prompt 的输出被整段作废重跑。
+    """
+    directive = service._retry_json_directive()
+    for key in service.MODEL_OUTPUT_FIELDS:
+        assert key in directive, key
+    for legacy in (
+        "schema_version",
+        "stage",
+        "design_status",
+        "mystery_architecture",
+        "character_architecture",
+        "dramatic_progression",
+        "architecture_validation",
+    ):
+        assert not re.search(rf"(?<![a-z_]){legacy}(?![a-z_])", directive), legacy
+    assert "10 个字段" in directive
+
+
+def test_retry_directive_is_included_in_the_generation_attempts():
+    """重试指令必须真的接在第二次调用后面（不能只是写了个函数）。"""
+    assert "_retry_json_directive" in service.compile_architecture.__code__.co_names
 
 
 def test_strict_schema_closes_every_object():
@@ -592,6 +620,56 @@ def test_story_arcs_pick_a_single_current_by_order_hint():
     arcs = normalized["story_arcs"]
     assert [arc["arc_id"] for arc in arcs] == ["arc_01", "arc_02"]
     assert [arc["current"] for arc in arcs] == [True, False]
+
+
+def test_escalation_tiers_must_not_carry_a_chapter_budget():
+    """非当前幕的 soft_span 一律剥掉：否则各幕章数相加又成了全书预算。"""
+    raw = _document()
+    raw["story_arcs"] = [
+        {
+            "arc_id": "arc_01",
+            "order_hint": 1,
+            "arc_goal": "当前局面",
+            "central_tension": "张力",
+            "soft_span": {"min_chapters": 5, "max_chapters": 12},
+        },
+        {
+            "arc_id": "arc_02",
+            "order_hint": 2,
+            "arc_goal": "升级层级",
+            "central_tension": "张力",
+            "soft_span": {"min_chapters": 6, "max_chapters": 20},
+        },
+        {
+            "arc_id": "arc_03",
+            "order_hint": 3,
+            "arc_goal": "再升级",
+            "central_tension": "张力",
+            "soft_span": {"min_chapters": 8, "max_chapters": 30},
+        },
+    ]
+    normalized, problems = service.normalize_architecture(raw)
+    arcs = normalized["story_arcs"]
+    assert arcs[0]["soft_span"] == {"min_chapters": 5, "max_chapters": 12}
+    assert arcs[1]["soft_span"] == {}
+    assert arcs[2]["soft_span"] == {}
+    assert any("升级层级不该带 soft_span" in item["issue"] for item in problems)
+
+
+def test_too_many_story_arcs_is_reported():
+    """当前幕 + 至多 4 条升级层级；第 6 条起就是在预写全书分幕。"""
+    raw = _document()
+    raw["story_arcs"] = [
+        {
+            "arc_id": f"arc_{index:02d}",
+            "order_hint": index,
+            "arc_goal": "局面",
+            "central_tension": "张力",
+        }
+        for index in range(1, 7)
+    ]
+    issues = _issues(raw)
+    assert any("升级层级最多" in issue for issue in issues)
 
 
 def test_foreshadow_blueprint_drops_arc_coordinates():

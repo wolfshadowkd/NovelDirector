@@ -139,7 +139,7 @@ class TestArcGravityBlock:
 
     def test_siblings_are_counted(self):
         block = build_arc_gravity_block(ARC_01, sibling_arcs=[ARC_02])
-        assert "后面还有 1 幕" in block
+        assert "后面还有 1 档升级方向" in block
 
     def test_empty_arc_renders_nothing(self):
         assert build_arc_gravity_block(None) == ""

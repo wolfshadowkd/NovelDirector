@@ -358,13 +358,14 @@ class StoryArcBlueprint(BaseModel):
     「第 1–3 章」。写成章号会让远期幕伪装成已确定的规划，逼下游把用户往
     预设节点上赶。
 
-    只有 `current=True` 的那一幕会作为导演台的叙事引力；其余是打开着的
-    后备（backlog），等前一幕的退出条件满足后由规划抬上来。
+    只有 `current=True` 的那一幕会作为导演台的叙事引力；其余是**升级层级**
+    （Escalation Tier）：只写「如果故事走到那里，压力会变成什么样」，不写
+    具体事件、不写章数预算，等前一幕的退出条件满足后由规划抬上来。
     """
 
     arc_id: str
     arc_name: str
-    #: 在 backlog 里的大致先后。服务端据此派生 `current`，模型不自己标。
+    #: 升级层级里的大致先后。服务端据此派生 `current`，模型不自己标。
     order_hint: int = Field(default=1, ge=1)
     #: 是否当前幕。规范化时按 `order_hint` 最小者派生，作者可在面板里改。
     current: bool = False
@@ -373,6 +374,7 @@ class StoryArcBlueprint(BaseModel):
     central_tension: str
     #: 眼下能用的客观条件：在场的人、可用的词/物件、还没关上的缝隙。
     #: 写「有什么可利用」，「怎么利用」留给用户在导演台决定。
+    #: 升级层级不写这一项——那些条件那时候才知道。
     entry_leverage: list[str] = Field(default_factory=list)
     #: 幕的退出条件（状态级，不是章号）：满足任意一条，这一幕就算走完。
     exit_conditions: list[str] = Field(default_factory=list)
@@ -382,7 +384,8 @@ class StoryArcBlueprint(BaseModel):
     tone_and_relief_beat: str = ""
     #: 幕结束时世界 / 关系 / 认知必须发生的不可逆位移（人读用）。
     exit_state_shift: str = ""
-    #: 软时长：留空则不按章数设限。达到 max 时规划强制结算本幕出过渡章。
+    #: 软时长：只对当前幕有意义。达到 max 时规划强制结算本幕出过渡章；
+    #: 升级层级留空，否则「各幕章数相加」又会变成全书章节预算。
     soft_span: dict[str, int] = Field(default_factory=dict)
 
 
@@ -498,7 +501,10 @@ class NarrativeArchitectureV2_1(BaseModel):
         if any(w in goal for w in _OPENING_BAN_WORDS) and "机制" not in goal:
             raise ValueError(f"第一幕的目标不得只做铺垫：{goal!r}")
         if len(self.story_arcs) > 12:
-            raise ValueError(f"arc 数 {len(self.story_arcs)} 超过上限 12（一卷不该有 10 个单元）")
+            # 这里只拦病态数量；「1 条当前幕 + 至多 4 条升级层级」的设计上限由
+            # `architecture_problems()` 报出来，不阻断生成——否则一份可读的草案
+            # 会因为多写了两条远期方向直接变成 422。
+            raise ValueError(f"arc 数 {len(self.story_arcs)} 超过上限 12")
         return self
 
 

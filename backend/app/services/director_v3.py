@@ -238,8 +238,9 @@ def build_arc_gravity_block(
 
     读起来像「你要解决什么问题」，而不是「你该怎么打这一场」。
 
-    `sibling_arcs` 是其余幕（按 order_hint 排序）。给出来时多一句「后面还有
-    K 幕」——这句话让模型知道不会从来没有后续，不会把后续幕的收束提前演完。
+    `sibling_arcs` 是其余升级层级（按 order_hint 排序）。给出来时多一句「后面
+    还有 K 档」——这句话让模型知道不会从来没有后续，不会把后续层级的收束提前
+    演完。
     """
     if not arc:
         return ""
@@ -261,7 +262,7 @@ def build_arc_gravity_block(
         return ""
 
     later = [s for s in (sibling_arcs or [])]
-    position = f"，后面还有 {len(later)} 幕" if later else ""
+    position = f"，后面还有 {len(later)} 档升级方向" if later else ""
 
     lines = [
         "## 叙事引力（当前这一幕的局面，不是情节清单）",
