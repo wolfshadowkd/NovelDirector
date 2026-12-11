@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -17,6 +18,7 @@ from app.schemas.arc_blueprint import (
     ChapterWaypoint,
     ExitHookSpec,
     GravityPull,
+    SceneAffordance,
 )
 from app.schemas.chapter_strategy import (
     ChapterAnchor,
@@ -1017,3 +1019,312 @@ def test_different_facts_are_enough_to_tell_two_options_apart():
         KnowledgeGainV3(character_id="c1", fact_key="clerk_hides_terms", fact="条文官会藏条款")
     )
     assert validate_option_divergence([a, b], cost_ids=["esc_1"]) == []
+
+
+# ---------------------------------------------------------------------------
+# 7. v4.0 收尾判定：字数窗口 + 钩子就绪 + 回合软预算
+# ---------------------------------------------------------------------------
+
+
+def _exit_chapter() -> ChapterBlueprint:
+    return ChapterBlueprint(
+        chapter_no=1,
+        working_title="第一章 断墙带",
+        chapter_goal="在围追堵截中拿到旧军表",
+        entry_premise="追兵从两侧压近",
+        active_conflict_and_pressure="时间与地形的双重挤压",
+        target_word_count=2500,
+        estimated_turns=3,
+        scene_affordances=[
+            SceneAffordance(affordance_id="af_exit", kind="exit", label="半塌窄道石缝"),
+            SceneAffordance(affordance_id="af_watch", kind="opportunity", label="排水沟里的反光物件"),
+            SceneAffordance(affordance_id="af_press", kind="pressure", label="稽核队从另一侧压近"),
+        ],
+        gravity_pull=GravityPull(advance_thread_ids=["t1"]),
+        director_freedom_space="先碰哪张要素",
+        exit_hook=ExitHookSpec(hook_type="cliffhanger", hook_target="应急灯只剩 40 分钟"),
+    )
+
+
+def _exit_ctx() -> dict:
+    bp = _exit_chapter()
+    return {
+        **_ctx(),
+        "blueprint": bp,
+        "chapter_no": bp.chapter_no,
+        "estimated_turns": bp.estimated_turns,
+        "pending_waypoints": [],
+        "exit_hook": bp.exit_hook.model_dump(mode="json"),
+    }
+
+
+def test_affordance_pool_has_no_order():
+    """局面要素无先后：每个锚点的窗口都是整章，先碰哪张都一样合法。"""
+    bp = _exit_chapter()
+    pool = derive_anchor_pool(bp, scene_budget=4)
+    assert [a.anchor_id for a in pool] == ["af_exit", "af_watch", "af_press"]
+    assert all(a.window == [1, 4] for a in pool)
+    # 要素不是「必须落地」——作者完全可以绕开它走别的路
+    assert not any(a.must_hit for a in pool)
+
+
+def test_affordance_pool_keeps_waypoint_windows_for_legacy_blueprints():
+    """旧蓝图没有要素时退回按比例摊窗口：打开旧章节不该发现窗口全变成整章。"""
+    bp = _blueprint(estimated_turns=3)
+    pool = derive_anchor_pool(bp, scene_budget=3)
+    # 与 `derive_anchor_window` 一致：截止场按比例摊开，最后一个锚点截止于最后一场
+    assert [a.window for a in pool] == [
+        derive_anchor_window(i, 3, 3) for i in (1, 2, 3)
+    ]
+
+
+def test_exit_needs_both_word_window_and_a_hook():
+    from app.schemas.arc_blueprint import WordWindow
+    from app.schemas.chapter_strategy import evaluate_exit
+
+    window = WordWindow(min=1800, max=3200, target=2500)
+
+    # 700 字就达成局面：不许切章，否则发出去是残章
+    early = evaluate_exit(
+        current_chars=700, used_scenes=1, scene_budget=3,
+        word_window=window, hook=(False, ()),
+    )
+    assert not early.can_close and early.short
+    assert "字数还差" in early.reason
+
+    # 字数够了，但结尾干净得像收尾：也不许切
+    clean = evaluate_exit(
+        current_chars=2400, used_scenes=3, scene_budget=3,
+        word_window=window, hook=(False, ()),
+    )
+    assert not clean.can_close
+    assert "钩子" in clean.reason
+
+    # 字数进窗口 + 钩子成立 = 可以收
+    ok = evaluate_exit(
+        current_chars=2400, used_scenes=3, scene_budget=3,
+        word_window=window, hook=(True, ("代价未偿：砍骨刀",)),
+    )
+    assert ok.can_close and ok.hook_ready
+    assert ok.hook_reasons == ["代价未偿：砍骨刀"]
+
+
+def test_hook_ready_ignores_anchors_landed_in_earlier_scenes():
+    """钩子看的是**最近一场**：第 1 场注册的秘密早就被前面几场消化掉了。"""
+    from app.schemas.chapter_strategy import hook_ready
+
+    anchors = [ChapterAnchor(anchor_id="af_watch", must_hit=False)]
+    first = ce.TurnExecutionRecord(
+        turn_no=1, selected_option=_option("A"), scene_text="", word_count=0,
+        state_deltas=StateDeltasV3(timeline_event_summary="知道了一个秘密"),
+    )
+    first.state_deltas.knowledge_gains.append(
+        KnowledgeGainV3(character_id="c1", fact_key="secret_order", fact="稽核队要活捉")
+    )
+    calm = ce.TurnExecutionRecord(
+        turn_no=2, selected_option=_option("B"), scene_text="", word_count=0,
+        state_deltas=StateDeltasV3(timeline_event_summary="跑到了墙外"),
+    )
+    ready, _ = hook_ready([first, calm], anchors, states=[], same_scene=set())
+    assert not ready
+
+    ready, reasons = hook_ready([first], anchors, states=[], same_scene=set())
+    assert ready and "秘密外泄" in reasons[0]
+
+
+def test_hook_ready_accepts_an_unpaid_cost_in_the_last_scene():
+    from app.schemas.chapter_strategy import hook_ready
+
+    anchors = [ChapterAnchor(anchor_id="wp_keep", must_hit=True)]
+    cost = ce.TurnExecutionRecord(
+        turn_no=2, selected_option=_option("C"), scene_text="", word_count=0,
+        state_deltas=StateDeltasV3(timeline_event_summary="丢了背包"),
+    )
+    cost.state_deltas.inventory_ops.append(
+        InventoryOpV3(action="lose", owner_character_id="c1", item_name="砍骨刀")
+    )
+    ready, reasons = hook_ready(
+        [cost], anchors, states=[], same_scene={"wp_keep"}
+    )
+    assert ready and "代价未偿" in reasons[0]
+
+
+def test_hook_ready_counts_unlanded_must_hit_anchors():
+    from app.schemas.chapter_strategy import hook_ready
+
+    anchors = [
+        ChapterAnchor(anchor_id="wp_1", must_hit=True),
+        ChapterAnchor(anchor_id="wp_2", must_hit=True),
+    ]
+    calm = ce.TurnExecutionRecord(
+        turn_no=1, selected_option=_option("A"), scene_text="", word_count=0,
+        state_deltas=StateDeltasV3(timeline_event_summary="什么都没发生"),
+    )
+    # 两条都必须落地，一条都没落：未完成本身就是下一章的引力
+    ready, _ = hook_ready([calm], anchors, states=[], same_scene=set())
+    assert ready
+    # 都落完了，又没有代价/秘密，这一场就收得太干净
+    ready, _ = hook_ready([calm], anchors, states=[], same_scene={"wp_1", "wp_2"})
+    assert not ready
+
+
+def test_clock_guard_detection_reads_timeline_guards():
+    from app.schemas.chapter_strategy import clock_guard_ids
+
+    contract = {
+        "timeline_guards": [
+            {"guard_id": "tg_power", "blocking_rule": "应急灯只剩 40 分钟，之后全黑"},
+            {"guard_id": "tg_quiet", "event_description": "哨塔换班"},
+        ]
+    }
+    assert clock_guard_ids(contract) == {"tg_power"}
+
+
+def test_exit_state_for_ctx_refuses_to_close_a_short_chapter():
+    ctx = _exit_ctx()
+    ce.ensure_chapter_strategy(ctx)
+    ctx["full_prose"] = "很" * 600
+    ctx["current_chars"] = 600
+    state = ce._exit_state_for_ctx(ctx)
+    assert not state.can_close and state.short
+    assert state.word_window.min == 1875  # 2500 × 0.75
+
+
+@pytest.mark.asyncio
+async def test_chapter_does_not_end_because_the_turn_budget_ran_out(monkeypatch):
+    """死穴：回合数用完就切章。字数没到窗口时，下一场必须是第 4 场，而不是完成。"""
+    ctx = _exit_ctx()
+    ctx["turn_history"] = [
+        {"turn_no": i, "state_deltas": {"fulfills_waypoint_ids": []}}
+        for i in range(1, 4)
+    ]
+    ctx["current_turn"] = 3
+    # 当前一批选项：确认这次执行是"选 A"，而不是"没有选项"
+    ctx["current_options"] = [_option("A").model_dump(mode="json")]
+    ce._EXECUTION_STATE_CACHE["p1:ch1"] = ctx
+    ce.ensure_chapter_strategy(ctx)
+
+    monkeypatch.setattr(
+        ce, "apply_state_deltas_v3", lambda *_a, **_k: None
+    )
+    monkeypatch.setattr(ce, "get_or_create_execution_context", AsyncMock(return_value="view"))
+    monkeypatch.setattr(ce, "_persist_checkpoint", AsyncMock())
+    monkeypatch.setattr(ce, "generate_director_turn_options", AsyncMock(return_value=[]))
+    scene = SimpleNamespace(
+        summary="他贴着墙根爬出断墙带，铁皮片还在内衬里。",
+        end_state="秦九退到断墙带外沿",
+        beats=[],
+        model_dump=lambda **_k: {"summary": "他贴着墙根爬出断墙带。"},
+    )
+    monkeypatch.setattr(ce, "summarize_turn_scene_v3", AsyncMock(return_value=scene))
+    monkeypatch.setattr(
+        ce, "_required_new_events", lambda *_a, **_k: []
+    )
+    monkeypatch.setattr(
+        ce,
+        "_chapter_pressure_for",
+        AsyncMock(return_value=None),
+    )
+    try:
+        await ce.execute_turn_select_and_render(
+            AsyncMock(), "p1", "ch1", option_id="A"
+        )
+    except Exception:  # noqa: BLE001 - 下游预生成选项在单测里失败，状态机已推进
+        pass
+    assert ctx["status"] == "in_progress"
+    assert ctx["current_turn"] == 4
+
+    ce._EXECUTION_STATE_CACHE.pop("p1:ch1", None)
+
+
+@pytest.mark.asyncio
+async def test_chapter_closes_when_words_and_hook_are_both_there(monkeypatch):
+    """字数进窗口 + 章末有真钩子 → 在**第 2 场**就收，而不是硬撑到第 3 场。
+
+    旧实现是"回合数用完才收"，于是第 2 场已经写完的戏还要再塞一场。
+    """
+    ctx = _exit_ctx()
+    ctx["current_turn"] = 2
+    ctx["full_prose"] = "字" * 2000  # 已过窗口下限 1875
+    ctx["current_chars"] = 2000
+    # 最近一场丢了一把刀且没偿清：这是一个结构上成立的钩子
+    last = _option("A")
+    last.state_deltas.inventory_ops.append(
+        InventoryOpV3(action="lose", owner_character_id="c1", item_name="砍骨刀")
+    )
+    ctx["turn_history"] = [
+        {"turn_no": 1, "state_deltas": {"fulfills_waypoint_ids": []}},
+        last.model_dump(mode="json"),
+    ]
+    ctx["current_options"] = [last.model_dump(mode="json")]
+    ce._EXECUTION_STATE_CACHE["p1:ch1"] = ctx
+    ce.ensure_chapter_strategy(ctx)
+
+    monkeypatch.setattr(ce, "apply_state_deltas_v3", lambda *_a, **_k: None)
+    monkeypatch.setattr(ce, "get_or_create_execution_context", AsyncMock(return_value="view"))
+    monkeypatch.setattr(ce, "_persist_checkpoint", AsyncMock())
+    monkeypatch.setattr(ce, "generate_director_turn_options", AsyncMock(return_value=[]))
+    monkeypatch.setattr(ce, "_required_new_events", lambda *_a, **_k: [])
+    monkeypatch.setattr(ce, "_chapter_pressure_for", AsyncMock(return_value=None))
+    scene = SimpleNamespace(
+        summary="他把刀留在碎石里，两手空空地翻过矮墙。",
+        end_state="秦九空手翻过矮墙，砍骨刀留在墙内",
+        beats=[],
+        model_dump=lambda **_k: {"summary": "翻过矮墙"},
+    )
+    monkeypatch.setattr(ce, "summarize_turn_scene_v3", AsyncMock(return_value=scene))
+
+    try:
+        await ce.execute_turn_select_and_render(AsyncMock(), "p1", "ch1", option_id="A")
+    except Exception:  # noqa: BLE001 - 下游预生成选项在单测里失败，状态机已收尾
+        pass
+
+    assert ctx["status"] == "turns_completed"
+    assert ctx["chapter_exit"]["can_close"] is True
+    assert any("代价未偿" in r for r in ctx["chapter_exit"]["hook_reasons"])
+
+    ce._EXECUTION_STATE_CACHE.pop("p1:ch1", None)
+
+
+@pytest.mark.asyncio
+async def test_a_clean_landing_keeps_the_chapter_open(monkeypatch):
+    """足够长、但结尾收得干干净净（没有未偿代价/秘密/未落地锚点）→ 不切章。"""
+    ctx = _exit_ctx()
+    ctx["current_turn"] = 2
+    ctx["full_prose"] = "字" * 2600
+    ctx["current_chars"] = 2600
+    calm = _option("B")
+    ctx["turn_history"] = [
+        {"turn_no": 1, "state_deltas": {"fulfills_waypoint_ids": []}},
+        calm.model_dump(mode="json"),
+    ]
+    ctx["current_options"] = [calm.model_dump(mode="json")]
+    ce._EXECUTION_STATE_CACHE["p1:ch1"] = ctx
+    ce.ensure_chapter_strategy(ctx)
+
+    monkeypatch.setattr(ce, "apply_state_deltas_v3", lambda *_a, **_k: None)
+    monkeypatch.setattr(ce, "get_or_create_execution_context", AsyncMock(return_value="view"))
+    monkeypatch.setattr(ce, "_persist_checkpoint", AsyncMock())
+    monkeypatch.setattr(ce, "generate_director_turn_options", AsyncMock(return_value=[]))
+    monkeypatch.setattr(ce, "_required_new_events", lambda *_a, **_k: [])
+    monkeypatch.setattr(ce, "_chapter_pressure_for", AsyncMock(return_value=None))
+    scene = SimpleNamespace(
+        summary="两人进了涵洞，生起火，把这一夜安稳过了。",
+        end_state="秦九与苏黎在涵洞里过夜",
+        beats=[],
+        model_dump=lambda **_k: {"summary": "安稳过夜"},
+    )
+    monkeypatch.setattr(ce, "summarize_turn_scene_v3", AsyncMock(return_value=scene))
+
+    try:
+        await ce.execute_turn_select_and_render(AsyncMock(), "p1", "ch1", option_id="B")
+    except Exception:  # noqa: BLE001
+        pass
+
+    assert ctx["status"] == "in_progress"
+    assert ctx["current_turn"] == 3
+    state = ce._exit_state_for_ctx(ctx)
+    assert not state.can_close
+    assert "钩子" in state.reason
+
+    ce._EXECUTION_STATE_CACHE.pop("p1:ch1", None)

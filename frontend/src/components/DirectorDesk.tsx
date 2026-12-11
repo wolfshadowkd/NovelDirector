@@ -1321,8 +1321,10 @@ export function DirectorDesk({
                                 : "good"
                           }
                         >
-                          {execCtx.convergence.mode === "converge"
-                            ? "🔥 本场必须收束"
+                          {execCtx.convergence.overrun
+                            ? "🔥 回合已超软预算：这一场必须收出钩子"
+                            : execCtx.convergence.mode === "converge"
+                            ? "🔻 本场是预算内最后一拍：收束并留钩子"
                             : execCtx.convergence.mode === "advance"
                               ? "⚠️ 余量 1 场：至少一个方案要推进锚点"
                               : "余量充足"}
@@ -1462,6 +1464,24 @@ export function DirectorDesk({
                             .join("；")}
                         </div>
                       )}
+                      {/* 收尾判定：这一章什么时候可以收，不只看走了几场 */}
+                      {execCtx.exit_state && (
+                        <div
+                          style={{
+                            marginTop: "6px",
+                            color: execCtx.exit_state.can_close ? "var(--good)" : "var(--muted)",
+                          }}
+                          title={execCtx.exit_state.hook_reasons.join("；")}
+                        >
+                          📐 字数 {execCtx.exit_state.current_chars} /
+                          {" "}
+                          {execCtx.exit_state.word_window.min}~{execCtx.exit_state.word_window.max}
+                          {" · "}
+                          {execCtx.exit_state.can_close
+                            ? "可以把这一章收在这里"
+                            : execCtx.exit_state.reason}
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
@@ -1479,6 +1499,26 @@ export function DirectorDesk({
 
               {/* 当前舞台：三个方案是在这一关里挑路，不是在往同一个路标上赶 */}
               {execCtx?.sandbox && <SandboxCard sandbox={execCtx.sandbox} />}
+
+              {/* 演出卡缺口：本章上场的角色缺外貌/声线时，正文里的写手会自己现编，
+                  下一章就对不上。只提示、不阻断——补全走圣经那边的手动入口。 */}
+              {execCtx && (execCtx.performance_gaps?.length ?? 0) > 0 && (
+                <div style={{ background: "var(--panel)", border: "1px solid var(--warn)", borderRadius: "8px", padding: "12px 16px", marginBottom: "16px" }}>
+                  <div style={{ fontSize: "14px", fontWeight: 600, color: "var(--warn)", marginBottom: "6px" }}>
+                    🎭 本章上场角色的演出卡还缺
+                  </div>
+                  <div style={{ fontSize: "12px", color: "var(--text)", lineHeight: 1.8 }}>
+                    {execCtx.performance_gaps!.map((g) => (
+                      <div key={`${g.module}:${g.entity_id}`}>
+                        {g.name || g.entity_id}：{g.missing.join("、")}
+                      </div>
+                    ))}
+                    <div style={{ color: "var(--muted)", marginTop: "4px" }}>
+                      缺这些也能写，但正文会临场现编外观与口吻，后面几章容易对不上。可先到「故事圣经」补齐。
+                    </div>
+                  </div>
+                </div>
+              )}
 
               {/* 压力包（L1）：本章的对抗者 / 手段 / 代价 / 倒计时 / 已打过的牌 */}
               {execCtx && (

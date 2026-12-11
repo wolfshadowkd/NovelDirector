@@ -30,11 +30,17 @@ from app.schemas.arc_blueprint import (
     ChapterWaypoint,
     ExitHookSpec,
     GravityPull,
+    WordWindow,
 )
 from app.schemas.chapter_strategy import (
     ChapterAnchor,
+    ChapterExitState,
     ChapterStrategy,
     ConvergenceState,
+    anchor_states,
+    clock_guard_ids,
+    evaluate_exit,
+    hook_ready,
 )
 from app.schemas.execution_v3 import (
     ActorPreviewResponse,
@@ -794,6 +800,13 @@ async def get_or_create_execution_context(
         anchor_states=_anchor_states_for_ctx(ctx),
         anchor_closure=(ctx.get("anchor_settlement") or {}).get("closure"),
         convergence=_convergence_view(ctx),
+        # v4.0：收尾判定。视界里直接给"现在能不能收章 + 还差什么"，
+        # 前端不必自己拿字数/回合数重算一套规则（两套必然漂移）。
+        exit_state=_exit_view(ctx),
+        chapter_exit=ctx.get("chapter_exit"),
+        # v4.0：本章上场实体里，演出卡（外貌 / 声线 / 感官）还不齐的清单。
+        # 只报告不阻断：缺了也能写，但正文里的写手会自己现编，下一章就对不上。
+        performance_gaps=_performance_gaps_view(ctx),
         status=ctx["status"],
         review_result=ctx["review_result"],
         # 闸门快照：前端靠它展示缺项清单与「人工放行」入口
@@ -1035,6 +1048,111 @@ def _convergence_for_ctx(ctx: dict[str, Any]) -> ConvergenceState:
         used_scenes=_used_scenes(ctx),
         fulfilled_ids=_fulfilled_anchor_ids(ctx),
     )
+
+
+def _exit_state_for_ctx(ctx: dict[str, Any]) -> ChapterExitState:
+    """本章此刻能不能收尾（v4.0）。纯计算，零模型调用。
+
+    三个输入全部从**已经发生的事**派生，不新增任何持久化计数器：
+
+    * 字数：`full_prose` 当前长度；
+    * 钩子：最近一回合的 delta（未落地锚点 / 未偿代价 / 秘密外泄 / 解锁倒计时禁区）；
+    * 预算：��略的场景数与已演场数。
+
+    为什么不用模型自评"这里够不够悬念"：模型每回合都能自称埋了钩子，
+    那样等于把切章权交回给它——而这正是旧版本「每回合都像章末」的来源。
+    """
+    strategy = ensure_chapter_strategy(ctx)
+    anchor_pool = _anchors_of(ctx)
+    used = _used_scenes(ctx)
+    window = strategy.word_window
+    if window is None:
+        bp = ctx.get("blueprint")
+        window = (
+            bp.effective_word_window
+            if isinstance(bp, ChapterBlueprint)
+            else WordWindow(target=int(ctx.get("target_word_count") or 2500))
+        )
+    states = anchor_states(
+        anchor_pool, used_scenes=used, fulfilled_ids=_fulfilled_anchor_ids(ctx)
+    )
+    history = ctx.get("turn_history") or []
+    ready, reasons = hook_ready(
+        history,
+        anchor_pool,
+        states=states,
+        same_scene=(
+            _fulfilled_anchor_ids(ctx)
+            if history
+            else set()
+        ),
+        clock_guards=clock_guard_ids(ctx.get("contract")),
+    )
+    return evaluate_exit(
+        current_chars=int(ctx.get("current_chars") or 0),
+        used_scenes=used,
+        scene_budget=int(strategy.scene_budget),
+        word_window=window,
+        hook=(ready, reasons),
+    )
+
+
+def _chapters_left_after(ctx: dict[str, Any]) -> int:
+    """这本书里当前章之后还剩几章。用于报告「这一章被提前收了」的影响范围。"""
+    total = ctx.get("_project_chapter_count")
+    if isinstance(total, int) and total > 0:
+        return max(0, total - int(ctx.get("chapter_no") or 1))
+    return 0
+
+
+def _exit_view(ctx: dict[str, Any]) -> dict[str, Any] | None:
+    """收尾判定的视图快照（失败不影响打开章节）。"""
+    try:
+        return _exit_state_for_ctx(ctx).model_dump(mode="json")
+    except Exception:  # noqa: BLE001
+        logger.warning("exit_state: 计算失败，本次不展示收尾判定", exc_info=True)
+        return None
+
+
+def _performance_gaps_view(ctx: dict[str, Any]) -> list[dict[str, Any]]:
+    """本章上场实体（`involved_character_ids` + 蓝图点名的地点/道具）的演出卡缺口。
+
+    零模型调用：只比对 Bible 里已经写了什么。补全走 `bible_dispatch` 那条既有通道，
+    不在打开章节时偷偷打模型——那会让"看一眼第二章"变成一次几十秒的等待。
+    """
+    try:
+        from app.services import bible_dispatch
+
+        bible = ctx.get("bible")
+        document = bible if isinstance(bible, dict) else getattr(bible, "__dict__", {})
+        if not isinstance(document, dict) or not document:
+            return []
+        gaps = bible_dispatch.performance_gaps(document, ("characters",))
+        bp = ctx.get("blueprint")
+        involved = set(getattr(bp, "involved_character_ids", None) or [])
+        if not involved:
+            return gaps
+        # 只报本章点名上场的角色：全书所有人的演出卡是否齐，不是本章要管的事。
+        return [g for g in gaps if not involved or g["entity_id"] in involved]
+    except Exception:  # noqa: BLE001
+        logger.warning("performance_gaps: 计算失败，本次不展示", exc_info=True)
+        return []
+
+
+def _forced_close(ctx: dict[str, Any], exit_state: ChapterExitState) -> bool:
+    """救命阀：只有"再演下去会伤到下游"时才硬收。
+
+    两条都很窄，且各只在一个真实事故里立过案：
+
+    * **写穿**：字数已经超过窗口上限，还继续演就是在灌水；
+    * **吃章**：回合已经超过软预算 + 2，再往下就不是"写长了一章"，而是"抢了后面两章的戏"。
+
+    三个回合以内**永远不硬收**：那是"写字数"的活，交给整章渲染与质检修字，
+    不是把一章砍成两段。硬收要留下 `reason`，前端必须显示，而不是静默切章。
+    """
+    if exit_state.current_chars >= exit_state.word_window.max:
+        return True
+    return exit_state.used_scenes > exit_state.scene_budget + 2 and _chapters_left_after(ctx) == 0
 
 
 def _anchor_states_for_ctx(ctx: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1477,6 +1595,10 @@ async def generate_director_turn_options(
             convergence,
             _anchors_of(ctx),
             fulfilled_ids=_fulfilled_anchor_ids(ctx),
+            # v4.0：把"这一章还差什么才能收"直接写进导演的提示词，
+            # 而不是只写"第几场 / 共几场"——后者会被理解成"到了场数就收"。
+            exit_state=_exit_state_for_ctx(ctx),
+            at_last_scene=current_turn >= estimated_turns,
         )
 
         options_out = await generate_director_options_v3(
@@ -1851,8 +1973,24 @@ async def execute_turn_select_and_render(
 
     # 5. 清空当前选项，推进轮次
     ctx["current_options"] = []
-    if current_turn >= estimated_turns:
+    # v4.0 收尾判定：**不再由回合数单独决定本章结束**。
+    #
+    # 旧实现是 `current_turn >= estimated_turns → turns_completed`，两种事故都发生过：
+    # 第 2 场就达成局面（700 字）照样切章，发出去是残章；第 5 场还没达成也照样切章，
+    # 后半章被压扁。现在要同时满足「字数进窗口」与「钩子成立」才切，
+    # 回合预算只作为下一场"必须收束"的加压信号。
+    exit_state = _exit_state_for_ctx(ctx)
+    ctx["exit_state"] = exit_state.model_dump(mode="json")
+    if exit_state.can_close or _forced_close(ctx, exit_state):
         ctx["status"] = "turns_completed"
+        ctx["chapter_exit"] = exit_state.model_dump(mode="json")
+        if not exit_state.can_close:
+            logger.info(
+                "chapter_exit: 第 %s 章在 %s 字时被强制收尾（%s）",
+                ctx.get("chapter_no"),
+                exit_state.current_chars,
+                exit_state.reason,
+            )
     else:
         ctx["current_turn"] = current_turn + 1
 

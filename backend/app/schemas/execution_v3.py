@@ -577,6 +577,15 @@ class ChapterExecutionContextView(BaseModel):
     #: P3：收敛状态。`slack` 是"当前这场之后还剩几场"，`mode` 决定三个选项
     #: 必须满足什么（free / advance / converge）。
     convergence: Optional[dict[str, Any]] = None
+    #: v4.0 收尾判定：字数窗口 + 钩子就绪 + 回合软预算。
+    #: `can_close=False` 时 `reason` 说明还差什么，前端据此告诉作者「这一场还不能收章」。
+    exit_state: Optional[dict[str, Any]] = None
+    #: 本章最终是按什么收的：正常收尾（字数进窗口且钩子成立）还是强制收尾。
+    #: 强制收尾必须显示原因，静默切章会让作者以为正文写坏了。
+    chapter_exit: Optional[dict[str, Any]] = None
+    #: v4.0：本章上场角色的「最小演出卡」缺口（外貌 / 声线 / 记忆点）。
+    #: 空列表表示可以直接写；非空时建议先补，否则正文会现编，下一章就对不上。
+    performance_gaps: list[dict[str, Any]] = Field(default_factory=list)
     #: `needs_human` 是 v4.0 新增：闸门两轮不过时停在这里，等作者重出或人工放行。
     #: 不扩这个 Literal，赋值当场就是 ValidationError（§18-B4）。
     status: Literal[

@@ -3355,10 +3355,42 @@ export interface SceneSlot {
 }
 
 /** 本章的一个叙事锚点 = 一件必须发生的事（通常来自路标）。 */
+export interface WordWindow {
+  min: number;
+  max: number;
+  target?: number | null;
+}
+
+/** v4.0 收尾判定：字数窗口 + 钩子就绪 + 回合软预算。 */
+export interface ChapterExitState {
+  can_close: boolean;
+  /** `can_close` 为假时，还差什么才能收章（给作者看的一句话） */
+  reason: string;
+  word_window: WordWindow;
+  current_chars: number;
+  hook_ready: boolean;
+  /** 钩子成立的结构依据：未落地锚点 / 未偿代价 / 秘密外泄 / 倒计时禁区 */
+  hook_reasons: string[];
+  /** 回合软预算已用尽：下一场必须往收束上走 */
+  overrun: boolean;
+  /** 字数还没进窗口下限 */
+  short: boolean;
+  used_scenes: number;
+  scene_budget: number;
+}
+
+/** v4.0：本章上场角色的「最小演出卡」缺口。 */
+export interface PerformanceGap {
+  module: string;
+  entity_id: string;
+  name: string;
+  missing: string[];
+}
+
 export interface ChapterAnchor {
   anchor_id: string;
   label: string;
-  /** [earliest, deadline]，1-based 场景序号 */
+  /** [earliest, deadline]，1-based 场景序号。局面要素无顺序，窗口就是整章。 */
   window: [number, number];
   substitutes?: string[];
   must_hit?: boolean;
@@ -3383,7 +3415,10 @@ export interface ChapterStrategy {
   /** 谁要什么、谁在拦、拦的方式 */
   central_conflict: string;
   anchor_ids: string[];
+  /** 场景数（软预算）：只决定"最多再排几场"，不单独决定本章结束 */
   scene_budget: number;
+  /** 本章字数窗口；为空时收尾判定退回「回合预算用完」 */
+  word_window?: WordWindow | null;
   scene_slots: SceneSlot[];
   slot_plan?: SceneSlot[];
   hook_target: string;
@@ -3405,6 +3440,8 @@ export interface ConvergenceState {
   next_scene: number;
   slot_kind?: SceneSlotKind | "";
   slot_function?: string;
+  /** 回合预算已用尽：这一场必须往收束上走（不等于这一场就结束本章） */
+  overrun?: boolean;
   open_anchor_ids: string[];
   due_anchor_ids: string[];
   missed_anchor_ids: string[];
@@ -3600,6 +3637,12 @@ export interface ChapterExecutionContextView {  project_id: string;
   anchor_closure?: AnchorClosure | null;
   /** 收敛状态：`slack` 是当前这场之后还剩几场，`mode` 决定三个选项的硬要求 */
   convergence?: ConvergenceState | null;
+  /** v4.0 收尾判定：字数窗口 + 钩子就绪 + 回合软预算 */
+  exit_state?: ChapterExitState | null;
+  /** 本章最终按什么收的（正常 / 强制）。强制收尾必须显示原因 */
+  chapter_exit?: ChapterExitState | null;
+  /** 本章上场角色的最小演出卡缺口；非空建议先补，否则正文会现编 */
+  performance_gaps?: PerformanceGap[];
   /** `needs_human`：闸门两轮不过，等作者重出或人工放行 */
   status: "in_progress" | "turns_completed" | "reviewed" | "finalized" | "needs_human";
   review_result?: ChapterReviewOutputV3 | null;
