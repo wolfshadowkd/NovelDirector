@@ -19,7 +19,7 @@ from typing import Any, Iterable, Sequence
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import HardValidationFailed
-from app.schemas.arc_blueprint import ChapterBlueprint
+from app.schemas.arc_blueprint import ChapterBlueprint, WordWindow
 from app.schemas.chapter_strategy import (
     SLOT_LABELS,
     ChapterAnchor,
@@ -96,19 +96,68 @@ def derive_anchor_pool(
     *,
     scene_budget: int,
 ) -> list[ChapterAnchor]:
-    """从本章路标派生锚点池。
+    """从本章局面卡派生锚点池。
 
-    路标本来就是"本章必须发生的事"，再新造一套锚点只会让两套口径互相漂移。
+    v4.0 起锚点来自两处：
+
+    * 局面要素（`scene_affordances`）——这是主体。它们是摆在桌面上的物理要素，**没有顺序**，
+      所以每个锚点的窗口都是整章 `[1, scene_budget]`：作者什么时候碰它都合法；
+    * 路标（`waypoints`）——住在这张局面卡里的「必须落地」子集。它们才带窗口，
+      因为"必须发生"才有截止场。路标的 `order` 不再用来排顺序。
+
+    旧蓝图（没有要素）只有一个来源：路标。此时退回按比例摊窗口的老行为，
+    否则打开一本刚建好的旧章节会发现它的锚点窗口全变成整章。
+
+    根源上为什么不能按顺序排：锚点池一旦有序，`window` 就退化成"第 1 步 / 第 2 步"，
+    这正是要消灭的死路标。
     """
+    cb = blueprint.model_dump() if isinstance(blueprint, ChapterBlueprint) else dict(blueprint or {})
     wps = _waypoints_of(blueprint)
-    total = len(wps)
+    budget = max(1, int(scene_budget))
+    waypoint_ids = {str(wp.get("waypoint_id") or "") for wp in wps}
+
     pool: list[ChapterAnchor] = []
-    for i, wp in enumerate(wps, start=1):
+    seen: set[str] = set()
+
+    for i, raw in enumerate(cb.get("scene_affordances") or [], start=1):
+        aff = raw if isinstance(raw, dict) else {"label": str(raw)}
+        aid = str(aff.get("affordance_id") or "").strip()
+        label = str(aff.get("label") or aff.get("detail") or "").strip()
+        if not label:
+            continue
+        # 要素 id 不做严格校验：它只是引用标识，重复时补序号，不因此丢内容。
+        if not aid:
+            aid = f"af_{i}"
+        if aid in seen:
+            aid = f"{aid}_{i}"
+        seen.add(aid)
+        detail = str(aff.get("detail") or "").strip()
         pool.append(
             ChapterAnchor(
-                anchor_id=str(wp.get("waypoint_id") or f"wp_{i}"),
+                anchor_id=aid,
+                label=label if not detail or detail == label else f"{label}：{detail}",
+                # 无顺序要素：整章都能碰
+                window=[1, budget],
+                substitutes=[],
+                must_hit=aid in waypoint_ids,
+            )
+        )
+
+    # 旧蓝图（没有局面要素）只有一个来源：路标。这时按比例摊窗口，
+    # 否则打开一本旧章节会发现它的锚点窗口全变成整章。
+    legacy_windows = not cb.get("scene_affordances")
+    total = len(wps)
+    for i, wp in enumerate(wps, start=1):
+        wid = str(wp.get("waypoint_id") or f"wp_{i}")
+        if wid in seen:
+            continue
+        seen.add(wid)
+        pool.append(
+            ChapterAnchor(
+                anchor_id=wid,
                 label=str(wp.get("objective") or ""),
-                window=derive_anchor_window(i, total, scene_budget),
+                # v4.0：路标只住在这张局面卡里，不占自己的时间窗口。
+                window=derive_anchor_window(i, total, budget) if legacy_windows else [1, budget],
                 substitutes=[],
                 must_hit=True,
             )
@@ -136,6 +185,13 @@ def derive_default_strategy(
     hook_target = ""
     if isinstance(exit_hook, dict):
         hook_target = str(exit_hook.get("hook_target") or "")
+    window = None
+    raw_window = cb.get("word_window")
+    if isinstance(raw_window, dict):
+        try:
+            window = WordWindow.model_validate(raw_window)
+        except Exception:  # noqa: BLE001 - 坏窗口不如没有窗口
+            window = None
     return ChapterStrategy(
         strategy_id="S0",
         title=str(cb.get("working_title") or "本章默认策略"),
@@ -145,6 +201,7 @@ def derive_default_strategy(
         scene_budget=budget,
         scene_slots=default_slot_plan(budget),
         hook_target=hook_target,
+        word_window=window,
         tone="",
         risk="",
         divergence="",
@@ -389,11 +446,17 @@ def build_strategy_block(
     anchors: Sequence[ChapterAnchor],
     *,
     fulfilled_ids: set[str] | None = None,
+    exit_state: Any = None,
+    at_last_scene: bool = False,
 ) -> str:
     """给场景导演看的「本章策略」段。
 
     刻意把「第几场 / 功能位 / 余量」写在最前面：导演台最容易犯的错不是想不出
     三个方案，而是把第 4 场的戏提前到第 2 场演完，然后第 4 场无事可做。
+
+    v4.0 起"本场是不是最后一场"不再由余量决定：余量用尽只意味着"这一场必须往收束上走"，
+    真正的收尾由 `exit_state`（字数窗口 + 钩子就绪）判定。两个口径分开写进提示词，
+    否则模型会在第 3 场就把整章讲完，或者在第 6 场还在开新坑。
     """
     done = {str(x) for x in (fulfilled_ids or set())}
     states = anchor_states(anchors, used_scenes=state.used_scenes, fulfilled_ids=done)
@@ -411,7 +474,7 @@ def build_strategy_block(
         f"- 策略：{strategy.strategy_id}「{strategy.title}」",
         f"- 本章目标：{strategy.chapter_goal}",
         f"- 核心冲突：{strategy.central_conflict}",
-        f"- 场景进度：第 {state.next_scene} / {state.scene_budget} 场",
+        f"- 场景进度：第 {state.next_scene} / {state.scene_budget} 场（软预算）",
     ]
     if state.slot_kind:
         lines.append(
@@ -419,6 +482,22 @@ def build_strategy_block(
             f"{state.slot_function or SLOT_LABELS.get(state.slot_kind, '')}"
         )
     lines.append(f"- 收敛余量（slack={max(0, state.slack)} 场）：{state.requirement}")
+    if exit_state is not None:
+        window = getattr(exit_state, "word_window", None)
+        chars = int(getattr(exit_state, "current_chars", 0) or 0)
+        if window is not None:
+            lines.append(
+                f"- 字数窗口：{window.min}~{window.max}，已写约 {chars} 字"
+            )
+        lines.append(
+            f"- 本章能否在此收尾：{'可以' if getattr(exit_state, 'can_close', False) else '还不能'}——"
+            f"{getattr(exit_state, 'reason', '')}"
+        )
+    if at_last_scene:
+        lines.append(
+            "- **这一场是回合软预算内的最后一拍**：三个方案都必须落在本章目标上并收出一个钩子；"
+            "不要在结尾把冲突解决干净——断章要断在读者最想翻下一页的那一帧。"
+        )
 
     lines.append("- 锚点窗口：")
     for st in states:

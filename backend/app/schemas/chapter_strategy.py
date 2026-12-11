@@ -20,9 +20,12 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field, model_validator
+
+from app.schemas.arc_blueprint import WordWindow
 
 
 #: 场景功能位的词表。刻意用「功能」而不是「情节」——`escalate` 说的是
@@ -108,9 +111,11 @@ class ChapterStrategy(BaseModel):
         default_factory=list,
         description="本策略要用到的锚点 id，必须取自锚点池",
     )
-    scene_budget: int = Field(default=3, ge=2, le=6, description="本章场景数")
+    scene_budget: int = Field(default=3, ge=2, le=6, description="本章场景数（软预算）")
     scene_slots: list[SceneSlot] = Field(default_factory=list)
     hook_target: str = Field(default="", description="章末钩子要指向什么")
+    #: v4.0：本章字数验收窗口。为空时收尾判定退回「只剩回合预算」。
+    word_window: WordWindow | None = None
     tone: str = Field(default="", description="本章基调")
     risk: str = Field(default="", description="选它的代价 / 风险")
     divergence: str = Field(default="", description="选它，本章读起来会是什么样（必须与其它策略不同）")
@@ -212,6 +217,10 @@ class ConvergenceState(BaseModel):
     next_scene: int
     slot_kind: str = ""
     slot_function: str = ""
+    #: v4.0：余量本身不再允许把本章提前收掉——本章什么时候结束由
+    #: `ChapterExitState` 判定（字数窗口 + 钩子就绪 + 回合硬上限）。
+    #: `converge` 只表示"这一场必须往收束上去"，不等于"这一场结束本章"。
+    overrun: bool = False
     open_anchor_ids: list[str] = Field(default_factory=list)
     due_anchor_ids: list[str] = Field(default_factory=list)
     missed_anchor_ids: list[str] = Field(default_factory=list)
@@ -221,6 +230,11 @@ class ConvergenceState(BaseModel):
     @property
     def requirement(self) -> str:
         """给模型看的一句话硬约束。"""
+        if self.overrun:
+            return (
+                "回合预算已经用尽：这一场**必须**落地一个剩余锚点，并以本章钩子收尾；"
+                "不要再开新的支线。"
+            )
         if self.mode == "free":
             return "余量充足：三个方案可以自由探索，但不要越位演后面场次的功能。"
         if self.mode == "advance":
@@ -229,8 +243,8 @@ class ConvergenceState(BaseModel):
                 "否则本章收不住。"
             )
         return (
-            "本场是本章最后一场：**三个方案都必须**落地至少一个剩余锚点，"
-            "并且以本章钩子收尾。"
+            "本场是预算内最后一场：**三个方案都必须**落地至少一个剩余锚点，"
+            "并且以本章钩子收尾。字数没到窗口下限时，收在悬念帧上，不必把一切讲完。"
         )
 
 
@@ -328,8 +342,11 @@ def convergence_state(
     """收敛余量 + 本场的硬要求。"""
     states = anchor_states(anchors, used_scenes=used_scenes, fulfilled_ids=fulfilled_ids)
     slack = int(strategy.scene_budget) - int(used_scenes) - 1
-    if slack <= 0:
+    if slack < 0:
+        # 预算已用尽但本章还没收（字数没到窗口 / 钩子没就绪）：这一场必须收束。
         mode: ConvergenceMode = "converge"
+    elif slack == 0:
+        mode = "converge"
     elif slack == 1:
         mode = "advance"
     else:
@@ -345,12 +362,14 @@ def convergence_state(
         next_scene=next_scene,
         slot_kind=slot.kind if slot else "",
         slot_function=slot.function if slot else "",
+        overrun=slack < 0,
         open_anchor_ids=[s.anchor_id for s in states if s.status == "open"],
         due_anchor_ids=[s.anchor_id for s in states if s.status == "due"],
         missed_anchor_ids=[s.anchor_id for s in states if s.status == "missed"],
         remaining_anchor_ids=[s.anchor_id for s in states if s.is_remaining],
         note=(
             f"第 {next_scene}/{strategy.scene_budget} 场，余量 {max(0, slack)} 场"
+            + ("（已超软预算，必须收）" if slack < 0 else "")
         ),
     )
 
@@ -398,3 +417,215 @@ def anchor_closure(
         "dropped": missed,
         "all_must_hit_landed": not carried,
     }
+
+
+# ---------------------------------------------------------------------------
+# v4.0 收尾判定：字数窗口 + 钩子就绪 + 回合硬上限
+# ---------------------------------------------------------------------------
+
+#: 「钩子就绪」的时长/紧迫词表。只用于**判定读者的时间压力已建立**，不用于成文。
+_CLOCK_WORDS: tuple[str, ...] = (
+    "倒计时",
+    "只剩",
+    "还剩",
+    "还有",
+    "分钟",
+    "小时",
+    "秒",
+    "天亮",
+    "入夜",
+    "日出",
+    "午夜",
+    "今夜",
+    "今晚",
+)
+
+_HOOK_MIN_CHARS = 12
+
+
+class ChapterExitState(BaseModel):
+    """这一章现在能不能收尾。
+
+    旧实现只有一条判据：`current_turn >= estimated_turns` → 本章结束。它同时造成两种事故：
+
+    * **早泄**：700 字达成局面照样切章，发出去是一章残章；
+    * **拖死**：3500 字还没达成也照样切章，后半章被压扁。
+
+    v4.0 把「结束」拆成三个可判定的量，全部从已提交事件派生，不新增任何持久化计数器：
+
+    * `word_window`：字数进入窗口下限，才允许收；
+    * `hook_ready`：有一个**结构上成立**的钩子（见 `hook_ready` 的判据），才允许收；
+    * `overrun`：回合软预算用尽。它**不再允许直接切章**，只把下一场切成加压收束。
+    """
+
+    can_close: bool
+    reason: str = ""
+    word_window: WordWindow
+    current_chars: int
+    hook_ready: bool = False
+    hook_reasons: list[str] = Field(default_factory=list)
+    overrun: bool = False
+    short: bool = False
+    used_scenes: int = 0
+    scene_budget: int = 0
+
+    @property
+    def badge(self) -> str:
+        if self.can_close:
+            return "可以把这一章收在这里"
+        return self.reason
+
+
+def clock_guard_ids(contract: Any) -> set[str]:
+    """Timeline guard 里"带可见倒计时"的那些 id。
+
+    `check_opening_contract` 用同一套词表要求第 1 章钩子必须写倒计时；这里把它反过来用：
+    一个 guard 的阻塞规则里写了时长，说明它本身就是"正在倒计时的威胁"——
+    它在第 1 场解锁，就等于作者已经承诺了倒计时，不需要再写一句。
+    """
+    guards = getattr(contract, "timeline_guards", None)
+    if guards is None and isinstance(contract, dict):
+        guards = contract.get("timeline_guards") or []
+    out: set[str] = set()
+    for guard in guards or []:
+        if isinstance(guard, dict):
+            gid = str(guard.get("guard_id") or guard.get("id") or "")
+            text = " ".join(
+                str(guard.get(k) or "") for k in ("blocking_rule", "event_description", "description")
+            )
+        else:
+            gid = str(getattr(guard, "guard_id", "") or "")
+            text = " ".join(
+                str(getattr(guard, k, "") or "")
+                for k in ("blocking_rule", "event_description", "description")
+            )
+        if gid and any(word in text for word in _CLOCK_WORDS):
+            out.add(gid)
+    return out
+
+
+def hook_ready(
+    turn_records: Sequence[Any],
+    anchors: Sequence[ChapterAnchor],
+    *,
+    states: Sequence[AnchorState],
+    same_scene: Sequence[str] | None = None,
+    clock_guards: set[str] | None = None,
+) -> tuple[bool, list[str]]:
+    """「章末有一个真钩子」的结构判据——**不采信模型自己说"这里有悬念"**。
+
+    模型每回合都能写一句"表针突然倒转"。要能被当作断章，它必须满足下面任一条：
+
+    * `unlanded`：本章还有**必须落地**的锚点没完成——未完成本身就是下一章的引力；
+    * `unpaid`：最近一场引入了一笔代价（丢东西 / 受伤 / 欠人情）而没有当场偿清——
+      读者会追问它什么时候反噬；
+    * `exposed`：最近一场泄露了一个非公开事实（"知道"类增量的 key 里有
+      `secret` / `truth` / `hidden` / `真相`）——秘密外流是天然的悬念；
+    * `clock`：最近一场解锁了一个自带倒计时的时间线禁区。
+
+    检查的是**最近一场**而不是整章：第 1 场注册的秘密与代价早就被前面几场消化掉了，
+    在结局帧上再提一次不算钩子。
+    """
+    covered = set(same_scene or ())
+    last = turn_records[-1] if turn_records else None
+    deltas = getattr(last, "state_deltas", None) if last is not None else None
+    if deltas is None and isinstance(last, dict):
+        deltas = last.get("state_deltas") or {}
+
+    def _field(name: str) -> Any:
+        if deltas is None:
+            return []
+        value = getattr(deltas, name, None)
+        if value is None and isinstance(deltas, dict):
+            value = deltas.get(name)
+        return value or []
+
+    must_hit = {a.anchor_id for a in anchors if a.must_hit}
+    unlanded = [a.anchor_id for a in anchors if a.anchor_id in must_hit and a.anchor_id not in covered]
+
+    ops = _field("inventory_ops")
+    costs = [
+        str(getattr(op, "item_name", "") or (op.get("item_name") if isinstance(op, dict) else "") or "")
+        for op in ops
+        if str(getattr(op, "action", "") or (op.get("action") if isinstance(op, dict) else "") or "")
+        in ("lose", "destroy", "transfer")
+    ]
+    uses = [
+        str(getattr(op, "item_name", "") or (op.get("item_name") if isinstance(op, dict) else "") or "")
+        for op in ops
+        if str(getattr(op, "action", "") or (op.get("action") if isinstance(op, dict) else "") or "")
+        == "use"
+    ]
+    unpaid = [
+        name for name in costs
+        if name and not any(name in used or used in name for used in uses if used)
+    ]
+
+    leaks = []
+    for gain in _field("knowledge_gains"):
+        key = str(
+            getattr(gain, "fact_key", "")
+            or (gain.get("fact_key") if isinstance(gain, dict) else "")
+            or ""
+        ).lower()
+        if any(word in key for word in ("secret", "truth", "hidden", "真相", "秘密")):
+            leaks.append(key)
+
+    unlocked = {str(g) for g in _field("unlocks_guard_ids")}
+    clocks = sorted(unlocked & {str(g) for g in (clock_guards or set())})
+
+    reasons: list[str] = []
+    if unlanded:
+        reasons.append(f"还有必须落地的锚点没完成：{'、'.join(unlanded)}")
+    if unpaid:
+        reasons.append(f"代价未偿：{'、'.join(unpaid)}")
+    if leaks:
+        reasons.append(f"秘密外泄：{'、'.join(leaks)}")
+    if clocks:
+        reasons.append(f"解锁了倒计时威胁：{'、'.join(clocks)}")
+    return bool(reasons), reasons
+
+
+def evaluate_exit(
+    *,
+    current_chars: int,
+    used_scenes: int,
+    scene_budget: int,
+    word_window: WordWindow,
+    hook: tuple[bool, Sequence[str]] = (False, ()),
+) -> ChapterExitState:
+    """本章能不能收在这里。
+
+    只有 `can_close` 为真才允许切章。做不到时给的是**下一场怎么演**的指令，
+    不是"请再写一章"：`overrun` 让下一场进入加压收束，而不是把作者卡在原地。
+    """
+    ready, reasons = (bool(hook[0]), [str(r) for r in (hook[1] or ())])
+    overrun = int(used_scenes) > int(scene_budget)
+    at_last_scene = int(used_scenes) == int(scene_budget)
+
+    can_close = False
+    reason = ""
+    if current_chars < word_window.min:
+        reason = (
+            f"字数还差 {word_window.min - current_chars} 字（当前 {current_chars}，"
+            f"窗口 {word_window.min}~{word_window.max}）：继续演，不要在这里收章"
+        )
+    elif not ready:
+        reason = "这一场收得太干净了：本章还缺一个让读者想翻下一章的钩子"
+    else:
+        # 到没到回合软预算都不妨碍收章：字数够、钩子成立，就该收。
+        can_close = True
+        reason = "字数进入窗口，且章末有真钩子"
+
+    return ChapterExitState(
+        can_close=can_close,
+        reason=reason,
+        word_window=word_window,
+        current_chars=int(current_chars),
+        hook_ready=ready,
+        hook_reasons=reasons,
+        overrun=overrun or at_last_scene,
+        short=current_chars < word_window.min,
+        used_scenes=int(used_scenes),
+        scene_budget=int(scene_budget),
+    )

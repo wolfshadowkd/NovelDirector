@@ -1,13 +1,24 @@
 """Arc & Chapter Blueprint v3.0 数据模型定义。
 
-每单元（Arc）为粒度规划，每章包含 2~4 个动态回合（Turns）、2~4 个有序路标（Waypoints）、
-导演自由推演空间（director_freedom_space）与章末收敛钩子（exit_hook）。
+每单元（Arc）为粒度规划，每章是一张**局面卡**（v4.0）：
+
+* `scene_affordances`：摆在桌面上的物理要素（出口 / 契机 / 压迫 / 筹码），**无先后顺序**；
+  锚点池从这里派生，导演台自己决定先碰哪一张。
+* `waypoints`：住在这张局面卡里的「必须发生」子集，只表达**必要性**，
+  **不表达顺序**（`order` 只为兼容旧数据保留，派生锚点时不再使用）。
+* `word_window`：本章字数验收窗口。它和 `estimated_turns` 一起决定这一章什么时候收尾——
+  `estimated_turns` 是软预算（回合数上限），不再单独决定「本章结束」。
+
+旧版把每章写成 2~4 步有序路标 + 固定回合数，等于在建书期就把第 3 回合演什么写死了。
 """
 
 from __future__ import annotations
 
 from typing import Any, Literal, Optional
 from pydantic import BaseModel, Field, model_validator
+
+#: 局面要素的类别。刻意只说「它可以被怎么用」，不说「它在第几步出现」。
+AffordanceKind = Literal["exit", "opportunity", "pressure", "leverage"]
 
 HookType = Literal[
     "cliffhanger",
@@ -33,7 +44,7 @@ class ForeshadowOp(BaseModel):
         return v
 
 
-#: 槽位的中文说法。模型经常不写 W1~W4 代号，而是把原则 8 里的描述抄进
+#: 槽位的中文说法。模型经常不写 W1~W4 代号，而是把原则 9 里的描述抄进
 #: contract_slots（实测："机制使用"、"代价兑现"、"再来一次的欲望"），Literal
 #: 校验直接整份报废。这里按语义归一到代号——闸门本来也只关心"覆盖了哪个槽位"。
 _SLOT_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -63,9 +74,76 @@ def _coerce_contract_slots(raw: Any) -> list[str]:
     return out
 
 
+class SceneAffordance(BaseModel):
+    """舞台上的一个物理要素。
+
+    与路标的分工：路标说「这一章必须发生什么」，要素说「这一章**可以**碰什么」。
+    要素没有顺序、没有编号含义——`affordance_id` 只是引用标识。作者在第 1 回合就用掉
+    出口是合法的，在第 4 回合才碰契机也是合法的；这是导演台存在的理由。
+    """
+
+    affordance_id: str = ""
+    kind: AffordanceKind = "opportunity"
+    label: str = Field(default="", max_length=60, description="一句话：这是什么")
+    #: 它**为什么诱人 / 为什么危险**，以及作者碰到它时被迫做的选择。禁止写「第 N 回合」。
+    detail: str = Field(default="", max_length=260)
+    #: 真正触发它的条件（例如「主角跌倒、贴地掩护或搜索杂物时才露出」）。
+    #: 留空表示随时可碰。
+    trigger: Optional[str] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_affordance(cls, v: Any) -> Any:
+        if isinstance(v, str):
+            return {"label": v.strip(), "detail": v.strip()}
+        if isinstance(v, dict):
+            v = dict(v)
+            v.setdefault("affordance_id", "")
+            # 模型常把 kind 写成中文
+            kind = str(v.get("kind") or "").strip().lower()
+            mapping = {
+                "出口": "exit",
+                "契机": "opportunity",
+                "机遇": "opportunity",
+                "破局": "opportunity",
+                "压迫": "pressure",
+                "对手": "pressure",
+                "筹码": "leverage",
+                "底牌": "leverage",
+            }
+            if kind in mapping:
+                v["kind"] = mapping[kind]
+        return v
+
+
+class WordWindow(BaseModel):
+    """单章字数验收窗口（平台口径，含标点）。
+
+    `min` 之前不切章：700 字达成局面直接收尾，发出去是一章 700 字的残章。
+    `max` 之后必须收章：否则一章被水成两章的长度。
+    """
+
+    min: int = Field(default=1800, ge=800, le=6000)
+    max: int = Field(default=3200, ge=1200, le=8000)
+    #: 目标值；未给时取 min/max 中点。
+    target: Optional[int] = None
+
+    @model_validator(mode="after")
+    def _check_window(self) -> "WordWindow":
+        if self.max < self.min:
+            raise ValueError(f"一字窗口 max({self.max}) 不能小于 min({self.min})")
+        return self
+
+    @property
+    def effective_target(self) -> int:
+        return int(self.target or round((self.min + self.max) / 2))
+
+
 class ChapterWaypoint(BaseModel):
     waypoint_id: str
-    order: int = Field(ge=1)
+    #: 兼容旧数据：旧蓝图用它把路标排成 1→2→3→4 的剧本。v4.0 的局面卡里它不再有意义，
+    #: 派生锚点时也不再用它排窗口（见 `derive_anchor_pool`）。
+    order: int = Field(default=1, ge=1)
     #: 路标要写「一处岔口 + 它迫使人做的选择」，150 字经常装不下这句选择。
     objective: str = Field(min_length=4, max_length=200)
     tone_checkpoint: Optional[str] = None
@@ -111,9 +189,16 @@ class ChapterBlueprint(BaseModel):
     entry_premise: str
     active_conflict_and_pressure: str
     target_word_count: int = Field(default=2500, ge=1500, le=5000)
-    estimated_turns: int = Field(default=3, ge=2, le=4)  # 动态 2~4 回合，废除固定 7 Beat
+    #: 本章回合**软预算**（v4.0）：它只决定"最多再排几场"，不再单独决定"本章结束"。
+    #: 真正的收尾判据见 `chapter_strategy.evaluate_exit`（字数窗口 + 钩子就绪）。
+    estimated_turns: int = Field(default=3, ge=2, le=6)
+    #: 字数验收窗口（v4.0）。旧蓝图没有它，收尾判定退回「回合数用完」。
+    word_window: Optional[WordWindow] = None
+    #: 局面卡：摆在桌面上的物理要素，无先后顺序（v4.0）。
+    scene_affordances: list[SceneAffordance] = Field(default_factory=list)
     involved_character_ids: list[str] = Field(default_factory=list)
-    waypoints: list[ChapterWaypoint] = Field(min_length=2, max_length=4)
+    #: 住在这张局面卡里的「必须发生」子集（0~4 条）。旧蓝图是 2~4 条有序路标。
+    waypoints: list[ChapterWaypoint] = Field(default_factory=list, max_length=6)
     gravity_pull: GravityPull
     director_freedom_space: str
     exit_hook: ExitHookSpec
@@ -135,13 +220,29 @@ class ChapterBlueprint(BaseModel):
 
     @model_validator(mode="after")
     def validate_waypoint_orders(self):
-        expected = list(range(1, len(self.waypoints) + 1))
-        if [w.order for w in self.waypoints] != expected:
-            raise ValueError(f"第 {self.chapter_no} 章 waypoints 的 order 必须从 1 连续递增")
+        # v4.0：路标只表达「必须发生」，不表达顺序。`order` 依次重排而不是报错——
+        # 为一条旧字段让整份蓝图作废，等于继续用旧规则卡新产物。
+        for i, wp in enumerate(self.waypoints, start=1):
+            if wp.order != i:
+                object.__setattr__(wp, "order", i)
         objs = [w.objective for w in self.waypoints]
         if len(set(objs)) != len(objs):
             raise ValueError(f"第 {self.chapter_no} 章 waypoints 存在重复条目")
         return self
+
+    @property
+    def has_affordances(self) -> bool:
+        return bool(self.scene_affordances)
+
+    @property
+    def effective_word_window(self) -> WordWindow:
+        """本章字数窗口。旧蓝图没有显式窗口时按目标字数推一个。"""
+        if self.word_window is not None:
+            return self.word_window
+        target = int(self.target_word_count or 2500)
+        low = int(round(target * 0.75))
+        high = int(round(target * 1.2))
+        return WordWindow(min=max(800, low), max=max(low + 200, high), target=target)
 
 
 class ForeshadowWindowSpec(BaseModel):
