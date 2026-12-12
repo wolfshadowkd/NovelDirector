@@ -54,7 +54,7 @@ class OpeningShot(BaseModel):
     """一个开局镜头：只回答「故事从哪一刻、以什么画面开始」。"""
 
     option_id: str = Field(default="A", max_length=8)
-    #: 切入时刻，如「灾变发生后的第 3 分钟」「婚礼进行到一半时」。
+    #: 切入时刻，如「一件坏事刚刚发生后第 3 分钟」「一场仪式进行到一半时」。
     when: str = Field(default="", max_length=40)
     #: 第一画面：读者睁眼看到的那一格。不超过 60 字，不写后续。
     preview: str = Field(max_length=60)

@@ -50,7 +50,7 @@ SCENE_SUMMARY_SYSTEM_PROMPT = """你是商业网文的场景结构设计师。
    还在"如果是同一拍的两种措辞，只留一个；如果是真的两件事，必须写清中间多出了什么
    （谁出现、谁说了什么、代价落在谁身上）。这条不满足，下游正文会逐字重复两遍。
 7. `dialogue` 必须是人物会**当真说出口**的话，用引号括起来。心里话、旁白、舞台指示
-   （如"（他意识到规则必须执行）"）一律不放这里，放 `subtext`。这一拍没人说话就留空——
+   （如"（他意识到某件事）"）一律不放这里，放 `subtext`。这一拍没人说话就留空——
    宁可空着，也不要填一句概括。台词是正文里最便宜的事件，一句假台词会让整拍白写。
 8. 输出 JSON，不要任何解释。
 
@@ -305,8 +305,8 @@ async def render_turn_scene_v3(
             hydrated_profiles.append(profile)
 
     # 3. 场景信息
-    scene_location = opt_dict.get("scene_location", "避难所")
-    active_env = getattr(ws, "active_location_env", "昏暗沉寂的地下防御掩体") if hasattr(ws, "active_location_env") else ws.get("active_location_env", "昏暗沉寂的地下防御掩体")
+    scene_location = opt_dict.get("scene_location", "当前场景")
+    active_env = getattr(ws, "active_location_env", "按世界观设定的当前环境") if hasattr(ws, "active_location_env") else ws.get("active_location_env", "按世界观设定的当前环境")
 
     # 4. 戏剧意图与大纲
     dramatic_intent = opt_dict.get("dramatic_intent", {})
@@ -432,12 +432,12 @@ async def render_turn_scene_v3(
     if not prose:
         # 确定性保底场景文字
         prose = (
-            f"{scene_location}内只有换气扇单调的低鸣声，空气中泛着一股陈旧的铁锈味。\n\n"
-            f"{protagonist_name}靠在冰冷的混凝土立柱旁，目光扫过角落忽明忽暗的指示灯。指尖无意识地在金属装置边缘摩挲着，"
-            f"表面传来的微弱颤动比往常快了半拍。\n\n"
-            f"“不对劲。”他低声开口，没有回头，“通风阀的开合频率变了，外面有东西在顺着管道往下爬。”\n\n"
-            f"脚步声在侧面一顿，沉闷的呼吸骤然屏住。没有人答话，但黑暗中金属枪机被轻轻推上的轻响清晰可辨。"
-            f"随着警报灯毫无征兆地由黄转红，刺耳的蜂鸣瞬间将据点内脆弱的平静撕得粉碎。\n\n"
+            f"{scene_location}里只剩下单调的低鸣声，空气里泛着一股陈旧的尘土味。\n\n"
+            f"{protagonist_name}靠在冰凉的墙边，目光扫过角落忽明忽暗的光。指尖无意识地在手边的东西上摩挲着，"
+            f"传来的微弱颤动比往常快了半拍。\n\n"
+            f"“不对劲。”他低声开口，没有回头，“外面的动静变了，有东西正在靠近。”\n\n"
+            f"脚步声在侧面一顿，沉闷的呼吸骤然屏住。没有人答话，但黑暗里一声轻微的响动清晰可辨。"
+            f"随着光线毫无征兆地转暗，尖锐的声响瞬间将短暂的平静撕得粉碎。\n\n"
             f"{summary}"
         )
 
@@ -479,7 +479,7 @@ CHAPTER_RENDER_SYSTEM_PROMPT = """你是商业网文的执笔者。你要把一�
 
 ## 铁律
 1. **一次写完，只写一次**：清单里的每一件事只发生一次。特别注意道具与动作的连续性——
-   第 2 个 beat 捡到的手表，第 5 个 beat 绝不许再捡一次；已经破掉的衣服不许复原。
+   第 2 个 beat 已经拿到的东西，第 5 个 beat 绝不许再拿一次；已经破掉的衣服不许复原。
 2. **按 beat 顺序推进，字数按冲突分配**：强冲突的拍写足配额；过场的拍可以短于
    配额，省下的字留给本章高潮。**不许为了凑总数把弱拍写成一段散文**——配额是
    上限，不是必须填满的空格。

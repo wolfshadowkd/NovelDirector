@@ -115,7 +115,7 @@ class DirectorScoresV3(BaseModel):
 class OppositionV3(BaseModel):
     """本方案的对抗结构：谁在拦、用什么方式。取自 L1 压力包的组合矩阵。"""
 
-    actor: str = Field(default="", description="谁在拦：对手名或环境压力源（断电/坍塌/感染体）")
+    actor: str = Field(default="", description="谁在拦：对手名，或一条已经成立的环境压力")
     method: str = Field(default="", description="怎么拦：正面拦截/提前设伏/断退路/制造假象/延迟兑现/针对同伴")
     target: str = Field(default="", description="它这一拍要拿到什么")
 
@@ -241,7 +241,7 @@ class SceneBeat(BaseModel):
     #: 拿到摘要。潜台词改由 `subtext` 承载，两者不再共用一格。
     dialogue: str = Field(
         default="",
-        description='人物会说出口的关键台词，必须用引号，例如：“别碰那个开关。”没有就留空',
+        description='人物会说出口的关键台词，必须用引号，例如：“别碰那个。”没有就留空',
     )
     #: 潜台词：这句台词底下真正在说的是什么。不给读者，给 Narrator 定语气。
     subtext: str = Field(default="", description="对白底下真正在表达的东西，没有就留空")

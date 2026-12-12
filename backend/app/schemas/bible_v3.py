@@ -224,14 +224,14 @@ class BibleWorld(_Entity):
     background: str = Field(
         default="",
         description=(
-            "世界的历史成因或故事开始前的状态：灾变/穿越/战争之前发生过什么，"
+            "世界的历史成因或故事开始前的状态：世界如何形成、此前发生过什么重大变故，"
             "为什么今天会变成这样。写「来路」，不要复述核心前提。"
         ),
     )
     setting: str = Field(
         default="",
         description=(
-            "故事当前可见的地理与社会表象：读者开局能看到的城邦、街区、气候、"
+            "故事当前可见的地理与社会表象：读者开局能看到的空间、气候、"
             "阶层与日常秩序。写「现在长什么样」，不要写历史成因。"
         ),
     )
@@ -292,7 +292,7 @@ class BibleCharacter(_Entity):
     )
     age: str = Field(default="", description="核心档位必填；次要档位可留空。")
     public_identity: str = Field(
-        default="", description="一句话身份（如「城西当铺掌柜」）。所有档位都建议填写。"
+        default="", description="一句话身份（用本书世界观里的说法）。所有档位都建议填写。"
     )
     core_contrast: str = Field(
         default="", description="性格反差/记忆点。核心档位必填；次要档位可留空。"

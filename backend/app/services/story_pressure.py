@@ -55,13 +55,13 @@ PRESSURE_CANON_SYSTEM_PROMPT = """你是类型小说的「压力法则设计师�
 1. 具体到可以拍出来。禁止「神秘势力」「未知危险」「某种力量」。
    每个威胁必须写清：怎么杀人、怎么活下来、提前多久能看出来。
 2. 对手必须具名、有欲望、有手段池、有弱点。它和主角抢同一个东西。
-3. 倒计时必须有可见的显示方式（灯变色 / 水位 / 伤口发黑），到期必须是坏结果。
+3. 倒计时必须有可见的显示方式（读者能看见、听见或数出来的一个指标在恶化），到期必须是坏结果。
 4. 代价必须不可逆。写「失去记忆」不够，要写「忘记<角色>的名字」——用本书 Bible 里的真实人物名，禁止照抄本条示例。
 5. 地点必须是「必须去」的地方（有资源 / 有出口 / 有人），不是背景板。
 6. 你不写「第几章发生什么」。那是别人的工作。
 
 ## 反例（出现即判失败）
-- 「末世中充满未知的危险」→ 空
+- 「世界中充满未知的危险」→ 空
 - 「代价是消耗生命力」→ 不可拍
 - 「A/B」或「如：xxx」→ 视为未决定
 
@@ -79,8 +79,8 @@ PRESSURE_CANON_SYSTEM_PROMPT = """你是类型小说的「压力法则设计师�
      "patron_id": "它背后的上位存在 id（Bible 里的势力 id 或本名册对手 id，没有就留空）"}
   ],
   "clock_pool": [
-    {"clock_id": "clk_01", "name": "断电倒计时", "total_hours": 6.0,
-     "visible_signal": "走廊灯每十分钟暗一格", "on_expire": "备用电源烧毁，所有电子锁失效"}
+    {"clock_id": "clk_01", "name": "资源耗尽倒计时", "total_hours": 6.0,
+     "visible_signal": "一个已点明的可见指标每隔一段时间恶化一档", "on_expire": "维持局面的条件彻底失效"}
   ],
   "active_clock_id": "clk_01",
   "cost_table": [
@@ -983,8 +983,8 @@ def build_l1_instruction(canon: PressureCanon) -> str:
 输出格式（写在每章的 pressure 字段里）。字段名必须与下面完全一致，
 `available_costs` 至少 2 项；只想给 id 时可以写 `"available_cost_ids": ["cost_01", "cost_02"]`：
 {{"chapter_no": 1, "active_antagonist_id": "ant_01", "antagonist_intent": "本章它要达成什么",
-  "clock_state": {{"clock_id": "clk_01", "name": "断电倒计时", "remaining": 5.5,
-                  "visible_signal": "走廊灯每十分钟暗一格", "on_expire": "备用电源烧毁"}},
+  "clock_state": {{"clock_id": "clk_01", "name": "资源耗尽倒计时", "remaining": 5.5,
+                  "visible_signal": "那个已点明的可见指标又恶化了一档", "on_expire": "维持局面的条件彻底失效"}},
   "available_costs": [{{"cost_id": "cost_01", "action": "使用机制", "cost": "忘记<本作角色名>的名字", "irreversible": true}},
                       {{"cost_id": "cost_02", "action": "救人", "cost": "被规则标记", "irreversible": false}}],
   "required_material": ["具体物 1", "具体物 2", "具体物 3"],

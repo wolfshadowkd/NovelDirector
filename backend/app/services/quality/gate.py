@@ -63,7 +63,7 @@ CHECKLIST: tuple[dict[str, str], ...] = (
     },
     {
         "check_id": "C4_mechanism",
-        "question": "核心机制（金手指/回溯/系统/异能）是否显形 ≥1 次，且写出了它的代价？",
+        "question": "核心机制是否显形 ≥1 次，且写出了它的代价？",
     },
     {
         "check_id": "C5_voice",

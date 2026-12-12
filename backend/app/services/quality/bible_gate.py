@@ -173,7 +173,7 @@ def _check_bible_core(
             # 骨架阶段（开局包）刻意不写体系：它只截取 t=0 那一格，规则与体系
             # 由第 5 步扩写补（那里允许新增）。用这条拦第 4 步，作者会被自己
             # 刚生成的最小骨架卡死，而 Genesis 根本不消费 power_systems。
-            msg = "核心机制需要 power_systems，当前为空（回溯/循环类故事必须有规则与代价）"
+            msg = "核心机制需要 power_systems，当前为空（任何核心机制都要有规则与代价）"
             (errs if include_expansion else warn).append(msg)
         for system in systems:
             s = _as_dict(system)

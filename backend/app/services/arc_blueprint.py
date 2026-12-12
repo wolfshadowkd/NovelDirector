@@ -57,7 +57,7 @@ ARC_PLANNER_SYSTEM_PROMPT = """你是商业网络小说系统的单元剧情弧�
      回合用完之后转为加压收束，不是僵直切章。
 4. **章末是落脚点，不是"事情办完了"**：
    - `exit_hook.hook_target` 必须断在一个高张力瞬间，或断在一个**刚被引爆的新问题**上；
-   - 禁止写成"主角成功脱险，回据点休息"这类尘埃落定式收尾。
+   - 禁止写成"主角成功脱险，回到安全处休息"这类尘埃落定式收尾。
 5. **绝对时间线隔离**：
    - 首章必须从 Genesis（t=0）或上一单元末尾状态自然起手。
    - Contract 中尚未解锁的 timeline_guards，必须由某个 `waypoint.unlocks_timeline_guard` 显式解锁，
@@ -83,7 +83,7 @@ ARC_PLANNER_SYSTEM_PROMPT = """你是商业网络小说系统的单元剧情弧�
      W2 核心机制显形一次（看见/使用/被提及其后果），不得解释规则。
         ⚠ 若系统提示"机制被时间线禁区锁定"，则不得规划 W2，改为在 W1 里强化威胁。
      W3 主角做出一个选择，并当场付出可见代价（丢东西/受伤/欠人情/失去时间）。
-     W4 章末钩子 = 读者已经知道的威胁 + 明确的时间压力（例：应急灯还剩 40 分钟）。
+     W4 章末钩子 = 读者已经知道的威胁 + 明确的时间压力（例：已经点明的某个时限只剩 40 分钟）。
    - 第 2 章（代价章）：机制被使用一次，代价当场兑现，且代价不可逆。
    - 第 3 章（主动章）：主角主动使用机制去改变结果，部分成功或失败，制造"再来一次"的欲望。
 10. **章型与压力包**：
@@ -123,7 +123,7 @@ ARC_PLANNER_SYSTEM_PROMPT = """你是商业网络小说系统的单元剧情弧�
       "involved_character_ids": ["string（本章预计出场的核心角色 ID）"],
       "scene_affordances": [
         {
-          "affordance_id": "af_exit | af_watch | af_press | af_leverage（语义 id，不得在别章复用）",
+          "affordance_id": "af_exit | af_tool | af_press | af_leverage（语义 id，不得在别章复用）",
           "kind": "exit | opportunity | pressure | leverage",
           "label": "string（≤30 字：这是什么）",
           "detail": "string（≤120 字：为什么诱人/危险，碰到它时强迫做的选择；禁止写回合序号）",
@@ -235,7 +235,7 @@ def build_arc_blueprint_prompt(
             "arc_name": "开篇单元",
             "order_hint": 1,
             "current": True,
-            "arc_goal": "迅速展现核心世界危机与金手指机制，建立生存紧迫感",
+            "arc_goal": "迅速展现核心世界危机与核心机制，建立紧迫感",
             "central_tension": "有限资源/时间下的生死抉择",
             "entry_leverage": ["开局镜头的现场：在场者、可用的物件与还没关上的规则缝隙"],
             "exit_conditions": ["主角脱离本次开局危机，并引起外部势力的一次实质记录"],
@@ -258,7 +258,7 @@ def build_arc_blueprint_prompt(
     )
     platform_pref = platform_writing_preference(platform_id)
     p_fit = (kernel_dict.get("commercial_positioning") or {}).get("platform_fit") or platform_pref or "通用商业网文"
-    n_tone = (kernel or {}).get("story_identity", {}).get("narrative_tone", "商业悬疑")
+    n_tone = (kernel or {}).get("story_identity", {}).get("narrative_tone", "商业类型小说")
     t_exec = (kernel or {}).get("story_identity", {}).get("tone_execution")
     if not t_exec:
         t_exec = ", ".join(n_tone) if isinstance(n_tone, list) else str(n_tone or "快节奏，高压迫感，适度反差")
@@ -323,7 +323,7 @@ def build_arc_blueprint_prompt(
         f"- 第 1 章 waypoints 的 contract_slots 必须覆盖 {slots}。\n"
         "- 第 1 章 estimated_turns 不得小于 3。\n"
         "- 第 1 章 exit_hook.hook_target 必须写出**可见倒计时**：出现具体数字 + 时间单位，"
-        "或「还剩 / 只剩 / 倒计时」这类词（例：「应急灯只剩 40 分钟」）。"
+        "或「还剩 / 只剩 / 倒计时」这类词（例：某个已点明的时限只剩 40 分钟）。"
         "只写「危险即将爆发」「危机逼近」会被判为不合格。\n"
         "- 第 1 章 chapter_goal 不得写成「铺垫 / 介绍 / 建立关系 / 日常」这类开场。"
     )
@@ -445,11 +445,11 @@ def _fallback_blueprint(
         lifecycle_status="draft",
         target_arc_id=target_arc_id,
         volume_no=1,
-        arc_summary="确立开篇危机，激发金手指机制并初次破局。",
+        arc_summary="确立开篇局面，让核心机制显形并完成第一次破局。",
         foreshadow_windows=[
             ForeshadowWindowSpec(
                 foreshadow_id="f1",
-                description="怀表指针轻微逆转的异象",
+                description="核心机制留下的一处尚未解释的异象",
                 plant_by_chapter=1,
                 no_reveal_before_chapter=2,
                 close_by_chapter=3,
@@ -458,10 +458,10 @@ def _fallback_blueprint(
         chapters=[
             ChapterBlueprint(
                 chapter_no=1,
-                working_title="异常指针与丧钟",
-                chapter_goal="确立生存倒计时危机，初次遭遇外在威胁。",
-                entry_premise="主角身处据点，警报拉响，异象初显。",
-                active_conflict_and_pressure="外部异种或危机逼近，避难所防御告急。",
+                working_title="第一次异常",
+                chapter_goal="把主角压进一个有代价的即时选择里。",
+                entry_premise="主角处在开篇镜头的现场，已经有一个坏结果或正在倒计时的压力。",
+                active_conflict_and_pressure="外部压力逼近，现场既有秩序被打乱。",
                 target_word_count=chapter_word_target,
                 estimated_turns=3,
                 involved_character_ids=[c1, c2],
@@ -469,40 +469,40 @@ def _fallback_blueprint(
                     ChapterWaypoint(
                         waypoint_id="wp_1_1",
                         order=1,
-                        objective="确认外在危机突袭，据点陷入第一波混乱",
-                        tone_checkpoint="紧张压迫与冷硬写实",
+                        objective="确认眼前的威胁已经开始生效，现场进入第一波混乱",
+                        tone_checkpoint="压迫感与冷峻的写实",
                     ),
                     ChapterWaypoint(
                         waypoint_id="wp_1_2",
                         order=2,
-                        objective="主角在混乱中察觉核心道具的未知异动",
-                        tone_checkpoint="屏息凝神的悬疑感",
+                        objective="主角在混乱中察觉核心机制的一次异常反应",
+                        tone_checkpoint="屏息凝神的紧张感",
                         foreshadow_op=ForeshadowOp(
                             foreshadow_id="f1",
                             action="plant",
-                            note="主角手腕上的怀表指针停顿了半秒",
+                            note="核心机制出现一次无法解释的反应，持续不到一瞬",
                         ),
                     ),
                     ChapterWaypoint(
                         waypoint_id="wp_1_3",
                         order=3,
-                        objective="危机突破防线，主角被迫做出第一步险招抉择",
-                        tone_checkpoint="生死一线爆发力",
+                        objective="压力突破现有防线，主角被迫做出第一个有代价的选择",
+                        tone_checkpoint="生死一线的爆发力",
                     ),
                 ],
                 gravity_pull=GravityPull(advance_thread_ids=["t1"]),
-                director_freedom_space="如何利用据点内日常工具临机破局，与同伴的即时互动口癖与细节反应。",
+                director_freedom_space="如何用手边条件临场应对，与同行者的即时互动与细节反应。",
                 exit_hook=ExitHookSpec(
                     hook_type="cliffhanger",
-                    hook_target="危机直扑面门，指针逆转机制初次被动触发瞬间。",
+                    hook_target="压力直逼面前，核心机制第一次被动触发。",
                 ),
             ),
             ChapterBlueprint(
                 chapter_no=2,
-                working_title="时间的倒影",
-                chapter_goal="验证机制运作规则与初次循环代价。",
-                entry_premise="从上一刻的惊险节点回溯归来，冷汗未干。",
-                active_conflict_and_pressure="信息已知但时间有限，必须在相同危机降临前逆转走势。",
+                working_title="代价的第一次兑现",
+                chapter_goal="让机制被使用一次，并当场兑现不可逆的代价。",
+                entry_premise="从上一刻的险境回到可以行动的节点，代价已经留下痕迹。",
+                active_conflict_and_pressure="信息领先但时间有限，必须在同一压力再次降临前改变走势。",
                 target_word_count=chapter_word_target,
                 estimated_turns=3,
                 involved_character_ids=[c1, c2],
@@ -510,35 +510,35 @@ def _fallback_blueprint(
                     ChapterWaypoint(
                         waypoint_id="wp_2_1",
                         order=1,
-                        objective="主角确认自身知晓未来，同伴对危机一无所知",
+                        objective="主角确认自己掌握了别人没有的信息，同行者仍一无所知",
                         tone_checkpoint="认知错位带来的微反差与紧迫",
                     ),
                     ChapterWaypoint(
                         waypoint_id="wp_2_2",
                         order=2,
-                        objective="利用前次失败信息，规避必死陷阱并拿到关键物资",
+                        objective="利用这份信息规避一处必然后果，并取得关键所需",
                         tone_checkpoint="策略执行的冷静快感",
                     ),
                     ChapterWaypoint(
                         waypoint_id="wp_2_3",
                         order=3,
-                        objective="突发意外变量打乱计划，揭示单次循环的不可预见性",
+                        objective="意外变量打乱计划，暴露出这次操作的不可逆代价",
                         tone_checkpoint="局势再度恶化",
                     ),
                 ],
                 gravity_pull=GravityPull(advance_thread_ids=["t1"]),
-                director_freedom_space="主角说服同伴的口才策略，如何隐藏自身知情者身份的周旋方式。",
+                director_freedom_space="主角如何说服同行者、如何隐藏自己掌握的信息。",
                 exit_hook=ExitHookSpec(
                     hook_type="reversal_reveal",
-                    hook_target="发现避难所内部隐藏的另一重人为危机线索。",
+                    hook_target="发现当前局面内部还藏着另一重人为危机。",
                 ),
             ),
             ChapterBlueprint(
                 chapter_no=3,
-                working_title="破局与第一道裂痕",
-                chapter_goal="合力突破眼前第一死局，留下更深的势力谜题。",
-                entry_premise="带领小队向安全区突围的关键决断时刻。",
-                active_conflict_and_pressure="变异源头阻断生路，后方防线彻底崩塌。",
+                working_title="主动破局与第一道裂痕",
+                chapter_goal="让主角主动动用机制改变结果，并留下更大局面的线索。",
+                entry_premise="带着已经付出的代价，做出一次主动的决断。",
+                active_conflict_and_pressure="对手与规则同时收紧，退路被逐步压缩。",
                 target_word_count=chapter_word_target,
                 estimated_turns=3,
                 involved_character_ids=[c1, c2],
@@ -546,27 +546,27 @@ def _fallback_blueprint(
                     ChapterWaypoint(
                         waypoint_id="wp_3_1",
                         order=1,
-                        objective="合力击穿围困节点，付出轻微代价突围成功",
-                        tone_checkpoint="并肩战斗的信赖感建立",
+                        objective="合力突破眼前的封锁，付出可见的代价",
+                        tone_checkpoint="并肩应对带来的信赖感",
                     ),
                     ChapterWaypoint(
                         waypoint_id="wp_3_2",
                         order=2,
-                        objective="安全撤入次级隐蔽点，清点伤亡与物资",
+                        objective="退到暂时的安全处，清点损失与剩余条件",
                         tone_checkpoint="劫后余生的情绪释放",
                     ),
                     ChapterWaypoint(
                         waypoint_id="wp_3_3",
                         order=3,
-                        objective="在残骸或线索中发现外部势力介入的核心证据",
-                        tone_checkpoint="世界观揭开冰山一角",
+                        objective="在残余线索里发现外部力量介入的证据",
+                        tone_checkpoint="更大局面揭开一角",
                     ),
                 ],
                 gravity_pull=GravityPull(advance_thread_ids=["t1"]),
-                director_freedom_space="突围时的具体战术走位，章末两人的分歧讨论与幽默调剂。",
+                director_freedom_space="突围时的具体走位与分工，章末两人的分歧讨论与情绪调剂。",
                 exit_hook=ExitHookSpec(
                     hook_type="anticipation",
-                    hook_target="远方广播或无线电中传来指向下一安全区的神秘信标。",
+                    hook_target="远处传来指向下一阶段目标的明确信号。",
                 ),
             ),
         ],
@@ -576,7 +576,7 @@ def _fallback_blueprint(
 def _mechanism_keywords(bible: Any) -> list[str]:
     """从 Bible 里提取"核心机制"的可检索词。
 
-    优先用核心道具名（手表、怀表、系统面板）与力量体系名——它们会原样出现在
+    优先用核心道具名与力量/能力体系名——它们会原样出现在
     timeline_guards 的 event_description 里，便于做字符串对齐。
     """
     b = bible if isinstance(bible, dict) else (bible or {})

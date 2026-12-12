@@ -52,7 +52,7 @@ _ID_ALIASES: dict[str, tuple[str, ...]] = {
 ID_CONVENTION_RULE = (
     "ID 前缀按模块固定、不可缩写：世界 world_、规则 rule_、能力体系 sys_、"
     "人物 char_、关系 rel_、势力 fac_、地点 loc_、道具 item_、谜题 mys_"
-    "（如 char_protagonist、loc_shop、fac_nightshift）。"
+    "（如 char_<角色名拼音>、loc_<地点名拼音>、fac_<势力名拼音>）。"
     "人物一律 char_，不要写 ch_；地点不要写 lo_。"
 )
 

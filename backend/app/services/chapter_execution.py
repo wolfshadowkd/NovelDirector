@@ -277,7 +277,7 @@ async def _load_chapter_and_blueprint(
         director_freedom_space="周旋战术选择，人物之间的临场对话与默契建立",
         exit_hook=ExitHookSpec(
             hook_type="cliffhanger",
-            hook_target="暗处一双眼睛正在注视着两人的离去，警报骤响",
+            hook_target="暗处有一道视线正注视着两人离去，远处传来骤响",
         ),
     )
     return chapter_dict, fallback_bp

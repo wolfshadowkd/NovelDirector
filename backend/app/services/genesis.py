@@ -203,14 +203,14 @@ def _fallback_genesis_output(bible: Any = None) -> GenesisLLMOutput:
         char_name = getattr(first_c, "name", None) or (first_c.get("name") if isinstance(first_c, dict) else None)
 
     loc_id = "loc_opening"
-    loc_name = "初始据点"
+    loc_name = "起始地点"
     locations = getattr(bible, "locations", None)
     if locations is None and isinstance(bible, dict):
         locations = bible.get("locations") or []
     if locations:
         first_l = locations[0]
         loc_id = getattr(first_l, "location_id", None) or (first_l.get("location_id") if isinstance(first_l, dict) else "loc_opening")
-        loc_name = getattr(first_l, "name", None) or (first_l.get("name") if isinstance(first_l, dict) else "初始据点")
+        loc_name = getattr(first_l, "name", None) or (first_l.get("name") if isinstance(first_l, dict) else "起始地点")
 
     return GenesisLLMOutput(
         world_conditions=["初始世界局势紧张，危机正在逼近", "环境生存资源受限"],
@@ -226,7 +226,7 @@ def _fallback_genesis_output(bible: Any = None) -> GenesisLLMOutput:
                 existence="active_on_stage",
                 physical_condition="良好但略显疲惫",
                 emotional_state="高度戒备",
-                immediate_goal="确认当前据点安全并整理状态",
+                immediate_goal="确认当前所在地安全并整理状态",
                 current_location_id=loc_id,
             )
         ],
@@ -237,10 +237,10 @@ def _fallback_genesis_output(bible: Any = None) -> GenesisLLMOutput:
         knowledge_states=[
             KnowledgeInitState(
                 character_id=char_id,
-                known_facts=["知晓外界危机异变的基本情况", "熟知当前落脚点周边路线"],
+                known_facts=["知晓外界局势的基本情况", "熟知当前落脚点周边路线"],
             )
         ],
-        active_pressures=["未知威胁正在迅速靠近", "避难据点并非久留之地"],
+        active_pressures=["未知威胁正在迅速靠近", "当前落脚点并非久留之地"],
         unresolved_items=[],
     )
 

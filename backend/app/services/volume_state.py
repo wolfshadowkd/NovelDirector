@@ -145,7 +145,7 @@ def needs_climax(volume: dict[str, Any] | None, chapter_no: int) -> bool:
     high = budget.get("max_chapters") or 0
     if high <= 0:
         return False
-    threshold = max(budget.get("min_chapters") or 0, int(round(high * 0.75)))
+    threshold = max(budget.get("min_chapters") or 0, round(high * 0.75))
     return chapters_in_volume(volume, chapter_no) >= threshold
 
 
@@ -525,7 +525,7 @@ ARC_GROW_SYSTEM_PROMPT = """你是长篇连载的幕间规划师。上一幕刚�
 你的任务：给**下一幕**写一个局面（不是情节）。
 
 ## 只写这些
-- `arc_name`：这一幕换到了什么处境（一句话，如「从被清点者变成清点者」）
+- `arc_name`：这一幕换到了什么处境（一句话，如「从被动承受者变成规则的使用者」）
 - `arc_goal`：这一幕要打通的局部局面
 - `central_tension`：这一幕的对抗张力
 - `entry_leverage`：**此刻在场、可用**的客观条件（人、物、还没关上的规则缝隙）。

@@ -48,8 +48,8 @@ VOLUME_PLAN_SYSTEM_PROMPT = """你是商业网文的结构规划师。你的任�
 - **禁止分配幕**：不要输出 arc_ids、不要写「本卷包含哪几幕」。幕由架构给阶梯、由导演台在幕间抬上来。
 - **禁止预排章节**：不要输出章节骨架。下一章由导演台按上一章的真实结局现场排。
 - `exit_criteria` 必须是**状态**，不是事件清单：
-  正例「盐仓既有压迫结构被打破，或主角彻底脱离盐仓生态」；
-  反例「第 30 章主角烧掉盐仓」（写了章号与具体动作）。
+  正例「某方既有的压迫结构被打破，或主角彻底脱离该结构」；
+  反例「第 30 章主角摧毁某个关键目标」（写了章号与具体动作）。
 - 毕业条件要能被「看当前局面」判断，不要写成需要读完几十章才知道的抽象标准。
 - 阶数要和体量匹配：短篇 1 阶，中短篇 1~2 阶，中长篇 2~4 阶，长篇 4~6 阶。
   宁可少分，不要为了凑数把一阶拆成两阶。
@@ -107,8 +107,8 @@ def _budget_for(scale: str, est_chapters: int, tiers: int) -> VolumeBudget:
     if tiers <= 0:
         tiers = 1
     center = max(6, est_chapters // tiers)
-    min_chapters = max(5, int(round(center * 0.6)))
-    max_chapters = max(min_chapters + 5, int(round(center * 1.4)))
+    min_chapters = max(5, round(center * 0.6))
+    max_chapters = max(min_chapters + 5, round(center * 1.4))
     return VolumeBudget(min_chapters=min_chapters, max_chapters=max_chapters)
 
 

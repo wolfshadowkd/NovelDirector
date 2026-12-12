@@ -125,7 +125,7 @@ class TriggerCondition(BaseModel):
 class SandboxTrigger(BaseModel):
     """状态阈值触发器：条件满足才发生，不是章号驱动。
 
-    例：「解说成功次数 >= 3 且评分 >= 200 → 解锁 2 级面板机会」。
+    例：「某个可累计的条件达到阈值 → 开启下一阶段的行动条件」。
     由章节结算（`evaluate_triggers`）在每次状态推进后求值；`once=True`
     的只触发一次，避免每回合重复解锁同一条。
     """

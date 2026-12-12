@@ -122,9 +122,9 @@ async def run_actor_preview_v2(
     c1_name = characters[0].get("name", "主角") if characters else "主角"
     c2_name = characters[1].get("name", "盟友") if len(characters) > 1 else "盟友"
     fallback_text = (
-        f"{c1_name}停住脚步，指尖在仪表盘上不轻不重地敲了三下：“你刚才看时钟的眼神不对。”\n"
-        f"{c2_name}身形微僵，随即若无其事地扯了扯嘴角：“哪不对？难道指针还会倒着走？”\n"
-        f"空气安静得落针可闻，{c1_name}没笑，只是将冰冷的黄铜外壳缓缓扣拢。"
+        f"{c1_name}停住脚步，指尖在手边的东西上不轻不重地敲了三下：“你刚才看它的眼神不对。”\n"
+        f"{c2_name}身形微僵，随即若无其事地扯了扯嘴角：“哪不对？难道它还会自己动？”\n"
+        f"空气安静得落针可闻，{c1_name}没笑，只是把掌心里的东西缓缓收拢。"
     )
     cost = time.monotonic() - start_time
     return ActorPreviewResponse(

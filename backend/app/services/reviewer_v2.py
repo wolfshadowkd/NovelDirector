@@ -66,12 +66,12 @@ REVIEWER_SYSTEM_PROMPT = """你是商业网络小说资深主编（Chief Reviewe
 
 ## 评估维度
 1. hook_and_cliffhanger：章末钩子是否兑现蓝图预期、是否有追读欲。
-2. tone_and_emotion_fit：是否精准落实了作品核心基调（如幽默悬疑反差）与情绪曲线，而非千篇一律的苦大仇深或AI腔。
+2. tone_and_emotion_fit：是否精准落实了作品核心基调（如反差、冷幽默或压迫感）与情绪曲线，而非千篇一律的苦大仇深或AI腔。
 3. pacing_and_anti_water：节奏是否紧凑，是否存在场景原地打转、心理描写注水、段落重复。
 4. payoff_and_tension：本章节的冲突张力、爽点/反转或羁绊推进是否扎实。
 5. character_voice_and_ooc：各角色台词与行为是否符合其语言指纹，有无千人一面或叫出内部代号（如C1/C2）。
 6. pov_consistency：视角是否稳定在主视角人物身上，无上帝视角跳切。
-7. contract_and_waypoint_check：正文是否落在本章的局势与契约里。路标是可走的岔口，作者一条都没走不算失败；但正文不能与已声明的岔口互相矛盾（例如岔口写的是「没接传单」，正文却写了接）。有无提前剧透禁区或违背时间线禁区。
+7. contract_and_waypoint_check：正文是否落在本章的局势与契约里。路标是可走的岔口，作者一条都没走不算失败；但正文不能与已声明的岔口互相矛盾（例如岔口写的是「拒绝对方递来的东西」，正文却写了接受）。有无提前剧透禁区或违背时间线禁区。
 
 ## 思考收敛硬约束（Thinking Discipline）
 在输出诊断前，请在思考阶段聚焦核心病灶，严格执行以下收敛约束：
@@ -634,7 +634,7 @@ def build_editor_context_summary(
     )
     return (
         f"- 主角：{mc_str}\n"
-        f"- 世界观与发生环境：{world_desc or '当前末世/异变据点'}，"
+        f"- 世界观与发生环境：{world_desc or '当前故事环境'}，"
         f"{bp_dict.get('entry_premise', '')}\n"
         f"- 本章目标：{bp_dict.get('chapter_goal', '')}"
     )

@@ -72,10 +72,9 @@ def _clip(text: Any, limit: int = OPTION_TITLE_LIMIT) -> str:
 def _short_label(text: Any, limit: int = 14) -> str:
     """把一整句压成能塞进选项标题的短标签。
 
-    `threads.name` 可能是「主线：林越在末世中利用'时之回溯'反复尝试拯救好友
-    陈默……」这样的整句。直接拼进「推进「…」」会撑爆列宽，而且卡片上也读不出
-    重点。优先取第一个分句（通常就是「主线」「调查钟楼真相」这类短语），
-    实在没有分句才裁剪。
+    `threads.name` 可能是「主线：某人在某地反复尝试改变结果……」这样的整句。
+    直接拼进「推进「…」」会撑爆列宽，而且卡片上也读不出重点。优先取第一个分句
+    （通常就是「主线」「调查某件事」这类短语），实在没有分句才裁剪。
     """
     cleaned = " ".join(str(text or "").split())
     if not cleaned:
@@ -920,8 +919,8 @@ _OPTION_SCHEMA_SAMPLE = """{
     {
       "type": "advance_main",
       "title": "试探对方虚实",
-      "description": "主角在临时据点向盟友试探口风，确认对方对时间异象的反应。",
-      "risk_warning": "若盘问过深可能引起盟友的怀疑与警惕。",
+      "description": "主角在临时停留处向同行者试探口风，确认对方对现场异常的反应。",
+      "risk_warning": "若盘问过深可能引起对方的怀疑与警惕。",
       "scores": {
         "narrative_progress": 8.0,
         "emotion": 7.0,
@@ -953,7 +952,7 @@ _OPTION_SCHEMA_SAMPLE = """{
         "emotional_shift": "警惕->掩饰",
         "information_gap": "主角知道秘密但对方不知情",
         "dialogue_subtext": "用家常话试探口风",
-        "forbidden_reveals": ["循环秘密"]
+        "forbidden_reveals": ["本拍禁止提前揭示的秘密"]
       }
     }
   ]
@@ -2240,7 +2239,7 @@ _CUSTOM_SYSTEM = (
     "硬性要求：\n"
     "1. 只输出 JSON：{\"summary\": \"…\", \"items\": [...]}，不要解释。\n"
     "2. 作者的输入是**导演指令**（想要发生什么、气氛与节奏怎么走），不是角色台词。"
-    "指令里的写作要求（「重点突出」「铺垫后续」「幽默悬疑」）不得写成任何状态值。\n"
+    "指令里的写作要求（「重点突出」「铺垫后续」「气氛与节奏」）不得写成任何状态值。\n"
     "3. 人物此刻想做什么用 entity_type=character_goal / field=add 表达，"
     "to_value={\"character_id\":\"c1\",\"content\":\"一句具体目标（≤30 字）\","
     "\"horizon\":\"scene|mid|long\",\"priority\":1-5}；"
@@ -2254,12 +2253,12 @@ _CUSTOM_SYSTEM = (
     "{\"summary\":\"…\",\"story_time_sort\":<比现有最大值更大的整数>,"
     "\"chapter_no\":<本章号>,\"loop_iteration\":1}。\n"
     "6. 最多 4 条 items。没有真正改变状态的指令，就只给一条 timeline.add_event。\n"
-    '输出示例：{"summary":"林寻追查手表刻字的来历","items":['
+    '输出示例：{"summary":"主角核对了那件物品的来历","items":['
     '{"seq":1,"entity_type":"character_goal","field":"add","to_value":'
-    '{"character_id":"c1","content":"查清手表刻字的来历","horizon":"scene","priority":2},'
+    '{"character_id":"c1","content":"查清那件物品的来历","horizon":"scene","priority":2},'
     '"reason":"作者指定行动"},'
     '{"seq":2,"entity_type":"timeline","field":"add_event","to_value":'
-    '{"summary":"林寻在旧货店翻找手表的来历","story_time_sort":9000,'
+    '{"summary":"主角在现场核对了那件物品的来历","story_time_sort":9000,'
     '"chapter_no":1,"loop_iteration":1},"reason":"作者指定行动"}]}'
 )
 

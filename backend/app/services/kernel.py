@@ -1295,46 +1295,46 @@ def fallback_kernel(
 ) -> dict[str, Any]:
     """`provider=fake` 时的确定性推演模板：所有字段均填入合理推演值，标题不带冒号。"""
     kernel = blank_kernel()
-    kernel["story_premise"] = _text(original_idea) or "主角在危机中探索真相与救赎"
-    title_seed = re.sub(r"[，。！？：；\s]+", "", original_idea)[:8] if original_idea else "末日回溯"
-    kernel["story_identity"]["title"] = clean_novel_title(f"{title_seed}纪元")
-    kernel["story_identity"]["primary_genre"] = "科幻/末世危机"
-    kernel["story_identity"]["secondary_genres"] = ["时间循环", "生存求生"]
-    kernel["story_identity"]["narrative_mechanisms"] = ["时间回溯"]
-    kernel["story_identity"]["narrative_tone"] = ["幽默悬疑"]
-    kernel["protagonist_core"]["role"] = "末世幸存者"
-    kernel["protagonist_core"]["primary_goal"] = "打破时间死循环，救回牺牲的好友"
-    kernel["protagonist_core"]["core_motivation"] = "对好友牺牲的强烈负罪感与不甘，誓要改写既定命运"
-    kernel["protagonist_core"]["stakes"] = "好友永久死亡且自身陷入未知因果反噬"
-    kernel["central_conflict"] = "主角试图改写命运与既定死亡规则之间的对抗"
-    kernel["dramatic_question"] = "主角能否在无数次错误循环中找到打破因果宿命的真正出路？"
-    kernel["narrative_engine"]["core_mechanism"] = "时间回溯机制触发新事件与局势重启"
-    kernel["narrative_engine"]["progression_mechanism"] = "每次回溯获得新的线索与世界真相碎片"
-    kernel["narrative_engine"]["escalation_mechanism"] = "朋友死亡方式愈发诡异，回溯代价逐步上升"
-    kernel["reader_promise"]["core_experience"] = "悬念层层揭晓的解谜爽感与破局快感"
-    kernel["reader_promise"]["emotional_experience"] = "紧张生死博弈中的荒诞幽默与真挚友情"
+    kernel["story_premise"] = _text(original_idea) or "主角在危机中探索真相并试图改变结果"
+    title_seed = re.sub(r"[，。！？：；\s]+", "", original_idea)[:8] if original_idea else "无名"
+    kernel["story_identity"]["title"] = clean_novel_title(f"{title_seed}纪事")
+    kernel["story_identity"]["primary_genre"] = "综合类型"
+    kernel["story_identity"]["secondary_genres"] = ["成长", "对抗"]
+    kernel["story_identity"]["narrative_mechanisms"] = ["压力递进结构"]
+    kernel["story_identity"]["narrative_tone"] = ["克制紧张"]
+    kernel["protagonist_core"]["role"] = "处境不利的开局者"
+    kernel["protagonist_core"]["primary_goal"] = "在既定困局里打开一条出路"
+    kernel["protagonist_core"]["core_motivation"] = "不愿接受已经注定的结果"
+    kernel["protagonist_core"]["stakes"] = "错过唯一的机会窗口，并失去想保住的人或事"
+    kernel["central_conflict"] = "主角的诉求与既有秩序之间的正面对抗"
+    kernel["dramatic_question"] = "主角能否在既定条件下改变结局？"
+    kernel["narrative_engine"]["core_mechanism"] = "核心机制每动用一次都会改变局势，并留下相应代价"
+    kernel["narrative_engine"]["progression_mechanism"] = "每次行动换来新的信息，也换来新的压力"
+    kernel["narrative_engine"]["escalation_mechanism"] = "对手与规则同步升级，动用机制的代价逐步累积"
+    kernel["reader_promise"]["core_experience"] = "解谜与破局带来的正反馈"
+    kernel["reader_promise"]["emotional_experience"] = "高压处境下的紧张与短暂释放"
     kernel["core_payoffs"] = [
         {
             "payoff_id": "p1",
-            "payoff": "首次成功避开既定死劫",
+            "payoff": "首次打破一个已经注定的坏结果",
             "category": "plot",
-            "reader_expectation": "期待看到手表回溯改变结局",
-            "completion_criteria": ["成功延缓一次致命危机"],
+            "reader_expectation": "期待看到核心机制带来第一次实质改变",
+            "completion_criteria": ["成功延缓一次致命后果"],
         },
         {
             "payoff_id": "p2",
-            "payoff": "揭开好友必死背后的第一层规则真相",
+            "payoff": "揭开困局背后的第一层规则",
             "category": "mystery",
-            "reader_expectation": "期待弄清为何回溯无法直接救人",
-            "completion_criteria": ["锁定世界运转的底层异常规则"],
+            "reader_expectation": "期待弄清核心机制为何不能直接解决一切",
+            "completion_criteria": ["锁定世界运转的一条例外规则"],
         },
     ]
-    kernel["resolution_direction"] = "从对抗表层物理死亡转向破解世界底层因果规则"
-    kernel["ending_direction"] = "解开末世真相终局，与好友并肩打破循环迎来新生"
+    kernel["resolution_direction"] = "从对抗表层障碍转向破解世界底层的规则"
+    kernel["ending_direction"] = "解开困局根源，与同行者一起走出既定结局"
     if original_idea:
         kernel["creative_boundaries"]["must_preserve"] = [_text(original_idea)]
     else:
-        kernel["creative_boundaries"]["must_preserve"] = ["主角拥有时间回溯能力并探寻真相"]
+        kernel["creative_boundaries"]["must_preserve"] = ["主角拥有推动局势的核心手段并探寻真相"]
     if user_constraints and str(user_constraints).strip():
         kernel["creative_boundaries"]["must_avoid"] = [
             part.strip()
@@ -1346,7 +1346,7 @@ def fallback_kernel(
     kernel["open_questions"] = [
         {
             "question_id": "q1",
-            "question": "时间回溯手表的物理来源与背后的意志究竟是什么？",
+            "question": "核心机制的来源与背后的意志究竟是什么？",
             "importance": "high",
             "reason": "决定第二卷世界观扩张方向",
             "related_fields": ["narrative_engine.core_mechanism"],

@@ -10,7 +10,6 @@
 from __future__ import annotations
 
 import logging
-import re
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -62,7 +61,7 @@ DIRECTOR_SYSTEM_PROMPT = """你是商业网文共创系统的场景导演节点�
 2. 严守契约与时间线红线：
    - 未解锁的 timeline_guards 除非本方案显式通过 unlocks_guard_ids 触发，否则严禁提前使用其结果。
    - 严禁泄露 secrecy_guards 中的禁透谜底。
-   - 必须落实 style_and_tone_guard（如喜剧反差、悬疑压迫等），拒绝千篇一律的套路。
+   - 必须落实 style_and_tone_guard（如冷幽默反差、压迫式紧张等），拒绝千篇一律的套路。
 3. 严禁重复与抄袭：绝对不能重复【本章节已发生事件】或【上一批未采纳选项】的套路。
 4. 三个方案必须真实分化（同题异构，严禁雷同）：
    - 【策略互斥】：3 个方案的 strategy_type 必须各不相同！严禁出现两个方案使用相同的 strategy_type（例如：方案A用 advance_main 稳健推进，方案B用 conflict_escalation 或 reversal 突发剧变/反转，方案C用 humor_relief 或 foreshadow 黑色幽默破局/伏笔深挖）。
@@ -319,8 +318,6 @@ def build_director_user_prompt(
     收敛余量）。它排在最前面，因为导演台最常见的失败不是想不出三个方案，
     而是把后面场次的戏提前演完，导致收尾场无事可做。
     """
-    is_final_turn = current_turn >= estimated_turns
-
     # 1. 待抵达路标 (Pending Waypoints)
     cb_dict = chapter_blueprint if isinstance(chapter_blueprint, dict) else chapter_blueprint.model_dump()
     all_wps = cb_dict.get("waypoints", []) or []
@@ -531,7 +528,7 @@ _INTENT_DIRECTIONS_BLOCK = """## 三种意图方向（三个方案各占一条�
 - 激进破局：直接踩规则红线换取高收益。代价更重、时钟推得更快，但可能一步打开局面。
 - 迂回试探：不正面接触，转而调查环境异常或试探边缘 NPC。拿到线索与秘密揭示，
   风险是错过逃生窗口、被对手发现。
-- 妥协 / 另类脑洞：顺从怪物规则或用荒诞方式转移矛盾。保命、制造喜剧反差，
+- 妥协 / 另类脑洞：顺从对方的规则或用荒诞方式转移矛盾。保命、制造反差与荒诞感，
   风险是被规则进一步绑定（欠人情、被迫接受某种身份或条件）。"""
 
 #: 沙盒是舞台时追加的行为约束。没有沙盒（旧章节）时整段不出现，避免把
@@ -602,7 +599,7 @@ def _fallback_director_options(
     estimated_turns: int = 3,
     char_whitelist: dict[str, str] | None = None,
     pending_waypoints: list[dict[str, Any]] | None = None,
-    scene_location: str = "避难所主控区",
+    scene_location: str = "当前场景",
     **kwargs: Any,
 ) -> DirectorOptionsOutputV3:
     """确定性兜底生成 3 个符合 Schema 的场景选项"""
@@ -626,8 +623,8 @@ def _fallback_director_options(
     c_ids = list(char_whitelist.keys())
     c1 = c_ids[0] if c_ids else "c1"
     c2 = c_ids[1] if len(c_ids) > 1 else "c2"
-    c1_name = char_whitelist.get(c1, "林越")
-    c2_name = char_whitelist.get(c2, "陈默")
+    c1_name = char_whitelist.get(c1, "主角")
+    c2_name = char_whitelist.get(c2, "同行者")
 
     wp_id = "wp_default"
     wp_obj = "推进核心线索调查"
@@ -645,18 +642,18 @@ def _fallback_director_options(
     opt_a = DirectorOptionV3(
         option_id="A",
         strategy_type="advance_main",
-        title="智斗摸查核心枢纽" if not is_final else "合力破局收紧网口",
+        title="试探摸清关键节点" if not is_final else "合力破局收紧局面",
         scene_location=scene_location,
         turn_beat_outline=[
-            f"{c1_name}与{c2_name}在{scene_location}碰头，压低声音确认异常参数与外部动态。",
-            "两人借巡视掩护深入关键仪器节点，险些与突发警报迎面撞上。",
-            f"{c1_name}临场冷静调换布线，暗中搜集到证明危机倒计时的直接物证。",
+            f"{c1_name}与{c2_name}在{scene_location}碰头，压低声音核对已知信息与外部动向。",
+            "两人借着现场的掩护靠近关键位置，险些与突发状况迎面撞上。",
+            f"{c1_name}临场调整现场布置，暗中取得能证明时限压力的直接物证。",
         ],
-        risk_or_cost=f"行动痕迹引起监控轻微报警，{c2_name}精神高度紧绷。",
+        risk_or_cost=f"行动痕迹触发了现场的一处警示，{c2_name}精神高度紧绷。",
         dramatic_intent=DramaticIntentV3(
             dramatic_goal="在不惊动外部的前提下完成目标摸查",
             emotional_shift="高度戒备 -> 险遭暴露的窒息感 -> 智力破局的短暂释然",
-            information_gap=f"{c1_name}掌握循环规律，而{c2_name}仅以为是一场偶发事故",
+            information_gap=f"{c1_name}掌握一部分别人不知道的信息，而{c2_name}只当成一场偶发状况",
             dialogue_subtext="表面平淡对答，实则句句在试探安全退路",
         ),
         state_deltas=StateDeltasV3(
@@ -668,10 +665,10 @@ def _fallback_director_options(
                 RelationshipUpdateV3(character_ids=[c1, c2], trust_delta=5, new_dynamic="战术默契加深"),
             ],
             inventory_ops=[
-                InventoryOpV3(action="gain", owner_character_id=c1, item_name="异常记录微晶"),
+                InventoryOpV3(action="gain", owner_character_id=c1, item_name="关键物证"),
             ],
             knowledge_gains=[
-                KnowledgeGainV3(character_id=c1, fact_key="fact_clock_anomaly", fact="避难所时钟存在人工调慢痕迹"),
+                KnowledgeGainV3(character_id=c1, fact_key="fact_clock_anomaly", fact="现场存在人为干预的痕迹"),
             ],
             thread_progress_updates=[ThreadProgressUpdateV3(thread_id="t1", new_progress=0.35)],
             fulfills_waypoint_ids=[wp_id],
@@ -686,11 +683,11 @@ def _fallback_director_options(
         title="正面交锋突围险境",
         scene_location=scene_location,
         turn_beat_outline=[
-            f"外部异动骤然冲击{scene_location}防御闸门，刺耳警报瞬间引爆现场。",
-            f"{c1_name}当机立断拔枪掩护，与突入的黑影展开短兵相接的近距离搏杀。",
-            f"{c2_name}引爆过载装置阻断追击通道，两人借浓烟掩护狼狈突围。",
+            f"外部异动骤然冲击{scene_location}的屏障，刺耳的警示声瞬间引爆现场。",
+            f"{c1_name}当机立断掩护，与突入者展开近距离的周旋。",
+            f"{c2_name}触发现场装置阻断追击路线，两人趁乱脱身。",
         ],
-        risk_or_cost="剧烈交火导致关键通道彻底坍塌，体能消耗巨大。",
+        risk_or_cost="剧烈冲突导致关键通道彻底坍塌，体能消耗巨大。",
         dramatic_intent=DramaticIntentV3(
             dramatic_goal="强行冲垮围堵以争取撤离窗口",
             emotional_shift="突遭袭击的惊骇 -> 殊死搏杀的暴烈 -> 暂时脱险的虚脱",
@@ -706,10 +703,10 @@ def _fallback_director_options(
                 RelationshipUpdateV3(character_ids=[c1, c2], trust_delta=10, affinity_delta=5, new_dynamic="生死之交"),
             ],
             inventory_ops=[
-                InventoryOpV3(action="use", owner_character_id=c2, item_name="过载电磁脉冲棒"),
+                InventoryOpV3(action="use", owner_character_id=c2, item_name="现场装置"),
             ],
             knowledge_gains=[
-                KnowledgeGainV3(character_id=c1, fact_key="fact_breach_weakpoint", fact="突围黑影畏惧高频强光"),
+                KnowledgeGainV3(character_id=c1, fact_key="fact_breach_weakpoint", fact="闯入者会避开某种强刺激"),
             ],
             thread_progress_updates=[ThreadProgressUpdateV3(thread_id="t1", new_progress=0.4)],
             fulfills_waypoint_ids=[wp_id],
@@ -724,9 +721,9 @@ def _fallback_director_options(
         title="虚张声势绝处逢生",
         scene_location=scene_location,
         turn_beat_outline=[
-            "两人误打误撞闯入废弃后勤库，误触广播系统发出古怪杂音。",
-            f"{c1_name}顺水推舟伪装成高级巡查官，言语施压震慑门外巡哨。",
-            "哨兵犹疑退缩的一瞬，两人闪电般抢下核心控制台权限。",
+            "两人误打误撞闯入一处废弃的附属空间，误触现场设备发出古怪杂音。",
+            f"{c1_name}顺水推舟伪装成有来头的人物，言语施压震慑外面的看守。",
+            "看守犹疑退缩的一瞬，两人抢下关键权限。",
         ],
         risk_or_cost="骗术随时可能被拆穿，只能维持极短时间。",
         dramatic_intent=DramaticIntentV3(
@@ -743,11 +740,11 @@ def _fallback_director_options(
                 RelationshipUpdateV3(character_ids=[c1, c2], affinity_delta=8, new_dynamic="心照不宣的滑头配合"),
             ],
             knowledge_gains=[
-                KnowledgeGainV3(character_id=c1, fact_key="fact_sentry_gullible", fact="哨兵通信系统目前与总控脱节"),
+                KnowledgeGainV3(character_id=c1, fact_key="fact_sentry_gullible", fact="看守与上级的联络目前是断开的"),
             ],
             thread_progress_updates=[ThreadProgressUpdateV3(thread_id="t1", new_progress=0.3)],
             fulfills_waypoint_ids=[wp_id],
-            timeline_event_summary=f"{c1_name}虚张声势骗退巡哨，取得控制台短暂权限。",
+            timeline_event_summary=f"{c1_name}虚张声势骗退看守，取得短暂的关键权限。",
         ),
         scores=DirectorScoresV3(waypoint_alignment=8.0, character_arc_fit=8.5, tone_and_hook_strength=8.5, novelty=9.0),
     )
@@ -957,7 +954,7 @@ async def generate_director_options_v3(
         estimated_turns=estimated_turns,
         char_whitelist=char_whitelist,
         pending_waypoints=pending_wps,
-        scene_location=cb_dict.get("entry_premise", "安全据点"),
+        scene_location=cb_dict.get("entry_premise", "本章开篇处境"),
     )
 
 

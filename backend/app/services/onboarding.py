@@ -153,15 +153,16 @@ def _power_system_guidance(genre_primary: str) -> str:
     """
     if genre_primary in _LADDER_GENRES:
         return (
-            "本题材自带力量阶梯：给 4-6 个由低到高的层级，用本题材的词汇"
-            "（境界/序列/等级/权限/改造度皆可），每级必须写清「能做什么、不能做什么」，"
+            "本题材自带力量阶梯：给 4-6 个由低到高的层级，层级名称必须用本书世界"
+            "自己的术语，不用别处的通用叫法；每级必须写清「能做什么、不能做什么」，"
             "最高层要留下明确的能力天花板。"
         )
     return (
-        "本题材**没有修炼等级**，严禁编造境界阶梯。power_system.name 写这本书真正的"
-        "「力量来源/能力规则」名称（例如「时之表盘回溯规则」），description 写清触发条件、"
-        "代价与硬上限；levels 给 3-4 个「规则层级」——指能力随剧情解锁的阶段性变化，"
-        "不是修为境界。禁止出现「境界/灵脉/灵气/宗门/丹药/淬体/筑基/功法」等修仙词。"
+        "本题材**没有修炼等级**，严禁把其他题材的层级体系搬进来（不得编造阶位、"
+        "段位或等级阶梯）。power_system.name 写这本书真正的「力量来源/能力规则」名称"
+        "（用本书自己的设定词命名），description 写清触发条件、代价与硬上限；"
+        "levels 给 3-4 个「规则层级」——指能力随剧情解锁的阶段性变化，不是外部题材的"
+        "等级阶梯；禁止出现本书世界观之外的层级术语。"
     )
 
 
@@ -192,8 +193,8 @@ def _bible_problems(data: dict[str, Any], genre_primary: str) -> list[str]:
         hits = [w for w in _CULTIVATION_WORDS if w in text_blob]
         if hits:
             problems.append(
-                f"本题材（{genre_primary}）不该出现修仙词汇：{'、'.join(hits)}；"
-                "请改用本题材的力量来源（如时间回溯的代价、末世资源的稀缺性）"
+                f"本题材（{genre_primary}）出现了不属于它的层级术语：{'、'.join(hits)}；"
+                "请改用本书世界观里的力量来源与代价（不要搬用别处的等级体系）"
             )
     return problems
 
@@ -488,20 +489,19 @@ async def generate_world_bible(
 - 平台：{platform_id}
 - 平台写作倾向（硬性偏好）：{platform_pref}
 - 创意核心：{seed_idea}
-- 金手指：{json_dumps(golden_finger) if golden_finger else '自定'}
+- 核心机制：{json_dumps(golden_finger) if golden_finger else '自定'}
 - 主角预设名：{protagonist_name or '主角'}
 {kernel_block}
 【硬性要求，违反任何一条都算失败】
 1. 下面的 JSON 只是**字段结构**。所有尖括号 <...> 都是占位符，必须替换成这本书
    的具体内容，禁止把占位符或其中的说明文字原样输出。
-2. 所有角色都必须从「创意核心」里长出来。创意核心中出现过的人物（尤其是那个为
-   主角牺牲的好友）必须出现在 characters 里，其 core_desire / core_fear 必须与
-   创意核心直接相关。
+2. 所有角色都必须从「创意核心」里长出来。创意核心中出现过的人物必须出现在
+   characters 里，其 core_desire / core_fear 必须与创意核心直接相关。
 3. 角色姓名必须是这本书自己的具体姓名，不得使用占位名或任何通用网文姓名；也不得
-   把与本题材无关的设定（别的题材的家族恩怨、门派、丹药之类）塞进来。
+   把与本题材无关的外部设定（属于别种题材的势力、关系或道具）塞进来。
 4. power_system 必须与题材匹配：{_power_system_guidance(genre_primary)}
-5. hidden_truth 与 power_system 不得互相矛盾：若真相说「生路不是变强」，体系就不能
-   只是一条纯升级阶梯。
+5. hidden_truth 与 power_system 不得互相矛盾：若真相与表面规则相反，体系就不能
+   只是一条单向的升级阶梯。
 6. 全部字段用中文；专有名词不要夹英文括注。
 
 请输出合法 JSON，结构如下：
@@ -518,7 +518,7 @@ async def generate_world_bible(
   }},
   "factions": [
     {{"name": "<势力1名称>", "stance": "主角所在/中立", "motto": "<该势力的利益诉求>", "strength": "<核心底蕴>"}},
-    {{"name": "<势力2名称>", "stance": "敌对/剥削者", "motto": "<该势力的利益诉求>", "strength": "<核心底蕴>"}},
+    {{"name": "<势力2名称>", "stance": "敌对/压制者", "motto": "<该势力的利益诉求>", "strength": "<核心底蕴>"}},
     {{"name": "<势力3名称>", "stance": "神秘/第三势力", "motto": "<该势力的利益诉求>", "strength": "<核心底蕴>"}}
   ],
   "characters": [
@@ -533,7 +533,7 @@ async def generate_world_bible(
       "initial_level": 1
     }},
     {{
-      "name": "<配角姓名：优先取创意核心里已出现的人物，例如那位牺牲的好友>",
+      "name": "<配角姓名：优先取创意核心里已出现的人物，不另起无关的新名字>",
       "role": "deuteragonist",
       "core_desire": "<这个角色自己的目标，不能照抄主角的>",
       "core_fear": "<这个角色最怕的事>",

@@ -106,7 +106,10 @@ async def test_bible_prompt_has_no_template_examples(monkeypatch):
     # 骨架必须是占位符，模型才知道要替换
     assert "<" in prompt and "占位符" in prompt
     # 创意核心要被点名要求写进角色
-    assert "牺牲的好友" in prompt
+    assert "创意核心中出现过的人物" in prompt
+    # 提示词骨架不得带任何特定题材的语域（用户自己的创意原文除外）
+    for term in ("修仙", "灵脉", "宗门", "丹药"):
+        assert term not in prompt, f"提示词骨架里出现了题材绑定词「{term}」"
 
 
 @pytest.mark.asyncio
@@ -169,7 +172,7 @@ async def test_echoed_bible_triggers_one_targeted_retry(monkeypatch):
     # 重试请求必须把问题点回灌给模型，而不是原样再抽一次
     retry_text = "\n".join(m["content"] for m in calls[1])
     assert "苏青青" in retry_text
-    assert "修仙词汇" in retry_text
+    assert "层级术语" in retry_text
 
 
 @pytest.mark.asyncio

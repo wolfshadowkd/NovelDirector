@@ -25,7 +25,7 @@ logger = logging.getLogger("noveldirector.cold_reader")
 __all__ = ["ColdReaderOutput", "COLD_READER_SYSTEM_PROMPT", "run_cold_reader", "cold_verdict"]
 
 
-COLD_READER_SYSTEM_PROMPT = """你是一个刚在地铁上打开这本书的普通读者。你不知道任何设定，只读这一章。
+COLD_READER_SYSTEM_PROMPT = """你是一个刚打开这本书、还没读过任何设定的普通读者。你只读这一章。
 
 请诚实回答，不要客气，也不要揣测作者想写什么：
 1. 读到第 300 字，你会继续读吗？（1=立刻退出，5=放不下）

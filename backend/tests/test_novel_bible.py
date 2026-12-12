@@ -174,7 +174,7 @@ def test_cultivation_vocabulary_is_flagged_for_non_ladder_genres():
         {"power_systems": [{"name": "灵脉序列", "core_mechanic": "筑基之后可御剑"}]}
     )
     problems = bible.bible_problems(b2, "apocalypse")
-    assert any("修仙词汇" in p for p in problems), problems
+    assert any("层级术语" in p for p in problems), problems
 
 
 def test_cultivation_vocabulary_is_allowed_for_ladder_genres():

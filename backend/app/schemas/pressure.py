@@ -44,10 +44,10 @@ class KillRule(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     rule_id: str = ""
-    threat: str = Field(description="具名威胁：感染者 / 刀疤 / 断电 / 承重梁")
-    how_it_kills: str = Field(description="杀伤机制，具体到时序：先失去听觉，再被围")
-    how_to_survive: str = Field(description="规避手段，主角真的能用")
-    tell: str = Field(description="预警信号，可直接写成感官细节：铁皮先响三下")
+    threat: str = Field(description="具名威胁：必须能指认、能说出口，不是抽象的危险感")
+    how_it_kills: str = Field(description="致死/致败机制，具体到时序：先发生什么，再发生什么")
+    how_to_survive: str = Field(description="规避手段，主角在当下条件里真的能用")
+    tell: str = Field(description="预警信号，可直接写成感官细节：读者先看到、听到或闻到什么")
 
     @property
     def key(self) -> str:
@@ -66,7 +66,7 @@ class Antagonist(BaseModel):
         default_factory=list,
         description="它惯用的 2~3 种手段（进 Director 的组合矩阵）",
     )
-    resource: str = Field(default="", description="它凭什么做得到：人 / 枪 / 电 / 情报")
+    resource: str = Field(default="", description="它凭什么做得到：人手 / 手段 / 资源 / 情报")
     weakness: str = Field(default="", description="主角可以打的地方")
     #: 解决后的失衡后果。
     #:
@@ -90,9 +90,9 @@ class Clock(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     clock_id: str
-    name: str = Field(description="断电 / 感染倒计时 / 氧气")
+    name: str = Field(description="倒计时名称：必须绑定本书世界里的一个具体条件，不是一个抽象气氛")
     total_hours: float = Field(gt=0, description="从满值到归零的小时数")
-    visible_signal: str = Field(description="读者怎么看到它在走：走廊灯每十分钟暗一格")
+    visible_signal: str = Field(description="读者怎么看到它在走：一个可感知的指标在逐步恶化")
     on_expire: str = Field(description="到期发生什么坏结果，必须是具体的")
 
 
@@ -134,8 +134,8 @@ class EscalationStep(BaseModel):
 
     level: int = 1
     trigger: str = Field(description="什么时候启用：本章可用代价耗尽")
-    new_pressure: str = Field(description="新增什么压力：断电倒计时提前两小时")
-    new_cost: str = Field(description="同时新增哪条代价：放弃已找到的物资")
+    new_pressure: str = Field(description="新增什么压力：某个已点明的时限被迫提前")
+    new_cost: str = Field(description="同时新增哪条代价：失去一件已经到手的东西")
 
 
 class PressureCanon(BaseModel):

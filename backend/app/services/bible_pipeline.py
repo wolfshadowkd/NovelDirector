@@ -292,11 +292,11 @@ BLUEPRINT_SYSTEM = """你是商业网络小说创作系统的核心设定骨架�
    - mysteries：truth_summary 必须给出具备反转张力或深层因果的真实答案（严禁同义反复复述问题）。仅 reveal_stage 为 late 或 climax 时可暂填 null，并必须填写 decision_deadline_chapter。
 4. 跨实体引用严谨：
    - 所有实体 ID 在全局内唯一且稳定。{id_convention}
-   - 前缀之后的部分用名称拼音或英文短语（如 char_xuwen、loc_night_shop），不要用 char_01 这种序号——序号在重写时会错位到别人身上。
+   - 前缀之后的部分用名称拼音或英文短语（如 char_<人物名拼音>、loc_<地点名拼音>），不要用 char_01 这种序号——序号在重写时会错位到别人身上。
    - relationships 中的 party_a_id / party_b_id、factions 中的 base_location_id 必须严格引用本骨架内已声明的合法 ID。
 5. 世界四字段各司其职（严禁互相复制，四段内容必须能回答四个不同问题）：
    - core_premise：这个世界的底层运转逻辑与最核心矛盾，高度概括，不铺陈历史。
-   - background：世界的历史成因或故事开始前的状态（灾变/穿越/战争之前发生过什么），写「来路」。
+   - background：世界的历史成因或故事开始前的状态（世界如何形成、此前发生过什么重大变故），写「来路」。
    - setting：故事当前可见的地理与社会表象（城邦、街区、气候、阶层、日常秩序），写「现在长什么样」。
    - summary：面向读者的一句话推介语，像书封文案，用有画面感的一句话概括世界看点。
    四段不得是同一段话的改写或复制；每段控制在 1~3 句，避免写成背景百科。
@@ -372,7 +372,7 @@ _OPENING_PACK_RULES = """你是商业网络小说创作系统的开局包设计�
 1. 世界（worlds）：恰好 1 条。world_type 按题材从 realistic / fictional /
    alternate_history / multiverse / other 里选一个；四段各写一件事，不得互相复制：
    - core_premise：世界底层运转逻辑与最核心矛盾；
-   - background：故事开始前的来路（灾变/穿越/战争之前发生过什么）；
+   - background：故事开始前的来路（世界如何形成、此前发生过什么重大变故）；
    - setting：现在的地理与社会表象；
    - summary：一句面向读者的推介语。
 2. 人物（characters）：分两类写。

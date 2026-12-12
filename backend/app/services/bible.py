@@ -101,14 +101,15 @@ def _power_system_guidance(genre_primary: str) -> str:
     """按题材给出能力体系的写法要求。"""
     if genre_primary in _LADDER_GENRES:
         return (
-            "本题材自带力量阶梯：给 4-6 个由低到高的层级，用本题材的词汇"
-            "（境界/序列/等级/权限/改造度皆可），每级必须写清「能做什么、不能做什么」，"
+            "本题材自带力量阶梯：给 4-6 个由低到高的层级，层级名称必须用本书世界"
+            "自己的术语，不用别处的通用叫法；每级必须写清「能做什么、不能做什么」，"
             "最高层要留下明确的能力天花板。"
         )
     return (
-        "本题材**没有修炼等级**，严禁编造境界阶梯。power_systems[].name 写这本书真正的"
-        "「力量来源/能力规则」名称（例如「时之表盘回溯规则」），core_mechanic 写清运转机制、"
-        "代价与硬上限；禁止出现「境界/灵脉/灵气/宗门/丹药/淬体/筑基/功法」等修仙词。"
+        "本题材**没有修炼等级**，严禁把其他题材的层级体系搬进来（不得编造阶位、"
+        "段位或等级阶梯）。power_systems[].name 写这本书真正的「力量来源/能力规则」"
+        "名称（用本书自己的设定词命名），core_mechanic 写清运转机制、代价与硬上限；"
+        "禁止出现本书世界观之外的层级术语。"
     )
 
 
@@ -903,7 +904,7 @@ def bible_problems(bible: OnboardingBibleResponse, genre_primary: str = "") -> l
         problems.append(
             f"world_rules 里有 {bible.misplaced_abilities} 条是 ability_systems 的结构"
             "（name/core_mechanic/activation/…）。世界规则要写成『世界是怎样运作的』"
-            "独立约束，例如「断电后所有电子设备不可用」；能力规则必须放进 power_systems"
+            "独立约束，例如「某个条件一旦成立，后果就按固定方式发生」；能力规则必须放进 power_systems"
         )
 
     if genre_primary and genre_primary not in _LADDER_GENRES:
@@ -917,7 +918,7 @@ def bible_problems(bible: OnboardingBibleResponse, genre_primary: str = "") -> l
             hits = [w for w in _CULTIVATION_WORDS if w in text_blob]
             if hits:
                 problems.append(
-                    f"本题材（{genre_primary}）不该出现修仙词汇：{'、'.join(hits)}"
+                    f"本题材（{genre_primary}）出现了不属于它的层级术语：{'、'.join(hits)}"
                 )
                 break
 
