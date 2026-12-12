@@ -3880,7 +3880,40 @@ async def reconcile_and_commit_chapter(
         except Exception as exc:  # noqa: BLE001
             logger.warning("定稿现场落库失败（不影响章节状态）：%s", exc)
 
-    return await get_or_create_execution_context(session, project_id, chapter_id, user_id=user_id)
+    # 7. 续排下一章：建书只排了当前章，这里必须保证「下一章」真的存在。
+    #
+    #    用**刚刚提交的 Canon** 现场排——人还在哪、丢了什么、谁盯上了他，都在
+    #    状态里。排不出来不阻断定稿（本章已经写完了），但要把原因写进视图，
+    #    否则作者会以为「写完就没反应了」。
+    next_chapter: dict[str, Any] | None = None
+    if session is not None:
+        try:
+            from app.services.next_chapter import ensure_next_chapter
+
+            next_chapter = await ensure_next_chapter(
+                session, project_id, user_id=user_id
+            )
+        except Exception as exc:  # noqa: BLE001
+            await session.rollback()
+            logger.warning("下一章续排失败（不妨碍本章定稿）：%s", exc)
+            next_chapter = {
+                "created": False,
+                "chapter_id": None,
+                "chapter_no": None,
+                "source": "error",
+                "error": str(getattr(exc, "message", "") or exc),
+            }
+
+    view = await get_or_create_execution_context(
+        session, project_id, chapter_id, user_id=user_id
+    )
+    # 续排结果只是给页面看的附加信息：视图对象不认它时原样返回，不影响定稿。
+    if next_chapter is not None and hasattr(view, "model_copy"):
+        try:
+            return view.model_copy(update={"next_chapter": next_chapter})
+        except Exception:  # noqa: BLE001
+            logger.warning("next_chapter: 视图无法附加续排结果，已忽略")
+    return view
 
 
 async def run_autopilot_chapter(

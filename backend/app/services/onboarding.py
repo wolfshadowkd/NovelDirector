@@ -771,13 +771,24 @@ def _chapter_beats(beat_count: int, moments: tuple[tuple[str, str], ...]) -> lis
     return beats
 
 
-def _plan_chapters(beat_count: int, *, hints: bool, genre_primary: str | None = None) -> list[dict[str, Any]]:
-    """黄金前三章的章节结构，`hints` 打开时标题换成写作提示（prompt 样例用）。
+def _plan_chapters(
+    beat_count: int,
+    *,
+    hints: bool,
+    genre_primary: str | None = None,
+    only_first: bool = False,
+) -> list[dict[str, Any]]:
+    """开篇章节的结构，`hints` 打开时标题换成写作提示（prompt 样例用）。
 
     `_PLAN_CHAPTERS` 是仙侠故事，直接当样例喂给模型时，一本末世书的三章细纲也会
     长出「青云宗 / 开脉丹」。非阶梯题材改用 `_PLAN_CHAPTERS_NEUTRAL`。
+
+    `only_first=True` 只出第 1 章：建书指南（`_plan_guide`）改成只排当前章，
+    第 2 章起由导演台在 CH01 提交后现排。
     """
     template = _PLAN_CHAPTERS if genre_primary in _LADDER_GENRES else _PLAN_CHAPTERS_NEUTRAL
+    if only_first:
+        template = template[:1]
     chapters: list[dict[str, Any]] = []
     for ch in template:
         chapters.append(
@@ -800,6 +811,45 @@ def _plan_chapters(beat_count: int, *, hints: bool, genre_primary: str | None = 
             }
         )
     return chapters
+
+
+def _plan_guide(
+    chapter_word_target: int,
+    platform_pref: str,
+    genre_primary: str,
+    p_name: str,
+    only_first: bool,
+) -> dict[str, Any]:
+    """`/onboarding/generate-plan` 用的「建书指南」。
+
+    建书不再排三章细纲：只给导演台排**即将开写的这一章**。
+    下一步就是导演台（单章滚动闭环：章末结算提交，再据实际发生的事排下一章）——
+    这样 CH02 的局面卡能看到 CH01 真正发生了什么，不会出现「CH01 钻出石缝、
+    CH02 被压在楼板下」这种跨章穿帮。
+    """
+    target = int(chapter_word_target or 2500)
+    window = {
+        "min": max(800, round(target * 0.75)),
+        "max": max(1200, round(target * 1.25)),
+        "target": target,
+    }
+    return {
+        "volume_title": "第一卷：开篇",
+        "volume_goal": f"{p_name}的开篇局面：先撑过眼前的危机，再被这个世界记住。",
+        # 局面卡：靶心 + 无序要素 + 必须发生的几条 + 章末落脚点
+        "word_window": window,
+        "estimated_turns": max(3, min(5, round(target / 800))),
+        "scene_affordances": [
+            {"affordance_id": "af_exit", "kind": "exit", "label": "唯一像出口的地方"},
+            {"affordance_id": "af_opportunity", "kind": "opportunity", "label": "没人注意到的异常细节"},
+            {"affordance_id": "af_pressure", "kind": "pressure", "label": "正在逼近的压迫者"},
+            {"affordance_id": "af_leverage", "kind": "leverage", "label": "主角身上还没打出去的筹码"},
+        ],
+        "chapters": _plan_chapters(
+            0, hints=True, genre_primary=genre_primary, only_first=only_first
+        ),
+        "platform_preference": platform_pref,
+    }
 
 
 async def _chapter_length_plan(
@@ -1278,6 +1328,10 @@ async def generate_story_plan(
             or 2500,
             user_id=user_id,
             pressure_canon=pressure_canon,
+            # 建书只排**当前章**：后面的章由导演台在 CH01 结算提交后、
+            # 按实际发生的事（Canon）现场排。预排三章会让第 2、3 章对着
+            # 一份「以为会发生」的剧情写，跨章必然穿帮。
+            only_current=True,
         )
 
         bp_chapters = []
@@ -1754,7 +1808,19 @@ async def complete_onboarding(
                 )
 
         # 4. Plan version
-        plan_data = payload.plan
+        #
+        # 局面卡补建成「按章号索引的 chapters」：页面拿到的是 `chapter_no: 1`，
+        # 而导演台按**全书章号**读快照（`_load_chapter_and_blueprint`）。不补这一步，
+        # 建出来的书一打开导演台就退化成兜底蓝图，作者明明确认过局面卡却看不到它。
+        # 补建只改 `chapter_no`，不碰任何作者看得见的内容。
+        raw_plan = payload.plan
+        plan_data = dict(raw_plan)
+        plan_data["chapters"] = [
+            {**ch, "chapter_no": int(ch.get("chapter_no") or idx)}
+            for idx, ch in enumerate(raw_plan.get("chapters") or [], start=1)
+            if isinstance(ch, dict)
+        ]
+        plan_data["total_chapters_planned"] = len(plan_data["chapters"])
         # 卷结构与章节骨架一起进快照：它们是同一份「规划」的两个粒度，
         # 分开存只会让「这本书打算怎么写」有两个真相源。
         snapshot_data = dict(plan_data)

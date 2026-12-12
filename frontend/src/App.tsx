@@ -314,7 +314,7 @@ export default function App() {
                   }
                 }}
                 style={{ fontSize: 13 }}
-                title="四步立项：创意 → 对标 → 圣经 → 黄金三章，随时可以离开再回来"
+                title="四步立项：创意 → 对标 → 圣经 → 战略架构与第一章，随时可以离开再回来"
               >
                 ✨ AI建书向导
               </button>

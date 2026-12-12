@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from typing import Any
 
@@ -163,6 +164,22 @@ ARC_PLANNER_SYSTEM_PROMPT = """你是商业网络小说系统的单元剧情弧�
 """
 
 
+#: 建书路径的硬约束。提示词里「至少 3 章」的描述很强，模型哪怕是建书也会照着
+#: 排满一幕——所以这条要写在 user 段最后、最显眼的位置，代码侧再截断兜底。
+_ONLY_CURRENT_NOTE = """
+
+## ⚠ 本次只排一章（最高优先级）
+`chapters` 数组里**只放第 1 章这一个对象**（`chapter_no` 从 1 开始）。
+第 2 章以后的局面卡由导演台在本章结算提交后、按实际发生的事现场排——
+在这里预排，等于让它们对着「以为会发生」的剧情设计，跨章必然穿帮。
+本章仍要写足一张完整的局面卡：戏剧靶心、3~6 条无序舞台要素、0~3 条必须发生、章末落脚点。
+"""
+
+
+def _only_current_note(only_current: bool) -> str:
+    return _ONLY_CURRENT_NOTE if only_current else ""
+
+
 def _ctx_block(value: Any, *, drop_fields: tuple[str, ...] = ()) -> str:
     """独占一行的紧凑块（不再是缩进 JSON）。
 
@@ -194,6 +211,7 @@ def build_arc_blueprint_prompt(
     starting_state: Any = None,
     chapter_word_target: int = 2500,
     platform_id: str | None = None,
+    only_current: bool = False,
 ) -> tuple[str, str]:
     suggested_turns = max(2, min(5, round(chapter_word_target / 800)))
     word_window = {
@@ -313,12 +331,17 @@ def build_arc_blueprint_prompt(
     # 系统提示词里的 JSON 样例写死过 "target_word_count": 2500。样例是模型最容易
     # 照抄的地方——作者填 2800，user 段也写了「单章目标字数：约 2800 字」，模型
     # 仍然把样例里的 2500 抄回来。所以样例本身必须跟着作者的数字走。
-    system_prompt = ARC_PLANNER_SYSTEM_PROMPT
-    if chapter_word_target != 2500:
-        system_prompt = system_prompt.replace(
+    # 样例里的 `word_window` 同理：写死 1800~3200 会让作者填的篇幅档位被样例覆盖。
+    # 两处插值（单章目标字数、字数窗口），以 user 段算出的同一组数字为准。
+    system_prompt = (
+        ARC_PLANNER_SYSTEM_PROMPT.replace(
             '"target_word_count": 2500',
             f'"target_word_count": {chapter_word_target}',
+        ).replace(
+            '"word_window": {"min": 1800, "max": 3200, "target": 2500}',
+            '"word_window": ' + json.dumps(word_window, ensure_ascii=False),
         )
+    )
 
     # 后备库：骨架期登记、还没登台的实体。章纲可以从这里点名上场，但只能点名，
     # 不能自己造 ID——不接这一段，后备库就是死数据，剧情需要新人时只能现编。
@@ -372,7 +395,8 @@ def build_arc_blueprint_prompt(
 - 谜题保密区：{_ctx_line(secrecy_guards)}
 - 禁止事项与文风护栏：{_ctx_line(must_avoid)} | {_ctx_line(style_guard)}{lock_note}{gate_checklist}
 
-请生成该 Story Arc 的章节路标蓝图 JSON。"""
+{_only_current_note(only_current)}
+请生成该 Story Arc 的章节局面卡 JSON。"""
 
     return system_prompt, user_text
 
@@ -695,12 +719,17 @@ async def generate_arc_blueprint_v3(
     starting_state: Any = None,
     pressure_canon: PressureCanon | None = None,
     platform_id: str | None = None,
+    only_current: bool = False,
 ) -> ArcBlueprintV3:
-    """生成单元剧情弧与章节路标蓝图 (Arc & Chapter Blueprint v3.0)。
+    """生成当前幕的章节蓝图（局面卡）。
 
     `pressure_canon` 非空时，同一次调用顺带产出每章的 L1 压力包（`ChapterBlueprint.pressure`）。
     这是 P0-2 的成本设计：L1 塞进这次输出只多约 600 token，比另起一次调用便宜得多，
     也避免了"蓝图换了、压力包还是旧的"这种双真相源。
+
+    `only_current=True`（建书路径）：只出第 1 章的局面卡，后续章节由导演台在上一章
+    结算提交后按实际 Canon 现排。这样 CH02 的要素里能看到 CH01 真正发生过的事，
+    而不是「以为会发生」的事；「至少三章」的契约只对整幕规划（`only_current=False`）生效。
     """
     system_prompt, user_prompt = build_arc_blueprint_prompt(
         kernel=kernel,
@@ -712,13 +741,14 @@ async def generate_arc_blueprint_v3(
         starting_state=starting_state,
         chapter_word_target=chapter_word_target,
         platform_id=platform_id,
+        only_current=only_current,
     )
     if pressure_canon is not None and pressure_canon.antagonists:
         user_prompt = user_prompt + "\n\n" + build_l1_instruction(pressure_canon)
 
     current_arc = _current_arc(architecture, target_arc_id)
     soft_max = _soft_max(current_arc)
-    soft_pair = _expand_soft_span(current_arc) if soft_max else None
+    soft_pair = _expand_soft_span(current_arc) if soft_max and not only_current else None
     if soft_pair:
         user_prompt += (
             "\n\n## 幕长上限（硬提醒）\n"
@@ -770,9 +800,10 @@ async def generate_arc_blueprint_v3(
         # 每回合预算、字数硬校验的唯一来源——钉到作者设定的值，不留第二真相源。
         bp_obj = _align_chapter_targets(bp_obj, chapter_word_target)
 
-        # 第 1、2、3 章必须出满：`arc_01` 是黄金开篇单元，缺章等于给作者一份假三章细纲；
-        # 其余幕的章数由 exit_conditions 决定，不在这里设下限。
-        needs_three = target_arc_id == "arc_01"
+        # 整幕规划时第 1、2、3 章必须出满（arc_01 是开篇单元，缺章等于给作者一份假细纲）；
+        # 其余幕的章数由 exit_conditions 决定；建书路径（`only_current`）只排当前章，
+        # 这里不设下限——预排三章正是跨章穿帮的来源。
+        needs_three = target_arc_id == "arc_01" and not only_current
         if needs_three and len(bp_obj.chapters) < 3 and response is not None and response.provider != "fake":
             # 2026-11-24 22:51 真实故障：模型交了一章完整路标（3 个 waypoint + 章末钩子）
             # 就干净收尾，这里当场 422。页面只显示「规划章数不足，请点击重新生成」，
@@ -807,6 +838,9 @@ async def generate_arc_blueprint_v3(
         if target_arc_id == "arc_01" and response is not None and response.provider != "fake":
             gate_errors = _opening_gate_errors(bp_obj, bible=bible, contract=contract)
 
+        if only_current:
+            bp_obj = _keep_first_chapter(bp_obj)
+
         if not problems and not gate_errors:
             return bp_obj
 
@@ -838,6 +872,22 @@ async def generate_arc_blueprint_v3(
         return _degrade(last_blueprint, last_problems, last_gate_errors)
 
     raise HardValidationFailed("分章蓝图: 模型未返回有效剧情蓝图结构，请点击重试")
+
+
+def _keep_first_chapter(bp: ArcBlueprintV3) -> ArcBlueprintV3:
+    """建书路径只保留第 1 章。
+
+    提示词已经说了只排一章，但「至少 3 章」的描述很强，模型经常照样排满一幕。
+    这里直接截断而不是报错：多出来的章是"本可以省下的调用"，不是坏数据；
+    而把它当错误让作者重等一轮，才是真正的浪费。
+    """
+    if len(bp.chapters) <= 1:
+        return bp
+    logger.info("arc_blueprint: 建书路径只保留第 1 章，丢弃模型多排的 %s 章", len(bp.chapters) - 1)
+    first = bp.chapters[0]
+    if first.chapter_no != 1:
+        first = first.model_copy(update={"chapter_no": 1})
+    return bp.model_copy(update={"chapters": [first]})
 
 
 def _retry_note(problems: list[str], gate_errors: list[str]) -> str:

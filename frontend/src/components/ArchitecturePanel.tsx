@@ -9,7 +9,7 @@ import { Badge, Card, Empty, errorText, Spinner } from "./ui";
  *
  * 读的是**已落库**的那一份（`projects.narrative_architecture`），不是第 7 步的
  * 草案——两者内容相同，含义不同：草案可以重生成，落库的这份是作者确认过的，
- * 黄金三章细纲与 Core Bible 都以它为据。
+ * 每一章的局面卡与 Core Bible 都以它为据。
  *
  * 只读：确认后不可被草案覆盖（要改只能开修订版本）。所以这里不给「重新生成」
  * 按钮——给了按钮却点不动，比没有按钮更让人困惑。

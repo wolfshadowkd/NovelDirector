@@ -889,3 +889,58 @@ def test_fallback_blueprint_uses_the_requested_target():
     bp = _fallback_blueprint("arc_01", {}, chapter_word_target=3200)
 
     assert [c.target_word_count for c in bp.chapters] == [3200, 3200, 3200]
+
+
+# ---------------------------------------------------------------------------
+# 建书只排当前章（v4.0 章粒度）
+# ---------------------------------------------------------------------------
+def test_only_current_keeps_exactly_one_chapter():
+    """建书路径只保留第 1 章：多出来的章是省下的调用，不是坏数据。
+
+    提示词里「至少 3 章」的描述很强，模型哪怕被要求只排一章也常常排满一幕。
+    这里截断而不是报错——把它当错误让作者重等一轮，才是真正的浪费。
+    """
+    from app.services.arc_blueprint import _keep_first_chapter
+
+    bp = _blueprint_with(3)
+    kept = _keep_first_chapter(bp)
+    assert len(kept.chapters) == 1
+    assert kept.chapters[0].chapter_no == 1
+
+
+def test_only_current_prompt_says_one_chapter():
+    """只排一章时必须写在提示词里，而不是只靠代码截断。"""
+    from app.services.arc_blueprint import build_arc_blueprint_prompt
+
+    bible, contract = _locked_bible_and_contract()
+    _system, user = build_arc_blueprint_prompt(
+        kernel={},
+        bible=bible,
+        genesis={},
+        contract=contract,
+        architecture={},
+        only_current=True,
+    )
+    assert "本次只排一章" in user
+    assert "本次只排一章" not in build_arc_blueprint_prompt(
+        kernel={}, bible=bible, genesis={}, contract=contract, architecture={}
+    )[1]
+
+
+def test_word_window_follows_the_author_chapter_size():
+    """样例里的字数窗口必须跟着作者填的篇幅走，否则新蓝图会退回 1800~3200。"""
+    from app.services.arc_blueprint import build_arc_blueprint_prompt
+
+    bible, contract = _locked_bible_and_contract()
+    system, user = build_arc_blueprint_prompt(
+        kernel={},
+        bible=bible,
+        genesis={},
+        contract=contract,
+        architecture={},
+        chapter_word_target=2800,
+    )
+    assert '"target_word_count": 2800' in system
+    assert '"min": 2100' in system and '"max": 3500' in system
+    assert '"target_word_count": 2500' not in system
+    assert "1875" not in user

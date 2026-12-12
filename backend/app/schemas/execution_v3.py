@@ -586,6 +586,10 @@ class ChapterExecutionContextView(BaseModel):
     #: v4.0：本章上场角色的「最小演出卡」缺口（外貌 / 声线 / 记忆点）。
     #: 空列表表示可以直接写；非空时建议先补，否则正文会现编，下一章就对不上。
     performance_gaps: list[dict[str, Any]] = Field(default_factory=list)
+    #: 本章定稿后服务端续排的下一章（`{created, chapter_id, chapter_no, source, error?}`）。
+    #: 建书只排当前章，所以「下一章在哪」必须由结算来回答；`source` 非 `generated`
+    #: 时 `error` 说明为什么没排出来——静默没有下一章比报错更糟。
+    next_chapter: Optional[dict[str, Any]] = None
     #: `needs_human` 是 v4.0 新增：闸门两轮不过时停在这里，等作者重出或人工放行。
     #: 不扩这个 Literal，赋值当场就是 ValidationError（§18-B4）。
     status: Literal[

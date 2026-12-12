@@ -313,6 +313,14 @@ export interface OnboardingV2PageProps {
   onCreated: (projectId: string, firstChapterId: string) => void;
 }
 
+/** 舞台要素的类别 → 作者看得懂的叫法。与后端 `AffordanceKind` 一一对应。 */
+const AFFORDANCE_LABEL: Record<string, string> = {
+  exit: "出口（通常也是陷阱）",
+  opportunity: "契机",
+  pressure: "压迫",
+  leverage: "筹码",
+};
+
 export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2PageProps) {
   const [gate, setGate] = useState<Gate>(1);
   const [draftId, setDraftId] = useState<string | null>(projectId);
@@ -386,7 +394,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
 
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  /** 黄金三章的失败原因，就地显示在生成按钮下方（见 generatePlan）。 */
+  /** 第一章局面卡的失败原因，就地显示在生成按钮下方（见 generatePlan）。 */
   const [planError, setPlanError] = useState<string | null>(null);
   /** 降级交付提示条是否已被作者关掉。每拿到新一份细纲就重置。 */
   const [planWarningsDismissed, setPlanWarningsDismissed] = useState(false);
@@ -399,9 +407,9 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
    */
   const [stage4Pick, setStage4Pick] = useState<"opening" | "genesis" | null>(null);
   const [stage6Pick, setStage6Pick] = useState<
-    "architecture" | "plan" | "volume" | "build" | null
+    "architecture" | "opening" | "volume" | "build" | null
   >(null);
-  /** 展开的章卡。默认只开第 1 章，避免三章细纲同时摊开。 */
+  /** 展开的章卡。默认只开第 1 章；现在也只有这一张。 */
   const [openChapters, setOpenChapters] = useState<number[]>([1]);
   /** 小说设定的创作控制配置：默认收起，摘要行已交代当前取值。 */
   const [showAdvConfig, setShowAdvConfig] = useState(false);
@@ -1587,7 +1595,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
     const confirmed = architecture?.design_status === "confirmed";
     const message = confirmed
       ? "重新生成会先解锁当前已确认的战略架构。\n\n" +
-        "已生成的三章路标与卷结构草稿将作废，需要重新规划；已同步进故事圣经的实体不会自动删除（同步只增不删），需要你自行核对。\n\n继续？"
+        "已生成的第一章局面卡与卷结构草稿将作废，需要重新规划；已同步进故事圣经的实体不会自动删除（同步只增不删），需要你自行核对。\n\n继续？"
       : "重新生成会覆盖当前草案，确定继续？";
     if (!window.confirm(message)) return;
     run("architecture", async () => {
@@ -1650,8 +1658,8 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
       }
       setPlan(res);
       setPlanWarningsDismissed(false);
-      // 停在 6B：作者刚拿到三章细纲，默认应该看得见它，而不是被自动跳到 6C。
-      setStage6Pick("plan");
+      // 停在「第一章局面卡」：作者刚拿到它，默认应该看得见它。
+      setStage6Pick("opening");
       await persist({ plan: res, length_preset: lengthPreset }, 6);
       void performBibleSync(architecture, res);
     });
@@ -1659,7 +1667,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
   /**
    * 卷结构与第一卷章节骨架。
    *
-   * 必须排在细纲之后：骨架要从「第一个没有细纲的章」起，也要避免和前三章打架。
+   * 必须排在第一章局面卡之后：骨架要从「第一个没有细纲的章」起，也要避免和它打架。
    * 它只吃已确认的架构——卷划分的依据是弧，不是模型对创意的二次想象。
    */
   const generateVolumePlan = () =>
@@ -1895,10 +1903,12 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
   const stage4 = stage4Pick ?? autoStage4;
 
   const archConfirmed = architecture?.design_status === "confirmed";
-  const autoStage6: "architecture" | "plan" | "volume" | "build" = !archConfirmed
+  // 建书不再单列「黄金三章」：架构确认后直接排**第一章**的局面卡，
+  // 第 2 章起在导演台里按实际发生的事现场排。
+  const autoStage6: "architecture" | "opening" | "volume" | "build" = !archConfirmed
     ? "architecture"
     : !plan
-      ? "plan"
+      ? "opening"
       : !volumePlan
         ? "volume"
         : "build";
@@ -2090,7 +2100,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
     }
     if (!plan) {
       return {
-        label: busy === "plan" ? "正在规划黄金三章..." : "下一步：生成前三章细纲 →",
+        label: busy === "plan" ? "正在排第一章局面卡..." : "下一步：生成第一章局面卡 →",
         onClick: generatePlan,
         disabled: saving,
       };
@@ -3353,13 +3363,12 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
             )}
 
             {/* 规划与建书 */}
-            {/* 规划与建书：战略架构 → 章节路标 → 卷结构 → 建书 */}
+            {/* 规划与建书：战略架构 → 第一章局面卡 → 卷结构 → 建书 */}
             {!loading && gate === 7 && (
               <div>
                 <StageNav
                   items={[
                     { key: "architecture", label: "战略架构", done: archConfirmed },
-                    { key: "plan", label: "黄金三章", done: Boolean(plan), locked: !archConfirmed },
                     { key: "volume", label: "卷结构", done: Boolean(volumePlan), locked: !plan },
                     { key: "build", label: "建书入库", done: gateDone[7], locked: !plan },
                   ]}
@@ -3374,7 +3383,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                   summary={
                     architecture
                       ? archConfirmed
-                        ? "已确认：章节路标必须服从这份战略，不得另起主线"
+                        ? "已确认：第一章的局面必须服从这份战略，不得另起主线"
                         : "草案已生成，逐项核对后确认才能规划章节"
                       : "尚未生成：类型杠杆、当前这一幕的局面、伏笔账本与压力时钟都在这一步定下来"
                   }
@@ -3387,7 +3396,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                         style={{ padding: "4px 12px", fontSize: 12 }}
                         title={
                           archConfirmed
-                            ? "解锁已确认架构并重新生成；三章路标与卷结构草稿会作废"
+                            ? "解锁已确认架构并重新生成；第一章局面卡与卷结构草稿会作废"
                             : "覆盖当前草案，重新推演全书结构"
                         }
                       >
@@ -3436,38 +3445,39 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                   {architecture && !archConfirmed && (
                     <div className="ob-actions">
                       <span className="ob-note">
-                        确认后才能生成前三章章节路标：路标不能另起主线，也不能替你决定结局。
+                        确认后才能排第一章的局面：它不能另起主线，也不能替你决定解法。
                         确认后若想大改，可用阶段标题右侧的「解锁并重新生成」。
                       </span>
                     </div>
                   )}
                 </StageBlock>
 
-                {/* 6B 黄金三章路标蓝图 */}
+                {/* 6B 第一章局面卡：建书只排当前章 */}
                 <StageBlock
-                  title="黄金三章路标蓝图（Blueprint v3.0）"
+                  title="第一章局面卡"
                   status={plan ? "done" : archConfirmed ? "active" : "locked"}
                   summary={
                     plan
-                      ? `${plan.volume_title} · ${plan.chapters.length} 章 · 每章 2~4 处可撞上的岔口`
+                      ? `已排好第一章：${plan.chapters.length} 张局面卡（戏剧靶心 + 无序舞台要素 + 章末落脚点）`
                       : archConfirmed
-                        ? "围绕开篇单元规划前三章的岔口、回合预算与章末钩子"
+                        ? "只排即将开写的这一章；第 2 章起在导演台里，按上一章实际发生的事现场排"
                         : "需先确认战略架构"
                   }
-                  open={stage6 === "plan"}
-                  onToggle={() => setStage6Pick("plan")}
+                  open={stage6 === "opening"}
+                  onToggle={() => setStage6Pick("opening")}
                 >
                   {!plan && !archConfirmed && (
                     <div className="ob-empty-hint">
-                      🔒 请先确认全书战略架构，确认锁定后系统才开放章节路标规划。
+                      🔒 请先确认全书战略架构，确认锁定后才能排第一章的局面。
                     </div>
                   )}
 
                   {!plan && archConfirmed && (
                     <div style={{ display: "grid", gap: 12, justifyItems: "start" }}>
                       <div className="ob-empty-hint">
-                        废除固定 7 Beat 微剧本：围绕开篇单元规划 2~4 处可撞上的岔口、动态回合预算、
-                        导演自由发挥空间与章末收敛钩子。路标不是必答题——作者可以一条都不走。
+                        不再预写三章剧本：只排**即将开写的这一章**——戏剧靶心、摆在桌上可撞上的要素（出口 / 契机 /
+                        压迫 / 筹码，无先后顺序）、必须发生的几条，以及断在高张力瞬间的章末落脚点。
+                        本章定稿入库后，系统再按正文里真实发生的事排第 2 章，你的选择才算数。
                       </div>
                       <button
                         className="primary"
@@ -3475,7 +3485,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                         disabled={saving}
                         style={{ padding: "8px 24px", fontSize: 13 }}
                       >
-                        {busy === "plan" ? "正在规划黄金三章..." : "✨ 生成黄金三章路标蓝图"}
+                        {busy === "plan" ? "正在排第一章局面卡…" : "✨ 生成第一章局面卡"}
                       </button>
                       {planError && (
                         <div className="ob-error" style={{ width: "100%" }}>
@@ -3505,8 +3515,11 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                             📖 {plan.volume_title}
                           </div>
                           <div style={{ fontSize: 12, color: "var(--muted)", lineHeight: 1.7 }}>
-                            <strong>本卷核心主线矛盾：</strong>
+                            <strong>这一章要打通的局面：</strong>
                             {plan.volume_goal}
+                          </div>
+                          <div style={{ fontSize: 12, color: "var(--muted)", lineHeight: 1.7 }}>
+                            第 2 章起不在这里预排：本章定稿后，导演台会按实际发生的事现场排出下一章。
                           </div>
                         </div>
                         <button
@@ -3515,7 +3528,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                           disabled={saving}
                           style={{ padding: "4px 12px", fontSize: 12 }}
                         >
-                          {busy === "plan" ? "重新规划中..." : "重新规划路标蓝图"}
+                          {busy === "plan" ? "重新排中…" : "重新排第一章局面卡"}
                         </button>
                       </div>
 
@@ -3526,14 +3539,14 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                         </div>
                       )}
 
-                      {/* 降级交付提示：细纲能用，但压力包/开篇契约有已知缺陷。
+                      {/* 降级交付提示：局面卡能用，但压力包/开篇契约有已知缺陷。
                           后端不再 422 了，缺陷就得在这里让作者看见——
                           降级可以，静默不行。 */}
                       {!planWarningsDismissed && (plan.warnings?.length ?? 0) > 0 && (
                         <div className="ob-warn">
                           <div className="ob-warn-head">
                             <span>
-                              ⚠️ 细纲已交付，但有 {plan.warnings!.length} 处不达标（不影响继续往下走）
+                              ⚠️ 局面卡已交付，但有 {plan.warnings!.length} 处不达标（不影响继续往下走）
                             </span>
                             <button
                               className="ghost ob-warn-dismiss"
@@ -3576,8 +3589,17 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                                 {ch.working_title || ch.title}
                               </span>
                               <span className="chapter-row-meta">
-                                <span>{ch.estimated_turns ? `${ch.estimated_turns} 回合` : "动态回合"}</span>
-                                <span>{Array.isArray(ch.waypoints) ? ch.waypoints.length : 0} 路标</span>
+                                <span>
+                                  {ch.word_window
+                                    ? `${ch.word_window.min}~${ch.word_window.max} 字`
+                                    : "按篇幅档位"}
+                                </span>
+                                <span>{ch.estimated_turns ? `约 ${ch.estimated_turns} 场` : "动态场次"}</span>
+                                <span>
+                                  {Array.isArray(ch.scene_affordances)
+                                    ? `${ch.scene_affordances.length} 个要素`
+                                    : "无要素"}
+                                </span>
                                 {ch.chapter_no === 1 && <Badge tone="accent">立即开篇</Badge>}
                               </span>
                               <span className="stage-caret">{isOpen ? "▾" : "▸"}</span>
@@ -3586,7 +3608,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                             {isOpen && (
                               <div className="chapter-row-body">
                                 <div>
-                                  <strong>🎯 核心叙事意图：</strong>
+                                  <strong>🎯 戏剧靶心：</strong>
                                   {ch.chapter_goal || ch.goal_text}
                                 </div>
                                 {ch.entry_premise && (
@@ -3600,13 +3622,13 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                                   {ch.active_conflict_and_pressure || ch.conflict}
                                 </div>
 
-                                {Array.isArray(ch.waypoints) && ch.waypoints.length > 0 && (
+                                {Array.isArray(ch.scene_affordances) && ch.scene_affordances.length > 0 && (
                                   <>
-                                    <h5>📍 可撞上的岔口（不是必答题）</h5>
+                                    <h5>🎲 舞台要素（没有先后顺序，先碰哪张都行）</h5>
                                     <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                                      {ch.waypoints.map((wp: any, wIdx: number) => (
+                                      {ch.scene_affordances.map((af: any, aIdx: number) => (
                                         <div
-                                          key={wp.waypoint_id || wIdx}
+                                          key={af.affordance_id || aIdx}
                                           style={{
                                             padding: "6px 10px",
                                             borderRadius: 5,
@@ -3616,9 +3638,39 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                                           }}
                                         >
                                           <div>
-                                            <strong>路标 {wp.order || wIdx + 1}：</strong>
-                                            {typeof wp === "string" ? wp : wp.objective}
+                                            <strong>{AFFORDANCE_LABEL[af.kind] ?? "要素"}：</strong>
+                                            {af.label}
                                           </div>
+                                          {af.detail && (
+                                            <div style={{ color: "var(--muted)", marginTop: 2 }}>{af.detail}</div>
+                                          )}
+                                          {af.trigger && (
+                                            <div style={{ color: "var(--warn)", marginTop: 2 }}>
+                                              🔍 触发条件：{af.trigger}
+                                            </div>
+                                          )}
+                                        </div>
+                                      ))}
+                                    </div>
+                                  </>
+                                )}
+
+                                {Array.isArray(ch.waypoints) && ch.waypoints.length > 0 && (
+                                  <>
+                                    <h5>📌 必须发生（不写就不成立，同样没有先后）</h5>
+                                    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                                      {ch.waypoints.map((wp: any, wIdx: number) => (
+                                        <div
+                                          key={wp.waypoint_id || wIdx}
+                                          style={{
+                                            padding: "6px 10px",
+                                            borderRadius: 5,
+                                            borderLeft: "2px solid var(--good)",
+                                            background: "var(--panel-2)",
+                                            fontSize: 12,
+                                          }}
+                                        >
+                                          <div>{typeof wp === "string" ? wp : wp.objective}</div>
                                           {typeof wp === "object" && wp.tone_checkpoint && (
                                             <div style={{ color: "var(--warn)", marginTop: 2 }}>
                                               🎭 调剂提示：{wp.tone_checkpoint}
@@ -3637,12 +3689,12 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
 
                                 {ch.director_freedom_space && (
                                   <>
-                                    <h5>💡 导演自由发挥空间</h5>
+                                    <h5>💡 留给你发挥的空间</h5>
                                     <div style={{ color: "var(--muted)" }}>{ch.director_freedom_space}</div>
                                   </>
                                 )}
 
-                                <h5>🪝 章末收敛钩子</h5>
+                                <h5>🪝 章末落脚点</h5>
                                 <div style={{ color: "var(--accent)" }}>
                                   {typeof ch.exit_hook === "object" && ch.exit_hook?.hook_target
                                     ? `[${ch.exit_hook.hook_type}] ${ch.exit_hook.hook_target}`
@@ -3674,15 +3726,15 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                         }`
                       : plan
                         ? "定下全书分几卷、每卷目标，以及第一卷还没细纲的章怎么排"
-                        : "需先生成黄金三章路标蓝图"
+                        : "需先生成第一章局面卡"
                   }
                   open={stage6 === "volume"}
                   onToggle={() => setStage6Pick("volume")}
                 >
                   {!plan && (
                     <div className="ob-empty-hint">
-                      🔒 先生成黄金三章路标蓝图：骨架要从「第一个没有细纲的章」往后排，
-                      否则会和前三章打架。
+                      🔒 先生成第一章局面卡：骨架要从「第一个没有细纲的章」往后排，
+                      否则会和这一章打架。
                     </div>
                   )}
 
@@ -3886,9 +3938,9 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                   summary={
                     plan
                       ? volumePlan
-                        ? `前置条件齐备：内核 / 圣经 / 初始状态 / 契约 / 架构 / ${plan.chapters.length} 章路标 / ${volumePlan.volumes.length} 卷目标，将在一个事务里落库`
+                        ? `前置条件齐备：内核 / 圣经 / 初始状态 / 契约 / 架构 / 第一章局面卡 / ${volumePlan.volumes.length} 卷目标，将在一个事务里落库`
                         : "前置条件齐备（未做卷结构，将按「一卷」写入 goals）"
-                      : "需先生成黄金三章路标蓝图"
+                      : "需先生成第一章局面卡"
                   }
                   open={stage6 === "build"}
                   onToggle={() => setStage6Pick("build")}
@@ -3956,7 +4008,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                       </div>
                     </div>
                   ) : (
-                    <div className="ob-empty-hint">先生成黄金三章路标蓝图，才能建书。</div>
+                    <div className="ob-empty-hint">先生成第一章局面卡，才能建书。</div>
                   )}
                 </StageBlock>
               </div>

@@ -17,7 +17,7 @@ import { Badge, Card, Empty, errorText, Spinner } from "./ui";
 /** 闸门失败时 `details.failed_checks` 里的人话标签。
  *
  * 必须与后端 `quality/gate.py` 的 `CHECKLIST` 一一对应：标签写错不会报错，
- * 只会让作者对着「路标必须全部兑现」去找一个根本不存在的路标问题。
+ * 只会让作者对着「必须发生的事没全部兑现」去找一个根本不存在的问题。
  */
 const CHECK_LABEL: Record<string, string> = {
   C1_hook: "章末要知道「下一步有什么危险、还有多久」",
@@ -31,7 +31,7 @@ const CHECK_LABEL: Record<string, string> = {
   C9_leak: "没有提前透露禁区的真相",
   C10_length: "字数落在目标区间内（目标 ±10%，代码数出来的）",
   // 旧报告里的历史 check_id，保留以免老数据渲染成空白
-  C2_waypoints: "（旧报告）路标必须全部兑现",
+  C2_waypoints: "（旧报告）必须发生的事全部兑现",
   C3_exit_hook: "章末钩子必须落地",
   C6_no_repeat: "不得重演已演过的拍",
   C7_metrics: "字数与事件密度达标",
@@ -39,14 +39,14 @@ const CHECK_LABEL: Record<string, string> = {
 };
 
 const ROUTE_LABEL: Record<string, string> = {
-  blueprint: "结构层（章节蓝图）",
+  blueprint: "结构层（本章局面卡）",
   director: "导演层（回合方案）",
   editor: "编辑层（定向精修）",
 };
 
 /** 闸门路由 → 作者该按哪个按钮。最上游的层先修，否则下游改了也白改。 */
 const ROUTE_HINT: Record<string, string> = {
-  blueprint: "问题在结构层：路标或钩子本身没设计好，重出章节蓝图后再推演。",
+  blueprint: "问题在结构层：局面卡或钩子本身没设计好，重排本章局面卡后再推演。",
   director: "问题在导演层：这几拍的方案就不对，回到推演台换方案重演。",
   editor: "问题在文字层：结构与情节没问题，让编辑定向精修即可。",
 };
@@ -176,7 +176,7 @@ function foreshadowAlerts(state: StateView | null, chapterNo: number) {
 /**
  * 当前舞台卡片：这一关的边界、出口、时钟与已发现的线索。
  *
- * 导演台的三个方案现在是「岔路口」而不是「走到同一个路标的不同姿势」。
+ * 导演台的三个方案现在是「岔路口」而不是「走到同一个结局的不同姿势」。
  * 作者要先看见自己站在哪一块舞台上，才读得懂三个方向各自在赌什么。
  * 没有舞台（旧章节）时整张卡不出现——不显示一张空壳，也不假装有边界。
  */
@@ -867,7 +867,16 @@ export function DirectorDesk({
       const commCtx = await api.commitAndRolloverChapter(projectId, chapter.id);
       setExecCtx(commCtx);
       if (commCtx.gate_detail) setGateDetail(commCtx.gate_detail);
-      setLocalNotice("✅ 本章终稿状态已对账并提交！已封印 Canon 快照，成功推进跨章起跑线。");
+      // 建书只排当前章：下一章由这次结算续排。排不出来要说出来——
+      // 静默「没有下一章」会让作者以为写完就卡死了。
+      const next = commCtx.next_chapter;
+      setLocalNotice(
+        next && next.created && next.chapter_no
+          ? `✅ 本章已定稿入库，并已按实际发生的事排出第 ${next.chapter_no} 章《${next.title ?? ""}》。`
+          : next && next.error
+            ? `✅ 本章已定稿入库，但下一章没排出来：${next.error}`
+            : "✅ 本章终稿状态已对账并提交！已封印 Canon 快照，成功推进跨章起跑线。",
+      );
       onChanged();
     } catch (err) {
       const msg = errorText(err);
@@ -1217,7 +1226,7 @@ export function DirectorDesk({
                   <p className="muted small" style={{ marginTop: "12px" }}>
                     {chapter.status === "finalized"
                       ? "本章已完成定稿入库，正在载入正典状态快照与完整终稿正文…"
-                      : "正在结合章节蓝图路标、世界快照与契约护栏，由 Director v3.0 实时生成 3 组差异化推进方案，请稍候…"}
+                      : "正在结合本章局面卡、世界快照与契约护栏，由 Director v3.0 实时生成 3 组差异化推进方案，请稍候…"}
                   </p>
                 </div>
               )}
@@ -1237,10 +1246,14 @@ export function DirectorDesk({
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", borderBottom: "1px solid var(--line)", paddingBottom: "10px", marginBottom: "10px" }}>
                     <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
                       <span style={{ fontSize: "16px", fontWeight: 700, color: "var(--accent)" }}>
-                        🎯 回合坐标：第 {execCtx.current_turn} / {execCtx.estimated_turns} 回合
+                        🎯 场景 {execCtx.current_turn} / 约 {execCtx.estimated_turns} 场
                       </span>
-                      {execCtx.current_turn >= execCtx.estimated_turns && (
-                        <Badge tone="warn">🔥 收敛终末回合</Badge>
+                      {/* 回合数是软预算：用完不等于本章结束，够字数 + 有钩子才收。 */}
+                      {execCtx.exit_state?.can_close && (
+                        <Badge tone="good">可以收尾</Badge>
+                      )}
+                      {execCtx.convergence?.overrun && (
+                        <Badge tone="warn">🔥 已超软预算：本场必须收出钩子</Badge>
                       )}
                     </div>
                     <div style={{ display: "flex", gap: "12px", fontSize: "13px" }}>
@@ -1278,22 +1291,28 @@ export function DirectorDesk({
                     </div>
                   </div>
 
-                  {/* 路标管线 (Waypoints Pipeline) */}
-                  <div style={{ marginTop: "8px" }}>
-                    <div className="muted small" style={{ marginBottom: "6px" }}>📍 章节有序路标引力：</div>
-                    <div style={{ display: "flex", flexWrap: "wrap", gap: "8px" }}>
-                      {execCtx.completed_waypoints && execCtx.completed_waypoints.map((wp, i) => (
-                        <span key={`comp-${i}`} style={{ background: "rgba(116, 191, 156, 0.15)", border: "1px solid var(--good)", color: "var(--good)", padding: "4px 8px", borderRadius: "4px", fontSize: "12px" }}>
-                          ✅ [路标{wp.order}] {wp.objective}
-                        </span>
-                      ))}
-                      {execCtx.pending_waypoints && execCtx.pending_waypoints.map((wp, i) => (
-                        <span key={`pend-${i}`} style={{ background: "rgba(212, 169, 85, 0.15)", border: "1px solid var(--warn)", color: "var(--warn)", padding: "4px 8px", borderRadius: "4px", fontSize: "12px" }}>
-                          ⏳ [路标{wp.order}] {wp.objective} {wp.unlocks_timeline_guard ? `(🔒 解锁: ${wp.unlocks_timeline_guard})` : ""}
-                        </span>
-                      ))}
+                  {/* 必须发生的事：本章局面卡里"不写就不成立"的那几条。
+                      它们没有先后顺序——作者先碰哪条都合法，所以这里不标「路标 1 / 2 / 3」。 */}
+                  {(execCtx.pending_waypoints?.length ?? 0) > 0 ||
+                  (execCtx.completed_waypoints?.length ?? 0) > 0 ? (
+                    <div style={{ marginTop: "8px" }}>
+                      <div className="muted small" style={{ marginBottom: "6px" }}>
+                        📌 本章必须发生的事（无先后顺序）：
+                      </div>
+                      <div style={{ display: "flex", flexWrap: "wrap", gap: "8px" }}>
+                        {(execCtx.completed_waypoints ?? []).map((wp, i) => (
+                          <span key={`comp-${i}`} style={{ background: "rgba(116, 191, 156, 0.15)", border: "1px solid var(--good)", color: "var(--good)", padding: "4px 8px", borderRadius: "4px", fontSize: "12px" }}>
+                            ✅ {wp.objective}
+                          </span>
+                        ))}
+                        {(execCtx.pending_waypoints ?? []).map((wp, i) => (
+                          <span key={`pend-${i}`} style={{ background: "rgba(212, 169, 85, 0.15)", border: "1px solid var(--warn)", color: "var(--warn)", padding: "4px 8px", borderRadius: "4px", fontSize: "12px" }}>
+                            ○ {wp.objective} {wp.unlocks_timeline_guard ? `(🔓 解锁: ${wp.unlocks_timeline_guard})` : ""}
+                          </span>
+                        ))}
+                      </div>
                     </div>
-                  </div>
+                  ) : null}
                 </div>
               )}
 
@@ -1497,7 +1516,7 @@ export function DirectorDesk({
                 </div>
               )}
 
-              {/* 当前舞台：三个方案是在这一关里挑路，不是在往同一个路标上赶 */}
+              {/* 当前舞台：三个方案是在这一关里挑路，不是在往同一个结局上赶 */}
               {execCtx?.sandbox && <SandboxCard sandbox={execCtx.sandbox} />}
 
               {/* 演出卡缺口：本章上场的角色缺外貌/声线时，正文里的写手会自己现编，

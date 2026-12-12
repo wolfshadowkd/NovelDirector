@@ -1242,10 +1242,22 @@ export interface VolumePlanDocument {
   notes: string;
 }
 
+/** 局面卡上的一个物理要素（无先后顺序）。 */
+export interface SceneAffordance {
+  affordance_id?: string;
+  /** 出口（通常也是陷阱）/ 契机 / 压迫 / 筹码 */
+  kind: "exit" | "opportunity" | "pressure" | "leverage";
+  label: string;
+  /** 为什么诱人 / 危险，碰到它时被迫做的选择 */
+  detail?: string;
+  /** 真正触发它的条件；为空表示随时可碰 */
+  trigger?: string | null;
+}
+
 export interface OnboardingPlanResult {
   volume_title: string;
   volume_goal: string;
-  /** 降级交付说明。非空 = 细纲能用但有已知缺陷（压力包/开篇契约），要显示成提示条。 */
+  /** 降级交付说明。非空 = 局面卡能用但有已知缺陷（压力包/开篇契约），要显示成提示条。 */
   warnings?: string[];
   chapters: {
     chapter_no: number;
@@ -1253,6 +1265,21 @@ export interface OnboardingPlanResult {
     goal_text: string;
     conflict: string;
     hook_text: string;
+    /** 本章戏剧靶心 */
+    chapter_goal?: string;
+    working_title?: string;
+    entry_premise?: string;
+    active_conflict_and_pressure?: string;
+    /** 字数验收窗口：min 之前不许收章，max 之后必须收章 */
+    word_window?: WordWindow | null;
+    /** 回合软预算：不是"第几回合结束" */
+    estimated_turns?: number;
+    /** 摆在桌面上的要素，没有顺序 */
+    scene_affordances?: SceneAffordance[];
+    /** 必须发生的那几条（0~3），同样没有顺序 */
+    waypoints?: unknown[];
+    exit_hook?: { hook_type?: string; hook_target?: string } | null;
+    director_freedom_space?: string;
     scenes: {
       seq: number;
       location_name: string;
@@ -3643,6 +3670,18 @@ export interface ChapterExecutionContextView {  project_id: string;
   chapter_exit?: ChapterExitState | null;
   /** 本章上场角色的最小演出卡缺口；非空建议先补，否则正文会现编 */
   performance_gaps?: PerformanceGap[];
+  /**
+   * 本章定稿后服务端续排的下一章。建书只排当前章，所以「下一章在哪」由结算回答。
+   * `source !== "generated"` 时 `error` 说明为什么没排出来。
+   */
+  next_chapter?: {
+    created: boolean;
+    chapter_id: string | null;
+    chapter_no: number | null;
+    source: "planned" | "generated" | "none" | "in_flight" | "missing" | "generation_failed" | "error";
+    title?: string;
+    error?: string;
+  } | null;
   /** `needs_human`：闸门两轮不过，等作者重出或人工放行 */
   status: "in_progress" | "turns_completed" | "reviewed" | "finalized" | "needs_human";
   review_result?: ChapterReviewOutputV3 | null;
