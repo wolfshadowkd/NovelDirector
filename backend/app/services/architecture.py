@@ -847,6 +847,14 @@ def _story_arc(raw: Any) -> dict[str, Any]:
                     soft_span[key] = max(1, int(span[key]))
             except (TypeError, ValueError):
                 continue
+    # 运行时指针由 `volume_state` 写，模型不写；但重新规范化文档时必须原样带过来，
+    # 否则作者点一次「确认」就会把「这一幕已经走完」的事实擦掉，指针又回到第一幕。
+    def _chapter_no(value: Any) -> int | None:
+        try:
+            return int(value) if value is not None else None
+        except (TypeError, ValueError):
+            return None
+
     return {
         "local_key": arc_id,
         "arc_id": arc_id,
@@ -862,6 +870,9 @@ def _story_arc(raw: Any) -> dict[str, Any]:
         "tone_and_relief_beat": _text(payload.get("tone_and_relief_beat")) or "",
         "exit_state_shift": _text(payload.get("exit_state_shift")) or "",
         "soft_span": soft_span,
+        "started_at_chapter": _chapter_no(payload.get("started_at_chapter")),
+        "resolved_at_chapter": _chapter_no(payload.get("resolved_at_chapter")),
+        "exit_evidence": _text(payload.get("exit_evidence")) or "",
         "status": _status(payload.get("status")),
         "source": _source(payload.get("source")),
     }
@@ -886,7 +897,14 @@ def _story_arcs(raw: Any) -> list[dict[str, Any]]:
             arc["order_hint"] = index
     arcs.sort(key=lambda arc: (arc["order_hint"], arc["arc_id"]))
     claimed = [arc for arc in arcs if arc["current"]]
-    winner = min(claimed or arcs[:1], key=lambda arc: (arc["order_hint"], arc["arc_id"]))
+    if claimed:
+        winner = min(claimed, key=lambda arc: (arc["order_hint"], arc["arc_id"]))
+    else:
+        # 没有显式指针时，只在**还没走完**的幕里选：`resolved_at_chapter` 不为空
+        # 的幕已经交付过了，把它抬回来等于让故事倒流。
+        unresolved = [arc for arc in arcs if arc.get("resolved_at_chapter") is None]
+        pool = unresolved or arcs
+        winner = min(pool, key=lambda arc: (arc["order_hint"], arc["arc_id"]))
     for arc in arcs:
         arc["current"] = arc is winner
     return arcs

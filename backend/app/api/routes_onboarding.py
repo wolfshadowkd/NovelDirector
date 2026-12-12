@@ -14,8 +14,6 @@ from app.schemas.contracts import (
     OnboardingBibleResponse,
     OnboardingCompleteRequest,
     OnboardingDraftRequest,
-    OnboardingPlanGenerateRequest,
-    OnboardingPlanResponse,
     VolumePlanGenerateRequest,
 )
 from app.services import bible as bible_service
@@ -135,45 +133,21 @@ async def generate_bible(
     )
 
 
-@router.post("/generate-plan", response_model=OnboardingPlanResponse)
-async def generate_plan(
-    payload: OnboardingPlanGenerateRequest,
-    session: SessionDep,
-    user: UserDep,
-) -> OnboardingPlanResponse:
-    return await onboarding_service.generate_story_plan(
-        session,
-        payload.title,
-        payload.genre_primary,
-        payload.platform_id,
-        payload.world_bible,
-        payload.characters,
-        payload.length_preset,
-        str(payload.project_id) if payload.project_id else None,
-        user_id=user.get("id"),
-        opening_conditions=payload.opening_conditions,
-        genesis=payload.genesis,
-        architecture=payload.architecture,
-        contract=payload.contract,
-    )
-
-
 @router.post("/volume-plan")
 async def generate_volume_plan(
     payload: VolumePlanGenerateRequest,
     session: SessionDep,
     user: UserDep,
 ) -> dict[str, Any]:
-    """第 6 步之后：把「全书共几卷 / 每卷目标 / 第一卷剩余章节骨架」定下来。
+    """第 6 步之后：把全书的**卷级升级阶梯**定下来。
 
-    这一步在架构确认之后、建书之前，因为：
-    - 卷划分只能基于已确认的弧（否则弧会跟着卷一起漂）；
-    - 建书时要把每一卷写成 `goals` 的 volume 行，`chapters.goal_id` 才有父可挂。
+    这一步在架构确认之后、建书之前，因为阶梯要承接架构的升级层级。
+    它**不排章节骨架**、不分配幕、不写章号区间——那些在 v1 里都做过，实测
+    运行时没有任何一处读取，只让作者误以为已经排到了第 30 章。
     """
     doc = await volume_plan_service.generate_volume_plan(
         session,
         architecture=payload.architecture,
-        planned_chapters=payload.planned_chapters,
         story_scale=payload.story_scale,
         word_count_target=payload.word_count_target,
         chapter_word_target=payload.chapter_word_target,

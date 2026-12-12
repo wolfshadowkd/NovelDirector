@@ -20,6 +20,7 @@ from app.schemas.runtime_state import (
 )
 from app.services.chapter_committer import (
     _fallback_reconciliation,
+    build_committer_prompts,
     commit_chapter_and_rollover,
 )
 
@@ -302,3 +303,49 @@ def test_commit_settles_the_sandbox_for_the_chapter():
     assert record["exit_ready"] is False
     # 结算写回的是同一个舞台对象：下一章接着用它。
     assert sandbox.clock("clk_01").spent is True
+
+
+# ---------------------------------------------------------------------------
+# 幕 / 卷的判定条件必须真的进提示词
+# ---------------------------------------------------------------------------
+def test_committer_prompt_carries_the_arc_and_volume_blocks():
+    """指针推进全靠这两段：条件没进提示词，模型只会答「没达成」，书就永远不换幕。
+
+    两段都挂在 `</final_chapter_prose>` 之后，并附一句「正文里没写到的事一律不算
+    达成」——不加这句，模型会把「本该发生」当成「已经发生」。
+    """
+    system, user = build_committer_prompts(
+        chapter_no=1,
+        chapter_title="停摆的钟",
+        chapter_blueprint=_sample_next_blueprint(),
+        working_deltas_summary=[],
+        char_id_to_name_map={"c_protagonist": "林越"},
+        final_chapter_text="他在钟楼顶层看见了划痕。",
+        arc_block="## 当前幕的退出条件（判断本章是否让这一幕走完）\n- 条件 1：他看见划痕重排\n\n只要**任意一条**条件成立，就算这一幕走完。",
+        volume_block="## 当前卷的毕业条件（判断本章是否让这一卷可以封卷）\n- 条件 1：他拿到清点簿\n\n拿不准就判未毕业。",
+    )
+
+    assert "当前幕的退出条件" in user
+    assert "他看见划痕重排" in user
+    assert "当前卷的毕业条件" in user
+    assert "他拿到清点簿" in user
+    # 两段都在正文之后：模型先读完正文再判断
+    assert user.index("</final_chapter_prose>") < user.index("当前幕的退出条件")
+    assert "正文里没写到的事一律不算达成" in user
+    # 输出契约里也要有这两个字段，否则模型答了也没地方落
+    assert "arc_exit" in system
+    assert "volume_graduated" in system
+
+
+def test_committer_prompt_without_blocks_stays_clean():
+    """没有幕/卷可判时不要塞空标题：空标题会让模型以为「条件为空 = 已达成」。"""
+    _system, user = build_committer_prompts(
+        chapter_no=1,
+        chapter_title="停摆的钟",
+        chapter_blueprint=_sample_next_blueprint(),
+        working_deltas_summary=[],
+        char_id_to_name_map={},
+        final_chapter_text="他在钟楼顶层看见了划痕。",
+    )
+    assert "当前幕的退出条件" not in user
+    assert "当前卷的毕业条件" not in user

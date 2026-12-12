@@ -33,21 +33,12 @@ async def test_onboarding_pipeline_full(client: AsyncClient):
     assert "power_system" in bible
     assert len(bible["characters"]) >= 2
 
-    # 3. Generate plan
-    r_plan = await client.post(
-        "/api/onboarding/generate-plan",
-        json={
-            "title": title,
-            "genre_primary": "scifi",
-            "platform_id": "fanqie",
-            "world_bible": bible,
-            "characters": bible["characters"],
-        },
-    )
-    assert r_plan.status_code == 200
-    plan = r_plan.json()
-    assert len(plan["chapters"]) == 3
-    assert plan["chapters"][0]["chapter_no"] == 1
+    # 3. 建书只入库，不预排章节：第一章的局面卡在第一次打开导演台时现场排。
+    plan = {
+        "volume_title": "第一卷：开篇",
+        "volume_goal": "在雾港活过第一夜。",
+        "chapters": [],
+    }
 
     # 4. Complete onboarding instantiation
     r_complete = await client.post(
@@ -68,7 +59,16 @@ async def test_onboarding_pipeline_full(client: AsyncClient):
     project_id = comp["project_id"]
     first_ch_id = comp["first_chapter_id"]
     assert project_id
-    assert first_ch_id
+    # 建书不再自带第一章：它由导演台的「开章」入口现场建出来。
+    assert first_ch_id is None
+
+    r_open = await client.post(f"/api/projects/{project_id}/execution/open")
+    assert r_open.status_code == 200, r_open.text
+    opened = r_open.json()
+    assert opened["created"] is True, opened
+    assert opened["chapter_no"] == 1
+    assert opened["chapter_id"]
+    first_ch_id = opened["chapter_id"]
 
     # 5. Verify project and plan loaded
     r_proj = await client.get(f"/api/projects/{project_id}")
@@ -77,8 +77,9 @@ async def test_onboarding_pipeline_full(client: AsyncClient):
 
     r_plan_db = await client.get(f"/api/projects/{project_id}/plan")
     assert r_plan_db.status_code == 200
-    assert len(r_plan_db.json()["chapters"]) == 3
-    assert len(r_plan_db.json()["beats"]) >= 3
+    plan_db = r_plan_db.json()
+    assert len(plan_db["chapters"]) == 1
+    assert plan_db["chapters"][0]["chapter_no"] == 1
 
     # 6. Foreshadow board
     r_board = await client.get(f"/api/projects/{project_id}/foreshadows/board")
@@ -93,7 +94,7 @@ async def test_onboarding_pipeline_full(client: AsyncClient):
     assert r_prev.status_code == 200
     prev = r_prev.json()
     assert prev["title"] == title
-    assert prev["chapter_count"] == 3
+    assert prev["chapter_count"] == 1
 
     r_dl_txt = await client.get(f"/api/projects/{project_id}/export/download?format=txt")
     assert r_dl_txt.status_code == 200

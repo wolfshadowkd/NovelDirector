@@ -766,8 +766,13 @@ async def finalize(
     - 把 Bible 文档确认与依赖边登记补齐，Provenance 页面才能回答「改 Bible
       会影响哪些章」。
     """
-    if not payload.get("plan"):
-        raise Conflict("缺少 Planning，不能完成开书", details={"project_id": project_id})
+    # 这里**不再**要求 `payload.plan`：那是建书期预排的三章细纲，已经下线。
+    # 局面卡属于导演台（第一章在第一次打开导演台时现场排，第二章起在上一章
+    # 结算后现场排），建书只负责把项目、Bible、Genesis 与契约入库。
+    payload = {
+        **payload,
+        "plan": payload.get("plan") or {"volume_title": "第一卷：开篇", "chapters": []},
+    }
 
     bible = await documents.current_bible(session, project_id)
     if not bible:

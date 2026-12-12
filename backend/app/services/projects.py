@@ -1061,7 +1061,8 @@ async def get_plan(session: AsyncSession, project_id: str) -> dict[str, Any]:
         session,
         """
         SELECT id, parent_id, level, ref_no, title, status, progress,
-               structural_completion, promised_payoff, hook_type
+               structural_completion, promised_payoff, hook_type,
+               start_chapter, end_chapter, completion_detail
         FROM goals WHERE project_id = :pid ORDER BY level, ref_no
         """,
         pid=project_id,
@@ -1691,11 +1692,13 @@ async def create_project(
             """
             INSERT INTO goals
                 (project_id, parent_id, level, ref_no, title, description,
-                 must_happen, promised_payoff, structural_completion, status, plan_version_id)
+                 must_happen, promised_payoff, structural_completion, status,
+                 plan_version_id, start_chapter)
             VALUES
                 (:pid, :parent, 'volume', 1, '第一卷：停摆的钟',
                  '林昭第一次登上钟楼，确认时间正在重复。',
-                 CAST(:must AS JSONB), '第十三声钟在没有钟摆的情况下响起。', 0, 'active', :plan)
+                 CAST(:must AS JSONB), '第十三声钟在没有钟摆的情况下响起。', 0, 'active',
+                 :plan, 1)
             RETURNING id
             """,
             pid=project_id,

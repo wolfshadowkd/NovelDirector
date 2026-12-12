@@ -1,99 +1,118 @@
-"""卷结构与第一卷章节骨架（Volume Plan v1）。
+"""卷级升级阶梯（Volume Ladder v2）。
 
-为什么需要它：架构（Architecture）只到「全书 + 单元剧情弧」，蓝图（Arc Blueprint）
-只到「第 1 单元的前 3 章」。两者之间缺一层——**全书共几卷、每卷要干什么、
-第一卷剩下的章怎么排**。没有这一层，导演台每一回合都只能看见眼前这一章，
-写下去就容易漂；作者也没法回答「第 12 章大概在哪」。
+为什么需要它：架构只到「全书 + 1 条当前幕 + 3~4 条升级层级」，蓝图只到「当前
+这一幕的下一章」。中间缺一层——**全书分几阶、每阶换到什么舞台、什么状态算走完
+这一阶**。没有这一层，导演台每一回合只能看见眼前这一章，80 万字长篇容易变成
+「在一个地图里无限打地鼠」，作者也没法回答「现在大概走到全书哪个阶段」。
 
-这一层刻意只给方向，不给情节：
-- 卷：目标 / 核心冲突 / 包含哪些弧 / 收束时的世界状态；
-- 章：一句话目标 + 核心冲突 + 属于哪个弧。
-具体场景、对峙走位、台词仍归导演台，这里越界就会把导演台变成抄写员。
+## v2 与 v1 的区别：卷不再是「装弧的盒子」
+
+v1 要求模型在建书期就把「每卷包含 arc_01~arc_04」「第 1-30 章」写死，并且预排
+第一卷 6~12 章的章节骨架。实测的后果不是注水，是**假的确定性**：这三个字段没有
+任何运行时逻辑读取（导演台按章现场排），作者却以为自己有一份排到第 30 章的计划。
+
+v2 把它们全部删掉，只留四个战略字段 + 一个软预算：
+
+- 卷是**容器**，不是清单。装哪些幕、多少章，等这一卷真的写完才知道；
+- 幕（`story_arcs`）由架构给阶梯、由导演台在幕间抬上来，卷不预分配；
+- `chapter_range` 这类章号一律不写：封卷那一刻的 `chapters` 实际范围才是事实。
+
+## 只给方向，不给情节
+
+`arena` / `goal` / `central_conflict` / `exit_criteria` 都停在「这一阶要什么局面」。
+具体场景、对峙、台词归导演台；这里一旦开始写情节，导演台就退化成抄写员。
 """
 
 from __future__ import annotations
 
-from typing import Any
-
 from pydantic import BaseModel, Field, model_validator
 
 
+class VolumeBudget(BaseModel):
+    """一卷的软章数预算。
+
+    只用来调节奏：低于 `min_chapters` 时即使毕业条件满足也先补一个收束幕，
+    逼近 `max_chapters` 时把下一幕强制定性为卷末总爆发。**不是**章号区间，
+    也不进任何硬闸门——真正封卷只看毕业条件。
+    """
+
+    min_chapters: int = Field(default=20, ge=5, le=200)
+    max_chapters: int = Field(default=60, ge=10, le=400)
+
+    @model_validator(mode="after")
+    def validate_order(self) -> "VolumeBudget":
+        if self.min_chapters >= self.max_chapters:
+            raise ValueError(
+                f"章数预算 min({self.min_chapters}) 必须小于 max({self.max_chapters})"
+            )
+        return self
+
+    @property
+    def climax_threshold(self) -> int:
+        """到这一章还没毕业，就该把下一幕写成卷末总爆发（75% 处）。"""
+        return max(self.min_chapters, int(round(self.max_chapters * 0.75)))
+
+
 class VolumePlanItem(BaseModel):
-    """一卷。"""
+    """一阶（准卷）。四个战略字段 + 一个软预算，没有幕清单、没有章号。"""
 
     volume_no: int = Field(ge=1, le=20)
+    #: 工作卷名。封卷时可按真实剧情改成正式卷名。
     title: str = Field(min_length=2, max_length=60)
-    #: 这一卷要让故事走到哪里（战略目标，不是情节清单）。
+    #: 舞台与焦点：这一阶在哪打、主要对手/势力是谁。换地图就是换这一项。
+    arena: str = Field(default="", max_length=200)
+    #: 这一阶要把故事推到哪（战略目标，不是情节清单）。
     goal: str = Field(min_length=4, max_length=300)
-    #: 这一卷最主要的对抗张力，一句话。
+    #: 这一阶最主要的对抗张力，一句话。
     central_conflict: str = Field(min_length=4, max_length=300)
-    #: 本卷包含的单元剧情弧，必须引用 Architecture.story_arcs.arc_id。
-    arc_ids: list[str] = Field(default_factory=list)
-    #: 章节区间，写成 "1-30" 这种形式，供前端展示与后续校验。
-    chapter_range: str = ""
-    #: 本卷结束时世界/主角必须发生的变化。下一卷的起点就是它。
+    #: 毕业条件：**状态级**，满足即封卷。写「什么状态算走完」，不写章号、不写情节。
+    exit_criteria: list[str] = Field(default_factory=list)
+    #: 封卷后世界/主角必须变成什么样。下一阶的起点就是它。
     exit_state: str = Field(default="", max_length=300)
-
-
-class ChapterStub(BaseModel):
-    """第一卷里「还没细纲」的章节骨架。一句话，不写场景。"""
-
-    chapter_no: int = Field(ge=1)
-    title: str = Field(min_length=1, max_length=60)
-    goal: str = Field(min_length=2, max_length=200)
-    #: 这一章的主要阻力，用于导演台选牌时对齐。
-    conflict: str = Field(default="", max_length=200)
-    #: 属于哪个弧（可为空：过渡章可以不属于任何单元）。
-    arc_id: str = ""
+    #: 软章数预算，只调节奏。
+    soft_chapter_budget: VolumeBudget = Field(default_factory=VolumeBudget)
 
 
 class VolumePlanDocument(BaseModel):
-    schema_version: str = "1.0"
+    schema_version: str = "2.0"
     volumes: list[VolumePlanItem] = Field(default_factory=list)
-    volume_one_chapters: list[ChapterStub] = Field(default_factory=list)
-    #: 作者需要知道的设计取舍（例如「第二卷故意放缓，为第三卷的反转蓄力」）。
+    #: 作者需要知道的设计取舍（例如「第二阶故意放缓，为第三阶的反转蓄力」）。
     notes: str = ""
 
     @model_validator(mode="after")
     def validate_shape(self) -> "VolumePlanDocument":
         if not self.volumes:
-            raise ValueError("至少需要一卷")
+            raise ValueError("至少需要一阶")
         if len(self.volumes) > 12:
-            raise ValueError(f"卷数 {len(self.volumes)} 超过上限 12")
+            raise ValueError(f"阶数 {len(self.volumes)} 超过上限 12")
         numbers = [v.volume_no for v in self.volumes]
         if numbers != list(range(1, len(numbers) + 1)):
-            raise ValueError(f"卷号必须从 1 连续递增，当前为 {numbers}")
-
-        seen: dict[str, int] = {}
-        for vol in self.volumes:
-            for arc_id in vol.arc_ids:
-                if arc_id in seen:
-                    raise ValueError(
-                        f"弧 {arc_id} 同时出现在第 {seen[arc_id]} 卷与第 {vol.volume_no} 卷"
-                    )
-                seen[arc_id] = vol.volume_no
-
-        if self.volume_one_chapters:
-            chapters = [c.chapter_no for c in self.volume_one_chapters]
-            if chapters != sorted(set(chapters)):
-                raise ValueError(f"章节骨架的章号必须严格递增且不重复，当前为 {chapters}")
+            raise ValueError(f"阶号必须从 1 连续递增，当前为 {numbers}")
         return self
 
 
-def arc_ids_of(architecture: Any) -> set[str]:
-    """架构里所有合法的 arc_id。校验与兜底都要用。"""
-    arcs = []
-    if isinstance(architecture, dict):
-        arcs = architecture.get("story_arcs") or []
-    else:
-        arcs = getattr(architecture, "story_arcs", None) or []
-    ids: set[str] = set()
-    for arc in arcs:
-        if isinstance(arc, dict):
-            if arc.get("arc_id"):
-                ids.add(str(arc["arc_id"]))
-        else:
-            arc_id = getattr(arc, "arc_id", None)
-            if arc_id:
-                ids.add(str(arc_id))
-    return ids
+def ladder_rows(document: VolumePlanDocument) -> list[dict[str, object]]:
+    """把文档摊平成写进 `projects.volume_ladder` 的阶梯。
+
+    阶梯是**设计**，`goals(level='volume')` 是**运行时事实**：建书只物化第一阶，
+    之后每封一卷才从阶梯里抬下一阶。两者分开存，是为了让「作者改了阶梯」不会
+    回头篡改已经封好的卷。
+    """
+    rows: list[dict[str, object]] = []
+    for item in document.volumes:
+        rows.append(
+            {
+                "volume_no": item.volume_no,
+                "title": item.title,
+                "arena": item.arena,
+                "goal": item.goal,
+                "central_conflict": item.central_conflict,
+                "exit_criteria": list(item.exit_criteria),
+                "exit_state": item.exit_state,
+                "soft_chapter_budget": {
+                    "min_chapters": item.soft_chapter_budget.min_chapters,
+                    "max_chapters": item.soft_chapter_budget.max_chapters,
+                },
+            }
+        )
+    return rows

@@ -22,6 +22,7 @@ from app.core.errors import Conflict, HardValidationFailed
 from app.db.session import fetch_all, fetch_one
 from app.schemas.contracts import NextVolumeRequest
 from app.services import craft
+from app.services import volume_state as volume_state_service
 from app.services.analytics import record_event
 from app.services.common import json_dumps, transaction
 
@@ -31,21 +32,13 @@ FINALIZED_CHAPTER_STATES = {"finalized", "published"}
 async def _volume_state(
     session: AsyncSession, project_id: str
 ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
-    volumes = await fetch_all(
-        session,
-        """
-        SELECT g.id, g.ref_no, g.title, g.status,
-               count(c.id) AS chapters,
-               count(c.id) FILTER (WHERE c.status IN ('finalized', 'published')) AS finalized
-        FROM goals g
-        LEFT JOIN goals cg ON cg.parent_id = g.id AND cg.level = 'chapter'
-        LEFT JOIN chapters c ON c.goal_id = cg.id
-        WHERE g.project_id = :pid AND g.level = 'volume'
-        GROUP BY g.id
-        ORDER BY g.ref_no
-        """,
-        pid=project_id,
-    )
+    """已物化的卷 + 全书目标。
+
+    卷的查询走 `volume_state.list_volumes`，不在这里再写一份 SQL：那份 SQL 同时
+    被导演台续排、封卷、终稿对账用着，两处各写一遍必然有一处忘了加
+    `start_chapter`（旧实现就是这样丢了章号范围）。
+    """
+    volumes = await volume_state_service.list_volumes(session, project_id)
     book = await fetch_one(
         session,
         "SELECT id, title FROM goals WHERE project_id = :pid AND level = 'book' "
@@ -125,7 +118,14 @@ async def plan_next_volume(
             )
 
         if volumes:
-            last = volumes[-1]
+            # 门禁只看**当前活跃卷**，不看 ref_no 最大的那一卷。
+            #
+            # 旧实现取 `volumes[-1]`：建书时把 4 个卷壳全插了，最后一卷 0 章，
+            # `complete` 恒为 False，于是「滚动开卷」在任何多卷项目上永远 409。
+            # 现在建书只物化第一阶、封卷才抬下一阶，最后一卷就是正在写的那一卷。
+            last = next(
+                (v for v in volumes if v.get("status") == "active"), volumes[-1]
+            )
             chapters = int(last.get("chapters") or 0)
             finalized = int(last.get("finalized") or 0)
             complete = chapters > 0 and finalized == chapters
@@ -206,6 +206,29 @@ async def plan_next_volume(
         )
         plan_version_id = str(plan["id"])
 
+        # 同一时刻只能有一卷 active：手工开新卷等于把上一卷封口。
+        # 不封的话，`next_chapter` 取「第一个 active 卷」会永远取到旧的那一卷。
+        active_volume = next((v for v in volumes if v.get("status") == "active"), None)
+        if active_volume is not None:
+            last_chapter = await fetch_one(
+                session,
+                "SELECT COALESCE(MAX(c.chapter_no), 0) AS n FROM chapters c "
+                "JOIN goals g ON g.id = c.goal_id WHERE g.parent_id = :gid",
+                gid=active_volume["id"],
+            )
+            await session.execute(
+                text(
+                    "UPDATE goals SET status = 'achieved', end_chapter = :end, "
+                    "progress = 100, structural_completion = 1, updated_at = now() "
+                    "WHERE project_id = :pid AND id = :gid"
+                ),
+                {
+                    "pid": project_id,
+                    "gid": active_volume["id"],
+                    "end": int((last_chapter or {}).get("n") or 0) or None,
+                },
+            )
+
         next_volume_no = int((volumes[-1].get("ref_no") if volumes else 0) or 0) + 1
         volume = await fetch_one(
             session,
@@ -213,9 +236,9 @@ async def plan_next_volume(
             INSERT INTO goals
                 (project_id, parent_id, level, ref_no, title, description, status,
                  progress, structural_completion, promised_payoff, hook_type,
-                 plan_version_id)
+                 plan_version_id, start_chapter)
             VALUES (:pid, :parent, 'volume', :ref, :title, :description, 'active',
-                    0.02, 0.02, :payoff, 'milestone', :plan)
+                    0.02, 0.02, :payoff, 'milestone', :plan, :start)
             RETURNING *
             """,
             pid=project_id,
@@ -225,6 +248,7 @@ async def plan_next_volume(
             description=payload.goal,
             payoff=payload.goal,
             plan=plan_version_id,
+            start=None,
         )
 
         chapter_row = await fetch_one(
@@ -233,6 +257,14 @@ async def plan_next_volume(
             pid=project_id,
         )
         next_chapter_no = int(chapter_row["n"]) + 1
+        # 开卷那一刻才写 start_chapter：它是事实，不是计划。
+        await session.execute(
+            text(
+                "UPDATE goals SET start_chapter = :start, updated_at = now() "
+                "WHERE project_id = :pid AND id = :gid"
+            ),
+            {"pid": project_id, "gid": volume["id"], "start": next_chapter_no},
+        )
         # 新卷沿用上一章的篇幅档位（FR-ONB-08）：同一本书不该因为开新卷而
         # 悄悄换掉字数区间，那会让校审硬校验突然全红。
         preset_row = await fetch_one(

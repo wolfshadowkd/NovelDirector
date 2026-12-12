@@ -8,6 +8,7 @@ import type {
   ChapterGateDetail,
   ForeshadowState,
   NarrativeArc,
+  PointerAdvance,
   PressurePack,
   StateView,
   WorkingStateResponse,
@@ -58,6 +59,40 @@ type FailedCheck = {
   evidence?: string;
   fix?: string;
 };
+
+/**
+ * 指针推进的人话。
+ *
+ * 这一段是「书架上的卷名为什么会自己变」的唯一解释。三件事可以同时发生：
+ * 封了上一卷、抬了下一卷、换了一幕——所以用数组拼，不要写成 if/else 链。
+ * 提前毕业（`graduation_pending`）单独说：它不是自动动作，是等作者拍板。
+ */
+function describePointerAdvance(advance?: PointerAdvance | null): string {
+  if (!advance) return "";
+  const lines: string[] = [];
+  if (advance.volume_closed) {
+    lines.push(
+      `📕 第 ${advance.volume_closed.ref_no} 卷《${advance.volume_closed.title}》已满足毕业条件，封卷于第 ${advance.chapter_no} 章。`,
+    );
+  }
+  if (advance.next_volume) {
+    lines.push(
+      `📗 已抬上第 ${advance.next_volume.ref_no} 卷《${advance.next_volume.title}》，从第 ${advance.next_volume.start_chapter ?? advance.chapter_no + 1} 章起算。`,
+    );
+  }
+  if (advance.arc_advanced) {
+    lines.push(
+      `🎬 换幕：现在演的是《${advance.arc_advanced.arc_name}》——${advance.arc_advanced.arc_goal}`,
+    );
+  }
+  if (advance.graduation_pending) {
+    lines.push("⚠️ 本卷毕业条件已经满足，但章数还没到预算下限，先不自动封卷。想现在收尾可在书架封卷。");
+  }
+  if (advance.climax_due) {
+    lines.push("⏳ 本卷章数已到预算的 75%，毕业条件还没满足——接下来这一幕该往卷末总爆发收了。");
+  }
+  return lines.join("\n");
+}
 
 /**
  * 把 `failed_checks` 归一化成对象数组。
@@ -870,13 +905,15 @@ export function DirectorDesk({
       // 建书只排当前章：下一章由这次结算续排。排不出来要说出来——
       // 静默「没有下一章」会让作者以为写完就卡死了。
       const next = commCtx.next_chapter;
-      setLocalNotice(
-        next && next.created && next.chapter_no
-          ? `✅ 本章已定稿入库，并已按实际发生的事排出第 ${next.chapter_no} 章《${next.title ?? ""}》。`
-          : next && next.error
-            ? `✅ 本章已定稿入库，但下一章没排出来：${next.error}`
-            : "✅ 本章终稿状态已对账并提交！已封印 Canon 快照，成功推进跨章起跑线。",
-      );
+      // 卷/幕指针动了就要说出来。封卷、换幕都是「作者的书往前挪了一格」，
+      // 只在后台悄悄改库的话，书架上的卷名和导演台的幕名会自己变，没人解释。
+      const moved = describePointerAdvance(commCtx.pointer_advance);
+      const base = next && next.created && next.chapter_no
+        ? `✅ 本章已定稿入库，并已按实际发生的事排出第 ${next.chapter_no} 章《${next.title ?? ""}》。`
+        : next && next.error
+          ? `✅ 本章已定稿入库，但下一章没排出来：${next.error}`
+          : "✅ 本章终稿状态已对账并提交！已封印 Canon 快照，成功推进跨章起跑线。";
+      setLocalNotice(moved ? `${base}\n${moved}` : base);
       onChanged();
     } catch (err) {
       const msg = errorText(err);

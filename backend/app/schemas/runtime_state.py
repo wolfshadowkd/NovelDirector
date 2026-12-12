@@ -189,6 +189,18 @@ class EmergentNamedEntity(BaseModel):
     brief_description: str
 
 
+class ArcExitVerdict(BaseModel):
+    """这一幕的退出条件在本章是否达成。
+
+    对账模型已经在读整章正文，让它顺手回答这一句是零额外成本；再单独发一次
+    调用既慢，又会出现两个模型对同一件事各说一套。
+    """
+
+    met: bool = False
+    #: 哪一条条件成立了、由正文里什么支撑——给作者回看，也写进幕的 `exit_evidence`。
+    evidence: str = ""
+
+
 class ChapterReconciliationOutput(BaseModel):
     confirmed_final_location_name: str
     character_reconciliations: list[CharReconciliation]
@@ -199,4 +211,8 @@ class ChapterReconciliationOutput(BaseModel):
     unfulfilled_or_dropped_notes: list[str] = Field(default_factory=list)
     chapter_ending_physical_anchor: str = Field(max_length=120)
     chapter_canon_summary: str = Field(max_length=350)
+    #: 幕 / 卷的指针推进判定。默认「未达成」——拿不准时不推进，宁可让作者手动改。
+    arc_exit: ArcExitVerdict = Field(default_factory=ArcExitVerdict)
+    volume_graduated: bool = False
+    volume_evidence: str = ""
 

@@ -1213,33 +1213,99 @@ export interface OnboardingBibleResult {
   world_rules: { rule_type: string; description: string }[];
 }
 
-/** 一卷。战略层，不含情节。 */
+/** 一卷的软章数预算。只调节奏，不是章号区间，也不进任何硬闸门。 */
+export interface VolumeBudget {
+  min_chapters: number;
+  max_chapters: number;
+}
+
+/**
+ * 一阶（准卷）。战略层，不含情节、不含幕清单、不含章号。
+ *
+ * v1 里的 `arc_ids` / `chapter_range` / `volume_one_chapters` 已经删掉：它们
+ * 没有任何运行时逻辑读取，只是让作者以为自己有一份排到第 30 章的计划。
+ * 「装哪些幕、多少章」是这一卷真的写完才知道的事。
+ */
 export interface VolumePlanItem {
   volume_no: number;
   title: string;
+  /** 舞台与焦点：这一阶在哪打、主要对手/势力是谁。换地图就是换这一项。 */
+  arena: string;
   goal: string;
   central_conflict: string;
-  /** 本卷包含的单元剧情弧，引用 Architecture.story_arcs.arc_id。 */
-  arc_ids: string[];
-  chapter_range: string;
-  /** 本卷结束时世界/主角必须发生的变化，下一卷的起点。 */
+  /** 毕业条件：状态级，满足即封卷。写「什么状态算走完」，不写章号。 */
+  exit_criteria: string[];
+  /** 封卷后世界/主角必须变成什么样，下一阶的起点就是它。 */
   exit_state: string;
-}
-
-/** 第一卷里「还没有细纲」的章节骨架：一句话目标 + 阻力。 */
-export interface ChapterStub {
-  chapter_no: number;
-  title: string;
-  goal: string;
-  conflict: string;
-  arc_id: string;
+  soft_chapter_budget: VolumeBudget;
 }
 
 export interface VolumePlanDocument {
   schema_version: string;
   volumes: VolumePlanItem[];
-  volume_one_chapters: ChapterStub[];
   notes: string;
+}
+
+/** `projects.volume_ladder` 里的一阶：设计，与 `goals(level='volume')` 的事实分开存。 */
+export type VolumeLadderRow = VolumePlanItem;
+
+/** 已物化的卷（运行时事实）。章号范围是开卷/封卷那一刻写下的，不是预排的。 */
+export interface RuntimeVolume {
+  id: string;
+  ref_no: number;
+  title: string;
+  description: string;
+  status: "pending" | "active" | "achieved" | "failed" | "abandoned";
+  start_chapter: number | null;
+  end_chapter: number | null;
+  chapters: number;
+  finalized: number;
+  completion_detail: {
+    arena?: string;
+    central_conflict?: string;
+    exit_criteria?: string[];
+    soft_chapter_budget?: VolumeBudget;
+    closed_at_chapter?: number;
+    close_summary?: string;
+    close_evidence?: string;
+    graduation_met_at_chapter?: number;
+    graduation_evidence?: string;
+    source?: string;
+  } | null;
+}
+
+export interface VolumesView {
+  active_volume: RuntimeVolume | null;
+  volumes: RuntimeVolume[];
+  ladder: VolumeLadderRow[];
+  remaining_tiers: number;
+}
+
+/**
+ * 一章定稿后指针动到哪了。
+ *
+ * `volume_closed` / `next_volume` 是封卷的进出两端，`arc_advanced` 是抬上来的
+ * 下一幕。三者可以同时为 null（本章什么都没走完），也可以同时有值（同一章既
+ * 结束一幕又封了一卷）——后者是「先封卷再换幕」，不会留下一个开了一章就结束的空幕。
+ */
+export interface PointerAdvance {
+  chapter_no: number;
+  volume_closed: Pick<RuntimeVolume, "id" | "ref_no" | "title" | "start_chapter"> | null;
+  next_volume: Pick<RuntimeVolume, "id" | "ref_no" | "title" | "start_chapter"> | null;
+  arc_advanced: {
+    arc_id: string;
+    arc_name: string;
+    order_hint: number;
+    arc_goal: string;
+    started_at_chapter: number | null;
+  } | null;
+  /** 毕业条件满足了但这一卷还太短：不自动封卷，等作者决定要不要提前收。 */
+  graduation_pending: boolean;
+  /**
+   * 章数已到本卷预算的 75% 而毕业条件还没满足。
+   * 只是提醒「该收尾了」，指针层不会替作者改情节。
+   */
+  climax_due: boolean;
 }
 
 /** 局面卡上的一个物理要素（无先后顺序）。 */
@@ -3682,6 +3748,11 @@ export interface ChapterExecutionContextView {  project_id: string;
     title?: string;
     error?: string;
   } | null;
+  /**
+   * 本章定稿后移动的卷/幕指针。`null` = 这一步没跑（旧链路或异常），
+   * 不是「什么都没动」——两个都要能在界面上区分开。
+   */
+  pointer_advance?: PointerAdvance | null;
   /** `needs_human`：闸门两轮不过，等作者重出或人工放行 */
   status: "in_progress" | "turns_completed" | "reviewed" | "finalized" | "needs_human";
   review_result?: ChapterReviewOutputV3 | null;

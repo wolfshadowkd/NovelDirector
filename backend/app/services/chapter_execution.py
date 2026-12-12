@@ -135,6 +135,7 @@ async def _load_chapter_and_blueprint(
     session: AsyncSession,
     project_id: str,
     chapter_id: str,
+    user_id: str | None = None,
 ) -> tuple[dict[str, Any], ChapterBlueprint]:
     """加载章节基本信息及对应的 ChapterBlueprint。"""
     chapter = await fetch_one(
@@ -165,79 +166,85 @@ async def _load_chapter_and_blueprint(
         pid=project_id,
     )
 
+    snapshot: dict[str, Any] = {}
     if plan_row and plan_row.get("plan_snapshot"):
-        snapshot = plan_row["plan_snapshot"]
-        if isinstance(snapshot, str):
+        raw_snapshot = plan_row["plan_snapshot"]
+        if isinstance(raw_snapshot, str):
             import json
 
             try:
-                snapshot = json.loads(snapshot)
+                raw_snapshot = json.loads(raw_snapshot)
             except Exception:
-                snapshot = {}
-        chapters = snapshot.get("chapters", [])
-        for ch in chapters:
-            if ch.get("chapter_no") == ch_no:
-                try:
-                    # 尝试用 ChapterBlueprint 校验
-                    # 若缺少 waypoints 则补充默认
-                    wp_data = ch.get("waypoints") or []
-                    if len(wp_data) < 2:
-                        wp_data = [
-                            {
-                                "waypoint_id": f"wp_{ch_no}_1",
-                                "order": 1,
-                                "objective": ch.get("goal_text") or "破局与开场试探",
-                            },
-                            {
-                                "waypoint_id": f"wp_{ch_no}_2",
-                                "order": 2,
-                                "objective": ch.get("conflict") or "核心交锋与阻碍升级",
-                            },
-                            {
-                                "waypoint_id": f"wp_{ch_no}_3",
-                                "order": 3,
-                                "objective": ch.get("hook_text") or "化解当前危机并抛出悬念",
-                            },
-                        ]
-                    hook_data = ch.get("exit_hook") or {
-                        "hook_type": "cliffhanger",
-                        "hook_target": ch.get("hook_text") or "章末悬念与下一章引力",
-                    }
-                    gravity_data = ch.get("gravity_pull") or {
-                        "advance_thread_ids": ["t1"],
-                    }
+                raw_snapshot = {}
+        if isinstance(raw_snapshot, dict):
+            snapshot = raw_snapshot
 
-                    return chapter_dict, ChapterBlueprint(
-                        chapter_no=ch_no,
-                        working_title=ch.get("working_title")
-                        or ch.get("title")
-                        or f"第{ch_no}章",
-                        chapter_goal=ch.get("chapter_goal")
-                        or ch.get("goal_text")
-                        or "推进本章核心目标",
-                        entry_premise=ch.get("entry_premise")
-                        or "承接上一幕状态，主角展开行动",
-                        active_conflict_and_pressure=ch.get("active_conflict_and_pressure")
-                        or ch.get("conflict")
-                        or "外部压力持续逼近",
-                        target_word_count=int(ch.get("target_word_count") or 2500),
-                        estimated_turns=int(ch.get("estimated_turns") or 3),
-                        involved_character_ids=ch.get("involved_character_ids") or [],
-                        waypoints=[ChapterWaypoint(**w) for w in wp_data],
-                        gravity_pull=GravityPull(**gravity_data),
-                        director_freedom_space=ch.get("director_freedom_space")
-                        or "主角应对的具体走位与临场策略抉择",
-                        exit_hook=ExitHookSpec(**hook_data),
-                        # L1 压力包必须原样带回来。生成蓝图时它是逐章产出的
-                        # （`_attach_chapter_pressure` 写进 `chapter.pressure`），
-                        # 这里漏传的后果不是"少显示一块"——`_chapter_pressure_for`
-                        # 直接返回 None，于是 `build_l2_block` 空转、Director 拿不到
-                        # 【本回合的牌】、`validate_matrix` 不跑、`record_pressure`
-                        # 不记账：整套 L1 对抗层静默失效，而 plan_snapshot 里数据好好的。
-                        pressure=ch.get("pressure"),
-                    )
-                except Exception as exc:
-                    logger.warning("解析计划中的 ChapterBlueprint 失败: %s，使用标准蓝图", exc)
+    card = next(
+        (ch for ch in (snapshot.get("chapters") or [])
+         if isinstance(ch, dict) and ch.get("chapter_no") == ch_no),
+        None,
+    )
+    if card is None:
+        # 快照里没有这一章的局面卡：现场排一张并写回，**不要**退化成兜底蓝图。
+        #
+        # 兜底蓝图是一份写死的通用结构（"探查线索 → 遭遇周旋 → 底牌突围"）。
+        # 局面卡不再在建书时预排，所以静默退化就等于让所有书的每一章都用同一副骨架，
+        # 而作者完全看不出哪里错了。宁可多花一次模型调用。
+        try:
+            from app.services.next_chapter import blueprint_for_chapter
+
+            card = await blueprint_for_chapter(
+                session,
+                project_id,
+                chapter_id,
+                chapter_no=ch_no,
+                user_id=user_id,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("blueprint: 第 %s 章补排局面卡失败，退回兜底蓝图：%s", ch_no, exc)
+            card = None
+
+    if card is not None:
+        ch = card
+        try:
+            # 局面卡要素缺省是正常状态（v4.0 只要求靶心与落脚点），不在这里补路标。
+            hook_data = ch.get("exit_hook") or {
+                "hook_type": "cliffhanger",
+                "hook_target": ch.get("hook_text") or "章末悬念与下一章引力",
+            }
+            gravity_data = ch.get("gravity_pull") or {"advance_thread_ids": ["t1"]}
+            word_window = ch.get("word_window")
+
+            return chapter_dict, ChapterBlueprint(
+                chapter_no=ch_no,
+                working_title=ch.get("working_title") or ch.get("title") or f"第{ch_no}章",
+                chapter_goal=ch.get("chapter_goal")
+                or ch.get("goal_text")
+                or "推进本章核心目标",
+                entry_premise=ch.get("entry_premise") or "承接上一幕状态，主角展开行动",
+                active_conflict_and_pressure=ch.get("active_conflict_and_pressure")
+                or ch.get("conflict")
+                or "外部压力持续逼近",
+                target_word_count=int(ch.get("target_word_count") or 2500),
+                estimated_turns=int(ch.get("estimated_turns") or 3),
+                word_window=WordWindow.model_validate(word_window) if isinstance(word_window, dict) else None,
+                scene_affordances=ch.get("scene_affordances") or [],
+                involved_character_ids=ch.get("involved_character_ids") or [],
+                waypoints=[ChapterWaypoint(**w) for w in (ch.get("waypoints") or [])],
+                gravity_pull=GravityPull(**gravity_data),
+                director_freedom_space=ch.get("director_freedom_space")
+                or "主角应对的具体走位与临场策略抉择",
+                exit_hook=ExitHookSpec(**hook_data),
+                # L1 压力包必须原样带回来。生成蓝图时它是逐章产出的
+                # （`_attach_chapter_pressure` 写进 `chapter.pressure`），
+                # 这里漏传的后果不是"少显示一块"——`_chapter_pressure_for`
+                # 直接返回 None，于是 `build_l2_block` 空转、Director 拿不到
+                # 【本回合的牌】、`validate_matrix` 不跑、`record_pressure`
+                # 不记账：整套 L1 对抗层静默失效，而 plan_snapshot 里数据好好的。
+                pressure=ch.get("pressure"),
+            )
+        except Exception as exc:
+            logger.warning("解析计划中的 ChapterBlueprint 失败: %s，使用标准蓝图", exc)
 
     # 兜底蓝图
     fallback_bp = ChapterBlueprint(
@@ -559,7 +566,7 @@ async def get_or_create_execution_context(
     ctx = _EXECUTION_STATE_CACHE.get(cache_key)
 
     chapter_dict, blueprint = await _load_chapter_and_blueprint(
-        session, project_id, chapter_id
+        session, project_id, chapter_id, user_id=user_id
     )
     # 章节所属的舞台。旧章节没有沙盒：`None` 时导演台退回按章节目标推演，
     # 而不是凭空给一份空的边界。
@@ -3675,6 +3682,20 @@ async def reconcile_and_commit_chapter(
         char_map[cid] = cs.name
 
     # 1. 运行 LLM ChapterStateCommitter
+    #
+    #    顺手把「这一幕走完了吗 / 这一卷毕业了吗」交给它判：它已经在读整章正文，
+    #    多回答两个布尔值是零额外成本。单独再发一次调用既慢，又会出现两个模型
+    #    对同一件事各说一套。判定结果只用来移动指针，不参与正文。
+    arc_block, volume_block = "", ""
+    try:
+        from app.services import volume_state as volume_state_service
+
+        arc_block, volume_block = await volume_state_service.committer_context(
+            session, project_id
+        )
+    except Exception as exc:  # noqa: BLE001 - 拿不到指针就不判，不影响对账
+        logger.warning("读取幕/卷指针失败（本次不做幕卷推进）：%s", exc)
+
     reconciliation = await run_chapter_state_committer(
         session=session,
         chapter_no=ctx["chapter_no"],
@@ -3685,6 +3706,8 @@ async def reconcile_and_commit_chapter(
         char_id_to_name_map=char_map,
         final_chapter_text=final_prose,
         user_id=user_id,
+        arc_block=arc_block,
+        volume_block=volume_block,
     )
 
     # 2. 寻找下一章蓝图
@@ -3844,8 +3867,6 @@ async def reconcile_and_commit_chapter(
         sandbox = ctx.get("sandbox")
         if sandbox is not None:
             try:
-                import asyncio as _asyncio
-
                 await sandbox_store.save_sandbox(session, sandbox)
                 await session.execute(
                     text(
@@ -3885,6 +3906,29 @@ async def reconcile_and_commit_chapter(
     #    用**刚刚提交的 Canon** 现场排——人还在哪、丢了什么、谁盯上了他，都在
     #    状态里。排不出来不阻断定稿（本章已经写完了），但要把原因写进视图，
     #    否则作者会以为「写完就没反应了」。
+    #
+    #    顺序很关键：**先移动幕/卷指针，再续排**。续排读的是 `current` 幕与
+    #    `active` 卷；先排后移，新章会挂在刚刚结束的那一幕上，整卷错位一章。
+    pointer_report: dict[str, Any] | None = None
+    if session is not None:
+        try:
+            from app.services import volume_state as volume_state_service
+
+            pointer_report = await volume_state_service.advance_after_chapter(
+                session,
+                project_id,
+                chapter_no=int(ctx["chapter_no"]),
+                arc_met=bool(reconciliation.arc_exit.met),
+                arc_evidence=reconciliation.arc_exit.evidence,
+                volume_graduated=bool(reconciliation.volume_graduated),
+                volume_evidence=reconciliation.volume_evidence,
+                summary=reconciliation.chapter_canon_summary,
+                user_id=user_id,
+            )
+        except Exception as exc:  # noqa: BLE001 - 指针推进失败不该把定稿拖回去
+            await session.rollback()
+            logger.warning("幕/卷指针推进失败（本章已定稿，下次续排会重试）：%s", exc)
+
     next_chapter: dict[str, Any] | None = None
     if session is not None:
         try:
@@ -3907,10 +3951,16 @@ async def reconcile_and_commit_chapter(
     view = await get_or_create_execution_context(
         session, project_id, chapter_id, user_id=user_id
     )
-    # 续排结果只是给页面看的附加信息：视图对象不认它时原样返回，不影响定稿。
-    if next_chapter is not None and hasattr(view, "model_copy"):
+    # 续排结果与指针推进结果只是给页面看的附加信息：视图对象不认它时原样返回，
+    # 不影响定稿。
+    updates: dict[str, Any] = {}
+    if next_chapter is not None:
+        updates["next_chapter"] = next_chapter
+    if pointer_report:
+        updates["pointer_advance"] = pointer_report
+    if updates and hasattr(view, "model_copy"):
         try:
-            return view.model_copy(update={"next_chapter": next_chapter})
+            return view.model_copy(update=updates)
         except Exception:  # noqa: BLE001
             logger.warning("next_chapter: 视图无法附加续排结果，已忽略")
     return view

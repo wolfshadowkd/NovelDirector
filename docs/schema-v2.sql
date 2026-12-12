@@ -122,6 +122,11 @@ CREATE TABLE projects (
     -- L1 本章压力包不进新表，存在 plan_versions.plan_snapshot.chapters[].pressure 里。
     pressure_canon          JSONB NOT NULL DEFAULT '{}'::jsonb,
     pressure_canon_version  INTEGER NOT NULL DEFAULT 0,
+    -- 全书卷级升级阶梯（设计）：每项 {volume_no, title, arena, goal, central_conflict,
+    -- exit_criteria[], exit_state, soft_chapter_budget{min_chapters,max_chapters}}。
+    -- 建书只把第一阶物化成 goals(level='volume')，之后每封一卷才抬下一阶。
+    -- 设计与事实分开存：作者改阶梯不会篡改已封的卷。
+    volume_ladder           JSONB NOT NULL DEFAULT '[]'::jsonb,
     total_words             INTEGER NOT NULL DEFAULT 0,
     status                  project_status NOT NULL DEFAULT 'planning',
     state_version           BIGINT NOT NULL DEFAULT 0,      -- 全局状态版本：只增不减，回滚也不回退（见 rollback_records）
@@ -468,6 +473,10 @@ CREATE TABLE goals (
     -- 结构完成度（仅推进阶段语义）: must_happen 覆盖 + 场景结构完整 + 钩子已规划。
     -- 正文的实际字数/情绪呈现不在此字段表达，归 review_reports。禁止混用。
     completion_detail     JSONB,                              -- 覆盖判定明细: 每条 must_happen 的匹配结果/证据/判定者（代码或 LLM+规则版本）
+    -- 卷的章号范围是**事后事实**，不是开书前预排的计划：开卷时写 start_chapter，
+    -- 封卷时写 end_chapter（由 app/services/volume_state.py 维护）。其他层级为 NULL。
+    start_chapter         INTEGER,
+    end_chapter           INTEGER,
     status                goal_status NOT NULL DEFAULT 'pending',
     created_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at            TIMESTAMPTZ NOT NULL DEFAULT now(),

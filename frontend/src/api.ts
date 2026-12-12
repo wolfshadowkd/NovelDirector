@@ -733,40 +733,16 @@ export const api = {
       { method: "POST", body: JSON.stringify(payload) },
     ),
 
-  generateStoryPlan: (payload: {
-    title: string;
-    genre_primary: string;
-    platform_id: string;
-    world_bible: unknown;
-    characters: unknown[];
-    /** FR-ONB-08: decides how many Beats each chapter gets. */
-    length_preset?: "compact" | "standard" | "rich";
-    /** FR-DIR-13: draft project whose author intent is injected into the plan. */
-    project_id?: string | null;
-    /**
-     * 第 5 步选定的开局。给了就把选中的方案压成规划约束
-     * （时间起点 / 读者第一幕 / 禁止提前揭露），否则细纲会按模型自己的直觉写，
-     * 和作者刚选的开局打架。
-     */
-    opening_conditions?: Record<string, unknown> | null;
-    /**
-     * 第 6 步已确认的 Genesis。给了就把初始状态压成规划约束
-     * （谁在哪、有什么、知道什么、哪些域还没初始化）——不喂给规划师，
-     * 前三章会写出「开局不存在的人」和「开局就有的装备」。
-     */
-    genesis?: Record<string, unknown> | null;
-    /**
-     * 第 7 步已确认的叙事架构。给了就把宏观结构压成规划约束
-     * （主线各自的目标与完成条件、必须回答的问题、尚未定的决定）——
-     * 不喂给规划师，细纲会自己发明一条主线，并把结局方向定下来。
-     */
-    architecture?: Record<string, unknown> | null;
-    contract?: Record<string, unknown> | null;
-  }) =>
-    request<import("./types").OnboardingPlanResult>("/api/onboarding/generate-plan", {
-      method: "POST",
-      body: JSON.stringify(payload),
-    }),
+  /** 打开「下一条要写的章」：没有章就现场排一张局面卡再建章。 */
+  openNextChapter: (projectId: string) =>
+    request<{
+      created: boolean;
+      chapter_id: string | null;
+      chapter_no: number | null;
+      source: string;
+      title?: string;
+      error?: string;
+    }>(`/api/projects/${projectId}/execution/open`, { method: "POST" }),
   /**
    * 卷结构与第一卷章节骨架。只吃已确认的架构与已有细纲——
    * 卷划分的依据必须是弧，而不是模型对创意的二次想象。

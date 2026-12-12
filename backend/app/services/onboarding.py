@@ -13,20 +13,17 @@ from app.db.session import fetch_all, fetch_one
 from app.schemas.contracts import (
     LegacyOnboardingBibleResponse,
     OnboardingCompleteRequest,
-    OnboardingPlanResponse,
 )
 from app.services import architecture as architecture_service
-from app.services import bible_store
+from app.services import bible_store, craft, length
 from app.services import contract as contract_service
 from app.services import contract_document as contract_document_service
-from app.services import craft, length
 from app.services import genesis as genesis_service
 from app.services import kernel as kernel_service
 from app.services import opening_conditions as opening_conditions_service
 from app.services import projects as project_service
 from app.services import runtime as runtime_service
 from app.services.character_roles import normalize_character_role
-from app.services.platform_rules import platform_writing_preference
 from app.services.common import (
     ambient_transaction,
     clip_text,
@@ -34,6 +31,7 @@ from app.services.common import (
     transaction,
 )
 from app.services.model_gateway import GatewayResponse, model_gateway
+from app.services.platform_rules import platform_writing_preference
 
 logger = logging.getLogger("noveldirector.onboarding")
 
@@ -602,276 +600,65 @@ async def generate_world_bible(
     )
 
 
-#: Beat 弧线模板。`length.beat_plan()` 给出每章该有几个 Beat，这里按数量
-#: 从弧线上等距取样，保证首拍是 setup、收尾是 cliffhanger，中间夹着反转与高潮。
-_BEAT_ARC: tuple[tuple[str, str], ...] = (
-    ("setup", "交代处境与代价，让读者立刻知道主角这一步要失去什么"),
-    ("dialogue", "与对手或同伴交涉，试探彼此底线"),
-    ("action", "对手先动手，压力升级，主角被逼到角落"),
-    ("reflection", "盘点手上的牌，确认这一步必须拿到的结果"),
-    ("twist", "底牌或金手指首次显形，局势第一次反转"),
-    ("action", "借新能力反击，兑现第一波爽点"),
-    ("dialogue", "把关键信息或人物关系摆上台面"),
-    ("climax", "本章最强冲突正面碰撞，胜负分明"),
-    ("reflection", "代价与隐患浮现，主角重新校准目标"),
-    ("action", "追击或收尾，把战果落实成可见的利益"),
-    ("climax", "余波中的第二次交锋，压住反扑"),
-    ("cliffhanger", "钩子落地，更大的威胁或秘密探出头"),
-)
+def _volume_goal_rows(
+    payload: Any, plan_data: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """建书时要写进 `projects.volume_ladder` 的全书阶梯。
 
-#: 黄金前三章的手写模板。既当 Planner prompt 的结构样例，也当模型不可用时的
-#: 兜底大纲 —— 两条路径共用一份数据，就不会出现「样例 3 拍、兜底 4 拍」的漂移。
-_PLAN_CHAPTERS: tuple[dict[str, Any], ...] = (
-    {
-        "chapter_no": 1,
-        "title": "第1章：生死契与生锈的剑",
-        "title_hint": "第1章标题（紧扣危机与金手指）",
-        "goal_text": "在执法堂逼迫签下死契前寻得生路",
-        "conflict": "赵寒爪牙索要保护费并欲将主角推入矿坑当替死鬼",
-        "hook_text": "掌心突然泛起金芒，眼前的生锈铁剑浮现出一行逆天词条……",
-        "location_name": "青云宗黑石矿坊",
-        "scene_goal": "扛住威压，等待变数",
-        "scene_conflict": "执法堂恶仆逼近",
-        "scene_summary": "主角被逼到矿脉死角，绝境中觉醒金手指",
-        "moments": (
-            ("setup", "矿坊恶劣环境，主角咳血面临被献祭"),
-            ("action", "恶仆狞笑着拔刀，主角命悬一线"),
-            ("twist", "掌心金光骤现，万物解析洞穿恶仆致命破绽"),
-            ("cliffhanger", "解析出恶仆背后另有主使，主角决定顺这条线查下去"),
-        ),
-    },
-    {
-        "chapter_no": 2,
-        "title": "第2章：逆转词条，第一桶金",
-        "title_hint": "第2章标题（验证能力、拿到第一批资源）",
-        "goal_text": "解析废料，完成初次修为跃迁",
-        "conflict": "体魄虚弱，必须在三日内凑齐开脉丹",
-        "hook_text": "暗市掌柜看着手中的绝品灵符，眼神骤变：'小兄弟，这究竟出自哪位大师之手？'",
-        "location_name": "废弃柴房",
-        "scene_goal": "闭关重铸",
-        "scene_conflict": "时间紧迫，门外盘查不断",
-        "scene_summary": "主角用废铁残渣重铸出无暇灵刃，实力大涨",
-        "moments": (
-            ("dialogue", "外部盘查，主角暗中掩饰"),
-            ("action", "灵能入体，经脉轰鸣连开两窍"),
-            ("reflection", "经脉隐患浮现，主角确认必须先弄到开脉丹"),
-            ("cliffhanger", "暗市掌柜看出灵符来历，态度骤变"),
-        ),
-    },
-    {
-        "chapter_no": 3,
-        "title": "第3章：当众掌掴，全场死寂！",
-        "title_hint": "第3章标题（公开打脸，兑现爽点）",
-        "goal_text": "在坊市公开立威，彻底打掉爪牙",
-        "conflict": "恶仆再次带着人马堵门，试图霸占主角摊位",
-        "hook_text": "人群外，一道身披月白斗篷的清冷倩影悄然停下脚步……",
-        "location_name": "青云宗外门坊市街口",
-        "scene_goal": "雷霆反击，震慑宵小",
-        "scene_conflict": "恶仆嚣张跋扈拔刀相向",
-        "scene_summary": "主角空手入白刃，一巴掌抽碎恶仆满嘴牙，展现绝对实力",
-        "moments": (
-            ("setup", "坊市围满看热闹的杂役与外门弟子"),
-            ("action", "主角正面迎击，压住场面"),
-            ("climax", "主角残影掠出，一招制敌干脆利落"),
-            ("cliffhanger", "打掉走狗，引来更强执事的暗中窥探"),
-        ),
-    },
-)
+    作者在规划阶段定过 `volume_plan` 就逐阶写；没定过就退回老行为（一阶）。
+    两种输入都归一成同一个形状，后面的 INSERT 不必分支——分支写两遍 SQL 是
+    这类「兼容旧草稿」需求最容易出错的地方。
 
+    注意这里返回的是**阶梯**，不是卷行：建书只物化第一阶（见 `build_book`），
+    之后每封一卷才从阶梯里抬下一阶。把 4 个卷壳全插进 `goals` 会让「上一卷写完
+    了吗」永远看最后一卷（0 章），滚动开卷直接死锁。
+    """
+    raw = getattr(payload, "volume_plan", None) or {}
+    volumes = raw.get("volumes") if isinstance(raw, dict) else None
 
-#: 非阶梯题材（末世/时间循环/悬疑/都市/言情…）的前三章模板。结构与
-#: `_PLAN_CHAPTERS` 完全一致，只是内容换成本题材的处境——它既当 Planner 的
-#: 结构样例，也当兜底大纲，所以不能带任何修仙名词。
-_PLAN_CHAPTERS_NEUTRAL: tuple[dict[str, Any], ...] = (
-    {
-        "chapter_no": 1,
-        "title": "第1章：第一百次死亡",
-        "title_hint": "第1章标题（紧扣危机与金手指首次显形）",
-        "goal_text": "在封锁线合拢前活到天亮",
-        "conflict": "好友为掩护主角被拖走，主角只剩一次机会",
-        "hook_text": "表盘指针逆跳，眼前的废墟开始倒退——他回到了三分钟前。",
-        "location_name": "城郊便利店废墟",
-        "scene_goal": "活下去，弄清手里这块表是什么",
-        "scene_conflict": "围拢过来的东西越来越多，出口被堵死",
-        "scene_summary": "主角在绝境中触发回溯，第一次看见时间倒流",
-        "moments": (
-            ("setup", "断电的便利店，主角与好友清点仅剩的补给"),
-            ("action", "成群的东西撞碎玻璃，退路被截断"),
-            ("twist", "表盘逆转，世界倒退三分钟，主角保留了记忆"),
-            ("cliffhanger", "他冲出去救人，却发现好友的位置变了"),
-        ),
-    },
-    {
-        "chapter_no": 2,
-        "title": "第2章：读档的代价",
-        "title_hint": "第2章标题（验证规则、付出代价）",
-        "goal_text": "摸清回溯的触发条件与代价",
-        "conflict": "每次回溯都在消耗精神，第二次开始出现幻觉",
-        "hook_text": "第三次回溯后，他看见另一个自己站在街角，正冷冷地看着他。",
-        "location_name": "地下车库临时据点",
-        "scene_goal": "用有限次数把规则试出来",
-        "scene_conflict": "精神濒临崩溃，判断开始失真",
-        "scene_summary": "主角反复小范围回溯做实验，代价逐渐显形",
-        "moments": (
-            ("dialogue", "与据点里的幸存者交换情报，隐瞒自己的能力"),
-            ("action", "两次短距回溯，救下不该死的人"),
-            ("reflection", "记录代价：幻听、手抖、记忆出现空洞"),
-            ("cliffhanger", "幻觉里的「另一个自己」开口说了话"),
-        ),
-    },
-    {
-        "chapter_no": 3,
-        "title": "第3章：救不回来的人",
-        "title_hint": "第3章标题（第一次兑现与第一次失败）",
-        "goal_text": "把好友从封锁区带出来",
-        "conflict": "换遍所有路线，好友都会在同一时刻死亡",
-        "hook_text": "好友咽气前说了一句他从没听过的话：「你已经试过十七次了。」",
-        "location_name": "封锁线检查站",
-        "scene_goal": "强行突破，抢在「既定时刻」之前",
-        "scene_conflict": "武装岗哨与尸群同时压上来",
-        "scene_summary": "主角倾尽代价完成一次成功突围，却仍救不回那个人",
-        "moments": (
-            ("setup", "检查站的探照灯扫过，倒计时开始"),
-            ("action", "主角带队强冲，付出第一个人手"),
-            ("climax", "他抱着好友冲过封锁线，对方却已无呼吸"),
-            ("cliffhanger", "好友临终那句话，说明有人一直在数他的次数"),
-        ),
-    },
-)
+    rows: list[dict[str, Any]] = []
+    for idx, vol in enumerate(volumes or [], start=1):
+        if not isinstance(vol, dict):
+            continue
+        title = str(vol.get("title") or "").strip() or f"第 {idx} 卷"
+        goal = str(vol.get("goal") or "").strip()
+        budget = vol.get("soft_chapter_budget")
+        rows.append(
+            {
+                "volume_no": int(vol.get("volume_no") or idx),
+                "title": title,
+                "arena": str(vol.get("arena") or "").strip(),
+                "goal": goal or plan_data.get("volume_goal", ""),
+                "central_conflict": str(vol.get("central_conflict") or "").strip(),
+                "exit_criteria": [
+                    str(item).strip()
+                    for item in (vol.get("exit_criteria") or [])
+                    if str(item).strip()
+                ],
+                "exit_state": str(vol.get("exit_state") or "").strip(),
+                "soft_chapter_budget": budget if isinstance(budget, dict) else {},
+            }
+        )
 
+    if rows:
+        return rows
 
-def _beat_skeleton(beat_count: int) -> list[dict[str, Any]]:
-    """按 Beat 数量从弧线上等距取样，首拍 setup、收尾 cliffhanger。"""
-    count = max(1, min(len(_BEAT_ARC), int(beat_count)))
-    if count == 1:
-        indexes = [0]
-    else:
-        span = len(_BEAT_ARC) - 1
-        indexes = [round(i * span / (count - 1)) for i in range(count)]
     return [
-        {"seq": pos + 1, "beat_type": _BEAT_ARC[idx][0], "summary": _BEAT_ARC[idx][1]}
-        for pos, idx in enumerate(indexes)
+        {
+            "volume_no": 1,
+            "title": plan_data.get("volume_title") or "第一卷：起势",
+            "arena": "",
+            "goal": plan_data.get("volume_goal") or "击败前期阻碍，完成立足",
+            "central_conflict": "",
+            "exit_criteria": [],
+            "exit_state": "",
+            "soft_chapter_budget": {},
+        }
     ]
 
 
-def _chapter_beats(beat_count: int, moments: tuple[tuple[str, str], ...]) -> list[dict[str, Any]]:
-    """把手写的关键节点铺进 Beat 骨架，最后一个节点固定落在收尾拍上。"""
-    beats = _beat_skeleton(beat_count)
-    total = len(beats)
-    if not moments:
-        return beats
-    span = total - 1
-    for i, (beat_type, summary) in enumerate(moments):
-        pos = 0 if len(moments) == 1 else round(i * span / (len(moments) - 1))
-        beats[min(total - 1, pos)] = {
-            "seq": min(total - 1, pos) + 1,
-            "beat_type": beat_type,
-            "summary": summary,
-        }
-    return beats
-
-
-def _plan_chapters(
-    beat_count: int,
-    *,
-    hints: bool,
-    genre_primary: str | None = None,
-    only_first: bool = False,
-) -> list[dict[str, Any]]:
-    """开篇章节的结构，`hints` 打开时标题换成写作提示（prompt 样例用）。
-
-    `_PLAN_CHAPTERS` 是仙侠故事，直接当样例喂给模型时，一本末世书的三章细纲也会
-    长出「青云宗 / 开脉丹」。非阶梯题材改用 `_PLAN_CHAPTERS_NEUTRAL`。
-
-    `only_first=True` 只出第 1 章：建书指南（`_plan_guide`）改成只排当前章，
-    第 2 章起由导演台在 CH01 提交后现排。
-    """
-    template = _PLAN_CHAPTERS if genre_primary in _LADDER_GENRES else _PLAN_CHAPTERS_NEUTRAL
-    if only_first:
-        template = template[:1]
-    chapters: list[dict[str, Any]] = []
-    for ch in template:
-        chapters.append(
-            {
-                "chapter_no": ch["chapter_no"],
-                "title": ch["title_hint"] if hints else ch["title"],
-                "goal_text": ch["goal_text"],
-                "conflict": ch["conflict"],
-                "hook_text": ch["hook_text"],
-                "scenes": [
-                    {
-                        "seq": 1,
-                        "location_name": ch["location_name"],
-                        "goal_text": ch["scene_goal"],
-                        "conflict": ch["scene_conflict"],
-                        "summary": ch["scene_summary"],
-                        "beats": _chapter_beats(beat_count, ch["moments"]),
-                    }
-                ],
-            }
-        )
-    return chapters
-
-
-def _plan_guide(
-    chapter_word_target: int,
-    platform_pref: str,
-    genre_primary: str,
-    p_name: str,
-    only_first: bool,
-) -> dict[str, Any]:
-    """`/onboarding/generate-plan` 用的「建书指南」。
-
-    建书不再排三章细纲：只给导演台排**即将开写的这一章**。
-    下一步就是导演台（单章滚动闭环：章末结算提交，再据实际发生的事排下一章）——
-    这样 CH02 的局面卡能看到 CH01 真正发生了什么，不会出现「CH01 钻出石缝、
-    CH02 被压在楼板下」这种跨章穿帮。
-    """
-    target = int(chapter_word_target or 2500)
-    window = {
-        "min": max(800, round(target * 0.75)),
-        "max": max(1200, round(target * 1.25)),
-        "target": target,
-    }
-    return {
-        "volume_title": "第一卷：开篇",
-        "volume_goal": f"{p_name}的开篇局面：先撑过眼前的危机，再被这个世界记住。",
-        # 局面卡：靶心 + 无序要素 + 必须发生的几条 + 章末落脚点
-        "word_window": window,
-        "estimated_turns": max(3, min(5, round(target / 800))),
-        "scene_affordances": [
-            {"affordance_id": "af_exit", "kind": "exit", "label": "唯一像出口的地方"},
-            {"affordance_id": "af_opportunity", "kind": "opportunity", "label": "没人注意到的异常细节"},
-            {"affordance_id": "af_pressure", "kind": "pressure", "label": "正在逼近的压迫者"},
-            {"affordance_id": "af_leverage", "kind": "leverage", "label": "主角身上还没打出去的筹码"},
-        ],
-        "chapters": _plan_chapters(
-            0, hints=True, genre_primary=genre_primary, only_first=only_first
-        ),
-        "platform_preference": platform_pref,
-    }
-
-
-async def _chapter_length_plan(
-    session: AsyncSession, platform_id: str | None, preset: str | None
-) -> dict[str, Any]:
-    """平台区间 + 篇幅档位 -> 目标字数与 Beat 数量（FR-ONB-08）。"""
-    profile = None
-    if platform_id:
-        profile = await fetch_one(
-            session,
-            "SELECT chapter_word_min, chapter_word_max FROM platform_profiles WHERE id = :pid",
-            pid=platform_id,
-        )
-    return length.beat_plan(
-        (profile or {}).get("chapter_word_min"),
-        (profile or {}).get("chapter_word_max"),
-        preset,
-    )
-
-
 async def _project_intent(session: AsyncSession, project_id: str | None) -> dict[str, str]:
-    """FR-DIR-13：规划阶段的作者意图（草稿项目通常还没填，空值即不注入）。"""
+    """FR-DIR-13：排章阶段的作者意图（草稿项目通常还没填，空值即不注入）。"""
     if not project_id:
         return {"author_intent": "", "current_focus": ""}
     row = await fetch_one(
@@ -887,7 +674,7 @@ async def _project_intent(session: AsyncSession, project_id: str | None) -> dict
 
 
 def _intent_block(intent: dict[str, str]) -> str:
-    """意图块放在提示词最前面：规划师先服从作者意图，再谈套路。"""
+    """意图块放在提示词最前面：排章先服从作者意图，再谈套路与硬约束。"""
     lines: list[str] = []
     if intent.get("author_intent"):
         lines.append(f"- 全书基调：{intent['author_intent']}")
@@ -901,8 +688,8 @@ def _intent_block(intent: dict[str, str]) -> str:
 def _opening_block(opening: dict[str, Any] | None) -> str:
     """把已选定的开局卡压成一段规划约束。
 
-    这是「开局排在黄金三章之前」的唯一理由：不把开局喂给规划师，先定开局就只是
-    多了一步点击——细纲仍然会按模型自己的直觉写，与开局那一刻的处境打架。
+    这是「开局排在章节局面卡之前」的唯一理由：不把开局喂给排章，先定开局就只是
+    多了一步点击——局面卡仍然会按模型自己的直觉写，与开局那一刻的处境打架。
 
     没有时间轴之后，这里只写**这一刻**：切入时刻与第一画面。
     不写「尚未发生清单」——未来还没确定，编不出来，也不该编。
@@ -914,7 +701,7 @@ def _opening_block(opening: dict[str, Any] | None) -> str:
 
     shot = resolve_opening_option(opening)
     if not shot:
-        # 没有开局镜头的条件对规划毫无用处：三章从哪一刻开始写都没定。
+        # 没有开局镜头的条件对排章毫无用处：第一章从哪一刻开始写都没定。
         return ""
 
     block = render_opening_shot(shot)
@@ -927,125 +714,14 @@ def _opening_block(opening: dict[str, Any] | None) -> str:
     )
 
 
-def _genesis_block(genesis: dict[str, Any] | None) -> str:
-    """把已确认的 Genesis 压成一段规划约束。
-
-    这是「Genesis 排在黄金三章之前」的理由：细纲要写的是「这一刻之后发生
-    什么」，如果规划师不知道这一刻谁在哪、有什么、知道什么，它会自己造一套
-    初始状态——而 Genesis 已经冻结，造出来的那套永远对不上。
-
-    只取规划真正用得上的几项，并且**必须**带上「哪些域还没初始化」：
-    那不是缺陷清单，而是「这三章可以按场景需要补什么」的授权范围。
-    不带这一句，规划师会把未初始化的域当成空集合。
-    """
-    if not isinstance(genesis, dict):
-        return ""
-
-    def _item_text(item: Any) -> str:
-        if not isinstance(item, dict):
-            return str(item or "").strip()
-        value = item.get("value")
-        if isinstance(value, dict):
-            value = value.get("subject")
-        return str(value or "").strip()
-
-    def _items(key: str) -> list[str]:
-        raw = genesis.get(key)
-        if not isinstance(raw, list):
-            return []
-        return [text for text in (_item_text(item) for item in raw) if text]
-
-    lines: list[str] = []
-
-    world = [
-        text
-        for text in (
-            _item_text(item)
-            for item in (genesis.get("world_state") or {}).get("conditions") or []
-        )
-        if text
-    ]
-    if world:
-        lines.append("- 世界状态：" + "；".join(world))
-
-    entities: list[str] = []
-    for entity in genesis.get("entity_states") or []:
-        if not isinstance(entity, dict):
-            continue
-        existence = entity.get("existence") or {}
-        text = _item_text(existence)
-        if text:
-            entities.append(f"{entity.get('entity_id') or '实体'}（{text}）")
-    if entities:
-        lines.append("- 人物/实体存在状态：" + "；".join(entities))
-
-    relationships = _items("relationship_states")
-    if relationships:
-        lines.append("- 已成立的关系：" + "；".join(relationships))
-
-    # 物资：空数组与「确认为空」必须分开说。混成一句，规划师会给第一章
-    # 安排一场「一无所有地逃命」，而作者只是还没填物资。
-    manifest = {
-        str(item.get("domain") or ""): item
-        for item in genesis.get("initialization_manifest") or []
-        if isinstance(item, dict)
-    }
-    inventory = _items("inventory_states")
-    if inventory:
-        lines.append("- 开局持有物：" + "；".join(inventory))
-    else:
-        inventory_domain = manifest.get("inventory") or {}
-        if inventory_domain.get("status") == "initialized_empty":
-            reason = str(inventory_domain.get("reason") or "").strip()
-            lines.append(
-                "- 开局持有物：已确认为空"
-                + (f"（依据：{reason}）" if reason else "")
-                + "，三章里不能凭空多出装备"
-            )
-        else:
-            lines.append(
-                "- 开局持有物：未记录（**不等于一无所有**；可按剧情需要补，"
-                "但不要写成身无分文）"
-            )
-
-    knowledge = _items("knowledge_states")
-    if knowledge:
-        lines.append("- 开局已知信息：" + "；".join(knowledge))
-
-    threats = _items("active_conditions")
-    if threats:
-        lines.append("- 开局已存在的威胁：" + "；".join(threats))
-
-    uninitialized = [
-        str(item.get("domain") or "")
-        for item in genesis.get("initialization_manifest") or []
-        if isinstance(item, dict) and item.get("status") == "uninitialized"
-    ]
-    uninitialized = [text for text in uninitialized if text]
-    if uninitialized:
-        lines.append(
-            "- 尚未初始化的状态域：" + "、".join(uninitialized)
-            + "（Genesis 没写它们，不是「确认为空」；这三章可以按场景需要补齐，"
-            "但不得与上面已确认的项冲突）"
-        )
-
-    if not lines:
-        return ""
-    return (
-        "\n故事初始状态（Genesis，作者已确认；三章只能从这里已有的东西出发）：\n"
-        + "\n".join(lines)
-        + "\n"
-    )
-
-
 def _architecture_block(architecture: dict[str, Any] | None) -> str:
     """把已确认的叙事架构压成一段规划约束。
 
-    这是「架构排在黄金三章之前」的理由：细纲是局部产物，没有宏观结构时，
+    这是「架构排在章节局面卡之前」的理由：单章是局部产物，没有宏观结构时，
     规划师会自己发明一条主线、埋一个不打算填的谜题、把双主线写成一条主线的
-    附庸。三件事在细纲阶段都看不出来，要到几十章后才炸。
+    附庸。三件事在单章阶段都看不出来，要到几十章后才炸。
 
-    只取规划用得上的几项，并且**必须**带上「尚未决定的决定」：那是「这三章
+    只取排章用得上的几项，并且**必须**带上「尚未决定的决定」：那是「这一章
     不许替作者拍板」的清单。不带这一句，规划师会顺手把结局方向定下来。
     """
     if not isinstance(architecture, dict):
@@ -1106,7 +782,7 @@ def _architecture_block(architecture: dict[str, Any] | None) -> str:
         item for item in mystery_block.get("mysteries") or [] if isinstance(item, dict)
     ]
     if mysteries:
-        lines.append("- 谜题与开局可见异常（这三章只能让读者看见异常，不许提前抖底）：")
+        lines.append("- 谜题与开局可见异常（单章只能让读者看见异常，不许提前抖底）：")
         for item in mysteries:
             must = "必须最终回答" if item.get("final_answer_required") else "可以保留"
             anomaly = str(item.get("initial_anomaly") or "").strip()
@@ -1134,7 +810,7 @@ def _architecture_block(architecture: dict[str, Any] | None) -> str:
         if isinstance(item, dict) and str(item.get("question") or "").strip()
     ]
     if resolutions:
-        lines.append("- 全书必须回答的问题（这三章不用答，但不得往反方向写）：" + "；".join(resolutions))
+        lines.append("- 全书必须回答的问题（本章不用答，但不得往反方向写）：" + "；".join(resolutions))
 
     prohibited = [
         str(item.get("description") or "").strip()
@@ -1159,6 +835,8 @@ def _architecture_block(architecture: dict[str, Any] | None) -> str:
             + "；".join(defaults)
         )
 
+    # 未决事项是「这一章不许替作者拍板」的清单。少了它，规划师会顺手把
+    # 结局方向定下来——而「未决」本来就是作者故意留白的。
     open_items = [
         str(item.get("question") or "").strip()
         for item in architecture.get("unresolved_decisions") or []
@@ -1166,351 +844,17 @@ def _architecture_block(architecture: dict[str, Any] | None) -> str:
     ]
     if open_items:
         lines.append(
-            "- 尚未决定的决定（**不要替作者拍板**，细纲里不许给出答案）："
+            "- 尚未决定的决定（**不要替作者拍板**，本章局面卡里不许给出答案）："
             + "；".join(open_items)
         )
 
     if not lines:
         return ""
     return (
-        "\n叙事架构（作者已确认；三章必须落在它规定的结构里，不得另起主线）：\n"
+        "\n叙事架构（作者已确认；本章必须落在它规定的结构里，不得另起主线）：\n"
         + "\n".join(lines)
         + "\n"
     )
-
-
-def _plan_sample(beat_count: int, p_name: str, genre_primary: str) -> dict[str, Any]:
-    """Planner 的结构样例。
-
-    样例里的卷目标也要按题材写：旧版本写死「底层工坊 / 赵寒 / 外门大比 / 宗门」，
-    模型照抄结构时会把仙侠设定一起抄进末世书。
-    """
-    if genre_primary in _LADDER_GENRES:
-        volume_title = "第1卷：微末惊雷"
-        volume_goal = (
-            f"{p_name}在底层工坊借金手指打破死局，清算宿怨，夺取外门大比第一名震宗门。"
-        )
-    else:
-        volume_title = "第1卷：第一百次天亮"
-        volume_goal = (
-            f"{p_name}靠回溯在末世里一次次试错，把救不回的人救回来，"
-            "并摸到这场筛选实验的边界。"
-        )
-    return {
-        "volume_title": volume_title,
-        "volume_goal": volume_goal,
-        "chapters": _plan_chapters(beat_count, hints=True, genre_primary=genre_primary),
-    }
-
-
-async def _resolve_chapter_word_target(
-    session: AsyncSession,
-    project_id: str | None,
-    platform_id: str,
-    preset: str,
-) -> int | None:
-    """单章字数目标 = 平台区间 + 篇幅档位 + 作者建书时填的字数。
-
-    以前蓝图生成根本没拿到这个数字，`generate_arc_blueprint_v3` 用默认值 2500，
-    于是不管作者填多少，蓝图、渲染提示词、字数硬校验全按 2500 走。三处口径必须
-    是同一个 `length.beat_plan()`，否则 Planner 出一套、校审判另一套。
-    """
-    preferred: int | None = None
-    if project_id:
-        try:
-            row = await fetch_one(
-                session,
-                "SELECT chapter_word_target FROM projects WHERE id = :pid",
-                pid=project_id,
-            )
-            raw = (row or {}).get("chapter_word_target")
-            preferred = int(raw) if raw else None
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("chapter_word_target: 读项目失败，退回档位默认值：%s", exc)
-
-    profile = None
-    try:
-        profile = await fetch_one(
-            session,
-            "SELECT chapter_word_min, chapter_word_max FROM platform_profiles WHERE id = :pid",
-            pid=platform_id,
-        )
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("chapter_word_target: 读平台档案失败，退回作者设定值：%s", exc)
-
-    if profile and profile.get("chapter_word_min") is not None:
-        return int(
-            length.beat_plan(
-                profile["chapter_word_min"],
-                profile["chapter_word_max"],
-                preset,
-                preferred_target=preferred,
-            )["target_words"]
-        )
-    return preferred
-
-
-async def generate_story_plan(
-    session: AsyncSession,
-    title: str,
-    genre_primary: str,
-    platform_id: str,
-    world_bible: dict[str, Any],
-    characters: list[dict[str, Any]],
-    length_preset: str = length.DEFAULT_PRESET,
-    project_id: str | None = None,
-    *,
-    user_id: str | None = None,
-    opening_conditions: dict[str, Any] | None = None,
-    genesis: dict[str, Any] | None = None,
-    architecture: dict[str, Any] | None = None,
-    contract: dict[str, Any] | None = None,
-) -> OnboardingPlanResponse:
-    # 若存在架构或开局基线，使用全新的 Arc & Chapter Blueprint v3.0 规划引擎
-    if architecture is not None or genesis is not None:
-        from app.services.arc_blueprint import generate_arc_blueprint_v3
-        from app.services import kernel as kernel_service
-
-        kernel_data = None
-        contract_data = contract
-        if project_id:
-            try:
-                current_k = await kernel_service.current_kernel(session, project_id)
-                kernel_data = current_k.get("confirmed") or current_k.get("kernel")
-            except Exception:
-                kernel_data = None
-            if not contract_data:
-                try:
-                    stored = await contract_document_service.get_contract_document(
-                        session, project_id
-                    )
-                    contract_data = (
-                        stored.document.model_dump(mode="json")
-                        if hasattr(stored.document, "model_dump")
-                        else (stored.document if isinstance(stored.document, dict) else None)
-                    )
-                except Exception:
-                    contract_data = None
-
-        # L0 压力法则：没有它 ArcBlueprint 出不了 L1 压力包，第 1 章就只剩
-        # "摸索 → 发现东西 → 自嘲"这一种骨架。生成失败只降级不阻断（canon=None），
-        # 因为拦住建书的代价比少一层压力更大——但会留下一条 warning。
-        try:
-            from app.services.story_pressure import load_or_create_canon
-
-            pressure_canon = await load_or_create_canon(
-                session,
-                project_id=project_id,
-                kernel=kernel_data,
-                bible=world_bible,
-                contract=contract_data,
-                genre_primary=genre_primary,
-                user_id=user_id,
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("pressure_canon: 获取失败，本次按无压力包规划：%s", exc)
-            pressure_canon = None
-
-        blueprint = await generate_arc_blueprint_v3(
-            session=session,
-            kernel=kernel_data or {},
-            bible=world_bible,
-            genesis=genesis,
-            contract=contract_data or {},
-            architecture=architecture,
-            target_arc_id="arc_01",
-            platform_id=platform_id,
-            # 作者在第 1 步填的单章字数（或平台默认值）必须进蓝图：它是渲染提示词、
-            # 每回合预算、字数硬校验的唯一来源。
-            chapter_word_target=await _resolve_chapter_word_target(
-                session, project_id, platform_id, length_preset
-            )
-            or 2500,
-            user_id=user_id,
-            pressure_canon=pressure_canon,
-            # 建书只排**当前章**：后面的章由导演台在 CH01 结算提交后、
-            # 按实际发生的事（Canon）现场排。预排三章会让第 2、3 章对着
-            # 一份「以为会发生」的剧情写，跨章必然穿帮。
-            only_current=True,
-        )
-
-        bp_chapters = []
-        for ch in blueprint.chapters:
-            exit_hook = getattr(ch, "exit_hook", None) or (ch.get("exit_hook") if isinstance(ch, dict) else None)
-            exit_hook_val = exit_hook.model_dump(mode="json") if hasattr(exit_hook, "model_dump") else (exit_hook or {})
-            hook_target = getattr(exit_hook, "hook_target", None) or (exit_hook_val.get("hook_target") if isinstance(exit_hook_val, dict) else "") or ""
-
-            waypoints = getattr(ch, "waypoints", None) or (ch.get("waypoints") if isinstance(ch, dict) else []) or []
-            waypoints_val = [w.model_dump(mode="json") if hasattr(w, "model_dump") else w for w in waypoints]
-
-            gravity_pull = getattr(ch, "gravity_pull", None) or (ch.get("gravity_pull") if isinstance(ch, dict) else None)
-            gravity_pull_val = gravity_pull.model_dump(mode="json") if hasattr(gravity_pull, "model_dump") else (gravity_pull or {})
-
-            chapter_no = getattr(ch, "chapter_no", None) if not isinstance(ch, dict) else ch.get("chapter_no")
-            working_title = getattr(ch, "working_title", None) if not isinstance(ch, dict) else ch.get("working_title")
-            chapter_goal = getattr(ch, "chapter_goal", None) if not isinstance(ch, dict) else ch.get("chapter_goal")
-            conflict = getattr(ch, "active_conflict_and_pressure", None) if not isinstance(ch, dict) else ch.get("active_conflict_and_pressure")
-            estimated_turns = getattr(ch, "estimated_turns", 3) if not isinstance(ch, dict) else ch.get("estimated_turns", 3)
-            target_word_count = getattr(ch, "target_word_count", 2500) if not isinstance(ch, dict) else ch.get("target_word_count", 2500)
-            involved_ids = getattr(ch, "involved_character_ids", []) if not isinstance(ch, dict) else ch.get("involved_character_ids", [])
-            freedom_space = getattr(ch, "director_freedom_space", "") if not isinstance(ch, dict) else ch.get("director_freedom_space", "")
-            entry_premise = getattr(ch, "entry_premise", "") if not isinstance(ch, dict) else ch.get("entry_premise", "")
-
-            bp_chapters.append({
-                "chapter_no": chapter_no,
-                "title": working_title,
-                "working_title": working_title,
-                "goal_text": chapter_goal,
-                "chapter_goal": chapter_goal,
-                "conflict": conflict,
-                "active_conflict_and_pressure": conflict,
-                "hook_text": hook_target,
-                "exit_hook": exit_hook_val,
-                "estimated_turns": estimated_turns,
-                "target_word_count": target_word_count,
-                "involved_character_ids": involved_ids,
-                "waypoints": waypoints_val,
-                "gravity_pull": gravity_pull_val,
-                "director_freedom_space": freedom_space,
-                "entry_premise": entry_premise,
-                # L1 压力包随章走：Director 靠它拿"这一拍打哪张牌"
-                "pressure": getattr(ch, "pressure", None) if not isinstance(ch, dict) else ch.get("pressure"),
-            })
-
-        return OnboardingPlanResponse(
-            volume_title=f"第 1 卷：{blueprint.target_arc_id}",
-            volume_goal=blueprint.arc_summary,
-            chapters=bp_chapters,
-            # 闸门降级说明必须一路透到前端：降级可以，静默不行。
-            warnings=list(getattr(blueprint, "warnings", []) or []),
-        )
-
-    p_name = "主角"
-    for c in characters:
-        if c.get("role") == "protagonist":
-            p_name = c.get("name", "主角")
-            break
-
-    # FR-ONB-08：篇幅档位决定「每章几拍」。Planner 按这个数字出细纲，Narrator
-    # 的每拍字数指引和校审的字数硬校验读的是同一份计划，三处不会各说各话。
-    plan = await _chapter_length_plan(session, platform_id, length_preset)
-    beat_count = int(plan["beat_count"])
-    # FR-DIR-13：作者意图也要进规划——否则「慢热悬疑」会在细纲阶段就被打脸爽
-    # 点顶掉，等到导演台再纠正已经晚了。
-    intent = await _project_intent(session, project_id)
-    # 样例用缩进 JSON（不是 json_dumps）：模型要照着结构抄，键序按语义排、
-    # 一行一个字段比压缩成一行更好读。
-    sample = json.dumps(
-        _plan_sample(beat_count, p_name, genre_primary),
-        ensure_ascii=False,
-        indent=2,
-    )
-
-    platform_pref = platform_writing_preference(platform_id)
-    prompt = f"""为小说《{title}》生成第一卷大纲规划及黄金前三章（Chapter 1-3）详细细纲：
-{_intent_block(intent)}{_opening_block(opening_conditions)}{_genesis_block(genesis)}{_architecture_block(architecture)}
-题材：{genre_primary}
-平台：{platform_id}
-平台写作倾向（硬性偏好）：{platform_pref}
-主角：{p_name}
-世界观力量体系：{world_bible.get('power_system', {}).get('name', '升级体系')}
-隐藏秘密：{world_bible.get('hidden_truth', '')}
-
-篇幅约束（硬性）：
-- 每章目标 {plan['target_words']} 字（可接受 {plan['accept_min']}-{plan['accept_max']} 字，
-  平台区间 {plan['range_min']}-{plan['range_max']} 只作参考）
-- 每章必须恰好 {beat_count} 个 Beat，每个 Beat 约 {plan['beat_words']} 字
-- 三章合计 {beat_count * 3} 个 Beat，不多不少
-
-请输出严格合法 JSON，结构与下面样例完全一致（章节数与每章 Beat 数必须与样例相同）：
-
-【硬性要求】
-- 样例里的卷名、章节名、地点名、事件、人物都是**结构示例**，必须按本书的题材与
-  世界观整体改写，禁止照抄其中任何一个名词。
-- 所有场景、Beat 必须能追溯到上面给出的力量体系与隐藏秘密；不得出现与本题材
-  无关的设定（本题材为 {genre_primary}，不得出现「宗门/灵气/丹药/功法」等修仙词）。
-- 主角是 {p_name}，三章里必须出现创意核心里的关键关系人（如为他牺牲的那个人）。
-
-样例（只学结构）：
-{sample}"""
-
-    messages = [
-        {"role": "system", "content": "你是资深网文分章细纲策划师。必须输出纯合法JSON。"},
-        {"role": "user", "content": prompt},
-    ]
-
-    res = await model_gateway.chat_completion(
-        node="onboarding",
-        task_name="生成分章计划 (Plan)",
-        messages=messages,
-        session=session,
-        user_id=user_id,
-        prompt_template="onboarding_plan",
-        prompt_version="v2",
-        temperature=0.7,
-        max_tokens=16384,
-        response_format={"type": "json_object"},
-    )
-    await _commit_usage(session)
-
-    plan_payload = _payload(res, "chapters")
-    if plan_payload is not None:
-        # 模型给了 JSON 但缺字段，用 422 说清楚，不要静默换成手写模板——
-        # 那会把一份 90% 可用的细纲换成通用样板。
-        return _validated(OnboardingPlanResponse, plan_payload, label="分章细纲")
-
-    if not _is_simulated(res):
-        raise _model_output_error("分章细纲")
-
-    # provider=fake：没有模型，用同一份手写模板，Beat 数量同样由 preset 决定，
-    # 否则兜底大纲会永远只有 3 拍，和字数硬校验打架。手写模板是固定文本，读不
-    # 懂作者意图——这里不假装懂：宁可给出可用的结构，也不编造「已按意图改写」。
-    sample = _plan_sample(beat_count, p_name, genre_primary)
-    return OnboardingPlanResponse(
-        volume_title=sample["volume_title"],
-        volume_goal=sample["volume_goal"],
-        chapters=_plan_chapters(beat_count, hints=False, genre_primary=genre_primary),
-    )
-
-
-def _volume_goal_rows(
-    payload: Any, plan_data: dict[str, Any]
-) -> list[dict[str, Any]]:
-    """建书时要写进 `goals(level='volume')` 的卷行。
-
-    作者在规划阶段定过 `volume_plan` 就逐卷写；没定过就退回老行为（一卷）。
-    两种输入都归一成同一个形状，后面的 INSERT 循环不必分支——分支写两遍
-    SQL 是这类「兼容旧草稿」需求最容易出错的地方。
-    """
-    raw = getattr(payload, "volume_plan", None) or {}
-    volumes = raw.get("volumes") if isinstance(raw, dict) else None
-
-    rows: list[dict[str, Any]] = []
-    for idx, vol in enumerate(volumes or [], start=1):
-        if not isinstance(vol, dict):
-            continue
-        title = str(vol.get("title") or "").strip() or f"第 {idx} 卷"
-        goal = str(vol.get("goal") or "").strip()
-        rows.append(
-            {
-                "volume_no": int(vol.get("volume_no") or idx),
-                "title": title,
-                "goal": goal or plan_data.get("volume_goal", ""),
-                "exit_state": str(vol.get("exit_state") or "").strip(),
-            }
-        )
-
-    if rows:
-        return rows
-
-    return [
-        {
-            "volume_no": 1,
-            "title": plan_data.get("volume_title") or "第一卷：起势",
-            "goal": plan_data.get("volume_goal") or "击败前期阻碍，完成立足",
-            "exit_state": "",
-        }
-    ]
 
 
 async def upsert_protagonist(
@@ -1850,9 +1194,10 @@ async def complete_onboarding(
         # volume goal, which left `chapters.goal_id` NULL and made structural
         # completion (and therefore `goal_reached`) unreachable forever.
         #
-        # 现在卷可能不止一卷：作者在规划阶段定过 `volume_plan` 就按它逐卷写，
-        # 没定过就退回「一卷 + plan.volume_goal」的老行为（旧草稿还能建书）。
-        # 章 goal 一律挂**第一卷**——前三章属于开篇卷，这是规划阶段的约定。
+        # 作者在规划阶段定过 `volume_plan` 就逐阶写进阶梯，没定过就退回
+        # 「一阶 + plan.volume_goal」的老行为（旧草稿还能建书）。**只物化第一阶**，
+        # 其余留在 `projects.volume_ladder` 里等封卷时抬。
+        # 开篇这几章的 goal 一律挂第一阶——它们属于开篇卷，这是规划阶段的约定。
         volume_rows = _volume_goal_rows(payload, plan_data)
         book_goal = await session.execute(
             text(
@@ -1878,34 +1223,53 @@ async def complete_onboarding(
         )
         book_goal_id = str(book_goal.mappings().one()["id"])
 
-        vol_goal_id = ""
-        for row in volume_rows:
-            vol_goal = await session.execute(
-                text(
-                    """
-                    INSERT INTO goals
-                        (project_id, parent_id, level, ref_no, title, description,
-                         status, progress, structural_completion, promised_payoff,
-                         hook_type, plan_version_id)
-                    VALUES
-                        (:pid, :parent, 'volume', :ref, :title, :description, 'active',
-                         0.05, 0.05, :payoff, 'milestone', :plan)
-                    RETURNING id
-                    """
+        # 卷：**只物化第一阶**，其余进阶梯（`projects.volume_ladder`）。
+        #
+        # 旧实现把 4 个卷壳一次全插进 goals，于是每章都挂第一卷、后三卷永远 0 章，
+        # 而 `plan_next_volume` 取最后一卷判「上一卷写完没有」——永远 409。
+        # 现在卷是「写到哪抬到哪」：封一卷，才从阶梯里抬下一阶（volume_state）。
+        first = volume_rows[0]
+        vol_goal = await session.execute(
+            text(
+                """
+                INSERT INTO goals
+                    (project_id, parent_id, level, ref_no, title, description,
+                     status, progress, structural_completion, promised_payoff,
+                     hook_type, plan_version_id, start_chapter, completion_detail)
+                VALUES
+                    (:pid, :parent, 'volume', :ref, :title, :description, 'active',
+                     0.05, 0.05, :payoff, 'milestone', :plan, 1, CAST(:detail AS JSONB))
+                RETURNING id
+                """
+            ),
+            {
+                "pid": project_id,
+                "parent": book_goal_id,
+                "ref": first["volume_no"],
+                "title": first["title"],
+                "description": first["goal"],
+                "payoff": first["exit_state"] or first["goal"],
+                "plan": plan_ver_id,
+                "detail": json_dumps(
+                    {
+                        "arena": first.get("arena") or "",
+                        "central_conflict": first.get("central_conflict") or "",
+                        "exit_criteria": list(first.get("exit_criteria") or []),
+                        "soft_chapter_budget": first.get("soft_chapter_budget") or {},
+                        "source": "ladder",
+                    }
                 ),
-                {
-                    "pid": project_id,
-                    "parent": book_goal_id,
-                    "ref": row["volume_no"],
-                    "title": row["title"],
-                    "description": row["goal"],
-                    "payoff": row["exit_state"] or row["goal"],
-                    "plan": plan_ver_id,
-                },
-            )
-            new_id = str(vol_goal.mappings().one()["id"])
-            if not vol_goal_id:
-                vol_goal_id = new_id
+            },
+        )
+        vol_goal_id = str(vol_goal.mappings().one()["id"])
+
+        await session.execute(
+            text(
+                "UPDATE projects SET volume_ladder = CAST(:ladder AS JSONB), "
+                "updated_at = now() WHERE id = :pid"
+            ),
+            {"pid": project_id, "ladder": json_dumps(volume_rows)},
+        )
 
         # 6. Plot thread & Foreshadow
         thread_res = await session.execute(

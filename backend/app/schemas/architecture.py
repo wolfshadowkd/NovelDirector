@@ -387,6 +387,13 @@ class StoryArcBlueprint(BaseModel):
     #: 软时长：只对当前幕有意义。达到 max 时规划强制结算本幕出过渡章；
     #: 升级层级留空，否则「各幕章数相加」又会变成全书章节预算。
     soft_span: dict[str, int] = Field(default_factory=dict)
+    #: 运行时指针：这一档什么时候被抬上来 / 什么时候走完（章号，事后事实）。
+    #: 由 `volume_state` 在每章定稿后写入，模型不写。`resolved_at_chapter`
+    #: 不为空 = 这一幕已经走完，不会再被抬上来。
+    started_at_chapter: int | None = None
+    resolved_at_chapter: int | None = None
+    #: 判定这一幕走完的依据（终稿对账给的那句话），供作者回看。
+    exit_evidence: str = ""
 
 
 class WorldClockStep(BaseModel):

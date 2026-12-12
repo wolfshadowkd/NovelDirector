@@ -6,7 +6,6 @@ import type {
   ContractDocument,
   GenesisDocument,
   NovelBibleV0,
-  OnboardingPlanResult,
   OpeningShot,
   OpeningProposal,
   OpeningStyle,
@@ -310,16 +309,8 @@ export interface OnboardingV2PageProps {
   /** `null` 表示新建；有值表示回到这本「立项中」的书继续。 */
   projectId: string | null;
   onClose: () => void;
-  onCreated: (projectId: string, firstChapterId: string) => void;
+  onCreated: (projectId: string, firstChapterId: string | null) => void;
 }
-
-/** 舞台要素的类别 → 作者看得懂的叫法。与后端 `AffordanceKind` 一一对应。 */
-const AFFORDANCE_LABEL: Record<string, string> = {
-  exit: "出口（通常也是陷阱）",
-  opportunity: "契机",
-  pressure: "压迫",
-  leverage: "筹码",
-};
 
 export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2PageProps) {
   const [gate, setGate] = useState<Gate>(1);
@@ -371,7 +362,6 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
   const [genesisStaleReason, setGenesisStaleReason] = useState<string | null>(null);
   const [architecture, setArchitecture] = useState<ArchitectureDocument | null>(null);
   const [architectureProblems, setArchitectureProblems] = useState<Array<{ field?: string; issue: string }>>([]);
-  const [plan, setPlan] = useState<OnboardingPlanResult | null>(null);
   const [volumePlan, setVolumePlan] = useState<VolumePlanDocument | null>(null);
   /** 卷结构生成的失败原因，就地显示（与 planError 同理）。 */
   const [volumePlanError, setVolumePlanError] = useState<string | null>(null);
@@ -394,10 +384,6 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
 
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  /** 第一章局面卡的失败原因，就地显示在生成按钮下方（见 generatePlan）。 */
-  const [planError, setPlanError] = useState<string | null>(null);
-  /** 降级交付提示条是否已被作者关掉。每拿到新一份细纲就重置。 */
-  const [planWarningsDismissed, setPlanWarningsDismissed] = useState(false);
   /** 作者终止任务后的中性提示。和 error 分开：终止不是故障。 */
   const [cancelNotice, setCancelNotice] = useState<string | null>(null);
 
@@ -406,11 +392,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
    * 的那一个阶段；点了阶段切换条才会临时锁定成作者选的那个。
    */
   const [stage4Pick, setStage4Pick] = useState<"opening" | "genesis" | null>(null);
-  const [stage6Pick, setStage6Pick] = useState<
-    "architecture" | "opening" | "volume" | "build" | null
-  >(null);
-  /** 展开的章卡。默认只开第 1 章；现在也只有这一张。 */
-  const [openChapters, setOpenChapters] = useState<number[]>([1]);
+  const [stage6Pick, setStage6Pick] = useState<"architecture" | "volume" | "build" | null>(null);
   /** 小说设定的创作控制配置：默认收起，摘要行已交代当前取值。 */
   const [showAdvConfig, setShowAdvConfig] = useState(false);
 
@@ -736,7 +718,6 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
           }
         }
         if (isArchitectureDocument(drafts.architecture)) setArchitecture(drafts.architecture);
-        if (drafts.plan) setPlan(drafts.plan as OnboardingPlanResult);
         if (drafts.volume_plan) setVolumePlan(drafts.volume_plan as VolumePlanDocument);
 
         const steps = state.steps as Record<
@@ -1581,6 +1562,9 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
       }
       setArchitectureProblems(Array.isArray(res.problems) ? res.problems : []);
       await persist({ architecture: res.document ?? architecture }, 6);
+      if (res.document) {
+        void performBibleSync(res.document);
+      }
     });
 
   /**
@@ -1595,7 +1579,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
     const confirmed = architecture?.design_status === "confirmed";
     const message = confirmed
       ? "重新生成会先解锁当前已确认的战略架构。\n\n" +
-        "已生成的第一章局面卡与卷结构草稿将作废，需要重新规划；已同步进故事圣经的实体不会自动删除（同步只增不删），需要你自行核对。\n\n继续？"
+        "已生成的卷结构草稿将作废，需要重新规划；已同步进故事圣经的实体不会自动删除（同步只增不删），需要你自行核对。\n\n继续？"
       : "重新生成会覆盖当前草案，确定继续？";
     if (!window.confirm(message)) return;
     run("architecture", async () => {
@@ -1603,9 +1587,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
       const id = await ensureDraft();
       if (confirmed) {
         await api.reopenArchitecture(id);
-        setPlan(null);
         setVolumePlan(null);
-        setPlanWarningsDismissed(false);
       }
       const res = await api.generateArchitecture(id, {
         kernel: kernel as unknown as Record<string, unknown>,
@@ -1619,55 +1601,17 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
       setStage6Pick("architecture");
       await persist(
         confirmed
-          ? { architecture: res.document, plan: null, volume_plan: null }
+          ? { architecture: res.document, volume_plan: null }
           : { architecture: res.document },
         6,
       );
     });
   };
 
-  const generatePlan = () =>
-    run("plan", async () => {
-      setPlanError(null);
-      if (!bible) throw new Error("先确认圣经。");
-      if (!architecture || architecture.design_status !== "confirmed") {
-        throw new Error("叙事架构还没确认：细纲只能落在已确认的结构里。");
-      }
-      const id = await ensureDraft();
-      let res;
-      try {
-        res = await api.generateStoryPlan({
-          title: (kernel?.story_premise ?? "").slice(0, 60),
-          genre_primary: genrePrimary,
-          platform_id: platformId,
-          world_bible: (syncedBible || bible) as typeof bible,
-          characters: ((syncedBible?.characters as typeof bible.characters) || bible.characters),
-          length_preset: lengthPreset,
-          project_id: id,
-          opening_conditions: (openingSelection ?? {}) as unknown as Record<string, unknown>,
-          genesis: (genesis ?? {}) as unknown as Record<string, unknown>,
-          architecture: architecture as unknown as Record<string, unknown>,
-          contract: (baselineContract ?? {}) as unknown as Record<string, unknown>,
-        });
-      } catch (e) {
-        // 这一步常常要跑十几分钟，失败时错误横幅在页面最上方，而按钮在很下面——
-        // 作者的观感是「点了没反应」。所以就地再显示一份。
-        // 作者主动终止的除外：那不是「规划失败」，顶部会走中性提示。
-        if (!isTaskCancelled(e)) setPlanError(errorText(e));
-        throw e;
-      }
-      setPlan(res);
-      setPlanWarningsDismissed(false);
-      // 停在「第一章局面卡」：作者刚拿到它，默认应该看得见它。
-      setStage6Pick("opening");
-      await persist({ plan: res, length_preset: lengthPreset }, 6);
-      void performBibleSync(architecture, res);
-    });
-
   /**
    * 卷结构与第一卷章节骨架。
    *
-   * 必须排在第一章局面卡之后：骨架要从「第一个没有细纲的章」起，也要避免和它打架。
+   * 只吃已确认的架构：卷划分的依据是弧，不是模型对创意的二次想象。
    * 它只吃已确认的架构——卷划分的依据是弧，不是模型对创意的二次想象。
    */
   const generateVolumePlan = () =>
@@ -1679,11 +1623,8 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
       try {
         const res = await api.generateVolumePlan({
           architecture: architecture as unknown as Record<string, unknown>,
-          planned_chapters: (plan?.chapters ?? []).map((ch) => ({
-            chapter_no: ch.chapter_no,
-            title: ch.title || (ch as { working_title?: string }).working_title,
-            goal: ch.goal_text || (ch as { chapter_goal?: string }).chapter_goal,
-          })),
+          // 建书期不再预排章节：卷结构只吃架构，不假装已经知道第一章长什么样。
+          planned_chapters: [],
           story_scale: storyScale,
           word_count_target: wordCountTarget,
           chapter_word_target: chapterWordTarget,
@@ -1723,12 +1664,12 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
       setGate(7);
     });
 
-  const performBibleSync = async (arch: ArchitectureDocument, currentPlan: OnboardingPlanResult) => {
+  const performBibleSync = async (arch: ArchitectureDocument) => {
     try {
       const id = await ensureDraft();
       const syncRes = await api.syncBible(id, {
         architecture: arch as unknown as Record<string, unknown>,
-        plan: currentPlan as unknown as Record<string, unknown>,
+        plan: { volume_title: "第一卷：开篇", chapters: [] },
         bible: (syncedBible || bible) as unknown as Record<string, unknown>,
       });
       setBiblePatch(syncRes.patch);
@@ -1749,10 +1690,15 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
 
   const finalize = () =>
     run("finalize", async () => {
-      if (!plan) throw new Error("还没有规划：开书事务需要前三章的细纲。");
       if (!genesis) throw new Error("还没有初始状态。");
       if (!architecture) throw new Error("还没有叙事架构。");
       const id = await ensureDraft();
+      // 建书期没有章节局面卡：卷结构给第一卷标题/目标，章表留空。
+      const emptyPlan = {
+        volume_title: volumePlan?.volumes?.[0]?.title ?? "第一卷：开篇",
+        volume_goal: volumePlan?.volumes?.[0]?.goal ?? "",
+        chapters: [],
+      };
 
       // 初始化 Runtime State v2.0
       try {
@@ -1761,7 +1707,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
           bible: (syncedBible || bible) as unknown as Record<string, unknown>,
           contract: (structuralContract || baselineContract) as unknown as Record<string, unknown>,
           architecture: architecture as unknown as Record<string, unknown>,
-          plan: plan as unknown as Record<string, unknown>,
+          plan: emptyPlan,
         });
       } catch (e) {
         console.warn("Init runtime state v2 failed:", e);
@@ -1779,7 +1725,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
         chapter_word_target: chapterWordTarget,
         word_count_target: wordCountTarget,
         opening_style: openingStyle,
-        plan,
+        plan: emptyPlan,
         kernel,
         opening_conditions: openingSelection,
         genesis,
@@ -1821,7 +1767,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
         Boolean(bible && genesis)
       );
     }
-    if (target === 7) return gateDone[6] || Boolean(architecture) || Boolean(plan);
+    if (target === 7) return gateDone[6] || Boolean(architecture);
     return false;
   };
 
@@ -1903,19 +1849,14 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
   const stage4 = stage4Pick ?? autoStage4;
 
   const archConfirmed = architecture?.design_status === "confirmed";
-  // 建书不再单列「黄金三章」：架构确认后直接排**第一章**的局面卡，
-  // 第 2 章起在导演台里按实际发生的事现场排。
-  const autoStage6: "architecture" | "opening" | "volume" | "build" = !archConfirmed
+  // 建书只定「类型杠杆 + 当前这一幕」：章节局面卡全部移到导演台，
+  // 第一章在第一次打开导演台时现场排，第 2 章起在上一章结算后现场排。
+  const autoStage6: "architecture" | "volume" | "build" = !archConfirmed
     ? "architecture"
-    : !plan
-      ? "opening"
-      : !volumePlan
-        ? "volume"
-        : "build";
+    : !volumePlan
+      ? "volume"
+      : "build";
   const stage6 = stage6Pick ?? autoStage6;
-
-  const toggleChapter = (no: number) =>
-    setOpenChapters((prev) => (prev.includes(no) ? prev.filter((n) => n !== no) : [...prev, no]));
 
   const saving = busy !== null;
   const saveLabel =
@@ -2098,13 +2039,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
         disabled: saving,
       };
     }
-    if (!plan) {
-      return {
-        label: busy === "plan" ? "正在排第一章局面卡..." : "下一步：生成第一章局面卡 →",
-        onClick: generatePlan,
-        disabled: saving,
-      };
-    }
+    // 建书只入库：第一章的局面卡由导演台在第一次打开时现场排。
     return {
       label: busy === "finalize" ? "正在同步设定并建书..." : "确认并建书 →",
       onClick: finalize,
@@ -3355,7 +3290,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                       {busy === "compile-contract" ? "重新编译中..." : "重新编译契约"}
                     </button>
                     <span style={{ fontSize: 11, color: "var(--muted)", lineHeight: 1.7 }}>
-                      确认后进入「规划与建书」（叙事架构与细纲）。后续规划中若引入新实体，将触发增量 Bible 同步与契约升级。
+                      确认后进入「战略架构与建书」。后续规划中若引入新实体，将触发增量 Bible 同步与契约升级。
                     </span>
                   </div>
                 )}
@@ -3363,14 +3298,14 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
             )}
 
             {/* 规划与建书 */}
-            {/* 规划与建书：战略架构 → 第一章局面卡 → 卷结构 → 建书 */}
+            {/* 规划与建书：战略架构 → 卷结构 → 建书（章节局面卡在导演台） */}
             {!loading && gate === 7 && (
               <div>
                 <StageNav
                   items={[
                     { key: "architecture", label: "战略架构", done: archConfirmed },
-                    { key: "volume", label: "卷结构", done: Boolean(volumePlan), locked: !plan },
-                    { key: "build", label: "建书入库", done: gateDone[7], locked: !plan },
+                    { key: "volume", label: "卷结构", done: Boolean(volumePlan), locked: !archConfirmed },
+                    { key: "build", label: "建书入库", done: gateDone[7], locked: !archConfirmed },
                   ]}
                   value={stage6}
                   onChange={setStage6Pick}
@@ -3396,7 +3331,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                         style={{ padding: "4px 12px", fontSize: 12 }}
                         title={
                           archConfirmed
-                            ? "解锁已确认架构并重新生成；第一章局面卡与卷结构草稿会作废"
+                            ? "解锁已确认架构并重新生成；卷结构草稿会作废"
                             : "覆盖当前草案，重新推演全书结构"
                         }
                       >
@@ -3452,298 +3387,35 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                   )}
                 </StageBlock>
 
-                {/* 6B 第一章局面卡：建书只排当前章 */}
+                {/* 6C 卷级升级阶梯 */}
                 <StageBlock
-                  title="第一章局面卡"
-                  status={plan ? "done" : archConfirmed ? "active" : "locked"}
-                  summary={
-                    plan
-                      ? `已排好第一章：${plan.chapters.length} 张局面卡（戏剧靶心 + 无序舞台要素 + 章末落脚点）`
-                      : archConfirmed
-                        ? "只排即将开写的这一章；第 2 章起在导演台里，按上一章实际发生的事现场排"
-                        : "需先确认战略架构"
-                  }
-                  open={stage6 === "opening"}
-                  onToggle={() => setStage6Pick("opening")}
-                >
-                  {!plan && !archConfirmed && (
-                    <div className="ob-empty-hint">
-                      🔒 请先确认全书战略架构，确认锁定后才能排第一章的局面。
-                    </div>
-                  )}
-
-                  {!plan && archConfirmed && (
-                    <div style={{ display: "grid", gap: 12, justifyItems: "start" }}>
-                      <div className="ob-empty-hint">
-                        不再预写三章剧本：只排**即将开写的这一章**——戏剧靶心、摆在桌上可撞上的要素（出口 / 契机 /
-                        压迫 / 筹码，无先后顺序）、必须发生的几条，以及断在高张力瞬间的章末落脚点。
-                        本章定稿入库后，系统再按正文里真实发生的事排第 2 章，你的选择才算数。
-                      </div>
-                      <button
-                        className="primary"
-                        onClick={generatePlan}
-                        disabled={saving}
-                        style={{ padding: "8px 24px", fontSize: 13 }}
-                      >
-                        {busy === "plan" ? "正在排第一章局面卡…" : "✨ 生成第一章局面卡"}
-                      </button>
-                      {planError && (
-                        <div className="ob-error" style={{ width: "100%" }}>
-                          <div style={{ fontWeight: 600, marginBottom: 4 }}>
-                            规划失败（本次模型调用可能已经完成，但被契约闸门拦下了）
-                          </div>
-                          {planError}
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  {plan && (
-                    <div>
-                      <div
-                        style={{
-                          display: "flex",
-                          alignItems: "flex-start",
-                          justifyContent: "space-between",
-                          gap: 12,
-                          flexWrap: "wrap",
-                          marginBottom: 12,
-                        }}
-                      >
-                        <div style={{ minWidth: 0 }}>
-                          <div style={{ fontSize: 14, fontWeight: 600, color: "var(--text)", marginBottom: 4 }}>
-                            📖 {plan.volume_title}
-                          </div>
-                          <div style={{ fontSize: 12, color: "var(--muted)", lineHeight: 1.7 }}>
-                            <strong>这一章要打通的局面：</strong>
-                            {plan.volume_goal}
-                          </div>
-                          <div style={{ fontSize: 12, color: "var(--muted)", lineHeight: 1.7 }}>
-                            第 2 章起不在这里预排：本章定稿后，导演台会按实际发生的事现场排出下一章。
-                          </div>
-                        </div>
-                        <button
-                          className="ghost"
-                          onClick={generatePlan}
-                          disabled={saving}
-                          style={{ padding: "4px 12px", fontSize: 12 }}
-                        >
-                          {busy === "plan" ? "重新排中…" : "重新排第一章局面卡"}
-                        </button>
-                      </div>
-
-                      {planError && (
-                        <div className="ob-error">
-                          <div style={{ fontWeight: 600, marginBottom: 4 }}>上一次规划被拦下</div>
-                          {planError}
-                        </div>
-                      )}
-
-                      {/* 降级交付提示：局面卡能用，但压力包/开篇契约有已知缺陷。
-                          后端不再 422 了，缺陷就得在这里让作者看见——
-                          降级可以，静默不行。 */}
-                      {!planWarningsDismissed && (plan.warnings?.length ?? 0) > 0 && (
-                        <div className="ob-warn">
-                          <div className="ob-warn-head">
-                            <span>
-                              ⚠️ 局面卡已交付，但有 {plan.warnings!.length} 处不达标（不影响继续往下走）
-                            </span>
-                            <button
-                              className="ghost ob-warn-dismiss"
-                              onClick={() => setPlanWarningsDismissed(true)}
-                            >
-                              知道了
-                            </button>
-                          </div>
-                          <ul className="ob-warn-list">
-                            {plan.warnings!.map((w, i) => (
-                              <li key={i}>{w}</li>
-                            ))}
-                          </ul>
-                        </div>
-                      )}
-
-                      {plan.chapters.map((ch: any) => {
-                        const isOpen = openChapters.includes(ch.chapter_no);
-                        return (
-                          <div
-                            key={ch.chapter_no}
-                            className={`chapter-row${isOpen ? " is-open" : ""}`}
-                          >
-                            <div
-                              className="chapter-row-head"
-                              role="button"
-                              tabIndex={0}
-                              onClick={() => toggleChapter(ch.chapter_no)}
-                              onKeyDown={(e) => {
-                                if (e.key === "Enter" || e.key === " ") {
-                                  e.preventDefault();
-                                  toggleChapter(ch.chapter_no);
-                                }
-                              }}
-                            >
-                              <span className="chapter-row-no">
-                                CH{String(ch.chapter_no).padStart(2, "0")}
-                              </span>
-                              <span className="chapter-row-title">
-                                {ch.working_title || ch.title}
-                              </span>
-                              <span className="chapter-row-meta">
-                                <span>
-                                  {ch.word_window
-                                    ? `${ch.word_window.min}~${ch.word_window.max} 字`
-                                    : "按篇幅档位"}
-                                </span>
-                                <span>{ch.estimated_turns ? `约 ${ch.estimated_turns} 场` : "动态场次"}</span>
-                                <span>
-                                  {Array.isArray(ch.scene_affordances)
-                                    ? `${ch.scene_affordances.length} 个要素`
-                                    : "无要素"}
-                                </span>
-                                {ch.chapter_no === 1 && <Badge tone="accent">立即开篇</Badge>}
-                              </span>
-                              <span className="stage-caret">{isOpen ? "▾" : "▸"}</span>
-                            </div>
-
-                            {isOpen && (
-                              <div className="chapter-row-body">
-                                <div>
-                                  <strong>🎯 戏剧靶心：</strong>
-                                  {ch.chapter_goal || ch.goal_text}
-                                </div>
-                                {ch.entry_premise && (
-                                  <div>
-                                    <strong>🏁 承接处境：</strong>
-                                    {ch.entry_premise}
-                                  </div>
-                                )}
-                                <div>
-                                  <strong>⚡ 局势对抗与时钟压力：</strong>
-                                  {ch.active_conflict_and_pressure || ch.conflict}
-                                </div>
-
-                                {Array.isArray(ch.scene_affordances) && ch.scene_affordances.length > 0 && (
-                                  <>
-                                    <h5>🎲 舞台要素（没有先后顺序，先碰哪张都行）</h5>
-                                    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                                      {ch.scene_affordances.map((af: any, aIdx: number) => (
-                                        <div
-                                          key={af.affordance_id || aIdx}
-                                          style={{
-                                            padding: "6px 10px",
-                                            borderRadius: 5,
-                                            borderLeft: "2px solid var(--accent)",
-                                            background: "var(--panel-2)",
-                                            fontSize: 12,
-                                          }}
-                                        >
-                                          <div>
-                                            <strong>{AFFORDANCE_LABEL[af.kind] ?? "要素"}：</strong>
-                                            {af.label}
-                                          </div>
-                                          {af.detail && (
-                                            <div style={{ color: "var(--muted)", marginTop: 2 }}>{af.detail}</div>
-                                          )}
-                                          {af.trigger && (
-                                            <div style={{ color: "var(--warn)", marginTop: 2 }}>
-                                              🔍 触发条件：{af.trigger}
-                                            </div>
-                                          )}
-                                        </div>
-                                      ))}
-                                    </div>
-                                  </>
-                                )}
-
-                                {Array.isArray(ch.waypoints) && ch.waypoints.length > 0 && (
-                                  <>
-                                    <h5>📌 必须发生（不写就不成立，同样没有先后）</h5>
-                                    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                                      {ch.waypoints.map((wp: any, wIdx: number) => (
-                                        <div
-                                          key={wp.waypoint_id || wIdx}
-                                          style={{
-                                            padding: "6px 10px",
-                                            borderRadius: 5,
-                                            borderLeft: "2px solid var(--good)",
-                                            background: "var(--panel-2)",
-                                            fontSize: 12,
-                                          }}
-                                        >
-                                          <div>{typeof wp === "string" ? wp : wp.objective}</div>
-                                          {typeof wp === "object" && wp.tone_checkpoint && (
-                                            <div style={{ color: "var(--warn)", marginTop: 2 }}>
-                                              🎭 调剂提示：{wp.tone_checkpoint}
-                                            </div>
-                                          )}
-                                          {typeof wp === "object" && wp.unlocks_timeline_guard && (
-                                            <div style={{ color: "var(--good)", marginTop: 2 }}>
-                                              🔓 触发解锁时间线禁区：{wp.unlocks_timeline_guard}
-                                            </div>
-                                          )}
-                                        </div>
-                                      ))}
-                                    </div>
-                                  </>
-                                )}
-
-                                {ch.director_freedom_space && (
-                                  <>
-                                    <h5>💡 留给你发挥的空间</h5>
-                                    <div style={{ color: "var(--muted)" }}>{ch.director_freedom_space}</div>
-                                  </>
-                                )}
-
-                                <h5>🪝 章末落脚点</h5>
-                                <div style={{ color: "var(--accent)" }}>
-                                  {typeof ch.exit_hook === "object" && ch.exit_hook?.hook_target
-                                    ? `[${ch.exit_hook.hook_type}] ${ch.exit_hook.hook_target}`
-                                    : ch.hook_text}
-                                </div>
-                              </div>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                </StageBlock>
-
-                {/* 6C 卷结构与第一卷章节骨架 */}
-                <StageBlock
-                  title="卷结构与第一卷章节骨架"
-                  status={
-                    volumePlan ? "done" : plan ? "active" : "locked"
-                  }
+                  title="卷级升级阶梯"
+                  status={volumePlan ? "done" : archConfirmed ? "active" : "locked"}
                   summary={
                     volumePlan
-                      ? `全书 ${volumePlan.volumes.length} 卷 · ${volumePlan.volumes
+                      ? `全书 ${volumePlan.volumes.length} 阶 · ${volumePlan.volumes
                           .map((v) => v.title)
-                          .join(" / ")}${
-                          volumePlan.volume_one_chapters.length
-                            ? ` · 第一卷已排 ${volumePlan.volume_one_chapters.length} 章骨架`
-                            : ""
-                        }`
-                      : plan
-                        ? "定下全书分几卷、每卷目标，以及第一卷还没细纲的章怎么排"
-                        : "需先生成第一章局面卡"
+                          .join(" / ")}`
+                      : archConfirmed
+                        ? "定下全书分几阶、每阶换到什么舞台、什么状态算走完这一阶"
+                        : "需先确认战略架构"
                   }
                   open={stage6 === "volume"}
                   onToggle={() => setStage6Pick("volume")}
                 >
-                  {!plan && (
+                  {!archConfirmed && (
                     <div className="ob-empty-hint">
-                      🔒 先生成第一章局面卡：骨架要从「第一个没有细纲的章」往后排，
-                      否则会和这一章打架。
+                      🔒 先确认战略架构：阶梯要按弧划分，而不是按模型对创意的二次想象。
                     </div>
                   )}
 
-                  {plan && !volumePlan && (
+                  {archConfirmed && !volumePlan && (
                     <div style={{ display: "grid", gap: 12, justifyItems: "start" }}>
                       <div className="ob-empty-hint">
-                        架构回答了「全书往哪走」，细纲回答了「前三章怎么写」，
-                        中间还缺一层：全书分几卷、每卷要干什么、第一卷剩下的章怎么排。
-                        这一层只给方向和阻力，不写场景与台词——具体怎么演仍然是导演台的事。
+                        架构回答了「全书往哪走」，局面卡回答了「这一章怎么写」，
+                        中间还缺一层：全书分几阶、每阶换到什么舞台、什么状态算走完这一阶。
+                        这一层只给方向和毕业条件——**不排章号、不分配幕、不写情节**。
+                        装哪些幕、写多少章，等这一卷真的写完才知道。
                       </div>
                       <button
                         className="primary"
@@ -3752,11 +3424,11 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                         title={archConfirmed ? "" : "先确认叙事架构"}
                         style={{ padding: "8px 24px", fontSize: 13 }}
                       >
-                        {busy === "volume-plan" ? "正在规划卷结构..." : "📚 生成卷结构与章节骨架"}
+                        {busy === "volume-plan" ? "正在规划卷级阶梯..." : "📚 生成卷级升级阶梯"}
                       </button>
                       {volumePlanError && (
                         <div className="ob-error" style={{ width: "100%" }}>
-                          <div style={{ fontWeight: 600, marginBottom: 4 }}>卷结构规划失败</div>
+                          <div style={{ fontWeight: 600, marginBottom: 4 }}>卷级阶梯规划失败</div>
                           {volumePlanError}
                         </div>
                       )}
@@ -3776,18 +3448,10 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                         }}
                       >
                         <div style={{ fontSize: 12, color: "var(--muted)", lineHeight: 1.7 }}>
-                          共 <b style={{ color: "var(--text)" }}>{volumePlan.volumes.length}</b> 卷
-                          {volumePlan.volume_one_chapters.length > 0 && (
-                            <>
-                              ，第一卷已排到第{" "}
-                              <b style={{ color: "var(--text)" }}>
-                                {volumePlan.volume_one_chapters[
-                                  volumePlan.volume_one_chapters.length - 1
-                                ].chapter_no}{" "}
-                                章
-                              </b>
-                            </>
-                          )}
+                          共 <b style={{ color: "var(--text)" }}>{volumePlan.volumes.length}</b> 阶
+                          <span style={{ marginLeft: 8 }}>
+                            建书只落第一阶；之后每满足一次毕业条件，才抬下一阶。
+                          </span>
                         </div>
                         <button
                           className="ghost"
@@ -3795,7 +3459,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                           disabled={saving}
                           style={{ padding: "4px 12px", fontSize: 12 }}
                         >
-                          {busy === "volume-plan" ? "重新规划中..." : "重新规划卷结构"}
+                          {busy === "volume-plan" ? "重新规划中..." : "重新规划阶梯"}
                         </button>
                       </div>
 
@@ -3836,13 +3500,17 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                               VOL{String(vol.volume_no).padStart(2, "0")}
                             </span>
                             <b style={{ fontSize: 13, color: "var(--text)" }}>{vol.title}</b>
-                            {vol.chapter_range && (
+                            {vol.arena && (
                               <span style={{ fontSize: 11, color: "var(--muted)" }}>
-                                第 {vol.chapter_range} 章
+                                📍 {vol.arena}
                               </span>
                             )}
-                            <span style={{ fontSize: 11, color: "var(--muted)" }}>
-                              {vol.arc_ids.length} 个单元
+                            <span
+                              style={{ fontSize: 11, color: "var(--muted)", fontFamily: "var(--mono)" }}
+                              title="软预算：只调节奏，不封死章号。逼近上限还没毕业，下一幕就写成卷末总爆发。"
+                            >
+                              {vol.soft_chapter_budget.min_chapters}~
+                              {vol.soft_chapter_budget.max_chapters} 章
                             </span>
                           </div>
                           <div style={{ fontSize: 12, lineHeight: 1.75, color: "var(--text)" }}>
@@ -3854,6 +3522,19 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                               <span style={{ color: "var(--muted)" }}>核心冲突：</span>
                               {vol.central_conflict}
                             </div>
+                            {vol.exit_criteria.length > 0 && (
+                              <div>
+                                <span style={{ color: "var(--muted)" }}>毕业条件：</span>
+                                {vol.exit_criteria.map((criterion, i) => (
+                                  <div
+                                    key={criterion}
+                                    style={{ paddingLeft: 12, color: "var(--text)" }}
+                                  >
+                                    {i + 1}. {criterion}
+                                  </div>
+                                ))}
+                              </div>
+                            )}
                             {vol.exit_state && (
                               <div>
                                 <span style={{ color: "var(--muted)" }}>收束状态：</span>
@@ -3864,58 +3545,22 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                         </div>
                       ))}
 
-                      {volumePlan.volume_one_chapters.length > 0 && (
-                        <>
-                          <h5
-                            style={{
-                              margin: "14px 0 6px",
-                              fontSize: 12,
-                              color: "var(--accent)",
-                            }}
-                          >
-                            第一卷章节骨架（只给目标与阻力，场景由导演台定）
-                          </h5>
-                          {volumePlan.volume_one_chapters.map((ch) => (
-                            <div
-                              key={ch.chapter_no}
-                              style={{
-                                display: "flex",
-                                gap: 10,
-                                alignItems: "baseline",
-                                padding: "6px 10px",
-                                borderRadius: 5,
-                                borderLeft: "2px solid var(--line)",
-                                background: "var(--panel-2)",
-                                marginBottom: 4,
-                                fontSize: 12,
-                              }}
-                            >
-                              <span
-                                style={{
-                                  fontFamily: "var(--mono)",
-                                  fontSize: 11,
-                                  color: "var(--muted)",
-                                  flex: "none",
-                                }}
-                              >
-                                CH{String(ch.chapter_no).padStart(2, "0")}
-                              </span>
-                              <span style={{ flex: "none", color: "var(--text)" }}>
-                                {ch.title}
-                              </span>
-                              <span style={{ color: "var(--muted)", lineHeight: 1.7 }}>
-                                {ch.goal}
-                                {ch.conflict ? `｜阻力：${ch.conflict}` : ""}
-                              </span>
-                            </div>
-                          ))}
-                        </>
-                      )}
+                      <div
+                        style={{
+                          marginTop: 10,
+                          fontSize: 11,
+                          lineHeight: 1.7,
+                          color: "var(--muted)",
+                        }}
+                      >
+                        章号范围不预排：开卷时记下第一阶的第一章，封卷那一刻才写下最后一章。
+                        中间演几幕、各演多少章，由导演台按正文实际发生的事现场决定。
+                      </div>
 
                       {volumePlan.notes && (
                         <div
                           style={{
-                            marginTop: 10,
+                            marginTop: 6,
                             fontSize: 11,
                             lineHeight: 1.7,
                             color: "var(--muted)",
@@ -3934,13 +3579,15 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                   // `gateDone[6]` 是「创作契约已确认」，建书前就已经是 true；
                   // 建书完成记在 `gateDone[7]`。用错索引会让这一块在还没建书时
                   // 就显示「已完成」，作者以为书已经进书架了。
-                  status={plan ? (gateDone[7] ? "done" : "active") : "locked"}
+                  status={
+                    archConfirmed ? (gateDone[7] ? "done" : "active") : "locked"
+                  }
                   summary={
-                    plan
-                      ? volumePlan
-                        ? `前置条件齐备：内核 / 圣经 / 初始状态 / 契约 / 架构 / 第一章局面卡 / ${volumePlan.volumes.length} 卷目标，将在一个事务里落库`
-                        : "前置条件齐备（未做卷结构，将按「一卷」写入 goals）"
-                      : "需先生成第一章局面卡"
+                    !archConfirmed
+                      ? "需先确认战略架构"
+                      : volumePlan
+                        ? `前置条件齐备：内核 / 圣经 / 初始状态 / 契约 / 架构 / ${volumePlan.volumes.length} 阶卷级阶梯（只落第一阶，其余留给封卷时抬），将在一个事务里落库`
+                        : "前置条件齐备（未做卷级阶梯，将按「一阶」写入 goals）"
                   }
                   open={stage6 === "build"}
                   onToggle={() => setStage6Pick("build")}
@@ -3973,7 +3620,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                     </div>
                   )}
 
-                  {plan ? (
+                  {archConfirmed ? (
                     <div
                       style={{
                         border: "1px solid rgba(116, 191, 156, 0.35)",
@@ -3989,8 +3636,9 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                         <Badge tone="good">前置齐备</Badge>
                       </div>
                       <div style={{ fontSize: 12, color: "var(--muted)", lineHeight: 1.7 }}>
-                        建书时将在同一事务中持久化内核、圣经、初始状态、架构战略蓝图与章节路标，
-                        并确定性初始化运行时状态机（Runtime State v2.0，版本 0），随后直接进入导演台。
+                        建书时将在同一事务中持久化内核、圣经、初始状态与架构战略蓝图，
+                        并确定性初始化运行时状态机（Runtime State v2.0，版本 0）。
+                        建书后直接进入第一章导演台，由它现场排出这一章的局面卡。
                       </div>
                       <div className="ob-actions">
                         <button
@@ -4008,7 +3656,7 @@ export function OnboardingV2Page({ projectId, onClose, onCreated }: OnboardingV2
                       </div>
                     </div>
                   ) : (
-                    <div className="ob-empty-hint">先生成第一章局面卡，才能建书。</div>
+                    <div className="ob-empty-hint">先确认战略架构，才能建书。</div>
                   )}
                 </StageBlock>
               </div>

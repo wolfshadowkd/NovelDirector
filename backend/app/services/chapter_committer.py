@@ -76,7 +76,13 @@ COMMITTER_SYSTEM_PROMPT = """你是商业网络小说状态机系统的终稿状
   "verified_fulfilled_waypoint_ids": ["string（在终稿正文中确实已经兑现了的 waypoint_id）"],
   "unfulfilled_or_dropped_notes": ["string（预期计划过但终稿实际没落地的项，无则 []）"],
   "chapter_ending_physical_anchor": "string（40字以内，精确描述本章最后一句话结束时的物理画面与人物姿态，供下一章第1回合无缝衔接）",
-  "chapter_canon_summary": "string（100~150字，客观凝练本章发生的不可逆关键事件与悬念结果，存入长期记忆库）"
+  "chapter_canon_summary": "string（100~150字，客观凝练本章发生的不可逆关键事件与悬念结果，存入长期记忆库）",
+  "arc_exit": {
+    "met": "boolean（当前幕的退出条件是否已在本章结束时成立）",
+    "evidence": "string（哪一条条件成立、正文里什么支撑；未达成填空字符串）"
+  },
+  "volume_graduated": "boolean（当前卷的毕业条件是否已有任意一条在本章结束时成立——毕业条件比幕退出条件严格，拿不准就 false）",
+  "volume_evidence": "string（哪一条毕业条件成立、正文里什么支撑；未毕业填空字符串）"
 }"""
 
 
@@ -87,11 +93,22 @@ def build_committer_prompts(
     working_deltas_summary: list[dict[str, Any]],
     char_id_to_name_map: dict[str, str],
     final_chapter_text: str,
+    arc_block: str = "",
+    volume_block: str = "",
 ) -> tuple[str, str]:
     waypoints_summary = [
         {"waypoint_id": w.waypoint_id, "order": w.order, "objective": w.objective}
         for w in chapter_blueprint.waypoints
     ]
+
+    pointers = ""
+    if arc_block or volume_block:
+        pointers = (
+            "\n\n"
+            + (arc_block.strip() + "\n\n" if arc_block.strip() else "")
+            + (volume_block.strip() + "\n\n" if volume_block.strip() else "")
+            + "请只依据本章正文判断这两件事：正文里没写到的事一律不算达成。"
+        )
 
     user_prompt = f"""## 本章预期目标与预期状态汇总
 - 当前章节：第 {chapter_no} 章《{chapter_title}》
@@ -102,7 +119,7 @@ def build_committer_prompts(
 ## 本章最终定稿正文（以此为准）
 <final_chapter_prose>
 {final_chapter_text}
-</final_chapter_prose>
+</final_chapter_prose>{pointers}
 
 请执行终稿状态对账并输出 JSON。"""
 
@@ -253,6 +270,8 @@ async def run_chapter_state_committer(
     char_id_to_name_map: dict[str, str],
     final_chapter_text: str,
     user_id: Optional[str] = None,
+    arc_block: str = "",
+    volume_block: str = "",
 ) -> ChapterReconciliationOutput:
     """执行 ChapterStateCommitter LLM 轻量事实核查。"""
     sys_prompt, user_prompt = build_committer_prompts(
@@ -262,6 +281,8 @@ async def run_chapter_state_committer(
         working_deltas_summary=working_deltas_summary,
         char_id_to_name_map=char_id_to_name_map,
         final_chapter_text=final_chapter_text,
+        arc_block=arc_block,
+        volume_block=volume_block,
     )
 
     try:

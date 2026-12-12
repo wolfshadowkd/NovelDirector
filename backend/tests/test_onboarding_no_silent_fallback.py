@@ -7,7 +7,7 @@
 唯一例外是 `provider=fake`——那不是「模型答坏了」，而是根本没有模型，
 用于离线演示与测试。这条路径必须保留，否则整套测试与演示都走不动。
 
-因此三个步骤（分析 / 世界观圣经 / 分章细纲）共用同一套契约：
+因此两个生成步骤（世界观圣经 / 开局切入点）共用同一套契约：
 
 * 真实 provider + 没有可用 JSON  → 422，告诉作者重试；
 * 真实 provider + JSON 缺字段    → 422，列出缺了哪些字段；
@@ -56,24 +56,6 @@ async def test_bible_errors_instead_of_returning_a_template(session_factory, mon
             )
 
     assert excinfo.value.details["label"] == "世界观圣经"
-
-
-@pytest.mark.asyncio
-async def test_plan_errors_instead_of_returning_a_template(session_factory, monkeypatch):
-    _stub(monkeypatch, None, provider="omlx")
-
-    async with session_factory() as session:
-        with pytest.raises(HardValidationFailed) as excinfo:
-            await ob.generate_story_plan(
-                session,
-                "雾港试作",
-                "suspense",
-                "fanqie",
-                {"power_system": {"name": "钟摆", "levels": []}},
-                [{"name": "林寻", "role": "protagonist"}],
-            )
-
-    assert excinfo.value.details["label"] == "分章细纲"
 
 
 @pytest.mark.asyncio

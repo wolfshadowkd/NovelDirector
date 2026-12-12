@@ -590,6 +590,10 @@ class ChapterExecutionContextView(BaseModel):
     #: 建书只排当前章，所以「下一章在哪」必须由结算来回答；`source` 非 `generated`
     #: 时 `error` 说明为什么没排出来——静默没有下一章比报错更糟。
     next_chapter: Optional[dict[str, Any]] = None
+    #: 本章定稿后幕 / 卷指针的推进结果：
+    #: `{volume_closed, next_volume, arc_advanced, graduation_pending}`。
+    #: 封卷与换幕是作者必须看见的事——静默换卷会让他在书架里找不到刚写完的那一卷。
+    pointer_advance: Optional[dict[str, Any]] = None
     #: `needs_human` 是 v4.0 新增：闸门两轮不过时停在这里，等作者重出或人工放行。
     #: 不扩这个 Literal，赋值当场就是 ValidationError（§18-B4）。
     status: Literal[

@@ -324,6 +324,27 @@ async def select_strategy(
     )
 
 
+@router.post("/execution/open")
+async def open_next_chapter(
+    project_id: str,
+    session: SessionDep,
+    user: UserDep,
+) -> dict:
+    """打开「下一条要写的章」，没有就现场排一张局面卡再建章。
+
+    建书只入库、不预排章节：作者点进导演台时才知道要写第一章。
+    这条入口就是那个「点进去」的动作——它保证这次一定有一个可以写的章，
+    否则导演台会停在一个「还没有章节」的空屏上。
+
+    返回 `{chapter_id, chapter_no, created, source, title?, error?}`；
+    `chapter_id` 为空表示没排出来，`error` 说明原因（不静默）。
+    """
+    await project_service.get_project(session, project_id, str(user["id"]))
+    from app.services.next_chapter import ensure_next_chapter
+
+    return await ensure_next_chapter(session, project_id, user_id=str(user["id"]))
+
+
 @router.get("/chapters/{chapter_id}/execution/context")
 async def get_execution_context(
     project_id: str,

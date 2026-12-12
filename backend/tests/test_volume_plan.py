@@ -1,13 +1,16 @@
-"""卷结构与第一卷章节骨架（Volume Plan v1）。
+"""卷级升级阶梯（Volume Ladder v2）。
 
-这一层存在的理由：架构只到「全书 + 单元弧」，蓝图只到「前 3 章」，
-中间那层「全书分几卷、每卷干什么、第一卷剩下的章怎么排」以前是空的。
+这一层存在的理由：架构只到「全书 + 1 条当前幕 + 3~4 条升级层级」，导演台只到
+「当前这一幕的下一章」。中间缺一层——全书分几阶、每阶换到什么舞台、什么状态
+算走完这一阶。
+
 测试盯四件事：
 
-1. 卷结构不能漏弧、不能重复分卷、不能引用不存在的弧；
-2. 章节骨架必须从「第一个没有细纲的章」开始，不能覆盖已有细纲；
-3. 模型失败/输出不合法时要降级成确定性分组，而不是 500；
-4. 建书时卷行落 `goals`，且旧草稿（没有 volume_plan）还能按老行为建。
+1. **不预分配幕、不写章号、不排章节骨架**：v1 那三个字段运行时没人读，
+   只让作者误以为已经排到第 30 章；
+2. 每阶必须有状态级毕业条件，没有就永远封不了卷；
+3. 模型失败 / 输出不合法时降级成「按升级层级抬台阶」，而不是 500；
+4. 建书时写进 `volume_ladder` 的阶梯形状，旧草稿还能按老行为建。
 """
 
 from __future__ import annotations
@@ -18,9 +21,10 @@ import pytest
 from pydantic import ValidationError
 
 from app.schemas.volume_plan import (
-    ChapterStub,
+    VolumeBudget,
     VolumePlanDocument,
-    arc_ids_of,
+    VolumePlanItem,
+    ladder_rows,
 )
 from app.services import volume_plan as vp
 
@@ -58,233 +62,177 @@ ARCH: dict[str, Any] = {
             "order_hint": 3,
             "current": False,
             "arc_goal": "揭开真相",
-            "central_tension": "真相 vs 身边的人",
-            "exit_conditions": ["真相对外公开"],
-            "exit_state_shift": "世界规则改写",
+            "central_tension": "真相 vs 代价",
+            "exit_conditions": ["账本被公开"],
+            "exit_state_shift": "旧秩序崩塌",
         },
     ],
 }
 
-PLANNED = [
-    {"chapter_no": 1, "title": "静默", "goal": "逃出车站"},
-    {"chapter_no": 2, "title": "第七分钟", "goal": "首次回溯"},
-    {"chapter_no": 3, "title": "代价", "goal": "付出记忆"},
-]
 
-
-def _doc(**over: Any) -> VolumePlanDocument:
-    base: dict[str, Any] = {
-        "volumes": [
-            {
-                "volume_no": 1,
-                "title": "静默之后",
-                "goal": "在末世立足",
-                "central_conflict": "活下去 vs 保住记忆",
-                "arc_ids": ["arc_01", "arc_02"],
-                "chapter_range": "1-10",
-                "exit_state": "拿到组织结构图",
-            },
-            {
-                "volume_no": 2,
-                "title": "真相的代价",
-                "goal": "揭开真相",
-                "central_conflict": "真相 vs 身边的人",
-                "arc_ids": ["arc_03"],
-                "chapter_range": "11-20",
-                "exit_state": "世界规则改写",
-            },
-        ],
-        "volume_one_chapters": [
-            {"chapter_no": 4, "title": "第一道裂缝", "goal": "第一次主动布局", "conflict": "内鬼", "arc_id": "arc_02"},
-            {"chapter_no": 5, "title": "回声", "goal": "试探回溯边界", "conflict": "记忆缺失", "arc_id": "arc_02"},
-        ],
-        "notes": "",
+def _item(no: int, **overrides) -> dict[str, Any]:
+    payload = {
+        "volume_no": no,
+        "title": f"第 {no} 阶",
+        "arena": "盐仓与七号塌陷区",
+        "goal": "从底层跟班撞穿盐仓上层",
+        "central_conflict": "活下去 vs 被记账",
+        "exit_criteria": ["盐仓的压迫结构被打破", "主角脱离盐仓生态"],
+        "exit_state": "主角进入更大的地图",
+        "soft_chapter_budget": {"min_chapters": 20, "max_chapters": 55},
     }
-    base.update(over)
-    return VolumePlanDocument(**base)
+    payload.update(overrides)
+    return payload
 
 
-class TestSchema:
+def _doc(**overrides) -> VolumePlanDocument:
+    payload = {
+        "volumes": [_item(1), _item(2, title="出盐仓"), _item(3, title="跨区域")],
+        "notes": "三阶换三次地图",
+    }
+    payload.update(overrides)
+    return VolumePlanDocument.model_validate(payload)
+
+
+# ---------------------------------------------------------------------------
+# 形状：没有幕清单、没有章号
+# ---------------------------------------------------------------------------
+class TestShape:
     def test_volume_numbers_must_be_contiguous(self):
-        with pytest.raises(ValidationError) as exc:
-            VolumePlanDocument(
-                volumes=[
-                    {"volume_no": 1, "title": "第一卷", "goal": "完成第一阶段的目标", "central_conflict": "外部压力与内部代价", "arc_ids": []},
-                    {"volume_no": 3, "title": "第三卷", "goal": "完成第二阶段的目标", "central_conflict": "真相与人际关系", "arc_ids": []},
-                ]
-            )
-        assert "连续递增" in str(exc.value)
-
-    def test_arc_cannot_belong_to_two_volumes(self):
-        with pytest.raises(ValidationError) as exc:
-            VolumePlanDocument(
-                volumes=[
-                    {"volume_no": 1, "title": "第一卷", "goal": "完成第一阶段的目标", "central_conflict": "外部压力与内部代价", "arc_ids": ["arc_01"]},
-                    {"volume_no": 2, "title": "第二卷", "goal": "完成第二阶段的目标", "central_conflict": "真相与人际关系", "arc_ids": ["arc_01"]},
-                ]
-            )
-        assert "arc_01" in str(exc.value)
-
-    def test_chapter_stubs_must_be_increasing(self):
         with pytest.raises(ValidationError):
-            VolumePlanDocument(
-                volumes=[
-                    {"volume_no": 1, "title": "第一卷", "goal": "完成第一阶段的目标", "central_conflict": "外部压力与内部代价", "arc_ids": []}
-                ],
-                volume_one_chapters=[
-                    ChapterStub(chapter_no=5, title="x", goal="y"),
-                    ChapterStub(chapter_no=4, title="x", goal="y"),
-                ],
-            )
+            VolumePlanDocument.model_validate({"volumes": [_item(1), _item(3)]})
 
-    def test_arc_ids_of_handles_models_and_dicts(self):
-        assert arc_ids_of(ARCH) == {"arc_01", "arc_02", "arc_03"}
-        assert arc_ids_of(None) == set()
+    def test_budget_min_must_be_below_max(self):
+        with pytest.raises(ValidationError):
+            VolumeBudget(min_chapters=40, max_chapters=20)
+
+    def test_climax_threshold_is_three_quarters(self):
+        budget = VolumeBudget(min_chapters=20, max_chapters=60)
+        assert budget.climax_threshold == 45
+
+    def test_climax_threshold_never_goes_below_the_floor(self):
+        """min 已经超过 75% 时以 min 为准：不能让「总爆发」比预算下限还早。"""
+        budget = VolumeBudget(min_chapters=50, max_chapters=60)
+        assert budget.climax_threshold == 50
+
+    def test_no_arc_list_and_no_chapter_range(self):
+        """v1 的三个字段必须真的不存在：留着就会有人再往里写。"""
+        parsed = VolumePlanItem.model_validate(_item(1, arc_ids=["arc_01"], chapter_range="1-30"))
+        assert not hasattr(parsed, "arc_ids")
+        assert not hasattr(parsed, "chapter_range")
+        doc = VolumePlanDocument.model_validate({"volumes": [_item(1)]})
+        assert not hasattr(doc, "volume_one_chapters")
 
 
+# ---------------------------------------------------------------------------
+# 提示词
+# ---------------------------------------------------------------------------
 class TestPrompt:
-    def test_prompt_lists_arcs_and_start_chapter(self):
-        system, user = vp.build_volume_plan_prompt(architecture=ARCH, planned_chapters=PLANNED)
-        assert "arc_01" in user and "arc_03" in user
-        # 骨架必须从第 4 章开始，提示词里要说清楚
-        assert "第 4 章" in user
-        # 已有细纲不能被重复规划
-        assert "第七分钟" in user
-        # 系统提示词必须明确禁止写具体情节
-        assert "禁止写具体情节" in system
+    def test_prompt_forbids_arc_assignment_and_chapter_numbers(self):
+        system, _ = vp.build_volume_plan_prompt(architecture=ARCH)
+        assert "禁止分配幕" in system
+        assert "禁止写章号" in system
+        assert "禁止预排章节" in system
+        assert "arc_ids" in system  # 以「不要输出」的形式出现
+        assert "volume_one_chapters" not in system
 
-    def test_prompt_without_planned_chapters_starts_at_one(self):
+    def test_prompt_lists_arcs_as_tiers_not_as_volumes(self):
         _, user = vp.build_volume_plan_prompt(architecture=ARCH)
-        assert "第 1 章" in user
+        assert "arc_01" in user and "（当前幕）" in user
+        assert "不要把它们一一对应成卷" in user
 
     def test_volume_count_hint_follows_scale(self):
-        _, short = vp.build_volume_plan_prompt(
-            architecture=ARCH, story_scale="short_1_5w"
-        )
-        _, long = vp.build_volume_plan_prompt(
-            architecture=ARCH, story_scale="long_50w_plus"
-        )
-        assert "短篇：1 卷" in short
-        assert "长篇连载：4~8 卷" in long
+        _, user = vp.build_volume_plan_prompt(architecture=ARCH, story_scale="medium_15_50w")
+        assert "2~4 阶" in user
+        _, user = vp.build_volume_plan_prompt(architecture=ARCH, story_scale="short_1_5w")
+        assert "1 阶" in user
+
+    def test_prompt_has_no_chapter_skeleton_request(self):
+        _, user = vp.build_volume_plan_prompt(architecture=ARCH)
+        assert "章节骨架" not in user
 
 
-class TestValidation:
+# ---------------------------------------------------------------------------
+# 校验
+# ---------------------------------------------------------------------------
+class TestValidate:
     def test_clean_document_passes(self):
         assert (
-            vp.validate_volume_plan(
-                _doc(), architecture=ARCH, first_chapter=4, story_scale="medium_15_50w"
-            )
+            vp.validate_volume_plan(_doc(), architecture=ARCH, story_scale="medium_15_50w")
             == []
         )
 
-    def test_unknown_arc_is_reported(self):
-        doc = _doc()
-        doc.volumes[0].arc_ids = ["arc_01", "arc_99"]
+    def test_long_book_needs_at_least_three_tiers(self):
         errors = vp.validate_volume_plan(
-            doc, architecture=ARCH, first_chapter=4, story_scale="medium_15_50w"
+            _doc(volumes=[_item(1), _item(2)]),
+            architecture=ARCH,
+            story_scale="long_50w_plus",
         )
-        assert any("arc_99" in e for e in errors)
-
-    def test_missing_arc_is_reported(self):
-        doc = _doc()
-        doc.volumes[1].arc_ids = []  # arc_03 没人要了
-        errors = vp.validate_volume_plan(
-            doc, architecture=ARCH, first_chapter=4, story_scale="medium_15_50w"
-        )
-        assert any("arc_03" in e and "没有分配" in e for e in errors)
-
-    def test_skeleton_must_start_at_first_unplanned_chapter(self):
-        doc = _doc()
-        doc.volume_one_chapters[0].chapter_no = 3  # 第 3 章已有细纲
-        errors = vp.validate_volume_plan(
-            doc, architecture=ARCH, first_chapter=4, story_scale="medium_15_50w"
-        )
-        assert any("必须从第 4 章开始" in e for e in errors)
-
-    def test_skeleton_cannot_overflow_volume_range(self):
-        doc = _doc()
-        doc.volume_one_chapters.append(
-            ChapterStub(chapter_no=12, title="越界", goal="越界", arc_id="arc_02")
-        )
-        errors = vp.validate_volume_plan(
-            doc, architecture=ARCH, first_chapter=4, story_scale="medium_15_50w"
-        )
-        assert any("chapter_range" in e for e in errors)
-
-    def test_long_book_needs_at_least_three_volumes(self):
-        """真实故障：50 万字被规划成 1 卷 1-250 章，卷目标写成了全书结局。"""
-        errors = vp.validate_volume_plan(
-            _doc(), architecture=ARCH, first_chapter=4, story_scale="long_50w_plus"
-        )
-        assert any("至少应分 3 卷" in e for e in errors)
+        assert any("至少应分 3 阶" in e for e in errors)
 
     def test_short_book_has_no_volume_floor(self):
         errors = vp.validate_volume_plan(
-            _doc(), architecture=ARCH, first_chapter=4, story_scale="short_1_5w"
+            _doc(volumes=[_item(1)]), architecture=ARCH, story_scale="short_1_5w"
         )
-        assert not any("至少应分" in e for e in errors)
+        assert errors == []
+
+    def test_missing_exit_criteria_is_reported(self):
+        """没有毕业条件就永远封不了卷——这是结构缺陷，不是措辞问题。"""
+        errors = vp.validate_volume_plan(
+            _doc(volumes=[_item(1, exit_criteria=[])]),
+            architecture=ARCH,
+            story_scale="short_1_5w",
+        )
+        assert any("毕业条件" in e for e in errors)
+
+    def test_too_many_exit_criteria_looks_like_a_plot_list(self):
+        errors = vp.validate_volume_plan(
+            _doc(volumes=[_item(1, exit_criteria=["a", "b", "c", "d", "e"])]),
+            architecture=ARCH,
+            story_scale="short_1_5w",
+        )
+        assert any("收敛到 2~3 条" in e for e in errors)
+
+    def test_far_more_tiers_than_arcs_is_reported(self):
+        errors = vp.validate_volume_plan(
+            _doc(volumes=[_item(i) for i in range(1, 7)]),
+            architecture={"story_arcs": ARCH["story_arcs"][:1]},
+            story_scale="short_1_5w",
+        )
+        assert any("不是按幕数或章数拆的" in e for e in errors)
 
 
-class TestNoVolumeNoInArcs:
-    """幕只给先后（order_hint），不给卷号：卷的划分完全由卷规划决定。"""
-
-    def test_prompt_always_tells_the_model_to_split_volumes_itself(self):
-        _, user = vp.build_volume_plan_prompt(architecture=ARCH, planned_chapters=PLANNED)
-        assert "自行划分卷" in user
-        # 弧清单里不该再出现「第 1 卷」这种卷号锚
-        assert "架构里标为第 1 卷" not in user
-
-    def test_prompt_marks_the_current_arc(self):
-        _, user = vp.build_volume_plan_prompt(architecture=ARCH, planned_chapters=PLANNED)
-        assert "（当前幕）" in user
-        assert "退出条件" in user
-
-    def test_prompt_does_not_carry_chapter_ranges(self):
-        _, user = vp.build_volume_plan_prompt(architecture=ARCH, planned_chapters=PLANNED)
-        assert "章节区间 1-3" not in user
-
-
-class TestStubArcBackfill:
-    """模型经常把 arc_id 写成 null；幕不带章号了，改按卷内顺序补。"""
-
-    def test_null_arc_id_is_filled_in_volume_order(self):
-        doc = _doc()
-        for stub in doc.volume_one_chapters:
-            stub.arc_id = ""
-        filled = vp._backfill_stub_arcs(doc, ARCH)
-        # 第一卷登记的是 arc_01、arc_02；两章够不上 arc_01 的 min_chapters=2？
-        # 够（2 >= 2），所以两章都先归 arc_01，符合「先跑够一幕再换下一幕」。
-        assert [s.arc_id for s in filled.volume_one_chapters] == ["arc_01", "arc_01"]
-
-    def test_model_given_arc_id_is_kept(self):
-        doc = _doc()  # 模型已给 arc_02
-        filled = vp._backfill_stub_arcs(doc, ARCH)
-        assert [s.arc_id for s in filled.volume_one_chapters] == ["arc_02", "arc_02"]
-
-    def test_ignores_unknown_volume_arc_ids(self):
-        doc = _doc()
-        doc.volumes[0].arc_ids = ["arc_99"]
-        doc.volume_one_chapters[0].arc_id = ""
-        filled = vp._backfill_stub_arcs(doc, ARCH)
-        # 第一卷登记的全是不存在的弧：不凭空猜，留空
-        assert filled.volume_one_chapters[0].arc_id == ""
-
-
+# ---------------------------------------------------------------------------
+# 兜底
+# ---------------------------------------------------------------------------
 class TestFallback:
-    def test_falls_back_to_a_single_volume_with_all_arcs(self):
-        doc = vp._fallback_volume_plan(ARCH, planned_chapters=PLANNED)
-        # 幕不再带卷号：兜底不替作者分卷，全部放进一卷由作者再拆
-        assert [v.volume_no for v in doc.volumes] == [1]
-        assert doc.volumes[0].arc_ids == ["arc_01", "arc_02", "arc_03"]
-        # 兜底不编造章节骨架
-        assert doc.volume_one_chapters == []
-        assert "重新生成" in doc.notes
+    def test_falls_back_to_one_tier_per_arc(self):
+        doc = vp._fallback_volume_plan(ARCH, story_scale="medium_15_50w")
+        assert [v.volume_no for v in doc.volumes] == [1, 2, 3]
+        assert doc.volumes[0].title == "逃亡与回溯初现"
+        assert doc.volumes[0].exit_criteria == ["林澈脱离追捕并被记录"]
+        assert "兜底" in doc.notes
 
-    def test_no_arcs_still_returns_one_volume(self):
-        doc = vp._fallback_volume_plan({}, planned_chapters=None)
+    def test_fallback_does_not_invent_arena(self):
+        doc = vp._fallback_volume_plan(ARCH)
+        assert all(v.arena == "" for v in doc.volumes)
+
+    def test_fallback_budget_is_sane(self):
+        doc = vp._fallback_volume_plan(
+            ARCH, word_count_target=500000, chapter_word_target=2500
+        )
+        for vol in doc.volumes:
+            assert vol.soft_chapter_budget.min_chapters < vol.soft_chapter_budget.max_chapters
+
+    def test_no_arcs_still_returns_one_tier(self):
+        doc = vp._fallback_volume_plan({})
         assert len(doc.volumes) == 1
+        assert doc.volumes[0].exit_criteria
 
 
+# ---------------------------------------------------------------------------
+# 生成
+# ---------------------------------------------------------------------------
 class _Resp:
     def __init__(self, parsed: Any, provider: str = "openai") -> None:
         self.parsed_json = parsed
@@ -303,15 +251,15 @@ class TestGenerate:
 
         monkeypatch.setattr(vp.model_gateway, "chat_completion", _chat)
         doc = await vp.generate_volume_plan(
-            None, architecture=ARCH, planned_chapters=PLANNED, story_scale="medium_15_50w"
+            None, architecture=ARCH, story_scale="medium_15_50w"
         )
-        assert [v.volume_no for v in doc.volumes] == [1, 2]
+        assert [v.volume_no for v in doc.volumes] == [1, 2, 3]
         assert len(calls) == 1
 
     @pytest.mark.asyncio
     async def test_validation_errors_are_fed_back_then_fall_back(self, monkeypatch):
         bad = _doc().model_dump(mode="json")
-        bad["volumes"][1]["arc_ids"] = []  # arc_03 漏了
+        bad["volumes"][0]["exit_criteria"] = []
         prompts: list[str] = []
 
         async def _chat(**kwargs):
@@ -320,12 +268,12 @@ class TestGenerate:
 
         monkeypatch.setattr(vp.model_gateway, "chat_completion", _chat)
         doc = await vp.generate_volume_plan(
-            None, architecture=ARCH, planned_chapters=PLANNED, story_scale="medium_15_50w"
+            None, architecture=ARCH, story_scale="medium_15_50w"
         )
         assert len(prompts) == 2
-        assert "【重试】" in prompts[1] and "arc_03" in prompts[1]
-        # 两次都不合格 → 确定性兜底（全部幕放进一卷），而不是抛异常
-        assert doc.volumes[0].arc_ids == ["arc_01", "arc_02", "arc_03"]
+        assert "【重试】" in prompts[1] and "毕业条件" in prompts[1]
+        # 两次都不合格 → 按升级层级兜底，而不是抛异常
+        assert [v.volume_no for v in doc.volumes] == [1, 2, 3]
 
     @pytest.mark.asyncio
     async def test_fake_provider_uses_fallback(self, monkeypatch):
@@ -334,9 +282,9 @@ class TestGenerate:
 
         monkeypatch.setattr(vp.model_gateway, "chat_completion", _chat)
         doc = await vp.generate_volume_plan(
-            None, architecture=ARCH, planned_chapters=PLANNED, story_scale="medium_15_50w"
+            None, architecture=ARCH, story_scale="medium_15_50w"
         )
-        assert doc.volumes[0].arc_ids == ["arc_01", "arc_02", "arc_03"]
+        assert len(doc.volumes) == 3
 
     @pytest.mark.asyncio
     async def test_no_arcs_raises_with_actionable_message(self):
@@ -347,27 +295,31 @@ class TestGenerate:
         assert "叙事架构" in str(exc.value)
 
 
-class TestGoalRows:
-    """建书时卷行怎么写。旧草稿必须还能按老行为建。"""
+# ---------------------------------------------------------------------------
+# 阶梯 -> 建书
+# ---------------------------------------------------------------------------
+class TestLadderRows:
+    def test_ladder_rows_carry_the_runtime_fields(self):
+        rows = ladder_rows(_doc())
+        assert rows[0]["volume_no"] == 1
+        assert rows[0]["arena"] == "盐仓与七号塌陷区"
+        assert rows[0]["exit_criteria"] == ["盐仓的压迫结构被打破", "主角脱离盐仓生态"]
+        assert rows[0]["soft_chapter_budget"] == {"min_chapters": 20, "max_chapters": 55}
 
-    def test_uses_volume_plan_when_present(self):
+    def test_goal_rows_use_volume_plan_when_present(self):
         from app.services.onboarding import _volume_goal_rows
 
         class _Payload:
             volume_plan: ClassVar[dict[str, Any]] = {
-                "volumes": [
-                    {"volume_no": 1, "title": "静默之后", "goal": "立足", "exit_state": "拿到图"},
-                    {"volume_no": 2, "title": "真相", "goal": "揭真相", "exit_state": ""},
-                ]
+                "volumes": [_item(1), _item(2, title="出盐仓")]
             }
 
         rows = _volume_goal_rows(_Payload(), {"volume_goal": "老目标"})
         assert [r["volume_no"] for r in rows] == [1, 2]
-        assert rows[0]["title"] == "静默之后"
-        # 缺 exit_state 的卷不该变成空标题：goal 兜底
-        assert rows[1]["exit_state"] == ""
+        assert rows[0]["title"] == "第 1 阶"
+        assert rows[0]["exit_criteria"] == ["盐仓的压迫结构被打破", "主角脱离盐仓生态"]
 
-    def test_falls_back_to_legacy_single_volume(self):
+    def test_goal_rows_fall_back_to_legacy_single_volume(self):
         from app.services.onboarding import _volume_goal_rows
 
         class _Payload:
@@ -379,3 +331,4 @@ class TestGoalRows:
         assert len(rows) == 1
         assert rows[0]["title"] == "第一卷：起势"
         assert rows[0]["goal"] == "击败前期阻碍"
+        assert rows[0]["exit_criteria"] == []

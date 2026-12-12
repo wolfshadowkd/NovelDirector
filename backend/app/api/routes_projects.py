@@ -36,6 +36,7 @@ from app.schemas.contracts import (
 from app.schemas.genesis import GenesisGenerateResponse, GenesisProblem, GenesisView
 from app.services import bible_sync as bible_sync_service
 from app.services import runtime_state as runtime_state_service
+from app.services import volume_state as volume_state_service
 from app.schemas.opening_conditions import (
     OpeningConditionsView,
     OpeningProposalResponse,
@@ -296,6 +297,73 @@ async def get_bible(project_id: str, session: SessionDep, user: UserDep) -> dict
 async def get_plan(project_id: str, session: SessionDep, user: UserDep) -> dict:
     await project_service.get_project(session, project_id, str(user["id"]))
     return await project_service.get_plan(session, project_id)
+
+
+@router.get("/projects/{project_id}/volumes")
+async def list_volumes(project_id: str, session: SessionDep, user: UserDep) -> dict:
+    """卷的运行时事实 + 全书阶梯。
+
+    `volumes` 是已经物化的卷（含开卷 / 封卷章号，都是事后事实）；
+    `ladder` 是还没抬上来的台阶（设计）。两者分开，作者才能回答
+    「现在第几卷、后面还有几阶」。
+    """
+    await project_service.get_project(session, project_id, str(user["id"]))
+    volumes = await volume_state_service.list_volumes(session, project_id)
+    ladder = await volume_state_service.load_ladder(session, project_id)
+    active = next((v for v in volumes if v.get("status") == "active"), None)
+    return {
+        "active_volume": active,
+        "volumes": volumes,
+        "ladder": ladder,
+        "remaining_tiers": max(0, len(ladder) - len(volumes)),
+    }
+
+
+class VolumeCloseRequest(BaseModel):
+    """提前封卷：毕业条件已经满足、但作者想立刻收尾时用。"""
+
+    summary: str = ""
+
+
+@router.post("/projects/{project_id}/volumes/close")
+async def close_current_volume(
+    project_id: str,
+    payload: VolumeCloseRequest,
+    session: SessionDep,
+    user: UserDep,
+) -> dict:
+    """作者手动封卷。
+
+    自动封卷只在「毕业条件满足 + 章数到了预算下限」时发生。写得比预算短、
+    但作者认为这一卷该收了的场合，走这个入口——卷的起止章号仍然在这一刻
+    才成为事实。
+    """
+    await project_service.get_project(session, project_id, str(user["id"]))
+    active = await volume_state_service.active_volume(session, project_id)
+    if not active:
+        raise Conflict(
+            "当前没有正在写的卷，无法封卷", details={"project_id": project_id}
+        )
+    last = await fetch_one(
+        session,
+        "SELECT COALESCE(MAX(chapter_no), 0) AS n FROM chapters WHERE project_id = :pid",
+        pid=project_id,
+    )
+    chapter_no = int((last or {}).get("n") or 0)
+    result = await volume_state_service.close_volume(
+        session,
+        project_id,
+        chapter_no=chapter_no,
+        summary=payload.summary,
+        evidence="作者手动封卷",
+        next_chapter_no=chapter_no + 1,
+    )
+    # 封卷与抬阶要一起落库：只封了卷却没抬下一阶，下一章就没有可挂的父级。
+    await session.commit()
+    return {
+        "closed": result.get("closed"),
+        "next_volume": result.get("next"),
+    }
 
 
 @router.post("/projects/{project_id}/plan/volumes")

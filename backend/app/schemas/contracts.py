@@ -1302,40 +1302,6 @@ class ArchitectureConfirmRequest(BaseModel):
     contract: dict[str, Any] | None = None
 
 
-class OnboardingPlanGenerateRequest(BaseModel):
-    title: str
-    genre_primary: str
-    platform_id: str
-    world_bible: dict[str, Any]
-    characters: list[dict[str, Any]]
-    #: FR-ONB-08. Wizard step 5; drives how many Beats each chapter gets.
-    length_preset: Literal["compact", "standard", "rich"] = "standard"
-    #: FR-DIR-13. `planning` draft this plan belongs to; when set, the project's
-    #: `author_intent` / `current_focus` are injected into the planner prompt.
-    project_id: UUID | None = None
-    #: 第 5 步已确认的 OpeningConditions。给了就把开局压成规划约束
-    #: （时间锚点 / 世界条件 / 此刻尚未发生的事），否则细纲会按模型自己的直觉写，
-    #: 与作者刚定的开局打架。
-    opening_conditions: dict[str, Any] | None = None
-    #: 第 6 步已确认的 Genesis。给了就把初始状态压成规划约束（谁在哪、有什么、
-    #: 知道什么、哪些域还没初始化）。不喂给规划师，前三章会写出「开局没有的人」。
-    genesis: dict[str, Any] | None = None
-    #: 第 7 步已确认的叙事架构。给了就把宏观结构压成规划约束（主线各自的目标与
-    #: 完成条件、必须回答的问题、尚未定的决定）。不给，细纲会自己发明一条主线。
-    architecture: dict[str, Any] | None = None
-    #: 第 4 步已确认的 Baseline Contract。包含时间线禁区与文风护栏。
-    contract: dict[str, Any] | None = None
-
-
-class OnboardingPlanResponse(BaseModel):
-    volume_title: str
-    volume_goal: str
-    chapters: list[dict[str, Any]]
-    #: 闸门降级说明。非空 = 这份细纲是「带缺陷交付」的，前端要显示成提示条，
-    #: 而不是当成失败——失败会把已经生成好的三章细纲一起扔掉。
-    warnings: list[str] = Field(default_factory=list)
-
-
 class VolumePlanGenerateRequest(BaseModel):
     """卷结构与第一卷章节骨架。只吃已确认的架构与已有细纲，不吃创意。"""
 

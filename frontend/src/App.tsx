@@ -118,6 +118,8 @@ export default function App() {
   const [chapters, setChapters] = useState<Chapter[]>([]);
   const [state, setState] = useState<StateView | null>(null);
   const [chapterId, setChapterId] = useState<string | null>(null);
+  /** 建书只入库、不预排章节：第一次进导演台时现场排第一章并显示这句话。 */
+  const [openingChapter, setOpeningChapter] = useState(false);
   const [tab, setTab] = useState<Tab>("kernel");
   const [refreshKey, setRefreshKey] = useState(0);
   const [loading, setLoading] = useState(false);
@@ -172,11 +174,28 @@ export default function App() {
 
   const loadWorkspace = useCallback(async (id: string) => {
     setError("");
-    const [projectDetail, chapterRows, stateData] = await Promise.all([
+    const [projectDetail, loadedChapters, stateData] = await Promise.all([
       api.getProject(id),
       api.getChapters(id),
       api.getState(id),
     ]);
+    let chapterRows = loadedChapters;
+    // 一章都没有：这本书刚建完，或者卷结构没排骨架。第一章的局面卡只在
+    // 「真要开写」的这一刻排，吃的是当时的真实状态——所以由导演台现场开章。
+    // 已归档的书不自动长出新章（那会把「看旧书」变成一次写库）。
+    if (chapterRows.length === 0 && projectDetail.project.status !== "archived") {
+      setOpeningChapter(true);
+      try {
+        const opened = await api.openNextChapter(id);
+        if (opened.chapter_id) {
+          chapterRows = await api.getChapters(id);
+        } else if (opened.error) {
+          setError(`第一章的局面卡没排出来：${opened.error}`);
+        }
+      } finally {
+        setOpeningChapter(false);
+      }
+    }
     setDetail(projectDetail);
     setChapters(chapterRows);
     setState(stateData);
@@ -541,7 +560,11 @@ export default function App() {
                   onOpenManuscript={() => setTab("manuscript")}
                 />
               ) : (
-                <Empty>还没有章节可以导演。</Empty>
+                <Empty>
+                  {openingChapter
+                    ? "正在排第一章的局面卡…（第一次打开会现场生成，通常十几秒到一分钟）"
+                    : "还没有章节可以导演。"}
+                </Empty>
               ))}
 
             {tab === "manuscript" &&

@@ -237,15 +237,3 @@ async def test_fallback_is_genre_aware(monkeypatch):
         protagonist_name="陆玄",
     )
     assert xianxia_bible.power_system["levels"]
-
-
-def test_neutral_plan_template_has_no_cultivation_words():
-    """Planner 的样例/兜底也不能是修仙故事，否则细纲会整段串味。"""
-    chapters = onboarding._plan_chapters(6, hints=False, genre_primary="time_loop")
-    blob = str(chapters)
-    hits = [w for w in onboarding._CULTIVATION_WORDS if w in blob]
-    assert not hits, f"非阶梯题材的细纲模板出现修仙词：{hits}"
-    assert "青云宗" not in blob
-    for chapter in chapters:
-        assert len(chapter["scenes"][0]["beats"]) == 6
-        assert chapter["scenes"][0]["beats"][-1]["beat_type"] == "cliffhanger"
