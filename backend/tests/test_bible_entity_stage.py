@@ -14,9 +14,7 @@
 
 from __future__ import annotations
 
-import pytest
-
-from app.schemas.pressure import Antagonist, PressureCanon
+from app.schemas.pressure import PressureCanon
 from app.services import bible_pipeline as pipeline
 from app.services import story_pressure
 from app.services.quality.bible_gate import (

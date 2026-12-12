@@ -106,13 +106,23 @@ def snapshot(ctx: dict[str, Any], extra: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
-async def save(
-    ctx: dict[str, Any],
+async def save_final(
+    session: AsyncSession | None,
     project_id: str,
     chapter_id: str,
-    session: AsyncSession | None = None,
+    ctx: dict[str, Any],
 ) -> None:
-    """写定稿现场，并清掉候选稿检查点。调用方负责事务边界。"""
+    """写定稿现场，并**清掉候选稿检查点**。调用方负责事务边界。
+
+    这里的 `- 'checkpoint'` 不是清理癖：`load()` 只认 `checkpoint`，定稿后不清，
+    重新打开这一章会把「定稿前最后一拍的三个候选方案」灌回 ctx，作者在已完成的
+    章节里又看到三个可以再选的方案。所以这两件事必须一起做——写 final 的同时
+    把 checkpoint 删掉。
+
+    参数顺序与 `persist()` 一致（session 在前），因为两者都是「写库」而不是
+    「读进 ctx」；`load()` 那种 ctx 在前的签名只用于读。`project_id` 目前不参与
+    SQL，留着是为了让三个入口同形，调用点不必记两套顺序。
+    """
     if session is None or not chapter_id:
         return
     payload = snapshot(ctx, {})["final"]
@@ -123,48 +133,9 @@ async def save(
             "CAST(:final AS jsonb), true) - 'checkpoint' "
             "WHERE id = :cid"
         ),
-        {"cid": chapter_id, "final": _dumps(payload)},
+        {"cid": chapter_id, "final": _dump(payload)},
     )
     await session.commit()
-
-
-async def save(
-    ctx: dict[str, Any],
-    session: AsyncSession | None,
-    chapter_id: str,
-    *,
-    extra: dict[str, Any] | None = None,
-) -> None:
-    """写草稿检查点。调用方负责事务边界；失败只告警，不让作者丢版面。"""
-    if session is None or not chapter_id:
-        return
-    try:
-        payload = snapshot(ctx, extra or {})
-        await session.execute(
-            text(
-                "UPDATE chapters SET annotations = "
-                "jsonb_set(COALESCE(annotations, '{}'::jsonb), '{checkpoint}', "
-                "CAST(:cp AS jsonb), true) "
-                "WHERE id = :cid"
-            ),
-            {"cid": chapter_id, "cp": _dumps(payload["checkpoint"])},
-        )
-        await session.commit()
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("draft: 草稿检查点落库失败（本拍数据仍在内存里）：%s", exc)
-        try:
-            await session.rollback()
-        except Exception:  # noqa: BLE001
-            pass
-
-
-def _dumps(value: Any) -> str:
-    import json
-
-    return json.dumps(value, ensure_ascii=False)
-
-
-__all__ = ["load", "save", "snapshot"]
 
 
 def _dump(value: Any) -> str:
@@ -196,3 +167,6 @@ async def persist(
     )
     if commit:
         await session.commit()
+
+
+__all__ = ["load", "persist", "save_final", "snapshot"]

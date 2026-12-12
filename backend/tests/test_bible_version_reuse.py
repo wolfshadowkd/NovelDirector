@@ -197,7 +197,7 @@ async def test_expanding_a_confirmed_bible_copies_a_draft_first(
         )
 
     async with session_factory() as session:
-        first = await _run_pack(session, project_id)
+        await _run_pack(session, project_id)
         await session.commit()
         confirmed = await bible_store.confirm_bible(session, project_id)
         await session.commit()

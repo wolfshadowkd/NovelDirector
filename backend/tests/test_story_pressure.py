@@ -144,7 +144,6 @@ def test_short_chinese_names_are_not_vague():
 
 
 def test_spent_is_deduped_and_forces_escalation():
-    canon = _canon()
     cp = _chapter(["cost_01", "cost_02"])
 
     record(cp, turn_no=1, actor="刀疤", method="正面拦截", cost="忘记顾言的名字")
@@ -322,7 +321,6 @@ def test_matrix_counts_the_cost_dimension_again_when_cards_are_plentiful():
 
 
 def test_matrix_rejects_already_spent_combination():
-    canon = _canon()
     cp = _chapter()
     record(cp, turn_no=1, actor="刀疤", method="正面拦截", cost="忘记顾言的名字")
     a = _Opt("A", "刀疤", "正面拦截", "忘记顾言的名字", "备用电源被抢走")
@@ -445,7 +443,6 @@ def test_record_does_not_double_count_the_same_card():
 
 def test_l2_block_says_the_deck_is_short_instead_of_demanding_three_ids():
     """只剩一张常规牌 + 一张升级牌时，牌面不能要求"三案各用一个不同 id"。"""
-    from app.schemas.pressure import SpentMaterial
     from app.services.story_pressure import record as record_spent
 
     cp = _chapter(costs=["cost_01", "cost_02"])

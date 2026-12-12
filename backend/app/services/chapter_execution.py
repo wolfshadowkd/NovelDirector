@@ -3897,7 +3897,7 @@ async def reconcile_and_commit_chapter(
     #    作者在已完成的章节里看到三个可以再选的方案。
     if session is not None:
         try:
-            await chapter_draft.save(session, project_id, chapter_id, ctx)
+            await chapter_draft.save_final(session, project_id, chapter_id, ctx)
         except Exception as exc:  # noqa: BLE001
             logger.warning("定稿现场落库失败（不影响章节状态）：%s", exc)
 

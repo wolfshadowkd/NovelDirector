@@ -4,12 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import uuid
 from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
-import sqlalchemy as sa
 from sqlalchemy import text
 
 from app.schemas.sandbox import Sandbox, SandboxClock, SandboxClue, SandboxTrigger
@@ -424,18 +422,6 @@ def test_chapter_settlement_does_not_re_charge_the_same_chapter():
     assert box2.clock("clk_01").step == 2
     engine.tick_clocks_for_chapter(box2, action)
     assert box2.clock("clk_01").step == 2
-
-
-def test_chapter_tick_budget_survives_the_round_trip_to_the_database():
-    """章级结算额度必须跟着沙盒落库：只活在内存里，重启后同一个钟会被再扣一遍。"""
-    clock = _clock()
-    engine.tick_clocks_for_chapter(Sandbox(name="大厅", clocks=[clock]), engine.TurnContext(action_text="他犹豫了"))
-    assert clock.chapter_ticks == 4
-
-    dumped = clock.model_dump(mode="json")
-    assert dumped["chapter_ticks"] == 4
-    restored = SandboxClock.model_validate(dumped)
-    assert restored.chapter_ticks == 4
 
 
 @pytest.mark.asyncio

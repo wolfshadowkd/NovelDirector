@@ -614,7 +614,7 @@ async def test_narrator_v3_protagonist_and_no_ghost_character(
             ]
         }
         selected_opt = _fallback_director_options(sample_chapter_blueprint, current_turn=1).options[0]
-        res = await render_turn_scene_v3(
+        await render_turn_scene_v3(
             session=AsyncMock(),
             chapter_no=1,
             chapter_title="序章 废墟重启",

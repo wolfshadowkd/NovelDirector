@@ -22,7 +22,7 @@ import pytest
 from sqlalchemy import text
 
 from app.core.errors import Conflict, NotFound
-from app.db.session import SessionLocal, fetch_all, fetch_one
+from app.db.session import fetch_all, fetch_one
 from app.services import bible_pipeline, bible_store
 from app.services.arch_v2 import (
     authority,

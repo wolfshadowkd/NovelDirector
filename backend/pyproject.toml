@@ -44,3 +44,19 @@ filterwarnings = ["ignore::DeprecationWarning"]
 [tool.ruff]
 line-length = 100
 target-version = "py312"
+
+[tool.ruff.lint]
+# 门禁只钉「会挂」的两类：未定义名 / 未用导入与变量（F）、语法级错误（E9）。
+# 这两类是 0，且必须一直是 0——F821 是运行时会炸的名字，F401/F841 是复制粘贴
+# 留下的死代码，F811 是「同名函数覆盖」（`chapter_draft` 就这么静默丢过一整个
+# 定稿收尾步骤）。
+#
+# 为什么必须显式写：ruff 0.15 起把默认 select 从 4 组扩到了几百条规则。不写这
+# 一行，「ruff check 干净吗」会随 ruff 版本变——同一份代码在 0.5 和 0.17 上是两
+# 个答案，本地绿、别人红，谁都说不清是哪儿坏了。
+#
+# 剩下那些（I001 导入排序 49、UP045 Optional→|None 111、BLE001 宽 except 46、
+# S110 try-except-pass 19、B008 Depends 默认值 14……共三百余条）是仓库历史存量，
+# 属于单独一笔账：改它们要动上百个文件，跟功能改动混在一起会让 review 失去焦点。
+# 想推这件事，请单独开一个 PR 并把规则一条条加进 select。
+select = ["F", "E9"]

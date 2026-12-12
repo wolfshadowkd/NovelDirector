@@ -409,7 +409,7 @@ async def test_reasoning_models_skip_response_format_to_preserve_thinking(monkey
         gw.model_config_manager, "get_model_for_node", lambda node: "Inkling-2-Mini-oQ4e-mtp"
     )
 
-    response = await gw.model_gateway.invoke(
+    await gw.model_gateway.invoke(
         node="kernel",
         messages=[{"role": "user", "content": "给出故事内核"}],
         response_format="json_object",

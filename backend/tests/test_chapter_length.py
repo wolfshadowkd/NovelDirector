@@ -6,9 +6,8 @@
 
 import pytest
 from sqlalchemy import text
-from unittest.mock import AsyncMock
 
-from app.services import fake_llm, length, onboarding
+from app.services import fake_llm, length
 from app.services.common import count_words
 
 
