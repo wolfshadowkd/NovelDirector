@@ -182,8 +182,12 @@ export default function App() {
     let chapterRows = loadedChapters;
     // 一章都没有：这本书刚建完，或者卷结构没排骨架。第一章的局面卡只在
     // 「真要开写」的这一刻排，吃的是当时的真实状态——所以由导演台现场开章。
-    // 已归档的书不自动长出新章（那会把「看旧书」变成一次写库）。
-    if (chapterRows.length === 0 && projectDetail.project.status !== "archived") {
+    // 已归档的书不自动长出新章（那会把「看旧书」变成一次写库）；还没建完的
+    // 「立项中」也一样——它应该回到向导，而不是凭空多出一章。
+    const canOpenFirstChapter =
+      projectDetail.project.status !== "archived" &&
+      projectDetail.project.status !== "planning";
+    if (chapterRows.length === 0 && canOpenFirstChapter) {
       setOpeningChapter(true);
       try {
         const opened = await api.openNextChapter(id);
