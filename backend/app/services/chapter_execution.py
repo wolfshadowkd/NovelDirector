@@ -27,7 +27,6 @@ from app.core.errors import (
 from app.db.session import fetch_one
 from app.schemas.arc_blueprint import (
     ChapterBlueprint,
-    ChapterWaypoint,
     ExitHookSpec,
     GravityPull,
     WordWindow,
@@ -83,6 +82,8 @@ from app.services.length import accept_band, beat_plan
 from app.services.director_v3 import (
     apply_state_deltas_v3,
     generate_director_options_v3,
+    resolve_turn_v3,
+    settlement_deltas,
 )
 from app.services.narrator_v3 import (
     render_chapter_from_scenes,
@@ -113,6 +114,7 @@ from app.services.story_pressure import (
     parse_chapter_pressure,
     record as record_pressure,
     regenerate_chapter_pressure as regenerate_one_chapter_pressure,
+    resolve_antagonist,
 )
 
 logger = logging.getLogger("noveldirector.chapter_execution")
@@ -207,13 +209,17 @@ async def _load_chapter_and_blueprint(
     if card is not None:
         ch = card
         try:
-            # 局面卡要素缺省是正常状态（v4.0 只要求靶心与落脚点），不在这里补路标。
-            hook_data = ch.get("exit_hook") or {
-                "hook_type": "cliffhanger",
-                "hook_target": ch.get("hook_text") or "章末悬念与下一章引力",
-            }
-            gravity_data = ch.get("gravity_pull") or {"advance_thread_ids": ["t1"]}
-            word_window = ch.get("word_window")
+            # 传闻：`commercial_guardrails` 在旧快照里不存在，模型也可能漏填；
+            # 统一在这里补齐，下游只读 `blueprint.commercial_guardrails`。
+            guardrails = dict(ch.get("commercial_guardrails") or {})
+            legacy_window = ch.get("word_window")
+            if legacy_window and not guardrails.get("word_window"):
+                guardrails["word_window"] = legacy_window
+            if not guardrails.get("hook_requirement"):
+                guardrails["hook_requirement"] = str(
+                    (ch.get("exit_hook") or {}).get("hook_target") or ""
+                )
+            gravity_data = ch.get("gravity_pull") or {}
 
             return chapter_dict, ChapterBlueprint(
                 chapter_no=ch_no,
@@ -227,19 +233,18 @@ async def _load_chapter_and_blueprint(
                 or "外部压力持续逼近",
                 target_word_count=int(ch.get("target_word_count") or 2500),
                 estimated_turns=int(ch.get("estimated_turns") or 3),
-                word_window=WordWindow.model_validate(word_window) if isinstance(word_window, dict) else None,
+                commercial_guardrails=guardrails,
                 scene_affordances=ch.get("scene_affordances") or [],
                 involved_character_ids=ch.get("involved_character_ids") or [],
-                waypoints=[ChapterWaypoint(**w) for w in (ch.get("waypoints") or [])],
-                gravity_pull=GravityPull(**gravity_data),
+                gravity_pull=gravity_data,
                 director_freedom_space=ch.get("director_freedom_space")
                 or "主角应对的具体走位与临场策略抉择",
-                exit_hook=ExitHookSpec(**hook_data),
+                exit_hook=ch.get("exit_hook") or {},
                 # L1 压力包必须原样带回来。生成蓝图时它是逐章产出的
                 # （`_attach_chapter_pressure` 写进 `chapter.pressure`），
                 # 这里漏传的后果不是"少显示一块"——`_chapter_pressure_for`
                 # 直接返回 None，于是 `build_l2_block` 空转、Director 拿不到
-                # 【本回合的牌】、`validate_matrix` 不跑、`record_pressure`
+                # 【本回合的牌】、结算拿不到对手与代价、`record_pressure`
                 # 不记账：整套 L1 对抗层静默失效，而 plan_snapshot 里数据好好的。
                 pressure=ch.get("pressure"),
             )
@@ -256,29 +261,10 @@ async def _load_chapter_and_blueprint(
         target_word_count=2500,
         estimated_turns=3,
         involved_character_ids=[],
-        waypoints=[
-            ChapterWaypoint(
-                waypoint_id=f"wp_{ch_no}_1",
-                order=1,
-                objective="探查现场残存线索，识破潜藏埋伏",
-            ),
-            ChapterWaypoint(
-                waypoint_id=f"wp_{ch_no}_2",
-                order=2,
-                objective="与关键阻碍正面遭遇，爆发激烈冲突周旋",
-            ),
-            ChapterWaypoint(
-                waypoint_id=f"wp_{ch_no}_3",
-                order=3,
-                objective="利用底牌突围脱身，发现更大阴谋冰山一角",
-            ),
-        ],
+        scene_affordances=[],
         gravity_pull=GravityPull(advance_thread_ids=["t1"]),
         director_freedom_space="周旋战术选择，人物之间的临场对话与默契建立",
-        exit_hook=ExitHookSpec(
-            hook_type="cliffhanger",
-            hook_target="暗处有一道视线正注视着两人离去，远处传来骤响",
-        ),
+        exit_hook=ExitHookSpec(hook_type="cliffhanger"),
     )
     return chapter_dict, fallback_bp
 
@@ -507,36 +493,95 @@ async def _load_or_init_runtime_state(
     return rs, bible_doc, contract_doc, arch_doc
 
 
-def _dedupe_waypoints(ctx: dict[str, Any]) -> None:
-    """同一个路标不能既是"已达成"又是"推进中"。
+def _affordance_items(blueprint: ChapterBlueprint) -> list[dict[str, Any]]:
+    """把局面要素摊成界面/断点用的清单。
 
-    旧断点里两份清单会同时是全量（`_restore_checkpoint` 曾用真值判断跳过空列表，
-    于是"全部达成"的章节恢复出 completed=全量 + pending=全量），界面就把 4 个
-    路标画两遍。修显示治不了根：跨章结算和 `_required_new_events` 读的也是这两份
-    清单，重复项会让"这一章还差什么"永远算不对。
-
-    以 completed 为准剔除 pending 的重复项——"已经达成的"是事实，"还差什么"可以
-    重算。没有 id 的路标退到 objective 比对；两者都为空的不动（不猜）。
+    形状沿用旧的 `pending_waypoints`（`waypoint_id` + `objective`）：前端与恢复逻辑
+    已经按这个形状读，改成新键只会让两边再对一次；语义变了——它们是**无序的岔口**，
+    不是按顺序必须达成的路标。
     """
-    completed = ctx.get("completed_waypoints") or []
-    pending = ctx.get("pending_waypoints") or []
-    if not completed or not pending:
-        return
-    done_ids = {str(w["waypoint_id"]) for w in completed if w.get("waypoint_id")}
-    done_objs = {str(w["objective"]) for w in completed if w.get("objective")}
-
-    def _is_done(w: dict[str, Any]) -> bool:
-        wid = w.get("waypoint_id")
-        obj = w.get("objective")
-        return bool(wid and str(wid) in done_ids) or bool(obj and str(obj) in done_objs)
-
-    kept = [w for w in pending if not _is_done(w)]
-    if len(kept) != len(pending):
-        logger.warning(
-            "waypoints: pending 里有 %d 个路标已经达成，已剔除（避免同一路标显示两遍）",
-            len(pending) - len(kept),
+    items: list[dict[str, Any]] = []
+    for aff in blueprint.scene_affordances:
+        if not aff.affordance_id:
+            continue
+        items.append(
+            {
+                "waypoint_id": aff.affordance_id,
+                "objective": aff.label,
+                "kind": aff.kind,
+                "detail": aff.detail,
+                "trigger": aff.trigger,
+            }
         )
-        ctx["pending_waypoints"] = kept
+    return items
+
+
+def _resync_affordance_lists(ctx: dict[str, Any]) -> None:
+    """按**当前蓝图**校正「还没碰的 / 已碰的」两张清单与锚点池。
+
+    为什么不信断点里的副本：局面要素是蓝图的一部分，重排一次计划就整张换掉；
+    断点却还留着上一张卡的元素 id。恢复旧断点等于把删掉的东西又摆回桌上。
+
+    "碰过"认三个信号，按可靠性排序：
+    1. 回合账本的 `fulfills_affordance_ids`（旧记录退回 `divergence.fulfillments`）；
+    2. 运行态里本章要素的 `fulfilled` 标记（引擎每回合维护）；
+    3. 断点里的 completed——但里面的 id 必须仍存在于当前蓝图，否则丢弃。
+
+    **对得上的断点要尊重**：如果断点里的 id 全都能在当前蓝图里找到，说明这张卡
+    没换过，那它就是"哪些碰过"的最准记录（包括"全都碰过、pending 为空"这种
+    合法状态）。只有出现蓝图里已经没有的 id 时，才说明断点来自上一张卡。
+
+    锚点池是 `(蓝图, 场景预算)` 的纯函数，所以只要池子里出现蓝图没有的锚点，
+    就整池重派生——否则界面会拿旧卡的长标题标注新要素。
+    """
+    blueprint = ctx.get("blueprint")
+    if blueprint is None:
+        return
+    items = _affordance_items(blueprint)
+    known = {item["waypoint_id"] for item in items}
+    saved_ids = {
+        str(wp.get("waypoint_id") or "")
+        for wp in (ctx.get("pending_waypoints") or []) + (ctx.get("completed_waypoints") or [])
+        if isinstance(wp, dict)
+    }
+
+    if saved_ids and saved_ids <= known:
+        pass  # 断点与当前蓝图一致：清单照用，只校正锚点池
+    else:
+        ctx["completed_waypoints"] = [
+            wp
+            for wp in (ctx.get("completed_waypoints") or [])
+            if isinstance(wp, dict) and str(wp.get("waypoint_id") or "") in known
+        ]
+        fulfilled = _fulfilled_anchor_ids(ctx)
+        runtime_state = ctx.get("runtime_state")
+        tracker = getattr(runtime_state, "narrative_tracker", None)
+        for item in getattr(tracker, "current_chapter_waypoints", None) or []:
+            if getattr(item, "fulfilled", False):
+                req_id = getattr(item, "requirement_id", None)
+                if req_id:
+                    fulfilled.add(str(req_id))
+        ctx["pending_waypoints"] = [
+            item for item in items if item["waypoint_id"] not in fulfilled
+        ]
+        ctx["completed_waypoints"] = [
+            item for item in items if item["waypoint_id"] in fulfilled
+        ]
+
+    pool_ids = {
+        str(a.get("anchor_id") or "")
+        for a in (ctx.get("anchor_pool") or [])
+        if isinstance(a, dict)
+    }
+    if pool_ids - known:
+        budget = int(ctx.get("estimated_turns") or 1)
+        strategy = ctx.get("chapter_strategy")
+        if isinstance(strategy, dict):
+            budget = int(strategy.get("scene_budget") or budget)
+        ctx["anchor_pool"] = [
+            a.model_dump(mode="json")
+            for a in derive_anchor_pool(blueprint, scene_budget=budget)
+        ]
 
 
 def _sync_sandbox(ctx: dict[str, Any], stage: Any) -> None:
@@ -589,25 +634,29 @@ async def get_or_create_execution_context(
             chapter_no=blueprint.chapter_no,
         )
 
-        # 定稿与否要在播种路标**之前**知道：已定稿章节重新打开时，本章路标应当
-        # 直接是「已达成」，否则作者打开一个写完的章节会看到一串待完成项。
+        # 定稿与否要在播种要素**之前**知道：已定稿章节重新打开时，本章的
+        # 「可撞上的岔口」应当直接是「已落地」，否则作者打开写完的章节会看到一串待完成项。
         is_chapter_finalized = chapter_dict.get("status") in ("finalized", "published")
 
-        # 确保 runtime_state 中的 current_chapter_waypoints 与当前章节蓝图对齐
+        # 蓝图不再有 waypoints，「必须发生」的清单就是这张局面卡上的要素（无序）。
+        # 只登记进 `current_chapter_waypoints`（跨章结算仍读这一列），不再人为排序、
+        # 不再有 `fulfills_waypoint_ids` 打分——锚点由 `derive_anchor_pool` 从要素派生。
         from app.schemas.runtime_state import MustHappenCheckItem
         existing_wids = {
             getattr(w, "requirement_id", None)
             for w in runtime_state.narrative_tracker.current_chapter_waypoints
         }
-        for wp in blueprint.waypoints:
-            if wp.waypoint_id not in existing_wids:
-                runtime_state.narrative_tracker.current_chapter_waypoints.append(
-                    MustHappenCheckItem(
-                        requirement_id=wp.waypoint_id,
-                        description=wp.objective,
-                        fulfilled=is_chapter_finalized,
-                    )
+        for aff in blueprint.scene_affordances:
+            aid = aff.affordance_id or ""
+            if not aid or aid in existing_wids:
+                continue
+            runtime_state.narrative_tracker.current_chapter_waypoints.append(
+                MustHappenCheckItem(
+                    requirement_id=aid,
+                    description=aff.label,
+                    fulfilled=is_chapter_finalized,
                 )
+            )
 
         # 尝试拉取当前已有终稿或草稿正文
         existing_version = await fetch_one(
@@ -641,10 +690,12 @@ async def get_or_create_execution_context(
             # 否则 turn_budget 会跟着正文里的换行数漂移。
             "current_chars": count_words(current_prose),
             "current_hanzi": count_hanzi(current_prose),
-            "pending_waypoints": [] if is_chapter_finalized else [w.model_dump(mode="json") for w in blueprint.waypoints],
-            "completed_waypoints": [w.model_dump(mode="json") for w in blueprint.waypoints] if is_chapter_finalized else [],
+            # 界面与提示词读的是「可撞上的岔口」：直接来自局面要素，无序。
+            "pending_waypoints": [] if is_chapter_finalized else _affordance_items(blueprint),
+            "completed_waypoints": _affordance_items(blueprint) if is_chapter_finalized else [],
             "freedom_space": blueprint.director_freedom_space,
             "exit_hook": blueprint.exit_hook.model_dump(mode="json"),
+            "commercial_guardrails": blueprint.commercial_guardrails.model_dump(mode="json"),
             "current_options": [],
             "turn_history": [],
             "full_prose": current_prose,
@@ -705,7 +756,6 @@ async def get_or_create_execution_context(
     # 路标清单去重：老断点可能让同一路标同时出现在 completed 和 pending 里，
     # 界面就把它画两遍。每次打开都跑一遍（幂等、纯内存），既修显示也修
     # 「这一章还差什么」的计算。
-    _dedupe_waypoints(ctx)
 
     # 闸门报告的可恢复性：`review_result` 只活在内存里，进程重启就没了；但
     # `chapters.gate_detail` 是落库的。没有这一步，重启后再打开本章，报告区会
@@ -761,7 +811,16 @@ async def get_or_create_execution_context(
     pressure_view = _pressure_pack_view(
         await _chapter_pressure_for(ctx, session, project_id, user_id),
         await _pressure_canon_for(ctx, session, project_id, user_id),
+        _character_meta(ctx),
     )
+
+    # 出视界前再对齐一次局面要素与锚点池。
+    #
+    # `_EXECUTION_STATE_CACHE` 是进程级的，一存就是很久；而蓝图会被重排
+    # （「重新生成本章规划」只弹缓存，弹不动别的进程里的那份）。只要缓存里
+    # 还留着上一张卡的要素，作者就会在页面上看到已经删掉的路标、以及拿旧卡
+    # 长标题标注的新要素。这里是几次 dict 操作，纯计算，比"重启才生效"划算。
+    _resync_affordance_lists(ctx)
 
     stage = ctx.get("sandbox")
     return ChapterExecutionContextView(
@@ -779,6 +838,8 @@ async def get_or_create_execution_context(
         completed_waypoints=ctx["completed_waypoints"],
         freedom_space=ctx["freedom_space"],
         exit_hook=ctx["exit_hook"],
+        commercial_guardrails=ctx.get("commercial_guardrails")
+        or (ctx["blueprint"].commercial_guardrails.model_dump(mode="json")),
         current_options=[
             DirectorOptionV3.model_validate(opt) for opt in ctx["current_options"]
         ],
@@ -827,6 +888,9 @@ async def get_or_create_execution_context(
         chapter_snapshot=ctx.get("chapter_snapshot"),
         is_committed=ctx.get("is_committed", False),
         sandbox=stage.model_dump(mode="json") if hasattr(stage, "model_dump") else stage,
+        # 角色 id → 名字。结算回执 / 物资变化 / 认知获取都只带主键，前端没有 Bible，
+        # 拼不出映射；由后端给一张表，认不出的 id 前端原样显示（不编名字）。
+        character_names=_character_names(ctx),
     )
 
 
@@ -848,25 +912,38 @@ async def _execution_view(
     )
 
 
-def _character_names(ctx: dict[str, Any]) -> dict[str, str]:
-    """角色 ID → 名字。账本与界面都显示名字。
+def _character_meta(ctx: dict[str, Any]) -> dict[str, dict[str, str]]:
+    """角色 ID → `{name, goal}`。界面与提示词都不该显示内部主键。
 
     `char_protagonist` 对作者没有意义，对模型更糟：它会把 ID 当成专有名词抄进
     正文。Bible 里本来就有名字，没理由让界面显示内部主键。
+
+    `goal`（`baseline_goal`）是给压力包用的：本章主对手有时直接写成角色实体
+    （`char_mengliu`）而不是 L0 名册里的 `ant_0x`，这时「它要什么」只能从角色
+    基线目标里取，否则界面上只剩一个 id。
     """
     bible = ctx.get("bible")
     chars = getattr(bible, "characters", None)
     if chars is None and isinstance(bible, dict):
         chars = bible.get("characters") or []
-    names: dict[str, str] = {}
+    meta: dict[str, dict[str, str]] = {}
     for item in chars or []:
         if isinstance(item, dict):
-            cid, name = item.get("character_id"), item.get("name")
+            cid = item.get("character_id")
+            name = item.get("name")
+            goal = item.get("baseline_goal")
         else:
-            cid, name = getattr(item, "character_id", None), getattr(item, "name", None)
-        if cid and name:
-            names[str(cid)] = str(name)
-    return names
+            cid = getattr(item, "character_id", None)
+            name = getattr(item, "name", None)
+            goal = getattr(item, "baseline_goal", None)
+        if cid:
+            meta[str(cid)] = {"name": str(name or ""), "goal": str(goal or "")}
+    return meta
+
+
+def _character_names(ctx: dict[str, Any]) -> dict[str, str]:
+    """角色 ID → 名字（只保留有名字的条目）。"""
+    return {cid: meta["name"] for cid, meta in _character_meta(ctx).items() if meta["name"]}
 
 
 def _resolve_beat_actors(ctx: dict[str, Any], beats: list[Beat]) -> None:
@@ -948,11 +1025,48 @@ def _rhythm_events(ctx: dict[str, Any]) -> list[dict[str, Any]]:
     return events
 
 
-def _required_new_events(ctx: dict[str, Any], ledger: BeatLedger, *, limit: int = 2) -> list[str]:
-    """本回合"必须新发生"的事：尚未达成的路标目标，且没在账本里演过。
+def _strategy_block_for(ctx: dict[str, Any]) -> str:
+    """策略段：这一章要论证什么、还差什么才能收。
 
-    不过滤的话每回合都会把同一句路标重复贴一遍——提示词里天天喊"必须发生"，
-    模型反而把它当成已完成的背景。
+    选前（构思三条路）与选后（推演这一条路）用的是同一段——两边口径不一致的话，
+    作者选中的路和结算时被要求论证的东西会对不上。
+    """
+    current_turn = int(ctx.get("current_turn") or 1)
+    estimated_turns = int(ctx.get("estimated_turns") or 1)
+    return build_strategy_block(
+        ensure_chapter_strategy(ctx),
+        _convergence_for_ctx(ctx),
+        _anchors_of(ctx),
+        fulfilled_ids=_fulfilled_anchor_ids(ctx),
+        # v4.0：把"这一章还差什么才能收"直接写进提示词，
+        # 而不是只写"第几场 / 共几场"——后者会被理解成"到了场数就收"。
+        exit_state=_exit_state_for_ctx(ctx),
+        at_last_scene=current_turn >= estimated_turns,
+        # 只有作者亲手选过策略，才按那张功能位表约束这一场；
+        # 策略层关闭时（默认）S0 是代码派生的，没有"第 N 场该做什么"这回事。
+        honor_slot_plan=ctx.get("strategy_source") == "user",
+    )
+
+
+def _rhythm_block_for(ctx: dict[str, Any]) -> str:
+    """节奏温控块：本章已提交的回合序列；空序列时退回上一批方案作参考。"""
+    events = _rhythm_events(ctx)
+    return rhythm_block(
+        derive_rhythm(
+            events,
+            turns=None if events else ctx.get("current_options"),
+        )
+    )
+
+
+def _required_new_events(ctx: dict[str, Any], ledger: BeatLedger, *, limit: int = 2) -> list[str]:
+    """本回合"还没碰到过"的局面要素（无序，不是必须达成）。
+
+    旧实现贴的是路标目标句——注意，是**本回合必须发生的事**。现在没有路标了：
+    要素只是"桌上有什么可以碰"，所以这里只把还没碰过的要素列出来当**机会**，
+    不再要求模型逐条兑现，也不再因为没兑现而判失败。
+
+    不过滤的话每回合都会把同一句要素重复贴一遍。
     """
     out: list[str] = []
     for wp in ctx.get("pending_waypoints") or []:
@@ -972,17 +1086,64 @@ def _required_new_events(ctx: dict[str, Any], ledger: BeatLedger, *, limit: int 
 # ---------------------------------------------------------------------------
 
 
+def _landed_ids(resolution: Any) -> set[str]:
+    """这一拍踩中了哪几个局面要素。
+
+    唯一来源是结算的 `draft_deltas.fulfills_affordance_ids`——选前只有意图，
+    说不出踩中了什么。旧快照里可能还是 `divergence.fulfillments` /
+    `fulfills_waypoint_ids`，一并读掉，一律取空安全。
+    """
+    if resolution is None:
+        return set()
+    draft = getattr(resolution, "draft_deltas", None)
+    if draft is None and isinstance(resolution, dict):
+        draft = resolution.get("draft_deltas") or {}
+    primary = getattr(draft, "fulfills_affordance_ids", None)
+    if primary is None and isinstance(draft, dict):
+        primary = draft.get("fulfills_affordance_ids")
+    legacy: list[Any] = []
+    for holder in (draft, resolution):
+        if holder is None:
+            continue
+        for key in ("fulfills_waypoint_ids",):
+            value = (
+                holder.get(key) if isinstance(holder, dict) else getattr(holder, key, None)
+            )
+            if value:
+                legacy.extend(value)
+    divergence = getattr(resolution, "divergence", None) or (
+        resolution.get("divergence") if isinstance(resolution, dict) else None
+    )
+    if divergence is not None:
+        value = (
+            divergence.get("fulfillments")
+            if isinstance(divergence, dict)
+            else getattr(divergence, "fulfillments", None)
+        )
+        if value:
+            legacy.extend(value)
+    return {str(x) for x in list(primary or []) + legacy if str(x)}
+
+
 def _fulfilled_anchor_ids(ctx: dict[str, Any]) -> set[str]:
     """本章已经落地的锚点 id。
 
-    只认 `state_deltas.fulfills_waypoint_ids` 与已完成路标——不认"正文里提到了"
-    这种模糊信号。锚点是否落地是一个状态问题，不是文本相似度问题。
+    锚点唯一来源是局面要素（`anchor_id == affordance_id`）。「落地了没有」只认
+    结算的 `fulfills_affordance_ids` 与已完成的岔口——不认"正文里提到了"这种
+    模糊信号：锚点是否落地是一个状态问题，不是文本相似度问题。
     """
     ids: set[str] = set()
     for record in ctx.get("turn_history") or []:
-        deltas = record.get("state_deltas") or {}
-        for wid in deltas.get("fulfills_waypoint_ids") or []:
-            ids.add(str(wid))
+        if not isinstance(record, dict):
+            continue
+        for aid in record.get("fulfills_affordance_ids") or []:
+            ids.add(str(aid))
+        # 旧记录：要素藏在 `option.divergence.fulfillments` 里。
+        option = record.get("option") or {}
+        divergence = option.get("divergence") if isinstance(option, dict) else None
+        if isinstance(divergence, dict):
+            for aid in divergence.get("fulfillments") or []:
+                ids.add(str(aid))
     for wp in ctx.get("completed_waypoints") or []:
         if isinstance(wp, dict) and wp.get("waypoint_id"):
             ids.add(str(wp["waypoint_id"]))
@@ -1201,6 +1362,14 @@ async def generate_chapter_strategy_options(
         await get_or_create_execution_context(session, project_id, chapter_id, user_id=user_id)
         ctx = _EXECUTION_STATE_CACHE[cache_key]
 
+    if not settings.chapter_strategy_enabled:
+        # 策略层关闭（默认）：这个入口退化成「读一眼当前策略」——不调模型、不出三套。
+        # 保留它只是为了让旧前端/脚本点到这里时不至于 404，同时**不再白跑一次
+        # 57 秒的调用**：日志里那三套策略的 anchor_ids 与 hook_target 和蓝图完全
+        # 同构，选哪套都一样，却把"本章会丢什么、付哪个 cost_id"提前剧透给作者。
+        # 真正的分化交给第一回合的行动选项（`director_v3` 从 scene_affordances 产出）。
+        return [summarize_strategy(ensure_chapter_strategy(ctx))]
+
     if ctx.get("strategy_options") and not force:
         return list(ctx["strategy_options"])
 
@@ -1248,9 +1417,13 @@ async def _strategy_pressure_block(
     if pressure is None:
         return ""
     try:
-        from app.services.story_pressure import build_l2_block
+        from app.services.story_pressure import build_l2_block, chapter_context_text
 
-        return build_l2_block(pressure, await _pressure_canon_for(ctx, session, project_id, user_id))
+        return build_l2_block(
+            pressure,
+            await _pressure_canon_for(ctx, session, project_id, user_id),
+            chapter_text=chapter_context_text(ctx.get("blueprint")),
+        )
     except Exception:  # noqa: BLE001
         return ""
 
@@ -1298,11 +1471,12 @@ async def select_chapter_strategy(
 
     pool = derive_anchor_pool(ctx["blueprint"], scene_budget=budget)
     # 策略没点名的锚点不再是"必须落地"——否则它会一直被算进收敛要求里，
-    # 而作者的策略里根本没有它的位置。
+    # 而作者的策略里根本没有它的位置。反过来，点名的要**标成必须**：
+    # 无序要素默认 must_hit=False（它们是机会不是待办），作者亲手选了策略之后
+    # 才由策略声明"这几样必须在章内碰到"，否则收敛判定永远是空的。
     wanted = set(chosen.anchor_ids) or {a.anchor_id for a in pool}
     for anchor in pool:
-        if anchor.anchor_id not in wanted:
-            object.__setattr__(anchor, "must_hit", False)
+        object.__setattr__(anchor, "must_hit", anchor.anchor_id in wanted)
 
     object.__setattr__(chosen, "source", "user")
     ctx["chapter_strategy"] = summarize_strategy(chosen)
@@ -1447,18 +1621,44 @@ async def _chapter_pressure_for(
 
 
 def _pressure_pack_view(
-    cp: ChapterPressure | None, canon: PressureCanon | None
+    cp: ChapterPressure | None,
+    canon: PressureCanon | None,
+    characters: dict[str, dict[str, str]] | None = None,
 ) -> PressurePackView | None:
     """把 L1 压力包摊成界面能直接渲染的形状。
 
     作者要看的不是 JSON，而是四个问题的答案：谁在拦、怎么拦、要我付什么、
     还剩多久。所以这里把 id 换成名字、把"已打过"标到牌上、把下一级升级
     单独拎出来——这些判断在界面里做会各写一份，迟早和后端算法对不上。
+
+    `characters` 是 `_character_meta(ctx)`：模型有时把本章主对手写成角色实体
+    （`char_mengliu`）而不是 L0 名册的 `ant_0x`，只查 canon 会把 id 当名字显示。
     """
     if cp is None:
         return None
 
-    antagonist = canon.antagonist(cp.active_antagonist_id) if canon else None
+    # 主对手可能是 canon 的 ant_0x，也可能是模型直接抄来的 Bible 角色 id
+    # （日志 d31e9d9b：`char_mengliu`）。收敛成「名册 id, 展示名」，界面与
+    # 「已打过」都用名字，不再把 slug 摊到作者面前。
+    antagonist_id, antagonist_name = resolve_antagonist(
+        cp.active_antagonist_id, canon, characters
+    )
+    antagonist = canon.antagonist(antagonist_id) if canon else None
+    char = (characters or {}).get(cp.active_antagonist_id) or {}
+    # 两套 id 共用一个显示表：canon 的 ant_0x 与 Bible 的 char_xxx 都可能出现在
+    # 「谁在拦」和「已打过」里，认不出时保留原样，不猜。
+    name_by_id: dict[str, str] = {}
+    if canon is not None:
+        name_by_id.update(
+            {a.antagonist_id: a.name for a in canon.antagonists if a.name}
+        )
+    name_by_id.update(
+        {
+            cid: meta["name"]
+            for cid, meta in (characters or {}).items()
+            if meta.get("name")
+        }
+    )
 
     clock: PressureClockView | None = None
     if cp.clock_state.name or cp.clock_state.clock_id:
@@ -1491,7 +1691,12 @@ def _pressure_pack_view(
     ]
 
     spent = [
-        PressureSpentView(turn_no=s.turn_no, actor=s.actor, method=s.method, cost=s.cost)
+        PressureSpentView(
+            turn_no=s.turn_no,
+            actor=name_by_id.get(s.actor, s.actor),
+            method=s.method,
+            cost=s.cost,
+        )
         for s in cp.spent
     ]
     ladder = [
@@ -1511,9 +1716,16 @@ def _pressure_pack_view(
 
     return PressurePackView(
         chapter_no=cp.chapter_no,
-        antagonist_id=cp.active_antagonist_id,
-        antagonist_name=(getattr(antagonist, "name", "") or cp.active_antagonist_id),
-        antagonist_want=getattr(antagonist, "want", "") or "",
+        antagonist_id=antagonist_id or cp.active_antagonist_id,
+        antagonist_name=(
+            getattr(antagonist, "name", "")
+            or antagonist_name
+            or char.get("name")
+            or cp.active_antagonist_id
+        ),
+        # 主对手不是 canon 名册里的人时，「他要什么」从角色基线目标补；
+        # 两者都没有就留空，不编。
+        antagonist_want=getattr(antagonist, "want", "") or char.get("goal", ""),
         antagonist_intent=cp.antagonist_intent,
         kill_rules=[
             f"{r.threat}：{r.how_it_kills}"
@@ -1584,6 +1796,7 @@ async def generate_director_turn_options(
         current_turn = ctx["current_turn"]
         estimated_turns = ctx["estimated_turns"]
 
+        # 已经碰过的要素 id：导演台不再给它们「再碰一次」的选项机会。
         completed_ids = [
             w.get("waypoint_id")
             for w in ctx.get("completed_waypoints", [])
@@ -1593,20 +1806,8 @@ async def generate_director_turn_options(
         # P2/P3：策略段 + 收敛状态一起喂给导演台。
         # 提示词管"应该往哪走"，收敛判定管"还收不收得住"——两者必须来自同一份
         # 计算，否则前端显示余量 1 场、后端按余量 3 场放行，作者会被自己的界面骗。
-        strategy = ensure_chapter_strategy(ctx)
         convergence = _convergence_for_ctx(ctx)
-        # 节奏温控要用本章已提交的回合序列；空序列时退回上一批方案作参考。
-        events = _rhythm_events(ctx)
-        strategy_block = build_strategy_block(
-            strategy,
-            convergence,
-            _anchors_of(ctx),
-            fulfilled_ids=_fulfilled_anchor_ids(ctx),
-            # v4.0：把"这一章还差什么才能收"直接写进导演的提示词，
-            # 而不是只写"第几场 / 共几场"——后者会被理解成"到了场数就收"。
-            exit_state=_exit_state_for_ctx(ctx),
-            at_last_scene=current_turn >= estimated_turns,
-        )
+        strategy_block = _strategy_block_for(ctx)
 
         options_out = await generate_director_options_v3(
             session=session,
@@ -1629,14 +1830,7 @@ async def generate_director_turn_options(
             # 而不是等作者选完、Narrator 渲染前才 409 拦下。
             played_beats=_beat_ledger_for(ctx).as_prompt() if _beat_ledger_for(ctx).beats else "",
             strategy_block=strategy_block,
-            # 只在还没提交任何回合时，把上一批方案拿来当参考；
-            # 有已提交事件时事件序列已经覆盖了节奏，再叠加会重复计数。
-            rhythm_block=rhythm_block(
-                derive_rhythm(
-                    events,
-                    turns=None if events else ctx.get("current_options"),
-                )
-            ),
+            rhythm_block=_rhythm_block_for(ctx),
             convergence=convergence,
             sandbox=ctx.get("sandbox"),
         )
@@ -1754,10 +1948,12 @@ async def execute_turn_select_and_render(
 
     # 0'. 节拍防复读（P1-7）：这一拍字面上已经演过就当场拦下。
     #     只拦"字面完全一致"——模糊判重会误杀合理承接（T3「打开门」接 T2「走向门」）。
-    #     硬拦在渲染之前：渲染一次 600~1000 字，比让作者换一个方案贵得多。
+    #     硬拦在推演之前：推演 + 渲染各是一次模型调用，比让作者换一个方案贵得多。
+    #     判的是**意图**：作者选的是意图，账本记的也是意图，同一句话再选一次才是真重复。
     ledger = _beat_ledger_for(ctx)
-    draft_beat = Beat.from_option(
-        turn_no=current_turn, option=selected_opt, deltas=selected_opt.state_deltas
+    draft_beat = Beat(
+        turn_no=current_turn,
+        action=str(selected_opt.action_intent or "").strip(),
     )
     # 账本显示名字而不是 `char_protagonist`——它要进提示词，模型会把 ID 当人名抄
     _resolve_beat_actors(ctx, [draft_beat])
@@ -1778,21 +1974,63 @@ async def execute_turn_select_and_render(
             remaining_option_ids=remaining_ids,
         )
 
+    # 0''. 压力包先取出来：结算提示词要带【本回合的牌】与倒计时，
+    #      否则模型推演代价时看不见这一章能打哪几张牌。
+    chapter_pressure = await _chapter_pressure_for(ctx, session, project_id, user_id)
+
+    # 0'''. 选后单线推演：把这条意图展开成「真的发生了什么」。
+    #       选前的选项只有一句 action_intent（不写结果），beat / 代价 / 状态增量
+    #       都在这里才产生——而且只对作者选中的这一条算一次。
+    resolution = await resolve_turn_v3(
+        session,
+        chapter_no=int(ctx["chapter_no"]),
+        chapter_title=ctx.get("working_title") or "",
+        current_turn=current_turn,
+        estimated_turns=estimated_turns,
+        chapter_blueprint=ctx["blueprint"],
+        runtime_state=ctx["runtime_state"],
+        contract=ctx["contract"],
+        selected_option=selected_opt,
+        architecture=ctx.get("architecture"),
+        bible=ctx.get("bible"),
+        completed_waypoint_ids=[
+            str(w.get("waypoint_id") or "")
+            for w in (ctx.get("completed_waypoints") or [])
+            if isinstance(w, dict)
+        ],
+        user_id=user_id,
+        chapter_pressure=chapter_pressure,
+        pressure_canon=await _pressure_canon_for(ctx, session, project_id, user_id),
+        played_beats=ledger.as_prompt() if ledger.beats else "",
+        target_arc_id=ctx.get("target_arc_id"),
+        strategy_block=_strategy_block_for(ctx),
+        rhythm_block=_rhythm_block_for(ctx),
+        sandbox=ctx.get("sandbox"),
+    )
+    draft_deltas = resolution.draft_deltas
+    # 账本的「做了什么」用作者选中的意图，结果与代价来自结算——三者不能混着写，
+    # 否则下一回合的判重会把"意图"和"结果"当同一句话比。
+    draft_beat.result = clip_result(
+        str(draft_deltas.timeline_event_summary or "")
+        or (resolution.scene_beats[-1] if resolution.scene_beats else "")
+    )
+    if draft_deltas.cost_paid and draft_deltas.cost_paid.summary:
+        draft_beat.cost = draft_deltas.cost_paid.summary
+
     # 0. 压力记账：本回合打了哪张牌、倒计时推进了多少
     #    这一步必须在 apply_state_deltas 之前，因为倒计时到期要写进本回合的
     #    timeline_event_summary——到期不兑现，倒计时就成了装饰。
-    chapter_pressure = await _chapter_pressure_for(ctx, session, project_id, user_id)
     if chapter_pressure is not None:
-        opp, paid = selected_opt.opposition, selected_opt.cost_paid
-        if opp and paid and (opp.actor or opp.method or paid.cost):
+        paid = draft_deltas.cost_paid
+        if paid and paid.summary:
             record_pressure(
                 chapter_pressure,
                 turn_no=current_turn,
-                actor=opp.actor or chapter_pressure.active_antagonist_id,
-                method=opp.method,
-                cost=paid.cost,
-                # 记 id：模型那句 `cost` 是自己写的，和代价表文案对不上，
-                # 只按文本判重等于没判重——同一张牌会被反复打出来。
+                # 选后不再有 opposition 字段：这一拍是对手体系里谁在施压，
+                # 由本章压力包的正牌对手回答，不让模型每次现编一个。
+                actor=chapter_pressure.active_antagonist_id or "",
+                method="",
+                cost=paid.summary,
                 cost_id=paid.cost_id,
             )
         canon = await _pressure_canon_for(ctx, session, project_id, user_id)
@@ -1805,15 +2043,17 @@ async def execute_turn_select_and_render(
                 logger.warning("pressure: %s", exc)
                 pressure_event = None
             if pressure_event:
-                summary = selected_opt.state_deltas.timeline_event_summary or ""
-                selected_opt.state_deltas.timeline_event_summary = (
+                summary = draft_deltas.timeline_event_summary or ""
+                draft_deltas.timeline_event_summary = (
                     f"{summary}；{pressure_event}" if summary else pressure_event
                 )
         ctx["_chapter_pressure_state"] = chapter_pressure
 
-    # 1. 状态引擎确定性执行 StateDelta
-    updated_state = apply_state_deltas_v3(        ctx["runtime_state"],
-        selected_opt.state_deltas,
+    # 1. 状态引擎确定性执行 StateDelta（来自选后单线推演的 draft_deltas）
+    deltas = settlement_deltas(draft_deltas)
+    updated_state = apply_state_deltas_v3(
+        ctx["runtime_state"],
+        deltas,
         scene_location=selected_opt.scene_location,
         bible=ctx.get("bible"),
         chapter_no=int(ctx["chapter_no"]),
@@ -1828,7 +2068,7 @@ async def execute_turn_select_and_render(
         settlement = sandbox_engine.evaluate_persisted_turn(
             stage,
             updated_state.model_dump(mode="json") if hasattr(updated_state, "model_dump") else updated_state,
-            selected_opt.turn_beat_outline and "；".join(selected_opt.turn_beat_outline) or "",
+            "；".join(resolution.scene_beats) or str(selected_opt.action_intent or ""),
             selected_opt.scene_location or "",
         )
         extra_events = [
@@ -1837,9 +2077,9 @@ async def execute_turn_select_and_render(
             *settlement["trigger_events"],
         ]
         if settlement["found_clues"] or settlement["clock_events"] or settlement["trigger_events"]:
-            summary = selected_opt.state_deltas.timeline_event_summary or ""
+            summary = draft_deltas.timeline_event_summary or ""
             merged = "；".join([part for part in [summary, *extra_events] if part])
-            selected_opt.state_deltas.timeline_event_summary = merged
+            draft_deltas.timeline_event_summary = merged
             try:
                 await sandbox_store.save_sandbox(session, stage)
                 await session.commit()
@@ -1848,8 +2088,10 @@ async def execute_turn_select_and_render(
                 logger.warning("沙盒回合结算落库失败（本拍仍按结算结果继续）：%s", exc)
         ctx["sandbox_settlement"] = settlement
 
-    # 同步路标达成状态进 narrative_tracker
-    fulfilled_ids = set(selected_opt.state_deltas.fulfills_waypoint_ids)
+    # 同步岔口状态进 narrative_tracker：要素被这一拍踩中，就标成已落地。
+    # 没有路标了，"达成"只认结算自己声明的 `fulfills_affordance_ids`——不认正文
+    # 里提到了什么：要素是否落地是状态问题，不是文本相似度问题。
+    fulfilled_ids = _landed_ids(resolution)
     if isinstance(updated_state, RuntimeStateV2):
         for wp in updated_state.narrative_tracker.current_chapter_waypoints:
             if wp.requirement_id in fulfilled_ids or wp.description in fulfilled_ids:
@@ -1883,6 +2125,7 @@ async def execute_turn_select_and_render(
             current_turn=current_turn,
             estimated_turns=estimated_turns,
             selected_option=selected_opt,
+            resolution=resolution,
             runtime_state=updated_state,
             previous_scenes=ctx.get("scene_summaries") or [],
             beat_ledger_text=ledger.as_prompt() if ledger.beats else "",
@@ -1909,6 +2152,7 @@ async def execute_turn_select_and_render(
             current_turn=current_turn,
             estimated_turns=estimated_turns,
             selected_option=selected_opt,
+            resolution=resolution,
             runtime_state=updated_state,
             turn_budget=turn_budget,
             last_turn_ending_text=prev_tail,
@@ -1939,9 +2183,11 @@ async def execute_turn_select_and_render(
         selected_option=selected_opt,
         scene_text=prose_piece,
         word_count=count_words(prose_piece),
-        state_deltas=selected_opt.state_deltas,
-        timeline_summary=timeline_summary or selected_opt.state_deltas.timeline_event_summary,
+        state_deltas=deltas,
+        timeline_summary=timeline_summary or draft_deltas.timeline_event_summary,
         beat_result=clip_result(beat_result),
+        resolution=resolution,
+        fulfills_affordance_ids=list(draft_deltas.fulfills_affordance_ids or []),
     )
     ctx["turn_history"].append(record.model_dump(mode="json"))
 
@@ -1951,14 +2197,13 @@ async def execute_turn_select_and_render(
     draft_beat.result = record.beat_result or draft_beat.result
     ledger.add(draft_beat)
 
-    # 4. 更新已完成与待完成路标
+    # 4. 更新还没碰过的岔口
     #
     # 旧实现在最后一回合把**所有**剩余路标无条件塞进 `completed_waypoints`，
     # 于是"没发生的事"被记成了"已经发生"。那不只是显示问题：跨章结算会读这份
     # 清单，下一章的模型会以为这一章已经拿到过某样东西，然后它再也不会去拿。
-    # 现在只记真正被 `fulfills_waypoint_ids` 认领的路标；剩下的留在 pending，
-    # 由 `settle_anchors` 转成章末压力（"没拿到"是钩子，不是谎言）。
-    fulfilled_ids = set(selected_opt.state_deltas.fulfills_waypoint_ids)
+    # 现在只记结算真正认领的要素；剩下的留在 pending，由锚点结算决定怎么收尾。
+    fulfilled_ids = _landed_ids(resolution)
     remaining_wps = []
     for w in ctx["pending_waypoints"]:
         wid = w.get("waypoint_id")
@@ -3153,6 +3398,14 @@ async def _restore_checkpoint(session: AsyncSession, ctx: dict[str, Any]) -> boo
         except Exception:  # noqa: BLE001
             pass
 
+    # 断点里的两张要素清单会**过期**：重排过计划之后，旧断点还揣着上一张卡的
+    # `wp_2_1` 这类路标（新蓝图已经没有路标了）。直接恢复的后果是作者重排完
+    # 打开章节，界面上又冒出三条早就不存在的路标——而且长得像"局面要素"。
+    # 局面要素来自蓝图，是静态的；"碰过哪些"来自回合账本与运行态。两边都能
+    # 重算，所以这里不信断点的副本，只把它当成"碰过哪些"的一条线索。
+    # 必须放在 `runtime_state` 恢复之后：运行态里也记着哪几张已经落地。
+    _resync_affordance_lists(ctx)
+
     logger.info(
         "checkpoint: 已从 Turn %s 恢复（正文 %s 字）",
         state.get("current_turn"),
@@ -3504,6 +3757,66 @@ async def regenerate_chapter_pressure(
         "persisted": persisted,
         "options_cleared": True,
     }
+
+
+async def prepare_chapter_cast(
+    session: AsyncSession,
+    project_id: str,
+    chapter_id: str,
+    *,
+    user_id: str | None = None,
+) -> dict[str, Any]:
+    """补全本章上场实体的演出卡（外貌 / 口吻 / 地点感官 / 道具外观）。
+
+    这是「演出卡补全」的**手动出口**：新排的章在 `next_chapter` 里已经自动跑过一次，
+    但已经开着的章（补全上线前就排好的局面卡）不会重排，导演台上的缺口提示会一直挂着。
+    这个入口让作者就地补齐，不用为了补一句外貌去重排整章。
+
+    补谁由蓝图决定：`involved_character_ids` / `_location_ids` / `_item_ids` 就是
+    这一章真正上台的名单，与 `next_chapter` 走同一条路。旧快照没有这三个键，名单为空，
+    `cast_for_chapter` 退回"核心档位"超集——补得比需要的多，但不会一章都不补。
+
+    补完立刻刷新 ctx 里的 Bible——否则下一次读视图还是旧档案，缺口提示不消失，
+    作者会以为按钮没生效。
+    """
+    from app.services import bible_store
+    from app.services.cast_prep import ensure_cast_ready, only_ids_of
+
+    cache_key = f"{project_id}:{chapter_id}"
+    ctx = _EXECUTION_STATE_CACHE.get(cache_key)
+    if not ctx:
+        await get_or_create_execution_context(session, project_id, chapter_id, user_id=user_id)
+        ctx = _EXECUTION_STATE_CACHE[cache_key]
+
+    bible = ctx.get("bible")
+    document = bible if isinstance(bible, dict) else getattr(bible, "__dict__", {})
+    runtime = ctx.get("runtime_state")
+    starting_state = (
+        runtime.model_dump(mode="json") if hasattr(runtime, "model_dump") else runtime
+    )
+    blueprint = ctx.get("blueprint")
+
+    report = await ensure_cast_ready(
+        session,
+        project_id,
+        document=document,
+        starting_state=starting_state,
+        chapter_no=int(ctx.get("chapter_no") or 0),
+        user_id=user_id,
+        only_ids=only_ids_of(blueprint),
+    )
+
+    if report.get("written"):
+        refreshed = await bible_store.load_document(session, project_id)
+        if refreshed:
+            ctx["bible"] = refreshed
+    # 无论写没写，都把**当前**缺口回给前端。
+    #
+    # 以前只在 `written` 为真时才带这个键，于是"模型没给出可用内容""字段都是 id
+    # 被过滤掉"这类情况会让前端拿不到新缺口，只能继续显示旧的那一份——作者点了
+    # 按钮、弹了"已补齐"，提示却一直挂着，看上去像没生效。
+    report["performance_gaps"] = _performance_gaps_view(ctx)
+    return report
 
 
 async def _persist_chapter_pressure(
@@ -3966,8 +4279,28 @@ async def reconcile_and_commit_chapter(
     return view
 
 
-async def run_autopilot_chapter(
-    session: AsyncSession,
+#: 巡航模式的选路次序。主线推进优先，纯调剂最后——没有人来挑的时候，
+#: "把故事往前推"比"换个气氛"重要。同级按出场顺序，保证同一批选项每次选同一条。
+_AUTOPILOT_STRATEGY_ORDER = (
+    "advance_main",
+    "conflict_escalation",
+    "character_arc",
+    "reversal",
+    "foreshadow",
+    "humor_relief",
+)
+
+
+def _autopilot_rank(option: Any) -> tuple[int, str]:
+    stype = str(getattr(option, "strategy_type", "") or "")
+    try:
+        rank = _AUTOPILOT_STRATEGY_ORDER.index(stype)
+    except ValueError:
+        rank = len(_AUTOPILOT_STRATEGY_ORDER)
+    return rank, str(getattr(option, "option_id", "") or "")
+
+
+async def run_autopilot_chapter(    session: AsyncSession,
     project_id: str,
     chapter_id: str,
     user_id: str | None = None,
@@ -3990,23 +4323,19 @@ async def run_autopilot_chapter(
             )
             options = opts
 
-        # 选优：总分最高，且不与本章已演过的拍字面重复。
-        # 巡航模式没有人来换方案，撞上重复会直接抛 409 卡死，所以在这里先筛掉。
+        # 选优：巡航模式没有人来挑方案，只能按「这条路的性质」排一个稳定顺序，
+        # 再筛掉与本章已演过的拍字面重复的。
+        #
+        # 以前按 `scores` 四维打分求和——那套分数已经整体删掉了：它既是模型
+        # 自评（不可信），又逼着模型在选前就替三条路各算一遍推演。现在只按
+        # strategy_type 的主次排：主线推进优先，纯调剂最后。
         ledger = _beat_ledger_for(ctx)
-        ranked = sorted(
-            options,
-            key=lambda o: (
-                o.scores.waypoint_alignment
-                + o.scores.character_arc_fit
-                + o.scores.tone_and_hook_strength
-                + o.scores.novelty
-            ),
-            reverse=True,
-        )
+        ranked = sorted(options, key=_autopilot_rank)
         chosen = None
         for cand in ranked:
-            probe = Beat.from_option(
-                turn_no=ctx["current_turn"], option=cand, deltas=cand.state_deltas
+            probe = Beat(
+                turn_no=ctx["current_turn"],
+                action=str(cand.action_intent or "").strip(),
             )
             if not probe.action or ledger.find_repeat(probe.action, exact_only=True) is None:
                 chosen = cand
@@ -4014,7 +4343,7 @@ async def run_autopilot_chapter(
         if chosen is None:
             chosen = ranked[0]
             logger.warning(
-                "autopilot: 全部方案都与已演过的拍重复，仍取最高分方案继续，避免巡航卡死"
+                "autopilot: 全部方案都与已演过的拍重复，仍取首选方案继续，避免巡航卡死"
             )
 
         ctx_view = await execute_turn_select_and_render(

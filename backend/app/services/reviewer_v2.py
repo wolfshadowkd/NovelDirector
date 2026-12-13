@@ -142,6 +142,19 @@ EDITOR_SYSTEM_PROMPT = """你是商业网文的「补戏医生」，不是校对
 REVIEWER_SYSTEM_PROMPT_LEGACY = REVIEWER_SYSTEM_PROMPT
 
 
+def _hook_requirement_of(bp_dict: dict[str, Any]) -> str:
+    """章末钩子的**性质标准**（旧快照回退到写死的 hook_target）。
+
+    waypoints 删除后，旧版那句"预期章末钩子：<某一句具体画面>"不该再出现在
+    质检提示词里——它会把审稿人引向"正文有没有照着那句话演"，而不是"断得够不够狠"。
+    """
+    guardrails = bp_dict.get("commercial_guardrails") or {}
+    if isinstance(guardrails, dict) and guardrails.get("hook_requirement"):
+        return str(guardrails["hook_requirement"])
+    hook = bp_dict.get("exit_hook") or {}
+    return str(hook.get("hook_target") or "") if isinstance(hook, dict) else ""
+
+
 async def run_reviewer_v2(
     session: AsyncSession,
     *,
@@ -163,9 +176,13 @@ async def run_reviewer_v2(
         else (contract or {})
     )
 
-    waypoints = bp_dict.get("waypoints", []) or []
-    wp_list = [f"- 路标{wp.get('order', i+1)}: {wp.get('objective', '')}" for i, wp in enumerate(waypoints)]
-    exit_hook = bp_dict.get("exit_hook", {})
+    affordances = bp_dict.get("scene_affordances", []) or []
+    aff_list = [
+        f"- 要素：{a.get('label', '')}（{a.get('detail', '')}）"
+        for a in affordances
+        if isinstance(a, dict)
+    ]
+    exit_hook = _hook_requirement_of(bp_dict)
 
     style_guard = c_dict.get("style_and_tone_guard", {}) or {}
     tone_rules = style_guard.get("tone_rules", [])
@@ -184,7 +201,7 @@ async def run_reviewer_v2(
 - 章节目标：{bp_dict.get('chapter_goal', '')}
 - 预期章末钩子：{render_inline(exit_hook)}
 - 本章可以撞上的岔口（作者可能一条都没走；没走到不算失败，只作为「这段戏有没有落在局势里」的参照）：
-{chr(10).join(wp_list)}
+{chr(10).join(aff_list)}
 - 文风要求：{'; '.join(tone_rules)}
 - 禁用八股与套话：{', '.join(banned_jargon)}
 - 人称视角要求：{pov_check}
@@ -397,11 +414,12 @@ async def run_reviewer_v3(
         metrics_block=metrics_block,
     )
 
-    exit_hook = bp_dict.get("exit_hook", {})
-    waypoints = bp_dict.get("waypoints", []) or []
+    exit_hook = _hook_requirement_of(bp_dict)
+    affordances = bp_dict.get("scene_affordances", []) or []
     wp_list = "\n".join(
-        f"- 路标{wp.get('order', i + 1)}: {wp.get('objective', '')}"
-        for i, wp in enumerate(waypoints)
+        f"- 要素：{a.get('label', '')}（{a.get('detail', '')}）"
+        for a in affordances
+        if isinstance(a, dict)
     )
 
     if pov_mode == "first_person":

@@ -193,7 +193,11 @@ class ChapterPressure(BaseModel):
     antagonist_intent: str = Field(default="", description="本章它要达成什么")
     clock_state: ClockState = Field(default_factory=ClockState)
     available_costs: list[CostEntry] = Field(default_factory=list, description="本章可用的 2~3 条")
-    required_material: list[str] = Field(default_factory=list, description="本章必须出现的 ≥3 个具体物")
+    #: 已废弃：旧版要求"本章必须出现的 ≥3 个具体物"，CTA 检查项 C7 按它要求正文
+    #: 至少出现 2 个。写手于是不管作者怎么走，都像做完形填空一样硬把这几样东西
+    #: 塞进正文。道具现在只属于 `scene_affordances`（可以碰，不碰也合法），
+    #: 这里保留空数组只为让旧快照仍能解析。
+    required_material: list[str] = Field(default_factory=list)
     escalation_ladder: list[EscalationStep] = Field(default_factory=list)
     spent: list[SpentMaterial] = Field(default_factory=list)
     expired_clocks: list[str] = Field(

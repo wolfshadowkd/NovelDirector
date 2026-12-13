@@ -374,6 +374,42 @@ async def generate_turn_options(
     )
 
 
+@router.post("/chapters/{chapter_id}/plan/regenerate")
+async def regenerate_chapter_plan(
+    project_id: str,
+    chapter_id: str,
+    session: SessionDep,
+    user: UserDep,
+) -> dict:
+    """重新生成这一章的规划（单元剧情弧 + 局面卡）。
+
+    顺序是硬的：先判这一章涉及的 Bible 模块有没有扩写完，没写完先补扩写，再排卡。
+    已写过正文的章不许重排（正文与局面卡会对不上），原因随响应返回。
+    """
+    await project_service.get_project(session, project_id, str(user["id"]))
+    from app.services.chapter_plan import regenerate_chapter_plan as _regenerate
+
+    return await _regenerate(session, project_id, chapter_id, user_id=str(user["id"]))
+
+
+@router.post("/chapters/{chapter_id}/cast/prepare")
+async def prepare_chapter_cast(
+    project_id: str,
+    chapter_id: str,
+    session: SessionDep,
+    user: UserDep,
+) -> dict:
+    """补齐本章上场实体的演出卡（外貌 / 口吻 / 地点感官 / 道具外观）。
+
+    导演台上那条「演出卡还缺」原来是死信：它让作者去另一个页面手填。现在可以就地
+    补——一次调用补完，返回谁补了哪几个字段。失败不阻断：正文照写，缺口提示还在。
+    """
+    await project_service.get_project(session, project_id, str(user["id"]))
+    return await chapter_execution_service.prepare_chapter_cast(
+        session, project_id, chapter_id, user_id=str(user["id"])
+    )
+
+
 @router.post("/chapters/{chapter_id}/pressure/regenerate")
 async def regenerate_chapter_pressure(
     project_id: str,

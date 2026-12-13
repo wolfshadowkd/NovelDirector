@@ -1,16 +1,17 @@
 """回合坐标的路标清单 + 渲染字数目标：两处"显示与计算对不上"的回归测试。
 
-## 背景一：同一个路标显示两遍
+## 背景一：岔口清单恢复时不能被当成空
 
-`_restore_checkpoint` 以前用真值判断恢复路标清单：
+`_restore_checkpoint` 以前用真值判断恢复清单：
 
     if state.get("pending_waypoints"):     # [] 是假值 → 跳过恢复
         ctx["pending_waypoints"] = state["pending_waypoints"]
 
-"全部路标已达成"时断点里的 pending 正好是 `[]`，于是跳过恢复，初始化时播下的
-全量 pending 留在原地——界面上 4 个路标同时出现在"已达成"和"推进中"两栏，
-第 3/3 回合必现。修法有两层：恢复改用 `isinstance(..., list)`；再对旧断点做一次
-去重（`_dedupe_waypoints`），因为老断点里两份清单可能已经都是全量。
+"全部岔口都碰过了"时断点里的 pending 正好是 `[]`，于是跳过恢复，初始化时播下的
+全量清单留在原地。现在改为 `isinstance(..., list)` 判断。
+
+（waypoints 删除后不再有"去重"这一步：沿用 old schema 的 waypoint_id 键名，但
+清单直接来自局面要素，只播种一次。）
 
 ## 背景二：渲染提示词里的 2500 字
 
@@ -28,9 +29,9 @@ import pytest
 
 from app.schemas.arc_blueprint import (
     ChapterBlueprint,
-    ChapterWaypoint,
     ExitHookSpec,
     GravityPull,
+    SceneAffordance,
 )
 from app.services import chapter_execution as ce
 
@@ -45,12 +46,8 @@ def _blueprint(target_words: int = 2400, waypoints: int = 4) -> ChapterBlueprint
         target_word_count=target_words,
         estimated_turns=3,
         involved_character_ids=["c1"],
-        waypoints=[
-            ChapterWaypoint(
-                waypoint_id=f"wp_3_{i}",
-                order=i,
-                objective=f"第 {i} 个路标：完成第 {i} 件事",
-            )
+        scene_affordances=[
+            SceneAffordance(affordance_id=f"af_{i}", label=f"可碰的要素 {i}")
             for i in range(1, waypoints + 1)
         ],
         gravity_pull=GravityPull(advance_thread_ids=["t1"]),
@@ -77,7 +74,7 @@ def _ctx(target_words: int = 2400, waypoints: int = 4) -> dict:
         "target_word_count": bp.target_word_count,
         "current_chars": 0,
         "current_hanzi": 0,
-        "pending_waypoints": [w.model_dump(mode="json") for w in bp.waypoints],
+        "pending_waypoints": ce._affordance_items(bp),
         "completed_waypoints": [],
         "freedom_space": bp.director_freedom_space,
         "exit_hook": bp.exit_hook.model_dump(mode="json"),
@@ -101,61 +98,113 @@ def _ctx(target_words: int = 2400, waypoints: int = 4) -> dict:
 # ---------------------------------------------------------------------------
 
 
-def test_dedupe_drops_pending_entries_that_are_already_completed():
-    """"全部达成"的旧断点：pending 里那 4 个已经达成的路标必须剔除。"""
-    ctx = _ctx(waypoints=4)
-    all_wp = [w.model_dump(mode="json") for w in ctx["blueprint"].waypoints]
-    ctx["completed_waypoints"] = [dict(w) for w in all_wp]
-    ctx["pending_waypoints"] = [dict(w) for w in all_wp]
-
-    ce._dedupe_waypoints(ctx)
-
-    assert ctx["pending_waypoints"] == []
-    assert len(ctx["completed_waypoints"]) == 4, "已完成的那份不能被改动"
+def test_pending_affordances_come_straight_from_the_card():
+    """界面读的「可撞上的岔口」直接来自局面要素，不再经过路标摊窗。"""
+    ctx = _ctx(waypoints=3)
+    items = ce._affordance_items(ctx["blueprint"])
+    assert [i["waypoint_id"] for i in items] == ["af_1", "af_2", "af_3"]
+    assert all(i["objective"] for i in items)
 
 
-def test_dedupe_keeps_genuinely_unfinished_waypoints():
-    """只剔除重复项，不能把"还没做到的"一起删掉。"""
-    ctx = _ctx(waypoints=4)
-    all_wp = [w.model_dump(mode="json") for w in ctx["blueprint"].waypoints]
-    ctx["completed_waypoints"] = [dict(all_wp[0])]
-    ctx["pending_waypoints"] = [dict(w) for w in all_wp[1:]]
+@pytest.mark.asyncio
+async def test_checkpoint_does_not_resurrect_waypoints_from_an_old_plan(monkeypatch):
+    """重排过计划之后，旧断点里的 `wp_*` 路标不能再出现在界面上。
 
-    ce._dedupe_waypoints(ctx)
-
-    assert [w["waypoint_id"] for w in ctx["pending_waypoints"]] == [
-        "wp_3_2",
-        "wp_3_3",
-        "wp_3_4",
-    ]
-
-
-def test_dedupe_falls_back_to_objective_when_id_is_missing():
-    """老断点的路标可能没有 waypoint_id，只能按 objective 认人。"""
-    ctx = _ctx(waypoints=2)
-    ctx["completed_waypoints"] = [{"objective": "第 1 个路标：完成第 1 件事"}]
+    真实事故（2026-12-12）：第 2 章重排后蓝图只剩 `af_*` 局面要素，但断点还揣着
+    上一张卡的三条 `wp_2_*` 路标。恢复时照抄断点，作者看到的仍是三条早就不存在
+    的路标——而且它们被当成"局面要素"渲染，像是这一章真的还有这些靶子。
+    """
+    ctx = _ctx(waypoints=3)
     ctx["pending_waypoints"] = [
-        {"objective": "第 1 个路标：完成第 1 件事"},
-        {"objective": "第 2 个路标：完成第 2 件事"},
+        {"waypoint_id": "wp_2_1", "objective": "开篇三百字内，读者要看见一只凉透的手", "order": 1},
+        {"waypoint_id": "wp_2_2", "objective": "回溯在本章显形一次", "order": 2},
     ]
+    ctx["completed_waypoints"] = []
 
-    ce._dedupe_waypoints(ctx)
+    async def _fetch_one(session, sql, **kwargs):  # noqa: ANN001
+        return {
+            "turn_no": 1,
+            "state": {
+                "pending_waypoints": [
+                    {"waypoint_id": "wp_2_1", "objective": "开篇三百字内，读者要看见一只凉透的手", "order": 1}
+                ],
+                "completed_waypoints": [],
+            },
+        }
 
-    assert len(ctx["pending_waypoints"]) == 1
-    assert "第 2 件事" in ctx["pending_waypoints"][0]["objective"]
+    monkeypatch.setattr(ce, "fetch_one", _fetch_one)
+    await ce._restore_checkpoint(None, ctx)  # type: ignore[arg-type]
+
+    ids = [w["waypoint_id"] for w in ctx["pending_waypoints"]]
+    assert ids == ["af_1", "af_2", "af_3"], "旧计划的路标必须被丢掉，换成当前蓝图的要素"
+    assert all(w.get("order") is None for w in ctx["pending_waypoints"])
 
 
-def test_dedupe_is_a_noop_when_one_side_is_empty():
-    """一边为空说明状态本来就干净（或信息不足），不猜、不改。"""
-    ctx = _ctx()
-    original = [dict(w) for w in ctx["pending_waypoints"]]
-    ce._dedupe_waypoints(ctx)
-    assert ctx["pending_waypoints"] == original
+def test_anchor_pool_is_rederived_when_the_card_changed():
+    """锚点池是 (蓝图, 场景预算) 的纯函数，池子里有蓝图没有的锚点就整池重派生。
 
-    ctx["completed_waypoints"] = [{"waypoint_id": "wp_3_1"}]
-    ctx["pending_waypoints"] = []
-    ce._dedupe_waypoints(ctx)
+    重排计划后，旧池子里还留着上一张卡的锚点，界面会拿旧卡的长标题标注新要素，
+    导演也会照着一个已经不存在的锚点出牌。
+    """
+    ctx = _ctx(waypoints=3)
+    ctx["anchor_pool"] = [
+        {"anchor_id": "af_1", "label": "旧卡的长标题：一整段解释", "window": [1, 3], "must_hit": False, "substitutes": []},
+        {"anchor_id": "af_gone", "label": "已经删掉的要素", "window": [1, 3], "must_hit": False, "substitutes": []},
+    ]
+    ce._resync_affordance_lists(ctx)
+    ids = [a["anchor_id"] for a in ctx["anchor_pool"]]
+    assert ids == ["af_1", "af_2", "af_3"], "整池按当前蓝图重派生"
+    assert "旧卡的长标题" not in ctx["anchor_pool"][0]["label"]
+
+
+def test_anchor_pool_is_kept_when_it_still_matches():
+    """池子与蓝图一致时不动它：窗口是按当时的场景预算算的，重算会改掉它。"""
+    ctx = _ctx(waypoints=3)
+    ctx["anchor_pool"] = [
+        {"anchor_id": "af_1", "label": "自定义标注", "window": [1, 2], "must_hit": False, "substitutes": []},
+    ]
+    ce._resync_affordance_lists(ctx)
+    assert ctx["anchor_pool"][0]["label"] == "自定义标注"
+    assert ctx["anchor_pool"][0]["window"] == [1, 2]
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_keeps_the_affordances_already_touched(monkeypatch):
+    """同一张卡上的断点要尊重：已经碰过的要素仍在"已碰"那一栏。"""
+    ctx = _ctx(waypoints=3)
+    ctx["pending_waypoints"] = ce._affordance_items(ctx["blueprint"])
+
+    async def _fetch_one(session, sql, **kwargs):  # noqa: ANN001
+        return {
+            "turn_no": 1,
+            "state": {
+                "pending_waypoints": [{"waypoint_id": "af_2"}, {"waypoint_id": "af_3"}],
+                "completed_waypoints": [{"waypoint_id": "af_1"}],
+            },
+        }
+
+    monkeypatch.setattr(ce, "fetch_one", _fetch_one)
+    await ce._restore_checkpoint(None, ctx)  # type: ignore[arg-type]
+
+    assert [w["waypoint_id"] for w in ctx["completed_waypoints"]] == ["af_1"]
+    assert [w["waypoint_id"] for w in ctx["pending_waypoints"]] == ["af_2", "af_3"]
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_restores_an_empty_pending_list(monkeypatch):
+    """全部碰过的断点：pending 是空列表，也必须当真恢复，而不是跳过。"""
+    ctx = _ctx(waypoints=2)
+    ctx["pending_waypoints"] = [{"waypoint_id": "stale", "objective": "过期的那份"}]
+    ctx["completed_waypoints"] = []
+
+    async def _fetch_one(session, sql, **kwargs):  # noqa: ANN001
+        return {"turn_no": 2, "state": {"pending_waypoints": [], "completed_waypoints": [{"waypoint_id": "af_1"}]}}
+
+    monkeypatch.setattr(ce, "fetch_one", _fetch_one)
+    await ce._restore_checkpoint(None, ctx)  # type: ignore[arg-type]
+
     assert ctx["pending_waypoints"] == []
+    assert ctx["completed_waypoints"] == [{"waypoint_id": "af_1"}]
 
 
 # ---------------------------------------------------------------------------
@@ -204,12 +253,10 @@ async def test_opening_context_aligns_target_words_with_author_setting(monkeypat
 
 
 @pytest.mark.asyncio
-async def test_opening_context_dedupes_legacy_duplicated_waypoints(monkeypatch):
-    """旧断点把全量路标塞进了两份清单，打开章节时就要修好，不用等再存一次盘。"""
+async def test_opening_context_shows_affordances_as_pending(monkeypatch):
+    """局面要素是「可以碰的东西」：刚打开章节时它们全在待碰清单里，不排顺序。"""
     ctx = _ctx(waypoints=4)
-    all_wp = [w.model_dump(mode="json") for w in ctx["blueprint"].waypoints]
-    ctx["completed_waypoints"] = [dict(w) for w in all_wp]
-    ctx["pending_waypoints"] = [dict(w) for w in all_wp]
+    ce._EXECUTION_STATE_CACHE.pop("p1:ch1", None)
     ce.ensure_chapter_strategy(ctx)
     ce._EXECUTION_STATE_CACHE["p1:ch1"] = ctx
 
@@ -226,5 +273,5 @@ async def test_opening_context_dedupes_legacy_duplicated_waypoints(monkeypatch):
     finally:
         ce._EXECUTION_STATE_CACHE.pop("p1:ch1", None)
 
-    assert view.pending_waypoints == []
-    assert len(view.completed_waypoints) == 4
+    assert [w["waypoint_id"] for w in view.pending_waypoints] == ["af_1", "af_2", "af_3", "af_4"]
+    assert view.completed_waypoints == []

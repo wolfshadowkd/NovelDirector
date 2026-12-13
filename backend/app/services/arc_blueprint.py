@@ -1,4 +1,4 @@
-"""Arc & Chapter Blueprint v3.0 服务层：单元剧情弧与章节路标规划。"""
+"""Arc & Chapter Blueprint v3.0 服务层：单元剧情弧与局面卡规划。"""
 
 from __future__ import annotations
 
@@ -13,11 +13,12 @@ from app.core.schema_repair import align_dict_to_schema
 from app.schemas.arc_blueprint import (
     ArcBlueprintV3,
     ChapterBlueprint,
-    ChapterWaypoint,
+    CommercialGuardrails,
     ExitHookSpec,
-    ForeshadowOp,
     ForeshadowWindowSpec,
     GravityPull,
+    SceneAffordance,
+    WordWindow,
 )
 from app.services.model_gateway import GatewayResponse, model_gateway
 from app.services.quality.opening_gate import check_opening_contract
@@ -32,77 +33,84 @@ from app.services.prompt_format import render_block, render_inline
 
 logger = logging.getLogger("noveldirector.arc_blueprint")
 
-ARC_PLANNER_SYSTEM_PROMPT = """你是商业网络小说系统的单元剧情弧与章节路标策划师（Arc & Chapter Blueprint Planner）。
+ARC_PLANNER_SYSTEM_PROMPT = """你是商业网络小说系统的单元剧情弧与章节局面策划师（Arc & Chapter Situation Planner）。
 
 ## 任务
-针对 Architecture 中指定的当前 Story Arc（例如 arc_01 开篇黄金单元），为幕内的每一章设计一张**单章局面卡（Chapter Situation Sheet）**：
-这一章的**戏剧靶心**、摆在桌面上的**无序舞台要素**、几条**必须发生**的事，以及一个**章末落脚点**。
-下游导演节点（Director）在这张卡上逐回合与读者交互，具体怎么破局、先碰哪个要素，由作者决定。
+针对 Architecture 中指定的当前 Story Arc，为幕内的每一章设计一张**单章局面卡（Chapter Situation Sheet）**。
+局面卡只回答「这一章从什么处境开始、桌上有什么可以碰、谁在逼、什么时候该收」，
+**不决定作者用什么办法解决它**。下游导演节点在这张卡上与作者逐回合交互。
 
 ## 核心原则（局面与自由度的黄金平衡）
-1. **局面卡不是剧本**：
-   - 写「这一章里有什么可以碰的」，不写「第 1 回合做什么、第 2 回合做什么」。
-   - 任何一句里都不许出现回合序号或步骤序号（"第一步""随后""接着""Turn 2"）。
-   - 判断标准：每个要素都能回答「作者碰到它时，必须在哪两件事之间选」。
-     写不出选择的，它只是描述，不是要素。
-2. **每章由三部分组成**：
-   - `chapter_goal`：本章戏剧靶心。写这一章要逼主角面对什么局面，**不写"必须达成"**，也不写"铺垫/介绍"。
+0. **不写剧本。** 禁止出现：具体台词、具体动作设计、第几回合做什么、这一章"一定会"发生的事、
+   章末那一帧的具体画面。判断标准：任何一句话，如果作者换一种打法就必须作废，那它就不该出现在局面卡里。
+1. **每章由五个模块组成**（只输出这五个，不要发明别的字段）：
+   - `chapter_goal`：本章戏剧靶心。只写要逼主角面对什么矛盾，**不写"必须达成"**、不写"铺垫/介绍"。
+   - `entry_premise`：承接上一章真实发生后的物理与人物起点（谁在哪、身上带着什么、局势停在哪一刻）。
+   - `commercial_guardrails`：字数窗 `word_window`、对白配比 `dialogue_ratio`、
+     开篇要求 `onboarding_rules`（仅第 1~3 章）、章末钩子**性质** `hook_requirement`。
    - `scene_affordances`（3~6 条，无序）：现实里存在的东西。
      `kind` 只能填 `exit`（出口/退路，通常也是陷阱）/ `opportunity`（可被发现的契机）/
-     `pressure`（对手与环境怎么压）/ `leverage`（主角身上的筹码）。每条要写清触发条件。
-   - `waypoints`（0~3 条，必须发生）：真正"不写就不成立"的事。其余留给作者，**宁可少写**。
-3. **字数窗口与回合软预算**：
-   - `word_window` 是本章验收窗口（平台口径含标点）：`min` 之前不许收章（残章），`max` 之后必须收章（注水）。
-   - `estimated_turns` 是**软预算**（2~5），不是"第几回合结束"：导演台在字数与钩子都成立时收章，
-     回合用完之后转为加压收束，不是僵直切章。
-4. **章末是落脚点，不是"事情办完了"**：
-   - `exit_hook.hook_target` 必须断在一个高张力瞬间，或断在一个**刚被引爆的新问题**上；
-   - 禁止写成"主角成功脱险，回到安全处休息"这类尘埃落定式收尾。
-5. **绝对时间线隔离**：
+     `pressure`（对手与环境怎么压）/ `leverage`（主角身上的筹码）。每条写清 `trigger`：
+     作者碰到它时才会显形的那种条件。
+   - `active_pressure`：在场对手的真实目的与**有限认知**（它不知道什么）、可用手段；
+     拖延不动时环境与规则如何自然恶化（只写体感先兆）；强行破局时代价落在哪一类维度。
+   - `gravity_pull`：本章应推进的叙事线 id、可顺带点出的伏笔 id（机会不是任务）、基调锚点。
+2. **字数窗口与回合软预算**：
+   - `word_window`（平台口径含标点）：`min` 之前不许收章（残章），`max` 之后必须收章（注水）。
+   - `estimated_turns` 是**软预算**（2~5），不是"第几回合结束"。
+3. **章末只定性质，不定情节**：
+   - `hook_requirement` 写"必须卡在一个因本章选择产生的更坏局面、不可逆隐患或强烈悬念瞬间"这类**标准**；
+   - 禁止写"因为某某事所以主角陷入某某困境"这类把解法提前定死的句子。
+4. **绝对时间线隔离**：
    - 首章必须从 Genesis（t=0）或上一单元末尾状态自然起手。
-   - Contract 中尚未解锁的 timeline_guards，必须由某个 `waypoint.unlocks_timeline_guard` 显式解锁，
-     在此之前的任何要素都不得使用其结果。
-6. **弧光、基调与伏笔落地**：
-   - 必须体现本 Arc 目标推进的 character_arc_stage，并在相关要素里落实风格/幽默调剂要求（tone_checkpoint）。
-   - 谜题只许让读者看见 Architecture 登记的 initial_anomaly，不要提前揭示谜底：
-     三层揭示由 Bible 的 reveal_plan 管，不在这里写。
-   - 伏笔来自 Architecture 的伏笔账本：可以挑账本里未兑现的一条在本卷埋下或回收，
-     但不得新增账本外的伏笔 ID。
-   - 若引入需要跨章追踪的新具名人物或新场景，给予清晰语义 ID（如 char_xxx, loc_xxx），供后续 Bible Sync 建档。
-7. **幕内的章节规划（不是全书规划）**：
-   - 本蓝图只为当前这一幕（target_arc_id）排章节，绝不允许提前兑现全书后续大高潮、终极大谜底或后续幕的重大战役。
-   - `arc_01` 至少 3 章；其余幕的章数由 `exit_conditions` 决定，不要为凑数把同一件事拆成两章。
-   - 幕的退出条件是**状态级**的（例如「主角脱离本次危机并被外部势力记录」），不是某章某事件。
-8. **思考与推演收敛硬约束（Thinking Directive）**：
-   - 思考紧扣各章靶心、要素与落脚点，上限 1500~2500 字，严禁脑内大段复述上游架构背景。
-   - 严禁在思考中提前起草完整 JSON：要素清晰即定案收敛（输出 </think>），直接输出合法 JSON。
-9. **开篇三章契约（arc_01 专属，必须用 waypoint.contract_slots 标注，缺项即作废）**：
-   - contract_slots 只能填 W1 / W2 / W3 / W4 这四个英文代号（一个 waypoint 可填多个）。
-   - 第 1 章（留存章），estimated_turns 必须 ≥3：
+   - 尚未解锁的时间线禁区，在此之前的任何要素都不得使用其结果。
+5. **弧光、基调与伏笔**：
+   - 谜题只许让读者看见 Architecture 登记的初始异象，不提前揭示谜底（三层揭示由 Bible 管）。
+   - 伏笔只从账本里挑，可埋可回收，不得新增账本外的 id。
+   - 只能用上游已登记的人与势力，**禁止凭空造 id**。需要新角色 / 新场景时写泛称
+     （"涵洞里的熟人""镇上的当铺"），由正文即兴产生、定稿时回流建档；
+     自造的 id 会在落库前被剔除，等于这一章什么也没点到。
+5.5 **只点 id，不写长相**：
+   - `involved_character_ids` / `involved_location_ids` / `involved_item_ids` /
+     `involved_faction_ids` 只填**已建档的 id**，且只能从 user 段的
+     「可点名…名册」里选；名册里没有就不点，不要凑数。
+   - **禁止描写人物外貌、口吻、口头禅、标志性小动作。** 这些属于「演出卡」，
+     由系统按本章上场名单单独维护。你在 `entry_premise` 或 `scene_affordances[].detail`
+     里写下的长相会绕过那道流程，成为这一章唯一的外貌来源，下一章就对不上。
+     你只写局面、要素、代价、钩子。
+6. **幕内的章节规划（不是全书规划）**：
+   - 只为当前这一幕排章节，绝不提前兑现后续幕的重大战役与终极大谜底。
+   - `arc_01` 至少 3 章；其余幕由 `exit_conditions` 决定，不要为凑数把同一件事拆成两章。
+   - 幕的退出条件是**状态级**的，不是某章某事件。
+7. **思考收敛**：
+   - 思考紧扣各章靶心、要素与压力，上限 1500 字，严禁在思考里起草完整 JSON。
+8. **开篇三章契约（arc_01 专属，写在 `commercial_guardrails.contract_slots`，缺项即作废）**：
+   - 槽位只能填 W1 / W2 / W3 / W4 四个英文代号。
+   - 第 1 章 estimated_turns 必须 ≥3，四个槽位全部覆盖：
      W1 首屏 300 字内出现"已发生的坏结果"或"正在倒计时的威胁"，必须是具体可感物。
      W2 核心机制显形一次（看见/使用/被提及其后果），不得解释规则。
-        ⚠ 若系统提示"机制被时间线禁区锁定"，则不得规划 W2，改为在 W1 里强化威胁。
-     W3 主角做出一个选择，并当场付出可见代价（丢东西/受伤/欠人情/失去时间）。
-     W4 章末钩子 = 读者已经知道的威胁 + 明确的时间压力（例：已经点明的某个时限只剩 40 分钟）。
-   - 第 2 章（代价章）：机制被使用一次，代价当场兑现，且代价不可逆。
-   - 第 3 章（主动章）：主角主动使用机制去改变结果，部分成功或失败，制造"再来一次"的欲望。
-10. **章型与压力包**：
-   - 每章必须声明 chapter_type（action | dialogue | mixed），不允许连续三章都填 mixed。
-   - 每章必须输出 pressure（章级压力包）：本章主对手、它的意图、倒计时剩余、本章可用代价、
-     本章必须出现的具体物（≥3 个）、本章可用升级阶梯。严禁使用上一章已消耗的代价。
+        ⚠ 若系统提示"机制被时间线禁区锁定"，则不规划 W2，改为在 W1 里强化威胁。
+     W3 主角做出一个选择，并当场付出可见代价。
+     W4 章末钩子 = 读者已经知道的威胁 + 一个可感官的紧迫时限信号（数字非必需）。
+   - 第 2 章：机制被使用一次，代价当场兑现且不可逆。
+   - 第 3 章：主角主动使用机制去改变结果，部分成功或失败，制造"再来一次"的欲望。
+9. **章型与压力包**：
+   - 每章声明 chapter_type（action | dialogue | mixed），不允许连续三章都填 mixed。
+   - 每章输出 pressure（章级压力包）：主对手 id、它的本章意图、倒计时剩余小时、本章可用代价 id（≥2）、
+     可用升级阶梯（1~2 级）。对手与代价 id 只能引用 PressureCanon 里已有的，不要自造。
 
 ## 输出 JSON Schema
 只输出合法 JSON 对象（首字符 `{`，尾字符 `}`，禁止 Markdown 围栏或额外解释）。
-下面的 `chapters` 是**数组**：至少 3 章，chapter_no 从第 1 章起连续递增。
+`chapters` 是**数组**：至少 3 章，chapter_no 从第 1 章起连续递增。
 
 {
   "blueprint_version": "3.0",
-  "target_arc_id": "string（对应 Architecture.story_arcs.arc_id）",
+  "target_arc_id": "string（必须等于本次规划目标单元的 arc_id，不得改写成别的幕）",
   "volume_no": 1,
   "arc_summary": "string（本单元核心战略目标与情绪波峰概括）",
   "foreshadow_windows": [
     {
-      "foreshadow_id": "string（引用 Architecture.foreshadow_blueprints 里已有的一条）",
+      "foreshadow_id": "string（引用 Architecture 伏笔账本里已有的一条）",
       "description": "string（本卷怎么用这一条：在哪一带出、埋到什么程度）",
       "plant_by_chapter": 1,
       "no_reveal_before_chapter": 2,
@@ -113,50 +121,50 @@ ARC_PLANNER_SYSTEM_PROMPT = """你是商业网络小说系统的单元剧情弧�
     {
       "chapter_no": 1,
       "working_title": "string（暂定商业网文章节名）",
-      "chapter_goal": "string（本章戏剧靶心：要逼主角面对什么局面，不写必须达成）",
-      "entry_premise": "string（本章开篇承接的即时处境，首章须严格匹配 Genesis t=0）",
-      "active_conflict_and_pressure": "string（本章驱动局势的主要对抗与外部时钟压力）",
+      "chapter_goal": "string（本章戏剧靶心：要逼主角面对什么矛盾，不写必须达成、不写解法）",
+      "entry_premise": "string（承接上一章真实发生后的起点状态，首章须严格匹配 Genesis t=0）",
+      "active_conflict_and_pressure": "string（一句话：本章驱动局势的主要对抗与外部压力）",
       "target_word_count": 2500,
-      "word_window": {"min": 1800, "max": 3200, "target": 2500},
       "estimated_turns": 3,
       "chapter_type": "action | dialogue | mixed",
-      "involved_character_ids": ["string（本章预计出场的核心角色 ID）"],
+      "involved_character_ids": ["string（本章预计出场的角色 id，必须已建档）"],
+      "involved_location_ids": ["string（本章会碰到的场景 id，只能从「可点名场景」名册里选）"],
+      "involved_item_ids": ["string（本章会碰到的道具 id，只能从「可点名道具」名册里选）"],
+      "involved_faction_ids": ["string（本章会出面的势力 id，只能从「可点名势力」名册里选）"],
+      "commercial_guardrails": {
+        "word_window": {"min": 1800, "max": 3200, "target": 2500},
+        "dialogue_ratio": "string（如：对白占三到五成）",
+        "onboarding_rules": "string（仅第 1~3 章填；其余为空字符串）",
+        "hook_requirement": "string（章末钩子的性质标准，不写具体画面）",
+        "contract_slots": ["W1"]
+      },
       "scene_affordances": [
         {
-          "affordance_id": "af_exit | af_tool | af_press | af_leverage（语义 id，不得在别章复用）",
+          "affordance_id": "af_exit | af_tool | af_press | af_leverage（语义 id，全幕内不复用）",
           "kind": "exit | opportunity | pressure | leverage",
           "label": "string（≤30 字：这是什么）",
-          "detail": "string（≤120 字：为什么诱人/危险，碰到它时强迫做的选择；禁止写回合序号）",
-          "trigger": "string | null（真正触发它的条件，如「主角跌倒、贴地掩护或搜索杂物时才露出」）"
+          "detail": "string（≤120 字：为什么诱人/危险，碰到它时强迫做的选择；禁止写回合序号与台词）",
+          "trigger": "string | null（真正触发它的条件，如「主角贴地掩护时才露出」）"
         }
       ],
-      "waypoints": [
-        {
-          "waypoint_id": "wp_1_1",
-          "order": 1,
-          "objective": "string（≤80 字，本章必须发生的一道岔口或事件；不写「第几步」）",
-          "tone_checkpoint": "string | null",
-          "unlocks_timeline_guard": null,
-          "foreshadow_op": null,
-          "contract_slots": ["W1"]
-        }
-      ],
-      "pressure": {
-        "active_antagonist_id": "string（引用 PressureCanon.antagonists[].antagonist_id）",
-        "antagonist_intent": "string（本章它要达成什么）",
-        "clock_remaining_hours": 0,
-        "available_cost_ids": ["string（引用 PressureCanon.cost_table[].cost_id，2~3 条）"],
-        "required_material": ["string（本章必须出现的 ≥3 个具体物）"],
-        "escalation": ["string（本章可用的 1~2 级升级：触发条件 → 新增压力 → 新增代价）"]
+      "active_pressure": {
+        "antagonist_agenda_and_limits": "string（对手的真实目的 + 它不知道什么 + 可用手段；只能引用已登记的人与势力）",
+        "environmental_escalation": "string（拖延时环境与规则如何自然恶化；只写体感先兆，不写精确时间）",
+        "cost_principles": "string（代价落在哪一类维度，例如：身体留下不可逆印记 / 当趟物资或信用折损）"
       },
       "gravity_pull": {
-        "advance_thread_ids": ["t1"],
-        "target_character_arc_stage_id": "string | null（本章节推进到的人物弧光阶段ID）"
+        "advance_thread_ids": ["string（引用 Architecture 叙事线 id）"],
+        "foreshadow_opportunities": ["string（引用伏笔账本 id，可留空）"],
+        "tone_anchor": "string（本幕基调在这一章落到什么语感上）"
       },
-      "director_freedom_space": "string（明确留给导演台互动抉择与临场分支创意的自由空间）",
-      "exit_hook": {
-        "hook_type": "cliffhanger",
-        "hook_target": "string（章末卡点：断在哪个高张力瞬间或刚被引爆的新问题上）"
+      "director_freedom_space": "string（明确留给作者临场抉择的空间）",
+      "exit_hook": {"hook_type": "cliffhanger | reversal_reveal | mystery_question | emotional_punch | anticipation"},
+      "pressure": {
+        "active_antagonist_id": "string（引用 PressureCanon.antagonists[].antagonist_id，不得填 Bible 角色 id 或自造 id）",
+        "antagonist_intent": "string（本章它要达成什么）",
+        "clock_remaining_hours": 0,
+        "available_cost_ids": ["string（引用 PressureCanon.cost_table[].cost_id，2~3 条，不得自造）"],
+        "escalation": ["string（本章可用 1~2 级升级：触发条件 → 新增压力 → 新增代价）"]
       }
     }
   ]
@@ -172,7 +180,7 @@ _ONLY_CURRENT_NOTE = """
 `chapters` 数组里**只放第 1 章这一个对象**（`chapter_no` 从 1 开始）。
 第 2 章以后的局面卡由导演台在本章结算提交后、按实际发生的事现场排——
 在这里预排，等于让它们对着「以为会发生」的剧情设计，跨章必然穿帮。
-本章仍要写足一张完整的局面卡：戏剧靶心、3~6 条无序舞台要素、0~3 条必须发生、章末落脚点。
+本章仍要写足一张完整的局面卡：戏剧靶心、3~6 条无序舞台要素、在场压力、商业护栏。
 """
 
 
@@ -198,6 +206,40 @@ def _ctx_line(value: Any) -> str:
     反而更难读，也更费 token。
     """
     return render_inline(value)
+
+
+def _roster(
+    items: Any, id_key: str, hint_key: str = "", *, limit: int = 40
+) -> str:
+    """名册行：`id=名称（一句特征）`，只列 active 的。
+
+    蓝图要点名本章涉及的场景 / 势力 / 道具，就必须先看得见名册。以前这三类
+    根本没进提示词（只有 inactive 后备库进），模型只能靠编 id，编出来的还会被
+    幽灵剔除删掉——等于"点名"这件事从来只对角色有效。
+
+    这里只给 id、名称和一句特征：整条记录会把提示词撑到几万字，而蓝图只需要
+    "有哪些可以点"。
+    """
+    rows = [
+        it
+        for it in (items or [])
+        if isinstance(it, dict)
+        and str(it.get("stage") or "active").strip().lower() != "inactive"
+    ]
+    out: list[str] = []
+    for it in rows[:limit]:
+        eid = str(it.get(id_key) or "").strip()
+        if not eid:
+            continue
+        name = str(it.get("name") or "").strip()
+        hint = str(it.get(hint_key) or "").strip() if hint_key else ""
+        label = f"{eid}={name}" if name else eid
+        if hint:
+            label += f"（{hint[:20]}{'…' if len(hint) > 20 else ''}）"
+        out.append(label)
+    if len(rows) > limit:
+        out.append(f"…另有 {len(rows) - limit} 个未列出")
+    return " / ".join(out) or "（无）"
 
 
 def build_arc_blueprint_prompt(
@@ -266,6 +308,10 @@ def build_arc_blueprint_prompt(
     power_sys = (bible or {}).get("power_systems", [])
     key_items = (bible or {}).get("key_items", [])
     chars = (bible or {}).get("characters", [])
+    # 场景与势力名册：蓝图要给 involved_location_ids / involved_faction_ids 点名，
+    # 就必须看得见 active 的 id。以前这两类只把 inactive 后备库喂了进去。
+    locations = (bible or {}).get("locations", [])
+    factions = (bible or {}).get("factions", [])
     char_arcs = (architecture or {}).get("character_arcs", [])
     threads = (architecture or {}).get("narrative_threads", [])
     mf_blueprint = (architecture or {}).get("mystery_and_foreshadow_blueprint", {})
@@ -303,8 +349,9 @@ def build_arc_blueprint_prompt(
             "把原本属于 W2 的戏份并进 W1：用具体可感的威胁物强化压迫感，"
             "机制只允许作为「尚未被理解的异象」存在（例如道具的异常反应），"
             "不得解释规则、不得产生效果。\n"
-            "- **第 1 章必须当场解锁这道禁区**：在某个 waypoint 的 "
-            "unlocks_timeline_guard 里标出对应的 guard_id。这是第 2、3 章能写机制的前提。\n"
+            "- **第 1 章必须当场解锁这道禁区**：在某个 `scene_affordances` 条目的 "
+            "`detail` 里写明它会让这道禁区在章内被解开（哪个要素、什么条件下）。"
+            "这是第 2、3 章能写机制的前提。\n"
             "- **第 2、3 章必须写机制**，不受本条禁令约束——原则 9 的代价章/主动章"
             "本来就是这么定义的：第 2 章用一次、代价当场不可逆兑现；"
             "第 3 章主角主动用它改变结果。\n"
@@ -320,11 +367,15 @@ def build_arc_blueprint_prompt(
     )
     gate_checklist = (
         "\n\n## 开篇契约自检清单（任一条不满足，整份蓝图会被拒收）\n"
-        f"- 第 1 章 waypoints 的 contract_slots 必须覆盖 {slots}。\n"
+        f"- 第 1 章 commercial_guardrails.contract_slots 必须覆盖 {slots}。\n"
         "- 第 1 章 estimated_turns 不得小于 3。\n"
-        "- 第 1 章 exit_hook.hook_target 必须写出**可见倒计时**：出现具体数字 + 时间单位，"
-        "或「还剩 / 只剩 / 倒计时」这类词（例：某个已点明的时限只剩 40 分钟）。"
-        "只写「危险即将爆发」「危机逼近」会被判为不合格。\n"
+        "- 第 1 章 commercial_guardrails.hook_requirement 必须要求章末带一个**可感官的紧迫时限信号**，二选一即可：\n"
+        "  (a) 明确的倒计时（「还剩 / 只剩 / 倒计时 / 来不及」+ 时间量）；\n"
+        "  (b) 读者能看见的时限（报点 / 更鼓 / 天色将黑 / 灯芯将尽 / 碎石越掉越快 / "
+        "闸门开始落锁 / 水位见底）。\n"
+        "  只写「危险即将爆发」「危机逼近」这类抽象威胁会被判为不合格；\n"
+        "  **不要为了过关编一个具体数字**——写死的数字会把下游所有路径绑在同一根铜锣上。\n"
+        "  这里写的是**标准**（读到什么算达标），不是那一帧的画面。\n"
         "- 第 1 章 chapter_goal 不得写成「铺垫 / 介绍 / 建立关系 / 日常」这类开场。"
     )
 
@@ -340,6 +391,12 @@ def build_arc_blueprint_prompt(
         ).replace(
             '"word_window": {"min": 1800, "max": 3200, "target": 2500}',
             '"word_window": ' + json.dumps(word_window, ensure_ascii=False),
+        )
+        # 目标幕 id 同样不许被样例带走：`chapters` 是给 target_arc 排的，
+        # 顶层写成别的幕会让下游按错的幕取张力与退出条件。
+        .replace(
+            '"target_arc_id": "string（必须等于本次规划目标单元的 arc_id，不得改写成别的幕）"',
+            f'"target_arc_id": {json.dumps(target_arc_id, ensure_ascii=False)}',
         )
     )
 
@@ -382,6 +439,9 @@ def build_arc_blueprint_prompt(
 - 基调落地要求：{t_exec}
 - 机制与道具：{_ctx_line(power_sys)} | {_ctx_line(key_items)}
 - 人物与弧光基准：{_ctx_line(chars)} | {_ctx_line(char_arcs)}
+- 可点名场景（id=名称）：{_roster(locations, "location_id", "sensory_detail")}
+- 可点名势力（id=名称）：{_roster(factions, "faction_id", "purpose")}
+- 可点名道具（id=名称）：{_roster(key_items, "item_id", "abnormal_detail")}
 - 叙事线与伏笔蓝图：{_ctx_line(threads)} | {_ctx_line(mf_blueprint)}
 - 外部压力时钟：{_ctx_line(world_clock)}
 {backlog_line}
@@ -431,14 +491,85 @@ def _align_chapter_targets(
 def _fallback_blueprint(
     target_arc_id: str, bible: Any, chapter_word_target: int = 2500
 ) -> ArcBlueprintV3:
-    """确定性兜底生成 3 章路标蓝图。
+    """确定性兜底：fake provider 或模型彻底不可用时的 3 章局面卡。
 
     `chapter_word_target` 必须由调用方传进来：兜底蓝图以前写死 2500，作者填 2800
     也照样落库，渲染提示词就按 2500 写，字数硬校验也按 2500 判。
+
+    兜底只给**结构**（靶心 + 无序要素 + 在场压力 + 护栏），不给具体情节：
+    它是一份"能开的局面卡"，不是"这一章应该长什么样"。
     """
     chars = (bible or {}).get("characters", []) or []
     c1 = chars[0].get("character_id", "c_protagonist") if chars else "c_protagonist"
     c2 = chars[1].get("character_id", "c_partner") if len(chars) > 1 else c1
+
+    window = WordWindow(
+        min=max(800, round(chapter_word_target * 0.75)),
+        max=max(1200, round(chapter_word_target * 1.25)),
+        target=chapter_word_target,
+    )
+
+    def _chapter(no: int, title: str, goal: str, premise: str) -> ChapterBlueprint:
+        return ChapterBlueprint(
+            chapter_no=no,
+            working_title=title,
+            chapter_goal=goal,
+            entry_premise=premise,
+            active_conflict_and_pressure="外部压力在逼近，现场既有的秩序被打乱。",
+            target_word_count=chapter_word_target,
+            estimated_turns=3,
+            involved_character_ids=[c1, c2],
+            scene_affordances=[
+                SceneAffordance(
+                    affordance_id=f"af_exit_{no}",
+                    kind="exit",
+                    label="一条能绕开当前压迫的路",
+                    detail="走它确实能避开当前的压迫，但代价是丢掉手上一部分东西或丢掉时间；硬闯要立刻做取舍。",
+                    trigger="被逼到退无可退、必须选一条路往外走时才显出它到底通不通。",
+                ),
+                SceneAffordance(
+                    affordance_id=f"af_press_{no}",
+                    kind="pressure",
+                    label="对手正在收拢的那道压力",
+                    detail="对手按自己的目的推进，主角不动它也会继续收紧；正面撞上与绕开各有代价。",
+                    trigger="主角的选择影响到对手想要的那件事时才正面显形。",
+                ),
+                SceneAffordance(
+                    affordance_id=f"af_leverage_{no}",
+                    kind="leverage",
+                    label="主角手上还能用的一张牌",
+                    detail="用它能换到一步先手，但用掉以后就没有第二张；留着也是选项。",
+                    trigger="局面僵住、需要打破平衡时才想起来它还能这么用。",
+                ),
+                SceneAffordance(
+                    affordance_id=f"af_opp_{no}",
+                    kind="opportunity",
+                    label="现场一处可被发现的契机",
+                    detail="发现它能把局面往别的方向推，但不发现也不会卡住这一章。",
+                    trigger="主角主动去翻、去看、去问的时候才会浮现。",
+                ),
+            ],
+            gravity_pull=GravityPull(
+                advance_thread_ids=["t1"],
+                foreshadow_opportunities=[],
+                tone_anchor="第三人称有限视角，按本幕基调推进。",
+            ),
+            director_freedom_space="主角用什么办法破局、先碰哪张要素、要不要付代价，全部交给作者。",
+            commercial_guardrails=CommercialGuardrails(
+                word_window=window,
+                dialogue_ratio="",
+                onboarding_rules=(
+                    "前 500 字进入冲突；本章让核心机制或世界规则以某种方式显形一次。"
+                    if no == 1
+                    else ""
+                ),
+                hook_requirement=(
+                    "章末必须卡在一个因本章选择产生的更坏局面、不可逆隐患或强烈悬念瞬间。"
+                ),
+                contract_slots=["W1", "W2", "W3", "W4"] if no == 1 else [],
+            ),
+            exit_hook=ExitHookSpec(hook_type="cliffhanger"),
+        )
 
     return ArcBlueprintV3(
         blueprint_version="3.0",
@@ -456,119 +587,9 @@ def _fallback_blueprint(
             )
         ],
         chapters=[
-            ChapterBlueprint(
-                chapter_no=1,
-                working_title="第一次异常",
-                chapter_goal="把主角压进一个有代价的即时选择里。",
-                entry_premise="主角处在开篇镜头的现场，已经有一个坏结果或正在倒计时的压力。",
-                active_conflict_and_pressure="外部压力逼近，现场既有秩序被打乱。",
-                target_word_count=chapter_word_target,
-                estimated_turns=3,
-                involved_character_ids=[c1, c2],
-                waypoints=[
-                    ChapterWaypoint(
-                        waypoint_id="wp_1_1",
-                        order=1,
-                        objective="确认眼前的威胁已经开始生效，现场进入第一波混乱",
-                        tone_checkpoint="压迫感与冷峻的写实",
-                    ),
-                    ChapterWaypoint(
-                        waypoint_id="wp_1_2",
-                        order=2,
-                        objective="主角在混乱中察觉核心机制的一次异常反应",
-                        tone_checkpoint="屏息凝神的紧张感",
-                        foreshadow_op=ForeshadowOp(
-                            foreshadow_id="f1",
-                            action="plant",
-                            note="核心机制出现一次无法解释的反应，持续不到一瞬",
-                        ),
-                    ),
-                    ChapterWaypoint(
-                        waypoint_id="wp_1_3",
-                        order=3,
-                        objective="压力突破现有防线，主角被迫做出第一个有代价的选择",
-                        tone_checkpoint="生死一线的爆发力",
-                    ),
-                ],
-                gravity_pull=GravityPull(advance_thread_ids=["t1"]),
-                director_freedom_space="如何用手边条件临场应对，与同行者的即时互动与细节反应。",
-                exit_hook=ExitHookSpec(
-                    hook_type="cliffhanger",
-                    hook_target="压力直逼面前，核心机制第一次被动触发。",
-                ),
-            ),
-            ChapterBlueprint(
-                chapter_no=2,
-                working_title="代价的第一次兑现",
-                chapter_goal="让机制被使用一次，并当场兑现不可逆的代价。",
-                entry_premise="从上一刻的险境回到可以行动的节点，代价已经留下痕迹。",
-                active_conflict_and_pressure="信息领先但时间有限，必须在同一压力再次降临前改变走势。",
-                target_word_count=chapter_word_target,
-                estimated_turns=3,
-                involved_character_ids=[c1, c2],
-                waypoints=[
-                    ChapterWaypoint(
-                        waypoint_id="wp_2_1",
-                        order=1,
-                        objective="主角确认自己掌握了别人没有的信息，同行者仍一无所知",
-                        tone_checkpoint="认知错位带来的微反差与紧迫",
-                    ),
-                    ChapterWaypoint(
-                        waypoint_id="wp_2_2",
-                        order=2,
-                        objective="利用这份信息规避一处必然后果，并取得关键所需",
-                        tone_checkpoint="策略执行的冷静快感",
-                    ),
-                    ChapterWaypoint(
-                        waypoint_id="wp_2_3",
-                        order=3,
-                        objective="意外变量打乱计划，暴露出这次操作的不可逆代价",
-                        tone_checkpoint="局势再度恶化",
-                    ),
-                ],
-                gravity_pull=GravityPull(advance_thread_ids=["t1"]),
-                director_freedom_space="主角如何说服同行者、如何隐藏自己掌握的信息。",
-                exit_hook=ExitHookSpec(
-                    hook_type="reversal_reveal",
-                    hook_target="发现当前局面内部还藏着另一重人为危机。",
-                ),
-            ),
-            ChapterBlueprint(
-                chapter_no=3,
-                working_title="主动破局与第一道裂痕",
-                chapter_goal="让主角主动动用机制改变结果，并留下更大局面的线索。",
-                entry_premise="带着已经付出的代价，做出一次主动的决断。",
-                active_conflict_and_pressure="对手与规则同时收紧，退路被逐步压缩。",
-                target_word_count=chapter_word_target,
-                estimated_turns=3,
-                involved_character_ids=[c1, c2],
-                waypoints=[
-                    ChapterWaypoint(
-                        waypoint_id="wp_3_1",
-                        order=1,
-                        objective="合力突破眼前的封锁，付出可见的代价",
-                        tone_checkpoint="并肩应对带来的信赖感",
-                    ),
-                    ChapterWaypoint(
-                        waypoint_id="wp_3_2",
-                        order=2,
-                        objective="退到暂时的安全处，清点损失与剩余条件",
-                        tone_checkpoint="劫后余生的情绪释放",
-                    ),
-                    ChapterWaypoint(
-                        waypoint_id="wp_3_3",
-                        order=3,
-                        objective="在残余线索里发现外部力量介入的证据",
-                        tone_checkpoint="更大局面揭开一角",
-                    ),
-                ],
-                gravity_pull=GravityPull(advance_thread_ids=["t1"]),
-                director_freedom_space="突围时的具体走位与分工，章末两人的分歧讨论与情绪调剂。",
-                exit_hook=ExitHookSpec(
-                    hook_type="anticipation",
-                    hook_target="远处传来指向下一阶段目标的明确信号。",
-                ),
-            ),
+            _chapter(1, "第一次异常", "把主角压进一个有代价的即时选择里。", "主角处在开篇镜头的现场，已经有一个坏结果或正在倒计时的压力。"),
+            _chapter(2, "代价的第一次兑现", "让机制被使用一次，并当场兑现不可逆的代价。", "从上一刻的险境回到可以行动的节点，代价已经留下痕迹。"),
+            _chapter(3, "主动破局与第一道裂痕", "让主角主动动用机制改变结果，并留下更大局面的线索。", "带着已经付出的代价，做出一次主动的决断。"),
         ],
     )
 
@@ -772,7 +793,7 @@ async def generate_arc_blueprint_v3(
         try:
             response = await model_gateway.chat_completion(
                 node="onboarding",
-                task_name="制定单元剧情弧与章节路标蓝图 (Blueprint v3.0)",
+                task_name="制定单元剧情弧与局面卡 (Blueprint v3.0)",
                 messages=[
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt + extra},
@@ -799,6 +820,13 @@ async def generate_arc_blueprint_v3(
         # 蓝图里的这个数字会被写进 `chapters.target_word_count`，也是渲染提示词、
         # 每回合预算、字数硬校验的唯一来源——钉到作者设定的值，不留第二真相源。
         bp_obj = _align_chapter_targets(bp_obj, chapter_word_target)
+
+        # 幽灵角色：模型会在 involved_character_ids 里偷塞没建档的 id（日志
+        # d61184d1 的 char_tanshu）。先做减法再跑闸门——闸门不查这件事，
+        # 它只会在正文里变成一个没有档案、下一章就对不上的人。
+        ghost_warnings = _drop_ghost_entities(bp_obj, bible)
+        if ghost_warnings:
+            bp_obj.warnings = list(bp_obj.warnings) + ghost_warnings
 
         # 整幕规划时第 1、2、3 章必须出满（arc_01 是开篇单元，缺章等于给作者一份假细纲）；
         # 其余幕的章数由 exit_conditions 决定；建书路径（`only_current`）只排当前章，
@@ -890,6 +918,88 @@ def _keep_first_chapter(bp: ArcBlueprintV3) -> ArcBlueprintV3:
     return bp.model_copy(update={"chapters": [first]})
 
 
+#: 蓝图里可以点名的四类实体：字段名 → (Bible 容器键, 主键, 人话标签)。
+#:
+#: 四类共用一套"只做减法"的校验：模型编的 id 一律剔除，不做模糊映射——
+#: 猜"这个 id 大概是指谁"会把错的人塞进本章，比不点名更糟。
+_GHOST_SCOPE: dict[str, tuple[str, str, str]] = {
+    "involved_character_ids": ("characters", "character_id", "角色"),
+    "involved_location_ids": ("locations", "location_id", "场景"),
+    "involved_item_ids": ("key_items", "item_id", "道具"),
+    "involved_faction_ids": ("factions", "faction_id", "势力"),
+}
+
+
+def _known_ids(bible: Any, container: str, id_key: str) -> set[str]:
+    """Bible 里真正建过档的 id（含 inactive 后备库）。
+
+    只认 Bible 自己的容器（`characters[]` / `locations[]` / …）：那是 Bible Sync、
+    Genesis 与开局包唯一的建档入口。运行时状态里的 id 不算数——里面有 id 不代表
+    实体存在，拿它当白名单等于让上一轮模型编的幽灵自己给自己作证。
+    """
+    data = bible if isinstance(bible, dict) else (bible or {})
+    if hasattr(data, "model_dump"):
+        data = data.model_dump(mode="json")
+    ids: set[str] = set()
+    if not isinstance(data, dict):
+        return ids
+    for item in data.get(container) or []:
+        if isinstance(item, dict):
+            eid = str(item.get(id_key) or item.get("id") or "").strip()
+            if eid:
+                ids.add(eid)
+    return ids
+
+
+def _drop_ghost_entities(bp: ArcBlueprintV3, bible: Any) -> list[str]:
+    """剔除蓝图里没建档的 `involved_*_ids`，并返回给人看的警告。
+
+    日志 d61184d1 的实测：第 1 章 `involved_character_ids` 里塞了 `char_tanshu`，
+    `director_freedom_space` 还写着"炭叔什么时候从涵洞里出声"——而 Bible 与
+    Genesis 里根本没有这个角色。它不会报错，只会在正文里长出一个没有档案、
+    没有外貌、没有关系、下一章就对不上的人。
+
+    场景 / 道具 / 势力同理：排卡之后 `cast_prep` 就按这份名单补细节，名单里混进
+    幽灵等于让补全去补一个不存在的东西。
+
+    这里只做**减法**，不做映射。想让人物上场，走 Bible Sync 建档或定稿回流；
+    临时角色请写泛称（"涵洞里的熟人"），不要偷一个 id。
+    """
+    warnings: list[str] = []
+    for field, (container, id_key, label) in _GHOST_SCOPE.items():
+        known = _known_ids(bible, container, id_key)
+        if not known:
+            # Bible 还没建档（老数据 / 骨架期）：无从判断，不要凭空删。
+            continue
+        for chapter in bp.chapters:
+            current = list(getattr(chapter, field, None) or [])
+            kept: list[str] = []
+            dropped: list[str] = []
+            for raw in current:
+                token = str(raw or "").strip()
+                if not token:
+                    continue
+                if token in known:
+                    if token not in kept:
+                        kept.append(token)
+                elif token not in dropped:
+                    dropped.append(token)
+            if dropped:
+                setattr(chapter, field, kept)
+                warnings.append(
+                    f"第 {chapter.chapter_no} 章 {field} 里有未建档的{label}："
+                    f"{'、'.join(dropped)}（已剔除）。新{label}请走建档流程，"
+                    "临时出场的写泛称，不要占用不存在的 id。"
+                )
+                logger.warning(
+                    "arc_blueprint: 第 %s 章剔除幽灵%s %s",
+                    chapter.chapter_no,
+                    label,
+                    dropped,
+                )
+    return warnings
+
+
 def _retry_note(problems: list[str], gate_errors: list[str]) -> str:
     """把两道闸的缺陷合成一条重试指令。"""
     lines: list[str] = []
@@ -931,7 +1041,9 @@ def _degrade(
     if gate_errors:
         warnings.append(f"开篇三章契约有 {len(gate_errors)} 处未通过，已放行交付：")
         warnings.extend(f"- {e}" for e in gate_errors[:8])
-    bp.warnings = warnings
+    # 保留调用方已经挂上的警告（幽灵角色剔除等）：降级说明是**追加**，
+    # 不是替换——把"剔了谁"覆盖掉，作者就永远不知道为什么本章少了一个人。
+    bp.warnings = list(bp.warnings) + warnings
     logger.warning(
         "arc_blueprint: 降级交付 %s（压力包 %s 处 / 契约 %s 处）",
         bp.target_arc_id,

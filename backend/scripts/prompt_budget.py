@@ -236,7 +236,7 @@ def collect() -> dict[str, dict[str, object]]:
     from app.services.contract_constitution import CONTRACT_SYSTEM_PROMPT, build_contract_prompt
     from app.services.director_v3 import DIRECTOR_SYSTEM_PROMPT, build_director_user_prompt
     from app.services.genesis import GENESIS_SYSTEM_PROMPT, build_genesis_prompt
-    from app.services.opening_conditions import OPENING_SYSTEM_PROMPT, build_opening_prompt
+    from app.services.opening_conditions import build_opening_prompt
     from app.services.quality.gate import build_checklist_prompt
     from app.services.reviewer_v2 import REVIEWER_V3_SYSTEM_PROMPT
 

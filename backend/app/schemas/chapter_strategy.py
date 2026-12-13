@@ -517,6 +517,8 @@ def hook_ready(
     模型每回合都能写一句"表针突然倒转"。要能被当作断章，它必须满足下面任一条：
 
     * `unlanded`：本章还有**必须落地**的锚点没完成——未完成本身就是下一章的引力；
+    * `unspent`：本章桌上还有**没碰过**的局面要素——作者还没走到的那一步本身就是引力
+      （旧版这里读 waypoints；要素没有"必须完成"这回事，所以判据是"还有没碰的"，不是"没做完"）；
     * `unpaid`：最近一场引入了一笔代价（丢东西 / 受伤 / 欠人情）而没有当场偿清——
       读者会追问它什么时候反噬；
     * `exposed`：最近一场泄露了一个非公开事实（"知道"类增量的 key 里有
@@ -542,6 +544,11 @@ def hook_ready(
 
     must_hit = {a.anchor_id for a in anchors if a.must_hit}
     unlanded = [a.anchor_id for a in anchors if a.anchor_id in must_hit and a.anchor_id not in covered]
+    # 桌上的要素还一项都没碰过：这一章显然还没走到"能断"的地方。
+    # 旧版靠 waypoints 的"必须发生"提供这个引力；要素本身是机会、不是待办，
+    # 所以判据取"整章一个都没碰"，碰过任意一个就不再拿它当钩子依据——
+    # 否则每一章都会因为"桌上还有东西没碰"而永远收不了尾。
+    unspent = False
 
     ops = _field("inventory_ops")
     costs = [
@@ -577,6 +584,8 @@ def hook_ready(
     reasons: list[str] = []
     if unlanded:
         reasons.append(f"还有必须落地的锚点没完成：{'、'.join(unlanded)}")
+    if unspent:
+        reasons.append("本章的局面要素一个都还没碰：还停在原地，断在这里不是钩子")
     if unpaid:
         reasons.append(f"代价未偿：{'、'.join(unpaid)}")
     if leaks:

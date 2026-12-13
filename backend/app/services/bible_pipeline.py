@@ -72,14 +72,24 @@ WAVE_MODULES: dict[str, tuple[str, ...]] = {
     "wave2c": ("mysteries",),
 }
 
-#: 扩写波次可以顺带新增的实体区块。骨架是按 t=0 那一刻截取的，后续剧情必需的
-#: 角色 / 场景 / 势力 / 谜题可能根本不在骨架里——扩写只补细节就永远补不出来。
-#: 键是模型输出里的字段名，值是落库模块；新增走 INSERT，绝不覆盖已有行。
+#: 扩写波次可以顺带新增的实体区块。
+#:
+#: **只留 wave1。** 角色 / 关系 / 地点 / 道具 / 势力 / 谜题的新增一律不在这里做，
+#: 原因有两条，都是实测出来的：
+#:
+#: 1. 扩写跑在**排卡之前**，而 `build_context()` 里只有 kernel / genesis /
+#:    opening_conditions——没有章节规划、没有"这一章要干什么"。模型是在完全
+#:    不知道本章剧情的前提下按"t=0 的世界还应该有什么"去补，属于提前铺货。
+#:    实测一次开章，wave2b 凭空造了 3 个地点、2 个道具、1 个势力，本章一个都
+#:    没用到，白花两分钟。
+#: 2. 开局状态（Genesis / 骨架）已经把这一章要用的舞台定义清楚了。真正需要
+#:    新实体的时刻是**蓝图点名**与**正文即兴**，两者都在排卡之后；定稿时由
+#:    `ChapterStateCommitter` 的 `emergent_named_entities` 回流建档。
+#:
+#: wave1 保留创建：规则与力量体系是全书复用的，不像"这一章用不到的地点"那样
+#: 是纯浪费，而且蓝图写 `cost_principles`、要素的 `trigger` 时需要它们的具体边界。
 WAVE_CREATION_BLOCKS: dict[str, dict[str, str]] = {
     "wave1": {"new_rules": "rules", "new_power_systems": "power_systems"},
-    "wave2a": {"new_characters": "characters", "new_relationships": "relationships"},
-    "wave2b": {"new_factions": "factions", "new_locations": "locations", "new_items": "items"},
-    "wave2c": {"new_mysteries": "mysteries"},
 }
 
 #: 新增实体的落库顺序：被引用者先写，引用者后写。
@@ -356,8 +366,9 @@ def blueprint_system_prompt() -> str:
 # * items 只放 Genesis 会引用的道具；
 # * rules / power_systems / factions / mysteries / relationships 不为了填表而编。
 #
-# 完整的骨架在第 5 步扩写时补（`WAVE_CREATION_BLOCKS`），那一步有 Genesis 作为
-# 对齐基准，也允许新增角色与场景。
+# 后续细节在第 5 步扩写时补（`run_expansion_waves`）。但扩写**不再新增实体**：
+# 开局包与 Genesis 已经把这一章的舞台定下来了，新地点/新人物由蓝图点名与正文
+# 即兴产生，定稿时再回流建档（见 `WAVE_CREATION_BLOCKS` 的说明）。
 _OPENING_PACK_RULES = """你是商业网络小说创作系统的开局包设计师（Opening Pack Architect）。
 
 ## 任务
@@ -553,7 +564,7 @@ WAVE_SYSTEM: dict[str, str] = {
 """ + _COMMON_EXPANSION_RULES + """
 5. 场景可拍出（locations）：terrain_and_climate 须写清具体的空间布局与环境氛围；sensory_detail 必须给出一个可直接在正文中复用的具体感官锚点（气味、声响、光线或材质触感）；connected_location_ids 与 related_rule_ids 必须严格引用已有合法 ID。
 6. 物品具象化（items）：physical_appearance 必须具体写出材质质感、长期使用或岁月留下的磨损痕迹；abnormal_detail 必须给出至少一个与众不同的异常细节；usage_conditions 与 limitations 须与物品定位及世界规则严密自洽，不写当下由谁持有。
-7. 势力可运转（factions）：写清行事准则、声望地位、内部结构及客观局限，不写动态战损或临时控制状态。若 factions 在骨架中为 []，返回 [] 即可。
+7. 势力可运转（factions）：只扩写 stage='active'（已登台）的势力——写清行事准则、声望地位、内部结构与客观局限，不写动态战损或临时控制状态。stage='inactive' 的势力是后期储备，原样返回、一个字都不要扩；骨架里 factions 为 [] 时返回 []。
 
 ## 输出 JSON Schema
 {expansion_json_schema}
@@ -1175,8 +1186,9 @@ async def _apply_new_entities(
 ) -> list[str]:
     """把扩写波次里的 `new_*` 区块写成新实体（只 INSERT，不覆盖已有行）。
 
-    骨架是按 t=0 截取的，后续剧情必需的人与地可能根本不在里面。没有这条路径，
-    `upsert_entities` 只会更新已有 ID，Bible 就永远长不出第二个角色。
+    目前只有 wave1 会走到这里（新增规则与力量体系）。角色 / 地点 / 道具 / 势力
+    的"长出新实体"不走扩写：那需要知道本章剧情，扩写阶段看不到。它们由蓝图
+    点名与正文即兴产生，定稿时经 `emergent_named_entities` 回流建档。
     """
     mapping = {module: field for field, module in (WAVE_CREATION_BLOCKS.get(wave) or {}).items()}
     if not mapping:

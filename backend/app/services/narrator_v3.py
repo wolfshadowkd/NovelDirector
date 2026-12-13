@@ -198,6 +198,72 @@ def _merge_banned(existing: list[str], new_items: list[str]) -> list[str]:
     return merged[-_MAX_BANNED_CLICHES:]
 
 
+def _as_dict(value: Any) -> dict[str, Any]:
+    if value is None:
+        return {}
+    if isinstance(value, dict):
+        return value
+    if hasattr(value, "model_dump"):
+        try:
+            return value.model_dump(mode="json")
+        except TypeError:
+            return value.model_dump()
+    return {}
+
+
+def scene_brief(
+    selected_option: DirectorOptionV3 | dict[str, Any],
+    resolution: Any = None,
+) -> dict[str, Any]:
+    """写手要的几行：做什么 / 怎么走 / 落到哪 / 代价 / 语气。
+
+    这一层存在的理由：选项在选前已经瘦成**一句意图**（`action_intent`），
+    beat、代价、结果都在选后结算里。写手不能只看意图——那等于让它自己编这场
+    戏怎么演。所以这里把「选项 + 结算」合成一份，两个提示词共用同一份口径。
+
+    旧快照没有 `resolution`，退回读选项里的 `turn_beat_outline` / `state_deltas`
+    ——那是重排前的数据形状，读得到就照用，读不到就是空，不编。
+    """
+    opt = _as_dict(selected_option)
+    res = _as_dict(resolution)
+
+    beats = [str(b) for b in (res.get("scene_beats") or []) if str(b).strip()]
+    if not beats:
+        beats = [str(b) for b in (opt.get("turn_beat_outline") or []) if str(b).strip()]
+
+    notes = _as_dict(opt.get("director_notes"))
+    legacy_intent = _as_dict(opt.get("dramatic_intent"))
+    gap = str(notes.get("information_gap") or legacy_intent.get("information_gap") or "")
+    tone = str(
+        notes.get("tone_hint")
+        or legacy_intent.get("emotional_shift")
+        or legacy_intent.get("dialogue_subtext")
+        or ""
+    )
+
+    draft = _as_dict(res.get("draft_deltas"))
+    result = str(draft.get("timeline_event_summary") or "")
+    if not result:
+        result = str(_as_dict(opt.get("state_deltas")).get("timeline_event_summary") or "")
+    cost = str(_as_dict(draft.get("cost_paid")).get("summary") or "")
+
+    intent = str(opt.get("action_intent") or "").strip()
+    if not intent and beats:
+        intent = beats[0]
+
+    return {
+        "intent": intent,
+        "beats": beats,
+        "result": result,
+        "cost": cost,
+        "information_gap": gap,
+        "tone_hint": tone,
+        "stakes_and_risk": str(opt.get("stakes_and_risk") or opt.get("risk_or_cost") or ""),
+        "outcome": str(res.get("outcome") or ""),
+        "scene_location": str(opt.get("scene_location") or ""),
+    }
+
+
 async def render_turn_scene_v3(
     session: AsyncSession,
     *,
@@ -206,6 +272,7 @@ async def render_turn_scene_v3(
     estimated_turns: int,
     selected_option: DirectorOptionV3 | dict[str, Any],
     runtime_state: RuntimeStateV2 | dict[str, Any],
+    resolution: Any = None,
     chapter_title: str = "",
     contract: StoryContractV2 | dict[str, Any] | None = None,
     bible: dict[str, Any] | None = None,
@@ -308,12 +375,10 @@ async def render_turn_scene_v3(
     scene_location = opt_dict.get("scene_location", "当前场景")
     active_env = getattr(ws, "active_location_env", "按世界观设定的当前环境") if hasattr(ws, "active_location_env") else ws.get("active_location_env", "按世界观设定的当前环境")
 
-    # 4. 戏剧意图与大纲
-    dramatic_intent = opt_dict.get("dramatic_intent", {})
-    turn_outline = opt_dict.get("turn_beat_outline", [])
-    bullets = "\n".join(f"- {b}" for b in turn_outline)
-    deltas = opt_dict.get("state_deltas", {})
-    summary = deltas.get("timeline_event_summary", "")
+    # 4. 本回合要演什么：选项的意图 + 结算的 beat / 结果 / 代价
+    brief = scene_brief(selected_option, resolution)
+    bullets = "\n".join(f"- {b}" for b in brief["beats"])
+    summary = brief["result"]
 
     # 5. 防复读与文风护栏
     ed_ctx = runtime_state.editorial_context if isinstance(runtime_state, RuntimeStateV2) else (runtime_state or {}).get("editorial_context", {})
@@ -380,12 +445,14 @@ async def render_turn_scene_v3(
 - 场景地点与环境：{scene_location}（{active_env}）
 
 ## 本回合要演什么（来自 Director 选定方案）
-- 回合核心目标：{dramatic_intent.get('dramatic_goal', '')}
-- 情绪变化弧：{dramatic_intent.get('emotional_shift', '')}
-- 信息差与潜台词：{dramatic_intent.get('information_gap', '')} | {dramatic_intent.get('dialogue_subtext', '')}
-- 场景推进脉络：
+- 这条路打算干什么：{brief['intent']}
+- 机会与风险：{brief['stakes_and_risk']}
+- 语气与节奏：{brief['tone_hint']}
+- 人物之间的认知差（谁还不知道什么，别让人物说出他不该知道的）：{brief['information_gap'] or '（本场无特殊认知差）'}
+- 场景推进脉络（按顺序演，别跳步、别加戏）：
 {bullets}
 - 本回合必须产生的结果（需自然融入情节）：{summary}
+- 这一拍必须付出的代价（写到具体、别用形容词糊过去）：{brief['cost'] or '（本回合不额外计价）'}
 
 ## 出场人物档案与防 OOC 护栏（必须严格贴合各自声线）
 {chr(10).join(hydrated_profiles)}
@@ -634,6 +701,7 @@ async def summarize_turn_scene_v3(
     estimated_turns: int,
     selected_option: DirectorOptionV3 | dict[str, Any],
     runtime_state: RuntimeStateV2 | dict[str, Any],
+    resolution: Any = None,
     chapter_title: str = "",
     bible: dict[str, Any] | None = None,
     previous_scenes: list[dict[str, Any]] | None = None,
@@ -642,11 +710,8 @@ async def summarize_turn_scene_v3(
     user_id: str | None = None,
 ) -> TurnSceneSummary:
     """把一个回合的叙事意图压成 300~500 字摘要 + 3~6 个 beat（不写正文）。"""
-    opt = selected_option if isinstance(selected_option, dict) else selected_option.model_dump()
-    intent = opt.get("dramatic_intent", {}) or {}
-    outline = opt.get("turn_beat_outline", []) or []
-    deltas = opt.get("state_deltas", {}) or {}
-    must_result = deltas.get("timeline_event_summary", "")
+    brief = scene_brief(selected_option, resolution)
+    must_result = brief["result"]
 
     characters = (bible or {}).get("characters", []) or []
     roster = "、".join(
@@ -678,12 +743,13 @@ async def summarize_turn_scene_v3(
 
     user_prompt = f"""## 叙事坐标
 - 第 {chapter_no} 章《{chapter_title}》 | Turn {current_turn} / {estimated_turns}
-- 场景地点：{opt.get('scene_location', '')}
-- 本回合核心目标：{intent.get('dramatic_goal', '')}
-- 情绪变化：{intent.get('emotional_shift', '')}
-- 信息差与潜台词：{intent.get('information_gap', '')} | {intent.get('dialogue_subtext', '')}
-- 推进脉络：{'；'.join(str(b) for b in outline)}
+- 场景地点：{brief['scene_location']}
+- 这条路打算干什么：{brief['intent']}
+- 语气与节奏：{brief['tone_hint']}
+- 人物之间的认知差：{brief['information_gap'] or '（本场无特殊认知差）'}
+- 推进脉络（按顺序，别加戏）：{'；'.join(brief['beats'])}
 - 本回合必须产生的结果：{must_result}
+- 这一拍必须付出的代价：{brief['cost'] or '（本回合不额外计价）'}
 - 在场人物：{roster or '（未提供）'}
 {prior_block}{ledger_block}{required_block}
 请输出本回合的场景摘要与 beat 清单："""
@@ -755,7 +821,7 @@ async def summarize_turn_scene_v3(
 
     if not summary:
         # 摘要都拿不到时，用选定方案的"必须产生的结果"兜底：宁可粗，不可空。
-        summary = must_result or f"Turn {current_turn}：{intent.get('dramatic_goal', '')}"
+        summary = must_result or f"Turn {current_turn}：{brief['intent']}"
         logger.warning("场景摘要为空，用方案结果兜底（Turn %s）", current_turn)
     if not beats:
         beats = [SceneBeat(beat_no=1, action=must_result or summary[:120], weight=2)]

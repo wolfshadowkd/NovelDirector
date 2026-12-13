@@ -171,26 +171,61 @@ def test_golden_bad_prose_has_no_clock_in_tail():
 
 
 def test_golden_identical_options_are_rejected():
-    """日志里三案的 strategy_type 不同，骨架完全一样。"""
+    """日志里三案的 strategy_type 不同，骨架完全一样：摸索 → 找到 → 自嘲 → 对方没接话。
 
-    class _Opt:
-        def __init__(self, oid, title):
-            self.option_id = oid
-            self.title = title
-            self.opposition = None
-            self.cost_paid = None
-            self.divergence = None
+    选前只剩轻意图之后，「同构」不再靠矩阵字段判定（那套打分连同
+    `validate_matrix` 一起废除了），而是直接看意图本身：同一件事换三种说法，
+    对作者来说就只有一条路。
+    """
+    from app.schemas.execution_v3 import DirectorOptionV3
+    from app.services.chapter_strategy import validate_option_intents
 
-    from app.services.story_pressure import validate_matrix
+    def _opt(oid: str, stype: str, title: str, intent: str) -> DirectorOptionV3:
+        return DirectorOptionV3(
+            option_id=oid,
+            strategy_type=stype,
+            title=title,
+            scene_location="灶房",
+            action_intent=intent,
+            stakes_and_risk="被顾言看见自己翻罐子的窘态",
+        )
 
     opts = [
-        _Opt("A", "摸索 → 找到空罐 → 自嘲 → 顾言没接话"),
-        _Opt("B", "摸索 → 发现虫蛀罐头 → 自嘲 → 顾言推了推"),
-        _Opt("C", "摸索 → 瞥见痕迹 → 自嘲 → 顾言没接话"),
+        _opt("A", "advance_main", "摸黑找空罐", "先摸黑摸索一圈，找到空罐，然后自嘲一句"),
+        _opt("B", "character_arc", "摸黑找虫蛀罐头", "先摸黑摸索一圈，找到空罐，然后自嘲一下"),
+        _opt("C", "foreshadow", "直接跟顾言摊牌", "直接开口问顾言，把罐子的事摊在桌上"),
     ]
-    errs = validate_matrix(opts)
-    assert len(errs) >= 3, "三案都缺矩阵字段，必须逐条报错"
-    assert any("未从矩阵取" in e for e in errs)
+    errs = validate_option_intents(opts)
+    assert any("同一件事的两种说法" in e for e in errs), errs
+    assert not any("strategy_type" in e for e in errs), "三案策略不同，不该误报撞车"
+
+
+def test_golden_options_with_identical_titles_are_rejected_by_contract():
+    """标题一模一样等于没给选择：这是选前契约层的硬拒，不靠下游补救。"""
+    from pydantic import ValidationError
+
+    from app.schemas.execution_v3 import DirectorOptionsOutputV3
+
+    payload = {
+        "options": [
+            {
+                "option_id": "A",
+                "strategy_type": "advance_main",
+                "title": "摸黑找罐子",
+                "scene_location": "灶房",
+                "action_intent": "先摸黑摸索一圈，找到空罐",
+            },
+            {
+                "option_id": "B",
+                "strategy_type": "character_arc",
+                "title": "摸黑找罐子",
+                "scene_location": "灶房",
+                "action_intent": "直接把柜子整个掀了，看底下压着什么",
+            },
+        ]
+    }
+    with pytest.raises(ValidationError):
+        DirectorOptionsOutputV3(**payload)
 
 
 # ---------------------------------------------------------------------------
@@ -240,3 +275,43 @@ def test_hook_and_event_failures_are_fatal(check_id):
 def test_other_hard_failures_rewrite(check_id):
     """其余硬项失败 → REWRITE（回上游重出，不是整章报废）。"""
     assert decide({check_id}) == "REWRITE"
+
+
+# ---------------------------------------------------------------------------
+# 钩子的「时限」判据：可感官信号也算，不逼模型编数字
+# ---------------------------------------------------------------------------
+class TestUrgencySignal:
+    """2026-12-12：闸门原来硬要「具体数字 + 时间单位」，模型于是编出
+    「过秤房还有四十分钟关窗」，下游三套章节策略全被这个数字绑死。
+    改判据后，读者能感觉到"时间在关"就算过——数字只是其中一种写法。"""
+
+    @pytest.mark.parametrize(
+        "hook",
+        [
+            "应急灯只剩 40 分钟",          # 明确倒计时（旧判据唯一认的写法）
+            "还剩三分钟",                   # 中文数字
+            "铜锣再响一遍就要关闸",         # 报点
+            "天光往楼顶退，影子已经爬到脚边",  # 天色
+            "灯芯只剩最后一截",             # 光源将尽
+            "碎石越掉越快，窄道随时会合口",   # 环境恶化节奏
+            "闸门开始落锁",
+        ],
+    )
+    def test_sensory_deadlines_pass(self, hook):
+        from app.services.quality.opening_gate import has_urgency_signal
+
+        assert has_urgency_signal(hook) is True
+
+    @pytest.mark.parametrize(
+        "hook",
+        [
+            "气氛有些不对",
+            "危险即将爆发",
+            "危机逼近",
+            "",
+        ],
+    )
+    def test_abstract_threats_still_fail(self, hook):
+        from app.services.quality.opening_gate import has_urgency_signal
+
+        assert has_urgency_signal(hook) is False

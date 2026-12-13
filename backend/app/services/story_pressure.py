@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Any
+from typing import Any, Sequence
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -23,6 +23,7 @@ from app.schemas.pressure import (
     ClockState,
     CostEntry,
     EscalationStep,
+    KillRule,
     PressureCanon,
     PressureExhausted,
 )
@@ -36,6 +37,7 @@ __all__ = [
     "advance_clock",
     "build_l1_instruction",
     "build_l2_block",
+    "chapter_context_text",
     "defeat_event",
     "generate_pressure_canon",
     "load_or_create_canon",
@@ -43,9 +45,10 @@ __all__ = [
     "parse_chapter_pressure",
     "record",
     "regenerate_chapter_pressure",
+    "relevant_kill_rules",
+    "resolve_antagonist",
     "validate_canon",
     "validate_chapter_pressure",
-    "validate_matrix",
 ]
 
 
@@ -371,6 +374,40 @@ def validate_canon(
     return errs
 
 
+def resolve_antagonist(
+    antagonist_id: str,
+    canon: PressureCanon | None,
+    characters: dict[str, dict[str, str]] | None = None,
+) -> tuple[str, str]:
+    """把本章主对手的 id 收敛成「名册 id, 展示名」。
+
+    模型的三条真实写法（日志 d31e9d9b / d61184d1）：
+    * `ant_02`：对上了 canon，本来就该用；
+    * `ant_02_patch_logic`：id 与意图拼在一起，`_normalize_antagonist_id` 已能收敛；
+    * `char_mengliu`：直接抄 Bible 的角色 id——名册里根本没有这个人。
+
+    第三种以前原样落库，界面就显示一个 slug。这里只用**已登记**的名字做对账：
+    先精确 id，再前缀，再 canon 名字包含；最后拿角色的名字去对名册里的名字。
+    都对不上时返回 `(原 id, 角色名或原 id)`——不猜一个名册里不相干的人。
+    """
+    raw = (antagonist_id or "").strip()
+    if not raw:
+        return "", ""
+    chars = characters or {}
+    if canon is not None:
+        normalized = _normalize_antagonist_id(raw, canon)
+        ant = canon.antagonist(normalized)
+        if ant is not None:
+            return ant.antagonist_id, ant.name
+    char_name = str(chars.get(raw, {}).get("name") or "")
+    if char_name and canon is not None:
+        # 角色名对回名册：名册里的名字可能带头衔（「稽核队队长 岑铎」）。
+        for a in canon.antagonists:
+            if a.name and (char_name in a.name or a.name in char_name):
+                return a.antagonist_id, a.name
+    return raw, char_name or raw
+
+
 def validate_chapter_pressure(cp: ChapterPressure, canon: PressureCanon) -> list[str]:
     """L1 校验。空列表 = 这一章有牌可打。"""
     errs: list[str] = []
@@ -381,8 +418,6 @@ def validate_chapter_pressure(cp: ChapterPressure, canon: PressureCanon) -> list
         errs.append("本章没有指定主对手，Director 不知道该让谁拦")
     if len(cp.available_costs) < 2:
         errs.append(f"本章可用代价只有 {len(cp.available_costs)} 条，Director 无牌可打")
-    if len(cp.required_material) < 3:
-        errs.append(f"本章必须出现的具体物只有 {len(cp.required_material)} 个，至少 3 个")
     if not cp.clock_state.visible_signal.strip():
         errs.append("倒计时缺少可见信号")
     if not cp.escalation_ladder:
@@ -414,6 +449,26 @@ def _normalize_antagonist_id(raw: str, canon: PressureCanon) -> str:
         if a.name and a.name in raw:
             return a.antagonist_id
     return raw
+
+
+def _is_id_only_cost(entry: CostEntry) -> bool:
+    """这条代价除了 id 之外还有信息吗？
+
+    模型有时把同一个 slug 同时写进三个字段：
+    `{"cost_id": "cost_x", "action": "cost_x", "cost": "cost_x"}`。
+    那不是「代价写得粗」，是它根本没写代价——作者在界面上只会看到一串拼音，
+    Director 也会把这串拼音当成"付出什么"抄进正文。这种条目按缺失处理，
+    让 `_top_up_costs` 从 canon 菜单补。
+
+    只丢掉"三个字段全是同一个 id"的：`action` 或 `cost` 里只要有一句人话，
+    这条代价就是可读的，照常保留。
+    """
+    cid = (entry.cost_id or "").strip()
+    if not cid:
+        return False
+    cost = (entry.cost or "").strip()
+    action = (entry.action or "").strip()
+    return cost in ("", cid) and action in ("", cid)
 
 
 def _top_up_costs(
@@ -492,7 +547,22 @@ def parse_chapter_pressure(
             if match:
                 costs.append(match.model_copy())
             else:
-                costs.append(CostEntry(cost_id=item, action=item, cost=item))
+                # 不在 canon 代价表里的 id 一律丢弃，不再兜成「id 就是文案」。
+                #
+                # 2026-12-12 实测：蓝图给了
+                # `available_cost_ids: ["cost_dangji_peie_koujian", ...]`——三个
+                # 模型自己拼的拼音 slug，canon 里是 `cost_01..05`。旧逻辑把它包成
+                # `CostEntry(cost_id=id, action=id, cost=id)`，于是界面上三张牌
+                # 全是拼音、还挂着「未登记」，Director 也把这个 slug 当"代价"往
+                # 正文里抄。slug 里没有任何可读信息，留着只是把解析缺陷显示出来；
+                # 丢掉之后 `_top_up_costs` 会从 canon 菜单补到下限，作者拿到的是
+                # 真能打的牌。
+                logger.warning(
+                    "pressure: 第 %s 章的代价 id %r 不在 canon 代价表里，已丢弃"
+                    "（界面不显示 slug；会从 canon 补齐）",
+                    chapter_no,
+                    item,
+                )
             continue
         if isinstance(item, dict):
             cid = str(item.get("cost_id") or item.get("id") or "").strip()
@@ -504,11 +574,20 @@ def parse_chapter_pressure(
                 costs.append(base)
             else:
                 try:
-                    costs.append(CostEntry.model_validate(item))
+                    entry = CostEntry.model_validate(item)
                 except Exception:  # noqa: BLE001
                     logger.warning(
                         "pressure: 第 %s 章有无法解析的代价项，已跳过：%r", chapter_no, item
                     )
+                    continue
+                if _is_id_only_cost(entry):
+                    logger.warning(
+                        "pressure: 第 %s 章的代价 %r 只有 id、没有可读描述，已丢弃",
+                        chapter_no,
+                        entry.cost_id,
+                    )
+                    continue
+                costs.append(entry)
     # 低于下限就从 canon 补——canon 是权威菜单，不是编造
     costs = _top_up_costs(costs, canon=canon, chapter_no=chapter_no, minimum=2)
 
@@ -576,9 +655,9 @@ def parse_chapter_pressure(
             clock.on_expire = clock.on_expire or match.on_expire
             clock.remaining = clock.remaining or match.total_hours
 
-    raw_material = (
-        data.get("required_material") or data.get("material") or data.get("materials") or []
-    )
+    # `required_material` 已废弃：具体物属于局面要素（scene_affordances）。
+    # 模型若仍给，就原样收着（不报错、不再校验个数），界面与提示词都不再用它。
+    raw_material = data.get("required_material") or []
     if isinstance(raw_material, str):
         raw_material = [raw_material]
     material = [str(m).strip() for m in raw_material if str(m).strip()]
@@ -963,9 +1042,10 @@ def build_l1_instruction(canon: PressureCanon) -> str:
         else ""
     )
     return f"""## 本章压力包（每章必须输出 pressure 字段）
-为本章选定：1 个主对手、它的本章意图、倒计时当前剩余、本章可用的 **≥2 条代价**、
-本章必须出现的 ≥3 个具体物（从 kill_rules 的 tell 与地点的感官锚点里取）、
+为本章选定：1 个主对手、它的本章意图、倒计时当前剩余、本章可用的 **≥2 条代价**，
 以及本章可用的 1~2 级升级阶梯（写清触发条件与新增压力）。
+**不要再列"必须出现的具体物"**：道具与设施只属于局面要素，作者碰到才写，碰不到不强求。
+代价只填 id——具体落到什么细节，由选了之后的那一拍按真实因果结算。
 **优先选上一章没用过的代价；canon 代价不够分时允许复用，但要在 antagonist_intent 里写清压力怎么升级。**
 
 可选对手（antagonist_id）：**只能填下面这几个 id 本身，不要拼接描述**
@@ -987,12 +1067,99 @@ def build_l1_instruction(canon: PressureCanon) -> str:
                   "visible_signal": "那个已点明的可见指标又恶化了一档", "on_expire": "维持局面的条件彻底失效"}},
   "available_costs": [{{"cost_id": "cost_01", "action": "使用机制", "cost": "忘记<本作角色名>的名字", "irreversible": true}},
                       {{"cost_id": "cost_02", "action": "救人", "cost": "被规则标记", "irreversible": false}}],
-  "required_material": ["具体物 1", "具体物 2", "具体物 3"],
   "escalation_ladder": [{{"level": 1, "trigger": "代价耗尽", "new_pressure": "…", "new_cost": "…"}}]}}"""
 
 
-def build_l2_block(cp: ChapterPressure | None, canon: PressureCanon | None) -> str:
-    """Director 提示词里的"本回合的牌"。没有 L1 时返回空串，退回 v3.0 行为。"""
+def chapter_context_text(blueprint: Any) -> str:
+    """把本章局面卡压成一段文本，用来判断"这张牌属于不属这一场"。
+
+    只取**在场事实**：开篇处境、既有冲突、要素（label/detail）、必须成立的
+    路标、本章必须出现的具体物。不取 arc / 全书目标——那些是背景，会把
+    别处的场地词带回来。
+    """
+    data = (
+        blueprint.model_dump(mode="json")
+        if hasattr(blueprint, "model_dump")
+        else (blueprint or {})
+    )
+    if not isinstance(data, dict):
+        return ""
+    parts: list[str] = [
+        data.get("entry_premise"),
+        data.get("active_conflict_and_pressure"),
+        data.get("chapter_goal"),
+        data.get("director_freedom_space"),
+    ]
+    pressure_plan = data.get("active_pressure")
+    if isinstance(pressure_plan, dict):
+        parts.extend(
+            pressure_plan.get(key)
+            for key in (
+                "antagonist_agenda_and_limits",
+                "environmental_escalation",
+                "cost_principles",
+            )
+        )
+    for aff in data.get("scene_affordances") or []:
+        if isinstance(aff, dict):
+            parts.extend([aff.get("label"), aff.get("detail"), aff.get("trigger")])
+    return " ".join(str(p) for p in parts if p)
+
+
+def _bigrams(text: str) -> set[str]:
+    text = "".join(ch for ch in (text or "") if not ch.isspace())
+    return {text[i : i + 2] for i in range(len(text) - 1)}
+
+
+def relevant_kill_rules(
+    rules: Sequence[KillRule],
+    context_text: str,
+    *,
+    limit: int = 2,
+) -> list[KillRule]:
+    """只留下与本章场地/在场物相关的环境压力牌。
+
+    日志 d31e9d9b 的实测：第 1 章主角一个人还在塌陷区（断墙带），牌面上却摆着
+    「盐仓过秤房铜砝码压后颈」和「全队按旧坐标绕圈失温」——前者在另一个地点，
+    后者需要一支队伍。它们不是坏牌，只是不属于这一场；模型会照着牌面把它们
+    写进正文，于是第 1 章凭空多出盐仓和一支队伍。
+
+    判据是**具名威胁与本章在场事实的二元组重合**：`threat` 里没有一个二字词
+    出现在本章文本里，就说明这张牌讲的是别处的东西。宁可少给一张牌，
+    也不要给一张会让正文穿帮的牌。
+    """
+    if not context_text:
+        # 拿不到本章文本（老调用点）：保持旧行为，不擅自删牌。
+        return list(rules)
+    ctx = _bigrams(context_text)
+    scored: list[tuple[float, int, KillRule]] = []
+    for idx, rule in enumerate(rules):
+        grams = _bigrams(rule.threat or "")
+        if not grams:
+            continue
+        hit = len(grams & ctx) / len(grams)
+        if hit > 0:
+            scored.append((hit, idx, rule))
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    return [rule for _, _, rule in scored[:limit]]
+
+
+def build_l2_block(
+    cp: ChapterPressure | None,
+    canon: PressureCanon | None,
+    *,
+    chapter_text: str = "",
+    single: bool = False,
+) -> str:
+    """Director 提示词里的"本回合的牌"。没有 L1 时返回空串，退回 v3.0 行为。
+
+    `chapter_text` 是本章局面卡压出来的在场事实（见 `chapter_context_text`）。
+    传了它，环境压力牌就会先按场地过滤：跨场地、跨人数的牌不会摆上桌。
+    不传则保持旧行为（全摆），供老调用点与测试使用。
+
+    `single=True` 是**选后结算**用的：那一拍只有一条路，不存在"三个方案各用
+    一张牌"这回事。同一个块两种口径混用，模型会以为自己还要再分岔三次。
+    """
     if cp is None:
         return ""
     free, step = ([], None)
@@ -1011,8 +1178,16 @@ def build_l2_block(cp: ChapterPressure | None, canon: PressureCanon | None) -> s
         ant = canon.antagonist(cp.active_antagonist_id)
         if ant:
             actors.append(f"{ant.name}（{ant.antagonist_id}）：{ant.want}")
-        for rule in canon.genre_kill_rules:
+        rules = relevant_kill_rules(canon.genre_kill_rules, chapter_text)
+        for rule in rules:
             actors.append(f"环境压力「{rule.threat}」：{rule.how_it_kills}")
+        if chapter_text and canon.genre_kill_rules and not rules:
+            # 一张都不适配时明说，而不是把全书的牌全摆上来。模型看到"未提供"
+            # 只会少写一种压力；看到别处的牌，会直接把它写进这一章。
+            actors.append(
+                "（本章场地没有已登记的环境压力牌：环境压力请只从本章局面卡里的"
+                " pressure 要素取材，不要引入别处的设施或不在场的人）"
+            )
 
     methods = []
     if canon:
@@ -1024,7 +1199,11 @@ def build_l2_block(cp: ChapterPressure | None, canon: PressureCanon | None) -> s
     costs = "\n".join(f"  - {c.cost_id or c.action}：{c.cost}" for c in free) or "  （本回合无剩余代价）"
 
     lines = [
-        "## 本回合的牌（三个方案必须从下面三个维度各取一项）",
+        (
+            "## 本回合的牌（这一拍打哪一张）"
+            if single
+            else "## 本回合的牌（三个方案必须从下面三个维度各取一项）"
+        ),
         f"- 谁在拦（actor）：{('；'.join(actors)) or '（未提供）'}",
         f"- 用什么方式（method）：{('、'.join(methods)) or '正面拦截、提前设伏、断退路、制造假象、延迟兑现、针对同伴'}",
         f"- 让主角付什么（cost）：\n{costs}",
@@ -1037,7 +1216,10 @@ def build_l2_block(cp: ChapterPressure | None, canon: PressureCanon | None) -> s
             "  ↑ 冒号前就是代价 id：`cost_paid.cost_id` 必须原样填这个 id（如 `cost_01`）；"
             "把描述抄进 `cost` 而把 `cost_id` 留空，判为同构"
         )
-        if len(free) < 3:
+        if single:
+            # 选后只有一条路：只需要它挑一张牌，不需要"各用不同 id"那套。
+            note += "。这一拍只打一张牌"
+        elif len(free) < 3:
             # 牌不够三个方案各用一张时，逼它"各填不同的 id"是死路：它只会反复改、
             # 反复撞，最后 422。这里直接告诉它剩下的路怎么走。
             note += (
@@ -1054,117 +1236,27 @@ def build_l2_block(cp: ChapterPressure | None, canon: PressureCanon | None) -> s
         lines.append(
             f"- 倒计时：{cp.clock_state.snapshot()}，本回合必须推进并写出可见信号"
         )
-    if cp.required_material:
-        lines.append(
-            f"- 必须出现的具体物：{'、'.join(cp.required_material)}（本回合至少用到 2 个）"
-        )
     if cp.antagonist_intent:
         lines.append(f"- 本章对手意图：{cp.antagonist_intent}")
     if step is not None:
         if regular:
             lines.append(
                 f"- ⚠ 常规代价只剩 {len(regular)} 张，本回合起**追加**升级牌：{step.new_pressure}"
-                f"（新增代价：{step.new_cost}）。牌数不够三个方案各用一张，"
-                "用同一张牌的两个方案必须在锚点或状态增量上不同"
+                f"（新增代价：{step.new_cost}）。"
+                + (
+                    ""
+                    if single
+                    else "牌数不够三个方案各用一张，用同一张牌的两个方案必须在锚点或状态增量上不同"
+                )
             )
         else:
             lines.append(
                 f"- ⚠ 本章常规代价已用完，本回合必须升级：{step.new_pressure}（同时新增代价：{step.new_cost}）"
             )
     lines.append(
-        "三个方案必须在 actor / method / cost 三个维度上至少两项不同，"
-        "且必须说明「选它，3 回合后世界会有什么不同」。"
+        "这一拍必须真的打出一张牌，并在 `cost_paid` 里写清代价；actor / method 由结算层按本章对手补齐。"
+        if single
+        else "三条路必须在 actor / method / cost 上至少两项不同；"
+        "选定之后再由结算层写出这一拍真实留下的代价。"
     )
     return "\n".join(lines)
-
-
-def _free_cost_ids(cp: ChapterPressure | None) -> list[str]:
-    """本回合还能打的代价 id。任何账本异常都当「没有牌」。
-
-    只用于判断「牌够不够三案各用一张」，所以不能抛：`PressureExhausted`
-    是一次正常的工程事件（该换牌了），不该让校验变成 500。
-    """
-    if cp is None:
-        return []
-    try:
-        free, _ = next_available(cp)
-    except Exception:  # noqa: BLE001 - PressureExhausted 及账本异常都不阻断判定
-        return []
-    return [str(c.cost_id) for c in free if getattr(c, "cost_id", "")]
-
-
-def validate_matrix(options: list[Any], cp: ChapterPressure | None = None) -> list[str]:
-    """L2 校验：三案必须来自矩阵，且结构上真的不同。
-
-    为什么不能只查"标题不重复"：让模型"构思 3 个不同方案"，它做的是同义改写——
-    日志里三案 strategy_type 不同，骨架完全一样（摸索→发现东西→自嘲→同伴没接话）。
-    这是任务性质决定的，不是模型不听话。所以查 actor/method/cost 的结构差异。
-    """
-    errs: list[str] = []
-    if len(options) < 2:
-        return errs
-
-    for opt in options:
-        opp = getattr(opt, "opposition", None)
-        paid = getattr(opt, "cost_paid", None)
-        if opp is None or not getattr(opp, "actor", "") or not getattr(opp, "method", ""):
-            errs.append(f"选项 {getattr(opt, 'option_id', '?')} 未从矩阵取 actor/method（谁在拦、怎么拦）")
-        if paid is None or not getattr(paid, "cost", ""):
-            errs.append(f"选项 {getattr(opt, 'option_id', '?')} 未说明本回合让主角付出什么代价")
-        div = getattr(opt, "divergence", None)
-        if div is None or not getattr(div, "three_turns_later", "").strip():
-            errs.append(f"选项 {getattr(opt, 'option_id', '?')} 未说明「选它，3 回合后世界有什么不同」")
-
-    # 牌不够三案各用一张时，代价这一维撞车是**必然**的。
-    #
-    # `build_l2_block` 已经明说了「不要试图让三案各用一个不同的 id，用同一张牌的
-    # 两个方案必须让推进的锚点或状态增量不同」；这里却仍把 cost 算进「相同」，
-    # 于是 actor/method 都不同的两案照样被判同构、回灌、再撞——指令与校验互相
-    # 矛盾，第一次生成几乎必然白等两分半（2026-12-08 01:21 那次就是这么来的）。
-    # 所以按同一个前提判：牌够就查三维，牌不够只查 actor/method，代价撞车交给
-    # `validate_option_divergence` 用锚点与状态增量兜底。
-    free_ids = _free_cost_ids(cp)
-    pool_short = cp is not None and len(free_ids) < len(options)
-
-    for i in range(len(options)):
-        for j in range(i + 1, len(options)):
-            a, b = options[i], options[j]
-            ao, bo = getattr(a, "opposition", None), getattr(b, "opposition", None)
-            ap, bp = getattr(a, "cost_paid", None), getattr(b, "cost_paid", None)
-            if not (ao and bo and ap and bp):
-                continue
-            if pool_short:
-                same = sum([ao.actor == bo.actor, ao.method == bo.method])
-                if same >= 2:
-                    errs.append(
-                        f"{a.option_id}/{b.option_id} 的 actor/method 完全相同，"
-                        f"构成同构选项（本回合只有 {len(free_ids)} 张代价牌，"
-                        "代价撞车不算，但拦法与阻拦者必须不同）"
-                    )
-            else:
-                same = sum(
-                    [
-                        ao.actor == bo.actor,
-                        ao.method == bo.method,
-                        ap.cost == bp.cost,
-                    ]
-                )
-                if same >= 2:
-                    errs.append(
-                        f"{a.option_id}/{b.option_id} 在 actor/method/cost 里有 {same} 项相同，构成同构选项"
-                    )
-            ad, bd = getattr(a, "divergence", None), getattr(b, "divergence", None)
-            if ad and bd and ad.three_turns_later.strip() == bd.three_turns_later.strip():
-                errs.append(f"{a.option_id}/{b.option_id} 的长期分叉相同，选择没有意义")
-
-    # 已打过的牌不许再打（记账的意义就在这里）
-    if cp is not None:
-        for opt in options:
-            opp = getattr(opt, "opposition", None)
-            paid = getattr(opt, "cost_paid", None)
-            if opp and paid and cp.is_spent(opp.actor, opp.method, paid.cost):
-                errs.append(
-                    f"选项 {getattr(opt, 'option_id', '?')} 重复使用了已打过的组合"
-                    f"（{opp.actor}/{opp.method}/{paid.cost}）"
-                )
-    return errs

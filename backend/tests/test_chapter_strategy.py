@@ -2,7 +2,7 @@
 
 覆盖三层：
 1. 纯函数：锚点窗口、场景功能位、收敛余量、锚点结算；
-2. 校验器：三案同构判定、按 slack 的收敛要求；
+2. 校验器：三条路是不是真的不同（选前只剩意图，所以只查意图）；
 3. 执行层接线：选定策略后重建锚点窗口、按策略预算重排场景、生成第一批选项。
 """
 
@@ -15,16 +15,16 @@ import pytest
 
 from app.schemas.arc_blueprint import (
     ChapterBlueprint,
-    ChapterWaypoint,
+    CommercialGuardrails,
     ExitHookSpec,
     GravityPull,
     SceneAffordance,
+    WordWindow,
 )
 from app.schemas.chapter_strategy import (
     ChapterAnchor,
     ChapterStrategy,
     ChapterStrategyOptions,
-    ConvergenceState,
     SceneSlot,
     anchor_closure,
     anchor_states,
@@ -33,14 +33,14 @@ from app.schemas.chapter_strategy import (
     derive_anchor_window,
 )
 from app.schemas.execution_v3 import (
-    CostPaidV3,
+    DirectorNotesV3,
     DirectorOptionV3,
     DirectorOptionsOutputV3,
-    DivergenceV3,
-    DramaticIntentV3,
+    DraftDeltasV3,
     InventoryOpV3,
     KnowledgeGainV3,
     StateDeltasV3,
+    TurnResolutionV3,
 )
 from app.services import chapter_execution as ce
 from app.services.chapter_strategy import (
@@ -50,8 +50,7 @@ from app.services.chapter_strategy import (
     derive_default_strategy,
     scene_budget_range,
     settle_anchors,
-    validate_convergence,
-    validate_option_divergence,
+    validate_option_intents,
     validate_strategy_anchors,
 )
 
@@ -71,17 +70,16 @@ def _blueprint(estimated_turns: int = 3, waypoints: int = 3) -> ChapterBlueprint
         target_word_count=2400,
         estimated_turns=estimated_turns,
         involved_character_ids=["c1"],
-        waypoints=[
-            ChapterWaypoint(
-                waypoint_id=f"wp_{i}",
-                order=i,
-                objective=f"完成第 {i} 件事的推进",
-            )
+        scene_affordances=[
+            SceneAffordance(affordance_id=f"af_{i}", label=f"可碰的要素 {i}")
             for i in range(1, waypoints + 1)
         ],
         gravity_pull=GravityPull(advance_thread_ids=["t1"]),
         director_freedom_space="怎么找、找的顺序",
-        exit_hook=ExitHookSpec(hook_type="cliffhanger", hook_target="门外传来脚步"),
+        commercial_guardrails=CommercialGuardrails(
+            hook_requirement="章末必须卡在一个因本章选择产生的更坏局面或强烈悬念瞬间",
+        ),
+        exit_hook=ExitHookSpec(hook_type="cliffhanger"),
     )
 
 
@@ -91,7 +89,7 @@ def _strategy(budget: int = 3, anchor_ids: list[str] | None = None) -> ChapterSt
         title="先摸清再动手",
         chapter_goal="拿到食物并确认搜捕队的巡逻间隙",
         central_conflict="林巡要食物，巡逻队要清空这片街区，靠定点搜捕拦他",
-        anchor_ids=anchor_ids if anchor_ids is not None else ["wp_1", "wp_2", "wp_3"],
+        anchor_ids=anchor_ids if anchor_ids is not None else ["af_1", "af_2", "af_3"],
         scene_budget=budget,
         scene_slots=default_slot_plan(budget),
         hook_target="门外的脚步停在门口没有离开",
@@ -102,36 +100,47 @@ def _strategy(budget: int = 3, anchor_ids: list[str] | None = None) -> ChapterSt
 def _option(
     option_id: str,
     *,
+    intent: str | None = None,
+    strategy_type: str = "advance_main",
     fulfills: list[str] | None = None,
-    cost_id: str = "",
-    irreversible: bool = False,
-    inventory: bool = True,
-    knowledge: bool = True,
 ) -> DirectorOptionV3:
-    deltas = StateDeltasV3(timeline_event_summary="发生了一件事")
-    if inventory:
-        deltas.inventory_ops.append(
-            InventoryOpV3(action="gain", owner_character_id="c1", item_name="罐头")
-        )
-    if knowledge:
-        deltas.knowledge_gains.append(
-            KnowledgeGainV3(character_id="c1", fact_key="k1", fact="巡逻间隙是七分钟")
-        )
-    deltas.fulfills_waypoint_ids = list(fulfills or [])
+    """一条**选前**的轻意图。
+
+    选前的选项只有「打算干什么 + 赌什么」，没有 beat / 代价 / 状态增量——
+    那些在作者选定之后由 `TurnResolutionV3` 单线推演。
+    """
     return DirectorOptionV3(
         option_id=option_id,
-        strategy_type="advance_main",
+        strategy_type=strategy_type,  # type: ignore[arg-type]
         title=f"方案 {option_id} 的动作",
         scene_location="废弃厨房",
-        turn_beat_outline=[
-            f"方案{option_id}：他先贴着门听了一会儿",
-            f"方案{option_id}：然后才动手翻找",
-        ],
-        risk_or_cost="体力消耗",
-        dramatic_intent=DramaticIntentV3(dramatic_goal="活下去", emotional_shift="紧绷"),
-        state_deltas=deltas,
-        cost_paid=CostPaidV3(cost_id=cost_id, cost="一夜的睡眠", irreversible=irreversible),
-        divergence=DivergenceV3(fulfills=list(fulfills or []), three_turns_later="他离开了厨房"),
+        action_intent=intent if intent is not None else f"方案{option_id}：他先贴着门听一会儿再动手翻找",
+        stakes_and_risk="翻得越久越容易被搜捕队听见",
+        director_notes=DirectorNotesV3(
+            information_gap="巡逻队不知道他就在冷柜后面",
+            tone_hint="克制、短句、压着呼吸",
+        ),
+    )
+
+
+def _resolution(
+    *,
+    beats: list[str] | None = None,
+    cost: str = "一夜的睡眠",
+    fulfills: list[str] | None = None,
+    summary: str = "他摸到了半罐罐头",
+    inventory: list[InventoryOpV3] | None = None,
+) -> TurnResolutionV3:
+    """选后结算：这一条路真的怎么走完、留下了什么。"""
+    return TurnResolutionV3(
+        outcome="partial_success",
+        scene_beats=beats
+        or ["他贴着门听了一会儿", "然后才动手翻找", "摸到半罐罐头，手背划了一道"],
+        draft_deltas=DraftDeltasV3(
+            timeline_event_summary=summary,
+            fulfills_affordance_ids=list(fulfills or []),
+            inventory_ops=list(inventory or []),
+        ),
     )
 
 
@@ -208,7 +217,9 @@ def test_derive_default_strategy_uses_blueprint_only():
     assert strategy.scene_budget == 4
     assert strategy.source == "derived"
     assert strategy.chapter_goal == bp.chapter_goal
-    assert strategy.hook_target == "门外传来脚步"
+    # 钩子只取**性质标准**：旧版写死的那句章末画面不该再进策略
+    assert strategy.hook_target == bp.commercial_guardrails.hook_requirement
+    assert "门外传来脚步" not in strategy.hook_target
     assert [s.kind for s in strategy.scene_slots][0] == "open"
 
 
@@ -234,16 +245,17 @@ def test_convergence_tracks_anchor_status():
     pool = derive_anchor_pool(_blueprint(estimated_turns=3), scene_budget=3)
     strategy = _strategy(budget=3)
 
+    # 要素没有顺序：窗口是整章，刚开场三个都"本场可落地"
     fresh = convergence_state(strategy, pool, used_scenes=0, fulfilled_ids=set())
-    assert fresh.due_anchor_ids == ["wp_1", "wp_2"]
+    assert fresh.due_anchor_ids == ["af_1", "af_2", "af_3"]
 
-    after_first = convergence_state(strategy, pool, used_scenes=1, fulfilled_ids={"wp_1"})
-    assert "wp_1" not in after_first.remaining_anchor_ids
-    assert "wp_3" in after_first.due_anchor_ids
+    after_first = convergence_state(strategy, pool, used_scenes=1, fulfilled_ids={"af_1"})
+    assert "af_1" not in after_first.remaining_anchor_ids
+    assert "af_3" in after_first.due_anchor_ids
 
-    late = convergence_state(strategy, pool, used_scenes=2, fulfilled_ids={"wp_1"})
+    late = convergence_state(strategy, pool, used_scenes=2, fulfilled_ids={"af_1"})
     assert late.mode == "converge"
-    assert late.remaining_anchor_ids == ["wp_2", "wp_3"]
+    assert late.remaining_anchor_ids == ["af_2", "af_3"]
 
 
 def test_anchor_states_marks_missed_only_after_window_closes():
@@ -259,77 +271,49 @@ def test_anchor_states_marks_missed_only_after_window_closes():
 # ---------------------------------------------------------------------------
 
 
-def test_validate_convergence_free_mode_never_blocks():
-    state = ConvergenceState(
-        scene_budget=4,
-        used_scenes=0,
-        slack=3,
-        mode="free",
-        next_scene=1,
-        remaining_anchor_ids=["wp_1"],
-    )
-    assert validate_convergence([_option("A"), _option("B"), _option("C")], state) == []
-
-
-def test_validate_convergence_advance_mode_needs_one_option_to_move():
-    state = ConvergenceState(
-        scene_budget=3,
-        used_scenes=1,
-        slack=1,
-        mode="advance",
-        next_scene=2,
-        remaining_anchor_ids=["wp_2"],
-    )
-    idle = [_option("A"), _option("B"), _option("C")]
-    errors = validate_convergence(idle, state)
-    assert len(errors) == 1 and "都没有推进任何剩余锚点" in errors[0]
-
-    moving = [_option("A", fulfills=["wp_2"]), _option("B"), _option("C")]
-    assert validate_convergence(moving, state) == []
-
-
-def test_validate_convergence_converge_mode_needs_every_option_to_land_one():
-    state = ConvergenceState(
-        scene_budget=3,
-        used_scenes=2,
-        slack=0,
-        mode="converge",
-        next_scene=3,
-        remaining_anchor_ids=["wp_2", "wp_3"],
-    )
+def test_validate_option_intents_accepts_three_distinct_roads():
     options = [
-        _option("A", fulfills=["wp_2"]),
-        _option("B"),
-        _option("C", fulfills=["wp_3"]),
+        _option("A", intent="亮出锁骨编号，咬死待复秤的货不算死人", strategy_type="advance_main"),
+        _option("B", intent="绕到过秤房背面，先看那本账册记了什么", strategy_type="foreshadow"),
+        _option("C", intent="把袋口松开一条缝，让孟骝自己闻见味道", strategy_type="conflict_escalation"),
     ]
-    errors = validate_convergence(options, state)
-    assert len(errors) == 1 and "选项 B" in errors[0]
+    assert validate_option_intents(options) == []
 
 
-def test_divergence_rejects_identical_triples():
-    a = _option("A", fulfills=["wp_1"], cost_id="cost_sleep")
-    b = _option("B", fulfills=["wp_1"], cost_id="cost_sleep")
-    errors = validate_option_divergence([a, b, _option("C", fulfills=["wp_2"], cost_id="x")])
-    assert errors and "A/B" in errors[0]
+def test_validate_option_intents_catches_the_same_road_twice():
+    """同一件事换三种说法等于只有一条路——作者点哪个都一样。"""
+    options = [
+        _option("A", intent="亮出编号硬顶规程，把死人算成待复秤的货"),
+        _option("B", intent="亮出编号硬顶规程，把死人算成待复秤的货件"),
+        _option("C", intent="转身就往涵洞深处跑，赌他们不敢开枪", strategy_type="reversal"),
+    ]
+    errors = validate_option_intents(options)
+    assert errors and "A" in errors[0] and "B" in errors[0]
 
 
-def test_divergence_allows_empty_fulfills_when_cost_and_deltas_differ():
-    """有些方案本场就是不推进锚点（纯铺垫），那时必须靠代价与状态增量区分开。"""
-    plain = _option("A", fulfills=[], cost_id="cost_sleep", inventory=False, knowledge=True)
-    other = _option("B", fulfills=[], cost_id="cost_trust", inventory=True, knowledge=False)
-    assert validate_option_divergence([plain, other]) == []
+def test_validate_option_intents_rejects_a_shared_strategy_type():
+    options = [
+        _option("A", intent="亮出编号硬顶规程，把死人算成待复秤的货"),
+        _option("B", intent="绕到过秤房背面，先看那本账册记了什么"),
+        _option("C", intent="转身就往涵洞深处跑，赌他们不敢开枪"),
+    ]
+    errors = validate_option_intents(options)
+    assert any("strategy_type" in e for e in errors)
 
 
-def test_divergence_rejects_three_way_clones():
-    clones = [_option(i, fulfills=["wp_1"], cost_id="c") for i in ("A", "B", "C")]
-    errors = validate_option_divergence(clones)
-    assert len(errors) == 3  # 三对两两相同
+def test_validate_option_intents_rejects_an_empty_intent():
+    options = [
+        _option("A", intent="亮出编号硬顶规程"),
+        _option("B", intent=""),
+    ]
+    errors = validate_option_intents(options)
+    assert any("action_intent" in e for e in errors)
 
 
 def test_strategy_anchor_validation_catches_unknown_ids():
     pool = derive_anchor_pool(_blueprint(), scene_budget=3)
-    errors = validate_strategy_anchors([_strategy(anchor_ids=["wp_1", "wp_99"])], pool)
-    assert errors and "wp_99" in errors[0]
+    errors = validate_strategy_anchors([_strategy(anchor_ids=["af_1", "af_99"])], pool)
+    assert errors and "af_99" in errors[0]
 
     assert validate_strategy_anchors([_strategy()], pool) == []
 
@@ -350,12 +334,15 @@ def test_strategy_options_reject_same_goal_and_conflict():
 
 
 def test_anchor_closure_carries_unlanded_anchor_to_hook():
+    # 世界要素是机会不是待办：must_hit 只由**作者亲手选的策略**声明
     pool = derive_anchor_pool(_blueprint(), scene_budget=3)
-    settlement = settle_anchors(pool, used_scenes=3, fulfilled_ids={"wp_1"})
+    for anchor in pool:
+        object.__setattr__(anchor, "must_hit", True)
+    settlement = settle_anchors(pool, used_scenes=3, fulfilled_ids={"af_1"})
     closure = settlement["closure"]
     assert closure["all_must_hit_landed"] is False
     carried = {item["anchor_id"] for item in closure["carried_to_hook"]}
-    assert carried == {"wp_2", "wp_3"}
+    assert carried == {"af_2", "af_3"}
 
 
 def test_anchor_closure_marks_substituted_when_substitute_landed():
@@ -388,23 +375,19 @@ def test_anchor_closure_skips_non_must_hit():
 def test_strategy_block_states_slot_slack_and_missed_anchor():
     pool = derive_anchor_pool(_blueprint(), scene_budget=3)
     strategy = _strategy(budget=3)
-    state = convergence_state(strategy, pool, used_scenes=2, fulfilled_ids={"wp_1"})
-    block = build_strategy_block(strategy, state, pool, fulfilled_ids={"wp_1"})
+    state = convergence_state(strategy, pool, used_scenes=2, fulfilled_ids={"af_1"})
+    block = build_strategy_block(strategy, state, pool, fulfilled_ids={"af_1"})
 
     assert "本场功能位：converge" in block
     assert "slack=0" in block
     assert "第 3 / 3 场" in block
-    assert "wp_1" in block and "已落地" in block
+    assert "af_1" in block and "已落地" in block
 
-    # 窗口已过的锚点要给出改走方向，否则作者跑偏一次就再也到不了它
-    missed_state = convergence_state(strategy, pool, used_scenes=2, fulfilled_ids={"wp_3"})
-    assert missed_state.missed_anchor_ids == ["wp_1"]
-    missed_block = build_strategy_block(
-        strategy, missed_state, pool, fulfilled_ids={"wp_3"}
-    )
-    assert "窗口已过" in missed_block
-    assert "不要再补演" in missed_block
-    assert "改走" in missed_block
+    # 要素没有顺序，也就没有"窗口已过"——唯一还会过期的只有"必须落地"的锚点，
+    # 而那只由作者亲手选的策略声明。这里钉住无序要素永远不会被判 missed。
+    unused_state = convergence_state(strategy, pool, used_scenes=2, fulfilled_ids={"af_3"})
+    assert unused_state.missed_anchor_ids == []
+    assert {"af_1", "af_2"} <= set(unused_state.remaining_anchor_ids)
 
 
 # ---------------------------------------------------------------------------
@@ -430,7 +413,7 @@ def _ctx(estimated_turns: int = 3) -> dict:
         "target_word_count": bp.target_word_count,
         "current_chars": 0,
         "current_hanzi": 0,
-        "pending_waypoints": [w.model_dump(mode="json") for w in bp.waypoints],
+        "pending_waypoints": ce._affordance_items(bp),
         "completed_waypoints": [],
         "freedom_space": bp.director_freedom_space,
         "exit_hook": bp.exit_hook.model_dump(mode="json"),
@@ -458,14 +441,20 @@ def test_ensure_strategy_derives_without_model_call():
     assert ctx["strategy_source"] == "derived"
 
 
-def test_fulfilled_anchor_ids_reads_deltas_and_completed_waypoints():
+def test_fulfilled_anchor_ids_reads_settlement_fulfillments_and_completed():
+    """锚点落地只认结算自己声明的 `fulfills_affordance_ids`，外加已完成清单。
+
+    旧记录里要素藏在 `option.divergence.fulfillments`，也要读得到——回滚到
+    重排前的章节不能因为字段搬家就丢掉"这一章碰过什么"。
+    """
     ctx = _ctx()
     ctx["turn_history"] = [
-        {"state_deltas": {"fulfills_waypoint_ids": ["wp_1"]}},
-        {"state_deltas": {"fulfills_waypoint_ids": []}},
+        {"fulfills_affordance_ids": ["af_1"], "option": {}},
+        {"fulfills_affordance_ids": [], "option": {}},
+        {"option": {"divergence": {"fulfillments": ["af_3"]}}},
     ]
-    ctx["completed_waypoints"] = [{"waypoint_id": "wp_2"}]
-    assert ce._fulfilled_anchor_ids(ctx) == {"wp_1", "wp_2"}
+    ctx["completed_waypoints"] = [{"waypoint_id": "af_2"}]
+    assert ce._fulfilled_anchor_ids(ctx) == {"af_1", "af_2", "af_3"}
 
 
 def test_convergence_for_ctx_counts_summaries_as_scenes():
@@ -483,10 +472,10 @@ async def test_select_strategy_rebuilds_windows_and_budget(monkeypatch):
     ce._EXECUTION_STATE_CACHE["p1:ch1"] = ctx
     ce.ensure_chapter_strategy(ctx)
 
-    chosen = _strategy(budget=4, anchor_ids=["wp_1", "wp_2"])
+    chosen = _strategy(budget=4, anchor_ids=["af_1", "af_2"])
     ctx["strategy_options"] = [ce.summarize_strategy(chosen)]
 
-    option = _option("A", fulfills=["wp_1"])
+    option = _option("A", fulfills=["af_1"])
     generate = AsyncMock(return_value=[option])
     monkeypatch.setattr(ce, "_persist_checkpoint", AsyncMock())
     monkeypatch.setattr(ce, "generate_director_turn_options", generate)
@@ -501,10 +490,10 @@ async def test_select_strategy_rebuilds_windows_and_budget(monkeypatch):
     assert ctx["current_options"] == [option.model_dump(mode="json")]
     # 策略没点名的锚点不再算"必须落地"，否则它会一直被算进收敛要求里
     must_hit = {a["anchor_id"]: a["must_hit"] for a in ctx["anchor_pool"]}
-    assert must_hit == {"wp_1": True, "wp_2": True, "wp_3": False}
+    assert must_hit == {"af_1": True, "af_2": True, "af_3": False}
     # 预算变成 4 场，最后一个锚点的截止场必须是第 4 场
     windows = {a["anchor_id"]: a["window"] for a in ctx["anchor_pool"]}
-    assert windows["wp_3"][1] == 4
+    assert windows["af_3"][1] == 4
     generate.assert_awaited_once()
 
     ce._EXECUTION_STATE_CACHE.pop("p1:ch1", None)
@@ -543,7 +532,10 @@ async def test_strategy_failure_falls_back_instead_of_blocking_chapter(monkeypat
 
     monkeypatch.setattr(ce, "generate_chapter_strategies", boom)
 
-    options = await ce.generate_chapter_strategy_options(AsyncMock(), "p1", "ch1")
+    # 2026-12-12：策略层默认关闭，这条链路只在开关打开时才走模型。
+    # 这里显式打开，测的是"打开时失败要退回默认策略"。
+    with patch.object(ce.settings, "chapter_strategy_enabled", True):
+        options = await ce.generate_chapter_strategy_options(AsyncMock(), "p1", "ch1")
 
     # 拿不到模型结果就退回当前策略——作者点"生成策略"是为了更好，不是为了才能开始写
     assert len(options) == 1
@@ -653,7 +645,7 @@ async def test_generate_strategies_stores_options_in_context(monkeypatch):
         title="一路加压不回头",
         chapter_goal="天亮前冲出街区",
         central_conflict="他要活着出去，街区封锁线要把他留在里面，靠逐段收缩拦他",
-        anchor_ids=["wp_1", "wp_2", "wp_3"],
+        anchor_ids=["af_1", "af_2", "af_3"],
         scene_budget=4,
         scene_slots=default_slot_plan(4),
     )
@@ -663,7 +655,9 @@ async def test_generate_strategies_stores_options_in_context(monkeypatch):
 
     monkeypatch.setattr(ce, "generate_chapter_strategies", fake_generate)
 
-    options = await ce.generate_chapter_strategy_options(AsyncMock(), "p1", "ch1")
+    # 同上：默认关，这条测的是"打开时三组策略会落进 ctx"。
+    with patch.object(ce.settings, "chapter_strategy_enabled", True):
+        options = await ce.generate_chapter_strategy_options(AsyncMock(), "p1", "ch1")
 
     assert [o["strategy_id"] for o in options] == ["S1", "S2"]
     assert ctx["strategy_options"] == options
@@ -683,8 +677,8 @@ def test_director_prompt_carries_strategy_block():
 
     pool = derive_anchor_pool(_blueprint(), scene_budget=3)
     strategy = _strategy(budget=3)
-    state = convergence_state(strategy, pool, used_scenes=1, fulfilled_ids={"wp_1"})
-    block = build_strategy_block(strategy, state, pool, fulfilled_ids={"wp_1"})
+    state = convergence_state(strategy, pool, used_scenes=1, fulfilled_ids={"af_1"})
+    block = build_strategy_block(strategy, state, pool, fulfilled_ids={"af_1"})
 
     prompt = build_director_user_prompt(
         chapter_no=2,
@@ -707,7 +701,7 @@ async def test_director_retries_when_convergence_unsatisfied(monkeypatch):
     from app.services import director_v3
 
     pool = derive_anchor_pool(_blueprint(), scene_budget=3)
-    state = convergence_state(_strategy(budget=3), pool, used_scenes=2, fulfilled_ids={"wp_1"})
+    state = convergence_state(_strategy(budget=3), pool, used_scenes=2, fulfilled_ids={"af_1"})
     idle = DirectorOptionsOutputV3(options=[_option(i) for i in ("A", "B", "C")])
 
     calls: list[int] = []
@@ -853,105 +847,27 @@ async def test_select_strategy_clears_a_previous_option_error(monkeypatch):
     ce._EXECUTION_STATE_CACHE.pop("p1:ch1", None)
 
 
-def test_divergence_names_the_real_defect_when_nobody_pays_a_cost():
-    """两个方案都没写 cost_id 时，光说「同构」等于让模型回去改标题。
-
-    2026-11-26 的真实日志：三个方案的 `cost_paid.cost_id` 全为空，只有一段
-    描述性的 cost 文本，于是「代价类型」这一维在引擎里恒为 reversible——
-    模型以为它们付了不同的代价，引擎看到的是同一个。
-    """
-    clones = [_option(i, fulfills=["wp_1"], inventory=False, knowledge=False) for i in ("A", "B", "C")]
-    errors = validate_option_divergence(clones)
-    assert len(errors) == 3, "三对两两同构"
-    assert all("同构选项" in e for e in errors)
-    assert all("cost_paid.cost_id" in e for e in errors), "必须点出真正缺的东西"
-
-
-def test_any_one_differing_dimension_is_enough_to_pass():
-    """判同构看的是三元组**全等**：锚点、代价、状态增量任一项不同就算区分开了。
-
-    这条是语义基线——如果哪天有人把它改成「三维都必须不同」，纯铺垫型方案
-    （不推进锚点）就会被永久判死。
-    """
-    a = _option("A", cost_id="cost_01", fulfills=["wp_1"])
-    b = _option("B", cost_id="cost_01", fulfills=["wp_1"], inventory=False)
-    assert validate_option_divergence([a, b]) == []
-
-
-def test_divergence_calls_out_a_reused_cost_id():
-    """同一个 id 打三遍也是一张牌。只说「同构」模型不知道该动代价。"""
-    a = _option("A", cost_id="cost_01", fulfills=["wp_1"])
-    b = _option("B", cost_id="cost_01", fulfills=["wp_1"])
-    errors = validate_option_divergence([a, b])
-    assert "cost_paid.cost_id = cost_01" in errors[0]
-    assert "同一张牌" in errors[0]
-
-
-# ---------------------------------------------------------------------------
-# 6.5 代价 id：提示词要说清、重试要贴清单
-# ---------------------------------------------------------------------------
-
-
-def _pressure():
-    from app.schemas.pressure import ChapterPressure, CostEntry
-
-    return ChapterPressure(
-        chapter_no=3,
-        active_antagonist_id="ant_01",
-        available_costs=[
-            CostEntry(cost_id="cost_01", action="使用机制", cost="忘记顾言的名字", irreversible=True),
-            CostEntry(cost_id="cost_02", action="救人", cost="暴露藏身点"),
-        ],
-    )
-
-
-def test_director_prompt_demands_the_cost_id_not_the_prose():
-    """提示词只说「取自代价表；没有则留空」，模型就真的留空了。
-
-    引擎按 id 判代价类型，留空 = 三案同一个代价 = 同构打回。所以提示词必须
-    把「填冒号前的 id、三案各不相同」写成硬约束。
-    """
-    from app.services.director_v3 import DIRECTOR_SYSTEM_PROMPT
-
-    assert "cost_paid.cost_id" in DIRECTOR_SYSTEM_PROMPT
-    assert "各不相同" in DIRECTOR_SYSTEM_PROMPT
-    assert "取自代价表；没有则留空" not in DIRECTOR_SYSTEM_PROMPT
-
-
-def test_available_cost_ids_lists_what_is_left():
-    from app.services.director_v3 import _available_cost_ids
-
-    assert _available_cost_ids(_pressure()) == ["cost_01", "cost_02"]
-    assert _available_cost_ids(None) == []
-
-
-def test_available_cost_ids_survives_an_exhausted_ledger():
-    """账本打空时 `next_available` 会抛 PressureExhausted——重试提示写不全，
-    不该把一次正常的生成升级成 500。"""
-    from app.schemas.pressure import SpentMaterial
-    from app.services.director_v3 import _available_cost_ids
-
-    cp = _pressure()
-    cp.escalation_ladder = []
-    cp.spent = [
-        SpentMaterial(turn_no=1, actor="刀疤", method="正面拦截", cost=c.cost)
-        for c in cp.available_costs
-    ]
-    assert _available_cost_ids(cp) == []
-
-
 @pytest.mark.asyncio
-async def test_retry_message_pastes_the_cost_ids(monkeypatch):
-    """回灌时说「请引用代价 id」而手里没有清单，模型会自己编一个 id 出来。"""
+async def test_retry_message_says_what_is_actually_wrong(monkeypatch):
+    """回灌重试时说「三条路太像」而不点出是哪两条、差在哪，模型只会改标题。
+
+    选前没有代价 id 可引用了：可引用的只有「意图重复 / strategy_type 撞车」。
+    """
     from app.services import director_v3
 
     prompts: list[str] = []
-    idle = DirectorOptionsOutputV3(options=[_option(i, fulfills=["wp_1"]) for i in ("A", "B", "C")])
+    clones = DirectorOptionsOutputV3(
+        options=[
+            _option("A", intent="亮出编号硬顶规程，把死人算成待复秤的货"),
+            _option("B", intent="亮出编号硬顶规程，把死人算成待复秤的货件"),
+            _option("C", intent="亮出编号硬顶规程，把死人算成待复秤的货件啊"),
+        ]
+    )
 
     async def fake_chat(**kwargs):
         prompts.append(kwargs["messages"][-1]["content"])
         response = AsyncMock()
-        response.parsed_json = idle
+        response.parsed_json = clones
         response.provider = "fake"
         return response
 
@@ -967,58 +883,12 @@ async def test_retry_message_pastes_the_cost_ids(monkeypatch):
             chapter_blueprint=_blueprint(),
             runtime_state={"world_snapshot": {}, "narrative_tracker": {}},
             contract={},
-            chapter_pressure=_pressure(),
         )
 
     assert len(prompts) == 2
-    assert "`cost_01`" in prompts[1] and "`cost_02`" in prompts[1]
+    assert "【重试】" in prompts[1]
+    assert "action_intent" in prompts[1] or "同一件事" in prompts[1]
 
-
-def test_divergence_stops_asking_for_distinct_ids_when_the_deck_is_too_small():
-    """牌池只有两张时，「让每个方案取一个不同的代价 id」是做不到的。
-
-    2026-11-27 第 3 回合：`next_available` 只剩升级牌 `esc_1`，三个方案全填
-    `esc_1`，校验器每次都要求"各用不同的 id"，模型照着改、改不出来、再撞，
-    连续两次打回 → 422。打回理由必须改成它做得到的事。
-    """
-    a = _option("A", cost_id="esc_1", fulfills=["wp_1"])
-    b = _option("B", cost_id="esc_1", fulfills=["wp_1"])
-    c = _option("C", cost_id="esc_1", fulfills=["wp_1"])
-    errors = validate_option_divergence([a, b, c], cost_ids=["cost_01", "esc_1"])
-    assert len(errors) == 3, "三对两两同构"
-    assert all("别再改代价 id" in e for e in errors)
-    assert all("状态增量" in e for e in errors)
-    assert all("各取一个不同的代价 id" not in e for e in errors)
-
-
-def test_divergence_still_asks_for_distinct_ids_when_the_deck_is_big_enough():
-    """牌够用时，换一张牌就是最省事的修法，别把它往"改锚点"上引。"""
-    a = _option("A", cost_id="cost_01", fulfills=["wp_1"])
-    b = _option("B", cost_id="cost_01", fulfills=["wp_1"])
-    errors = validate_option_divergence(
-        [a, b], cost_ids=["cost_01", "cost_02", "cost_03"]
-    )
-    assert len(errors) == 1
-    assert "请让每个方案取一个不同的代价 id" in errors[0]
-
-
-def test_different_facts_are_enough_to_tell_two_options_apart():
-    """三个方案让主角知道了**不同的事**，就不该判同构。
-
-    旧指纹只记种类（`know`）：终章回合三个方案必须落同一批锚点、牌又只剩两张，
-    "种类"这一维救不了场，只能一路判死。具体到"知道了什么"才是读者能感到的差别。
-    """
-    from app.schemas.execution_v3 import KnowledgeGainV3
-
-    a = _option("A", cost_id="esc_1", fulfills=["wp_1"], knowledge=False)
-    b = _option("B", cost_id="esc_1", fulfills=["wp_1"], knowledge=False)
-    a.state_deltas.knowledge_gains.append(
-        KnowledgeGainV3(character_id="c1", fact_key="rule_countdown", fact="倒计时按白化速度走")
-    )
-    b.state_deltas.knowledge_gains.append(
-        KnowledgeGainV3(character_id="c1", fact_key="clerk_hides_terms", fact="条文官会藏条款")
-    )
-    assert validate_option_divergence([a, b], cost_ids=["esc_1"]) == []
 
 
 # ---------------------------------------------------------------------------
@@ -1042,7 +912,11 @@ def _exit_chapter() -> ChapterBlueprint:
         ],
         gravity_pull=GravityPull(advance_thread_ids=["t1"]),
         director_freedom_space="先碰哪张要素",
-        exit_hook=ExitHookSpec(hook_type="cliffhanger", hook_target="应急灯只剩 40 分钟"),
+        commercial_guardrails=CommercialGuardrails(
+            word_window=WordWindow(min=1875, max=3125, target=2500),
+            hook_requirement="章末必须卡在一个因本章选择产生的更坏局面或强烈悬念瞬间",
+        ),
+        exit_hook=ExitHookSpec(hook_type="cliffhanger"),
     )
 
 
@@ -1055,7 +929,33 @@ def _exit_ctx() -> dict:
         "estimated_turns": bp.estimated_turns,
         "pending_waypoints": [],
         "exit_hook": bp.exit_hook.model_dump(mode="json"),
+        "commercial_guardrails": bp.commercial_guardrails.model_dump(mode="json"),
     }
+
+
+def _record(
+    turn_no: int,
+    option_id: str = "A",
+    *,
+    fulfills: tuple[str, ...] = (),
+    deltas: StateDeltasV3 | None = None,
+    summary: str = "",
+) -> dict:
+    """一条回合留痕。要素落地记在 `fulfills_affordance_ids`，状态增量在 deltas。"""
+    rec = ce.TurnExecutionRecord(
+        turn_no=turn_no,
+        selected_option=_option(option_id),
+        scene_text="",
+        word_count=0,
+        state_deltas=deltas or StateDeltasV3(timeline_event_summary=summary),
+        fulfills_affordance_ids=list(fulfills),
+    )
+    return rec.model_dump(mode="json")
+
+
+def _fake_resolution(**kwargs) -> TurnResolutionV3:
+    """选后结算的替身：不碰模型，只给一段能过流程的 beat。"""
+    return _resolution(**kwargs)
 
 
 def test_affordance_pool_has_no_order():
@@ -1068,14 +968,19 @@ def test_affordance_pool_has_no_order():
     assert not any(a.must_hit for a in pool)
 
 
-def test_affordance_pool_keeps_waypoint_windows_for_legacy_blueprints():
-    """旧蓝图没有要素时退回按比例摊窗口：打开旧章节不该发现窗口全变成整章。"""
-    bp = _blueprint(estimated_turns=3)
-    pool = derive_anchor_pool(bp, scene_budget=3)
-    # 与 `derive_anchor_window` 一致：截止场按比例摊开，最后一个锚点截止于最后一场
-    assert [a.window for a in pool] == [
-        derive_anchor_window(i, 3, 3) for i in (1, 2, 3)
-    ]
+def test_affordance_pool_has_no_second_source():
+    """锚点池只剩一个来源：局面要素。旧版的 waypoints 摊窗已随字段一起删除。"""
+    legacy = {
+        "chapter_no": 3,
+        "working_title": "旧章",
+        "chapter_goal": "旧目标",
+        "entry_premise": "旧起点",
+        "waypoints": [
+            {"waypoint_id": "wp_1", "order": 1, "objective": "旧路标一"},
+            {"waypoint_id": "wp_2", "order": 2, "objective": "旧路标二"},
+        ],
+    }
+    assert derive_anchor_pool(legacy, scene_budget=3) == []
 
 
 def test_exit_needs_both_word_window_and_a_hook():
@@ -1153,8 +1058,8 @@ def test_hook_ready_counts_unlanded_must_hit_anchors():
     from app.schemas.chapter_strategy import hook_ready
 
     anchors = [
-        ChapterAnchor(anchor_id="wp_1", must_hit=True),
-        ChapterAnchor(anchor_id="wp_2", must_hit=True),
+        ChapterAnchor(anchor_id="af_1", must_hit=True),
+        ChapterAnchor(anchor_id="af_2", must_hit=True),
     ]
     calm = ce.TurnExecutionRecord(
         turn_no=1, selected_option=_option("A"), scene_text="", word_count=0,
@@ -1164,7 +1069,7 @@ def test_hook_ready_counts_unlanded_must_hit_anchors():
     ready, _ = hook_ready([calm], anchors, states=[], same_scene=set())
     assert ready
     # 都落完了，又没有代价/秘密，这一场就收得太干净
-    ready, _ = hook_ready([calm], anchors, states=[], same_scene={"wp_1", "wp_2"})
+    ready, _ = hook_ready([calm], anchors, states=[], same_scene={"af_1", "af_2"})
     assert not ready
 
 
@@ -1195,8 +1100,8 @@ async def test_chapter_does_not_end_because_the_turn_budget_ran_out(monkeypatch)
     """死穴：回合数用完就切章。字数没到窗口时，下一场必须是第 4 场，而不是完成。"""
     ctx = _exit_ctx()
     ctx["turn_history"] = [
-        {"turn_no": i, "state_deltas": {"fulfills_waypoint_ids": []}}
-        for i in range(1, 4)
+        _record(i, "A", fulfills=(aid,))
+        for i, aid in enumerate(("af_exit", "af_watch", "af_press"), start=1)
     ]
     ctx["current_turn"] = 3
     # 当前一批选项：确认这次执行是"选 A"，而不是"没有选项"
@@ -1207,6 +1112,7 @@ async def test_chapter_does_not_end_because_the_turn_budget_ran_out(monkeypatch)
     monkeypatch.setattr(
         ce, "apply_state_deltas_v3", lambda *_a, **_k: None
     )
+    monkeypatch.setattr(ce, "resolve_turn_v3", AsyncMock(return_value=_fake_resolution()))
     monkeypatch.setattr(ce, "get_or_create_execution_context", AsyncMock(return_value="view"))
     monkeypatch.setattr(ce, "_persist_checkpoint", AsyncMock())
     monkeypatch.setattr(ce, "generate_director_turn_options", AsyncMock(return_value=[]))
@@ -1248,19 +1154,34 @@ async def test_chapter_closes_when_words_and_hook_are_both_there(monkeypatch):
     ctx["full_prose"] = "字" * 2000  # 已过窗口下限 1875
     ctx["current_chars"] = 2000
     # 最近一场丢了一把刀且没偿清：这是一个结构上成立的钩子
-    last = _option("A")
-    last.state_deltas.inventory_ops.append(
+    lost = StateDeltasV3(timeline_event_summary="他把砍骨刀留在了碎石里")
+    lost.inventory_ops.append(
         InventoryOpV3(action="lose", owner_character_id="c1", item_name="砍骨刀")
     )
+    last = _record(2, "A", fulfills=("af_exit",), deltas=lost)
     ctx["turn_history"] = [
-        {"turn_no": 1, "state_deltas": {"fulfills_waypoint_ids": []}},
-        last.model_dump(mode="json"),
+        _record(1, "B"),
+        last,
     ]
-    ctx["current_options"] = [last.model_dump(mode="json")]
+    ctx["current_options"] = [_option("A").model_dump(mode="json")]
     ce._EXECUTION_STATE_CACHE["p1:ch1"] = ctx
     ce.ensure_chapter_strategy(ctx)
 
     monkeypatch.setattr(ce, "apply_state_deltas_v3", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        ce,
+        "resolve_turn_v3",
+        AsyncMock(
+            return_value=_fake_resolution(
+                fulfills=["af_exit"],
+                # 钩子要的是"最近一场留下了未偿的代价"——这一刀是那一拍真的丢的，
+                # 不是选项在选前预告的。
+                inventory=[
+                    InventoryOpV3(action="lose", owner_character_id="c1", item_name="砍骨刀")
+                ],
+            )
+        ),
+    )
     monkeypatch.setattr(ce, "get_or_create_execution_context", AsyncMock(return_value="view"))
     monkeypatch.setattr(ce, "_persist_checkpoint", AsyncMock())
     monkeypatch.setattr(ce, "generate_director_turn_options", AsyncMock(return_value=[]))
@@ -1293,16 +1214,21 @@ async def test_a_clean_landing_keeps_the_chapter_open(monkeypatch):
     ctx["current_turn"] = 2
     ctx["full_prose"] = "字" * 2600
     ctx["current_chars"] = 2600
-    calm = _option("B")
+    calm = _record(2, "B", fulfills=("af_exit",))
     ctx["turn_history"] = [
-        {"turn_no": 1, "state_deltas": {"fulfills_waypoint_ids": []}},
-        calm.model_dump(mode="json"),
+        _record(1, "A"),
+        calm,
     ]
-    ctx["current_options"] = [calm.model_dump(mode="json")]
+    ctx["current_options"] = [_option("B").model_dump(mode="json")]
     ce._EXECUTION_STATE_CACHE["p1:ch1"] = ctx
     ce.ensure_chapter_strategy(ctx)
 
     monkeypatch.setattr(ce, "apply_state_deltas_v3", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        ce,
+        "resolve_turn_v3",
+        AsyncMock(return_value=_fake_resolution(fulfills=["af_exit"])),
+    )
     monkeypatch.setattr(ce, "get_or_create_execution_context", AsyncMock(return_value="view"))
     monkeypatch.setattr(ce, "_persist_checkpoint", AsyncMock())
     monkeypatch.setattr(ce, "generate_director_turn_options", AsyncMock(return_value=[]))
@@ -1328,3 +1254,137 @@ async def test_a_clean_landing_keeps_the_chapter_open(monkeypatch):
     assert "钩子" in state.reason
 
     ce._EXECUTION_STATE_CACHE.pop("p1:ch1", None)
+
+
+@pytest.mark.asyncio
+async def test_strategy_layer_is_off_by_default_and_never_calls_the_model(monkeypatch):
+    """2026-12-12：独立的 Strategist 节点默认关闭。
+
+    日志 d61184d1 / d31e9d9b 的证据：蓝图已经把 waypoints 与 exit_hook 定死，
+    策略层只能在这组硬约束里换措辞——三套策略的 anchor_ids 全部塞满
+    wp_1_1~wp_1_3、hook_target 全部收在同一个画面，作者选哪套都一样，还白花
+    57 秒，并且把"本章会丢什么、付哪个 cost_id"提前剧透。
+
+    所以默认路径必须是：这个入口只回读当前（蓝图派生的）策略，不碰模型。
+    """
+    ctx = _ctx(estimated_turns=3)
+    ce._EXECUTION_STATE_CACHE["p1:ch1"] = ctx
+    ce.ensure_chapter_strategy(ctx)
+
+    async def boom(*_a, **_k):
+        raise AssertionError("策略层关闭时不许调模型")
+
+    monkeypatch.setattr(ce, "generate_chapter_strategies", boom)
+
+    assert ce.settings.chapter_strategy_enabled is False, "默认必须是关的"
+    options = await ce.generate_chapter_strategy_options(AsyncMock(), "p1", "ch1")
+
+    assert [o["strategy_id"] for o in options] == ["S0"]
+    assert ctx["strategy_source"] == "derived"
+
+    ce._EXECUTION_STATE_CACHE.pop("p1:ch1", None)
+
+
+def test_director_prompt_carries_the_unordered_affordances():
+    """局面要素必须进导演台提示词（日志 d31e9d9b 的根因之一）。
+
+    蓝图给了 6 个要素，导演台提示词里却从来没有这一段：模型只能围着 waypoints
+    换措辞，于是三个方案是"同一件事的三种说法"。真正的分化长在要素上。
+    """
+    from app.services.director_v3 import build_director_user_prompt
+
+    bp = ChapterBlueprint(
+        chapter_no=1,
+        working_title="九哥，借过",
+        chapter_goal="他得在窄道合口前决定硬闯还是绕涵洞",
+        entry_premise="他背着人跑进断墙带，窄道被落石堵了一半",
+        active_conflict_and_pressure="孟骝带人从另一侧压过来",
+        estimated_turns=3,
+        scene_affordances=[
+            SceneAffordance(
+                affordance_id="af_exit",
+                kind="exit",
+                label="灰坳涵洞那条只容侧身的窄路",
+                detail="背人挤不进去，得先决定卸不卸重量",
+                trigger="被落石逼到洞口时才看见",
+            ),
+            SceneAffordance(
+                affordance_id="af_press",
+                kind="pressure",
+                label="孟骝在断墙另一侧的客气喊话",
+                detail="答一句就多耗一段能走的路",
+            ),
+            SceneAffordance(
+                affordance_id="af_opp",
+                kind="opportunity",
+                label="楼板缝里那只停在某格的旧军表",
+                detail="握住它眼前会闪过还没发生的塌方",
+            ),
+        ],
+        gravity_pull=GravityPull(advance_thread_ids=["t1"]),
+        director_freedom_space="允许自由选择先碰哪个要素",
+        exit_hook=ExitHookSpec(hook_type="cliffhanger", hook_target="碎石越掉越快"),
+    )
+
+    prompt = build_director_user_prompt(
+        chapter_no=1,
+        chapter_title="九哥，借过",
+        current_turn=1,
+        estimated_turns=3,
+        chapter_blueprint=bp,
+        runtime_state={"world_snapshot": {}, "narrative_tracker": {}},
+        contract={},
+    )
+
+    assert "本章局面要素" in prompt
+    assert "灰坳涵洞" in prompt and "孟骝在断墙另一侧" in prompt and "旧军表" in prompt
+    # 要素是「可以碰什么」，不是「第几步做什么」
+    assert "[出口 / 退路]" in prompt and "[契机]" in prompt
+    assert "各自踩不同的要素" in prompt
+    # 排序约束：局面要素在回合坐标之后、实时状态之前——先知道现在第几回合，再看桌上有什么
+    assert prompt.index("回合调度坐标") < prompt.index("本章局面要素")
+    assert prompt.index("本章局面要素") < prompt.index("当前实时世界状态")
+
+
+def test_director_prompt_without_affordances_stays_clean():
+    """没有要素的旧蓝图不塞空标题：空标题会让模型以为"桌上什么都没有"。"""
+    from app.services.director_v3 import build_director_user_prompt
+
+    bp = ChapterBlueprint(
+        chapter_no=1,
+        working_title="旧章",
+        chapter_goal="旧目标",
+        entry_premise="旧起点",
+    )
+    prompt = build_director_user_prompt(
+        chapter_no=1,
+        chapter_title="旧章",
+        current_turn=1,
+        estimated_turns=3,
+        chapter_blueprint=bp,
+        runtime_state={"world_snapshot": {}, "narrative_tracker": {}},
+        contract={},
+    )
+    assert "本章局面要素" not in prompt
+
+
+def test_derived_strategy_does_not_impose_a_scene_slot_track():
+    """策略层关闭时不能有"第 N 场该做什么"的轨道。
+
+    日志 d31e9d9b 的 S1 把场景排成 1 open → 2 escalate → 3 probe → 4 cost →
+    5 converge：刚在蓝图里砍掉的"死路标"，被这张功能位表又装了回去。
+    作者没亲手选过策略时，这张表没有任何人授权，就不该约束这一场。
+    """
+    pool = derive_anchor_pool(_blueprint(), scene_budget=3)
+    strategy = _strategy(budget=3)
+    state = convergence_state(strategy, pool, used_scenes=1, fulfilled_ids={"af_1"})
+
+    derived = build_strategy_block(strategy, state, pool, honor_slot_plan=False)
+    assert "本场功能位" not in derived
+    assert "没有「第几场该做什么」的轨道" in derived
+    # 软预算、锚点窗口、收尾判定照旧——去掉的只是功能位这条轨道
+    assert "软预算" in derived
+    assert "锚点窗口" in derived
+
+    chosen = build_strategy_block(strategy, state, pool, honor_slot_plan=True)
+    assert "本场功能位" in chosen

@@ -2,8 +2,8 @@
 
 职责边界：
 - **只产出策略**（目标 / 冲突 / 锚点 / 场景功能位 / 钩子指向），不产出任何情节；
-- 锚点池从本章路标派生，不新造一套 ID 空间——`anchor_id` 就是 `waypoint_id`，
-  这样"这一锚有没有落地"直接读 `state_deltas.fulfills_waypoint_ids`，不需要
+- 锚点池从本章局面要素派生，不新造一套 ID 空间——`anchor_id` 就是 `affordance_id`，
+  这样"这一锚有没有碰过"直接读 `divergence.fulfillments`，不需要
   额外维护一张对照表（两处存必然漂移）；
 - 收敛判定全部由代码完成：`slack` 决定三个选项必须满足什么，不合格就回灌重试。
 
@@ -30,7 +30,6 @@ from app.schemas.chapter_strategy import (
     anchor_states,
     convergence_state,
     default_slot_plan,
-    derive_anchor_window,
 )
 from app.services.model_gateway import GatewayResponse, model_gateway
 from app.services.prompt_format import render_inline
@@ -60,7 +59,7 @@ STRATEGY_SYSTEM_PROMPT = """你是商业网文共创系统的章节策略节点�
    - 第一场固定 `open`，最后一场固定 `converge`；
    - 中间从 `probe`（试探交涉）/ `escalate`（加压）/ `cost`（付出代价）/ `turn`（反转）里选；
    - 每个 slot 的 `function` 只写"这一场要完成什么工作"，**禁止写具体人物动作**。
-7. `hook_target` 指向章末留下的那个未解问题，不要直接给出答案。
+7. `hook_target` 只写章末钩子的**性质**（卡在什么状态上算钩子成立），不要写具体画面、不要替作者定结局。
 8. `divergence` 说明"选这组策略，本章读起来会是什么样"，三组必须互不相同。
 
 ## 输出 JSON Schema
@@ -77,7 +76,7 @@ STRATEGY_SYSTEM_PROMPT = """你是商业网文共创系统的章节策略节点�
       "scene_slots": [
         {"index": 1, "kind": "open", "function": "string（本场要完成的工作，不写情节）"}
       ],
-      "hook_target": "string",
+      "hook_target": "string（章末钩子的性质标准，不写具体画面）",
       "tone": "string",
       "risk": "string（选它的代价/风险）",
       "divergence": "string（选它本章读起来是什么样）"
@@ -98,23 +97,15 @@ def derive_anchor_pool(
 ) -> list[ChapterAnchor]:
     """从本章局面卡派生锚点池。
 
-    v4.0 起锚点来自两处：
+    唯一来源是 `scene_affordances`：摆在桌面上的物理要素，**没有顺序**，
+    所以每个锚点的窗口都是整章 `[1, scene_budget]`——作者什么时候碰它都合法。
 
-    * 局面要素（`scene_affordances`）——这是主体。它们是摆在桌面上的物理要素，**没有顺序**，
-      所以每个锚点的窗口都是整章 `[1, scene_budget]`：作者什么时候碰它都合法；
-    * 路标（`waypoints`）——住在这张局面卡里的「必须落地」子集。它们才带窗口，
-      因为"必须发生"才有截止场。路标的 `order` 不再用来排顺序。
-
-    旧蓝图（没有要素）只有一个来源：路标。此时退回按比例摊窗口的老行为，
-    否则打开一本刚建好的旧章节会发现它的锚点窗口全变成整章。
-
-    根源上为什么不能按顺序排：锚点池一旦有序，`window` 就退化成"第 1 步 / 第 2 步"，
-    这正是要消灭的死路标。
+    为什么不再有第二个来源：旧版把 `waypoints` 也并进来，而路标写的是「必须发生
+    的事」，于是锚点池等于「按顺序摊开的待办清单」。模型为了对齐它们，把路标
+    原句抄进三个选项里，交互就退化成播片。要素没有「完成」这回事，只有「碰没碰」。
     """
     cb = blueprint.model_dump() if isinstance(blueprint, ChapterBlueprint) else dict(blueprint or {})
-    wps = _waypoints_of(blueprint)
     budget = max(1, int(scene_budget))
-    waypoint_ids = {str(wp.get("waypoint_id") or "") for wp in wps}
 
     pool: list[ChapterAnchor] = []
     seen: set[str] = set()
@@ -139,27 +130,7 @@ def derive_anchor_pool(
                 # 无顺序要素：整章都能碰
                 window=[1, budget],
                 substitutes=[],
-                must_hit=aid in waypoint_ids,
-            )
-        )
-
-    # 旧蓝图（没有局面要素）只有一个来源：路标。这时按比例摊窗口，
-    # 否则打开一本旧章节会发现它的锚点窗口全变成整章。
-    legacy_windows = not cb.get("scene_affordances")
-    total = len(wps)
-    for i, wp in enumerate(wps, start=1):
-        wid = str(wp.get("waypoint_id") or f"wp_{i}")
-        if wid in seen:
-            continue
-        seen.add(wid)
-        pool.append(
-            ChapterAnchor(
-                anchor_id=wid,
-                label=str(wp.get("objective") or ""),
-                # v4.0：路标只住在这张局面卡里，不占自己的时间窗口。
-                window=derive_anchor_window(i, total, budget) if legacy_windows else [1, budget],
-                substitutes=[],
-                must_hit=True,
+                must_hit=False,
             )
         )
     return pool
@@ -181,12 +152,12 @@ def derive_default_strategy(
     budget = max(2, min(6, budget))
     pool = list(anchors or derive_anchor_pool(blueprint, scene_budget=budget))
     cb = blueprint.model_dump() if isinstance(blueprint, ChapterBlueprint) else dict(blueprint or {})
-    exit_hook = cb.get("exit_hook") or {}
-    hook_target = ""
-    if isinstance(exit_hook, dict):
-        hook_target = str(exit_hook.get("hook_target") or "")
+    guardrails = cb.get("commercial_guardrails") or {}
+    # 钩子只取**性质**（hook_requirement），不再把旧版那句写死的章末画面
+    # 当成策略的 `hook_target`——它会把三组策略的收尾全绑在同一帧画面上。
+    hook_target = str(guardrails.get("hook_requirement") or "")
     window = None
-    raw_window = cb.get("word_window")
+    raw_window = guardrails.get("word_window") or cb.get("word_window")
     if isinstance(raw_window, dict):
         try:
             window = WordWindow.model_validate(raw_window)
@@ -207,21 +178,6 @@ def derive_default_strategy(
         divergence="",
         source="derived",
     )
-
-
-def _waypoints_of(blueprint: ChapterBlueprint | dict[str, Any]) -> list[dict[str, Any]]:
-    if isinstance(blueprint, ChapterBlueprint):
-        return [w.model_dump(mode="json") for w in blueprint.waypoints]
-    raw = (blueprint or {}).get("waypoints") or []
-    out: list[dict[str, Any]] = []
-    for i, wp in enumerate(raw, start=1):
-        if isinstance(wp, dict):
-            out.append(wp)
-        elif hasattr(wp, "model_dump"):
-            out.append(wp.model_dump(mode="json"))
-        else:
-            out.append({"waypoint_id": f"wp_{i}", "objective": str(wp)})
-    return out
 
 
 def _estimated_turns_of(blueprint: ChapterBlueprint | dict[str, Any]) -> int:
@@ -274,165 +230,53 @@ def validate_strategy_anchors(
     return errs
 
 
-def validate_convergence(
-    options: Sequence[Any],
-    state: ConvergenceState,
-) -> list[str]:
-    """按 slack 判定三个选项是否满足收敛要求。
+def validate_option_intents(options: Sequence[Any]) -> list[str]:
+    """选前三案的结构校验：只查「三条路是不是真的不同」。
 
-    - `free`：不检查（余量充足，探索是合理的）；
-    - `advance`：至少一个方案推进一个剩余锚点；
-    - `converge`：每个方案都必须落地至少一个剩余锚点。
-    """
-    errs: list[str] = []
-    if state.mode == "free" or not state.remaining_anchor_ids:
-        return errs
+    选前不再有 state_deltas、代价 id、锚点推进——那些都在选定之后才推演。
+    所以这里只查三件事：
+    * 三条路的 `action_intent` 不能同义（同一句话换三种说法等于只有一条路）；
+    * `strategy_type` 不能撞车；
+    * 每条路都必须说得出「打算干什么」，空意图的选项作者点不出意义。
 
-    remaining = set(state.remaining_anchor_ids)
-    fulfilments = [_fulfilled_of(opt) & remaining for opt in options]
-
-    if state.mode == "advance":
-        if not any(fulfilments):
-            errs.append(
-                "余量只剩 1 场，但三个方案都没有推进任何剩余锚点"
-                f"（{'、'.join(state.remaining_anchor_ids)}）。"
-                "至少有一个方案必须在本场落地其中一个，否则本章收不住。"
-            )
-        return errs
-
-    for opt, hit in zip(options, fulfilments):
-        if not hit:
-            errs.append(
-                f"选项 {getattr(opt, 'option_id', '?')} 是本章最后一场却没有落地任何剩余锚点"
-                f"（{'、'.join(state.remaining_anchor_ids)}）。"
-                "最后一场必须至少完成一个锚点，并以本章钩子收尾。"
-            )
-    return errs
-
-
-def validate_option_divergence(
-    options: Sequence[Any], *, cost_ids: Sequence[str] | None = None
-) -> list[str]:
-    """三案必须在「推进哪个锚点 / 付什么代价 / 动了哪些状态」上真的不同。
-
-    这是"同构选项"的结构判定：只改标题和形容词的三个方案，这三元组会完全相同。
-    允许 `divergence.fulfills` 为空——有些方案本场就是不推进锚点（比如纯铺垫），
-    但那时它必须靠代价与状态增量区分开。
-
-    `cost_ids` 是本回合**真正可选**的代价 id。传了它，打回理由才说得出人话：
-    牌池只剩两张时，「让每个方案取一个不同的代价 id」是做不到的，模型照着改
-    只会原地打转——2026-11-27 第 3 回合连续 422 就是这么来的。不传（没有 L2
-    压力包）时按老规矩办，只提示"引用可用的 id"。
+    同义判定用字符二元组（Jaccard ≥ 0.8）：比"完全相同"宽一点，能抓到
+    "亮出编号硬顶规程" vs "亮出编号顶回去"这种改写，又不会误杀真正不同的路。
     """
     errs: list[str] = []
     if len(options) < 2:
         return errs
-    usable = sorted({str(i) for i in (cost_ids or []) if str(i).strip()})
-    signatures = [(getattr(o, "option_id", "?"), _option_signature(o)) for o in options]
-    for i in range(len(signatures)):
-        for j in range(i + 1, len(signatures)):
-            id_a, sig_a = signatures[i]
-            id_b, sig_b = signatures[j]
-            if sig_a != sig_b:
+
+    def _bigrams(text: str) -> set[str]:
+        clean = "".join(ch for ch in (text or "") if not ch.isspace())
+        return {clean[i : i + 2] for i in range(len(clean) - 1)}
+
+    seen_types: dict[str, str] = {}
+    for opt in options:
+        oid = str(getattr(opt, "option_id", "?"))
+        intent = str(getattr(opt, "action_intent", "") or "").strip()
+        if len(intent) < 8:
+            errs.append(f"选项 {oid} 的 action_intent 太短或为空：作者看不出这条路要干什么")
+        stype = str(getattr(opt, "strategy_type", "") or "")
+        if stype and stype in seen_types:
+            errs.append(
+                f"选项 {oid} 与 {seen_types[stype]} 的 strategy_type 都是「{stype}」，三条路必须各有各的走法"
+            )
+        elif stype:
+            seen_types[stype] = oid
+
+    for i in range(len(options)):
+        for j in range(i + 1, len(options)):
+            a = _bigrams(str(getattr(options[i], "action_intent", "") or ""))
+            b = _bigrams(str(getattr(options[j], "action_intent", "") or ""))
+            if not a or not b:
                 continue
-            # 三元组**全等**才判同构（任何一维不同就算区分开了）。所以这里必然
-            # 三维都撞车，消息里直接列全，重点在补一句"代价到底错在哪"。
-            message = (
-                f"{id_a}/{id_b} 在「推进的锚点 / 代价类型 / 状态增量」上完全相同，"
-                "构成同构选项：作者选哪个都一样"
-            )
-            message += _cost_collision_hint(sig_a[1], usable, len(options))
-            errs.append(message)
+            same = len(a & b) / len(a | b)
+            if same >= 0.8:
+                errs.append(
+                    f"选项 {getattr(options[i], 'option_id', '?')} 与 "
+                    f"{getattr(options[j], 'option_id', '?')} 的 action_intent 是同一件事的两种说法"
+                )
     return errs
-
-
-def _cost_collision_hint(cost: str, usable: Sequence[str] = (), option_count: int = 3) -> str:
-    """代价这一维撞了时，告诉模型它到底错在哪一步、以及还能怎么改。
-
-    三种情况，三种说法：
-    - 没写 `cost_id`（只有描述性文本）→ 引擎看到的是同一个 reversible，白写；
-    - 撞了 id 且牌够用 → 换一张牌；
-    - 撞了 id 但牌不够用 → 换牌这条路是死的，必须换锚点或状态增量。
-      不区分第三种，模型会一直照着"取不同 id"改，改不出来就再撞，最后 422。
-    """
-    if cost == "reversible":
-        return (
-            "。注意：这两个方案都没有写 `cost_paid.cost_id`（只有描述性的 cost 文本），"
-            "引擎无法把它们算成「付了不同的代价」——请引用本章可用的代价 id，且各不相同"
-        )
-    if cost.startswith("id:"):
-        cid = cost[3:]
-        if usable and len(usable) < option_count:
-            return (
-                f"。注意：两个方案都填了 `cost_paid.cost_id = {cid}`，但本回合只有 "
-                f"{len(usable)} 张牌可选（{'、'.join(usable)}），{option_count} 个方案本来就不可能"
-                "各用一张——**别再改代价 id 了**，请改「推进的锚点」或「状态增量」："
-                "让这一案动到别人没动的人、物或关系（谁失去什么、哪条线往前走）"
-            )
-        return (
-            f"。注意：两个方案都填了 `cost_paid.cost_id = {cid}`——引擎按 id 判"
-            "「付的是不是同一个代价」，同一个 id 就是同一张牌打了三遍。"
-            "请让每个方案取一个不同的代价 id"
-        )
-    return ""
-
-
-def _fulfilled_of(option: Any) -> set[str]:
-    div = getattr(option, "divergence", None)
-    ids: set[str] = set()
-    if div is not None:
-        ids.update(str(x) for x in (getattr(div, "fulfills", None) or []))
-    deltas = getattr(option, "state_deltas", None)
-    if deltas is not None:
-        ids.update(str(x) for x in (getattr(deltas, "fulfills_waypoint_ids", None) or []))
-    return ids
-
-
-def _delta_signature(deltas: Any) -> tuple[str, ...]:
-    """状态增量的指纹：**动了什么**，不只是"动了哪一类"。
-
-    以前只记种类（`know` / `inv:gain`）：三个方案各自让主角知道了不同的事，
-    在引擎眼里全是 `know`，一律判同构。终章回合三个方案必须落同一批锚点、
-    代价牌又只剩两张，"种类"这一维就再也救不了场——所以具体到"知道了什么 /
-    拿到了什么 / 和谁的关系变了"。
-
-    情绪与位置这类微调仍只记"变过"不记"变成什么"：否则「紧张」和「愤怒」
-    会被当成两种不同的位移，而这恰恰是"只换形容词"的典型。
-    """
-    if deltas is None:
-        return ()
-    keys: set[str] = set()
-    for cu in getattr(deltas, "character_updates", None) or []:
-        status = getattr(cu, "status", None)
-        who = str(getattr(cu, "character_id", "") or "")
-        keys.add(f"char:{who}:{status}" if status else f"char:{who}:emotion")
-    for ru in getattr(deltas, "relationship_updates", None) or []:
-        pair = "-".join(sorted(str(x) for x in (getattr(ru, "character_ids", None) or [])))
-        keys.add(f"rel:{pair}")
-    for io in getattr(deltas, "inventory_ops", None) or []:
-        keys.add(f"inv:{getattr(io, 'action', '?')}:{getattr(io, 'item_name', '')}")
-    for kg in getattr(deltas, "knowledge_gains", None) or []:
-        keys.add(f"know:{getattr(kg, 'fact_key', '') or getattr(kg, 'fact', '')}")
-    for tp in getattr(deltas, "thread_progress_updates", None) or []:
-        keys.add(f"thread:{getattr(tp, 'thread_id', '')}")
-    for fo in getattr(deltas, "foreshadow_ops", None) or []:
-        keys.add(f"fore:{getattr(fo, 'action', '?')}:{getattr(fo, 'foreshadow_id', '')}")
-    for guard in getattr(deltas, "unlocks_guard_ids", None) or []:
-        keys.add(f"guard:{guard}")
-    return tuple(sorted(keys))
-
-
-def _option_signature(option: Any) -> tuple[Any, ...]:
-    target = tuple(sorted(_fulfilled_of(option))) or ("<none>",)
-    paid = getattr(option, "cost_paid", None)
-    cost_id = str(getattr(paid, "cost_id", "") or "").strip() if paid else ""
-    if cost_id:
-        cost = f"id:{cost_id}"
-    elif paid is not None and getattr(paid, "irreversible", False):
-        cost = "irreversible"
-    else:
-        cost = "reversible"
-    return (target, cost, _delta_signature(getattr(option, "state_deltas", None)))
 
 
 # ---------------------------------------------------------------------------
@@ -448,6 +292,7 @@ def build_strategy_block(
     fulfilled_ids: set[str] | None = None,
     exit_state: Any = None,
     at_last_scene: bool = False,
+    honor_slot_plan: bool = True,
 ) -> str:
     """给场景导演看的「本章策略」段。
 
@@ -457,6 +302,11 @@ def build_strategy_block(
     v4.0 起"本场是不是最后一场"不再由余量决定：余量用尽只意味着"这一场必须往收束上走"，
     真正的收尾由 `exit_state`（字数窗口 + 钩子就绪）判定。两个口径分开写进提示词，
     否则模型会在第 3 场就把整章讲完，或者在第 6 场还在开新坑。
+
+    `honor_slot_plan=False`（策略层关闭时的默认路径）：不再写"本场功能位"。
+    没人亲手选过策略，那张 1→2→3→4→5 的功能位表就是一条自己给自己发的轨道——
+    日志 d31e9d9b 里正是它把刚砍掉的"死路标"又装了回去。此时只保留场次软预算、
+    锚点窗口与收尾判定，先碰哪个要素交给作者这一回合的选择。
     """
     done = {str(x) for x in (fulfilled_ids or set())}
     states = anchor_states(anchors, used_scenes=state.used_scenes, fulfilled_ids=done)
@@ -476,7 +326,7 @@ def build_strategy_block(
         f"- 核心冲突：{strategy.central_conflict}",
         f"- 场景进度：第 {state.next_scene} / {state.scene_budget} 场（软预算）",
     ]
-    if state.slot_kind:
+    if state.slot_kind and honor_slot_plan:
         lines.append(
             f"- 本场功能位：{state.slot_kind} —— "
             f"{state.slot_function or SLOT_LABELS.get(state.slot_kind, '')}"
@@ -529,11 +379,18 @@ def build_strategy_block(
     if strategy.tone:
         lines.append(f"- 基调：{strategy.tone}")
 
-    lines.append(
-        "- 使用约束：三个方案都必须落在「本场功能位」上，不要越位演后面场次的功能；"
-        "窗口已过的锚点不要再试图补演（补演会让本章变成流水账），"
-        "需要时改用它的替代锚点，或把未落地的锚点转成章末压力。"
-    )
+    if honor_slot_plan:
+        lines.append(
+            "- 使用约束：三个方案都必须落在「本场功能位」上，不要越位演后面场次的功能；"
+            "窗口已过的锚点不要再试图补演（补演会让本章变成流水账），"
+            "需要时改用它的替代锚点，或把未落地的锚点转成章末压力。"
+        )
+    else:
+        lines.append(
+            "- 使用约束：没有「第几场该做什么」的轨道——三个方案各自踩不同的局面要素即可；"
+            "越靠后的场次越该往收束上走，但先碰哪个要素、要不要现在就用掉出口，由这一回合的选择决定。"
+            "窗口已过的锚点不要再补演，需要时改用替代锚点，或把它转成章末压力。"
+        )
     return "\n".join(lines)
 
 
@@ -550,7 +407,8 @@ def build_strategy_user_prompt(
     previous_summaries: Sequence[str] = (),
 ) -> str:
     cb = blueprint.model_dump() if isinstance(blueprint, ChapterBlueprint) else dict(blueprint or {})
-    exit_hook = cb.get("exit_hook") or {}
+    guardrails = cb.get("commercial_guardrails") or {}
+    exit_hook = guardrails.get("hook_requirement") or (cb.get("exit_hook") or {}).get("hook_target") or ""
     parts: list[str] = []
     if arc_block:
         parts.append(arc_block)
@@ -563,15 +421,13 @@ def build_strategy_user_prompt(
 - 既有冲突与压力：{cb.get("active_conflict_and_pressure") or ""}
 - 章型：{cb.get("chapter_type") or "mixed"}（决定对白与动作的配比）
 - 目标字数：{cb.get("target_word_count") or 2500}
-- 章末钩子（蓝图给定）：{render_inline(exit_hook)}
+- 章末钩子性质标准（蓝图给定）：{render_inline(exit_hook)}
 - 场景数区间：{budget_low}~{budget_high} 场"""
     )
     parts.append("")
-    parts.append("## 锚点池（只能引用这些 id，不能新增）")
+    parts.append("## 桌上的局面要素（锚点池：只能引用这些 id；碰不碰、先碰哪个由策略决定）")
     for a in anchors:
-        parts.append(
-            f"- {a.anchor_id}：{a.label}（窗口 第{a.window[0]}~{a.window[1]}场）"
-        )
+        parts.append(f"- {a.anchor_id}：{a.label}")
     if previous_summaries:
         parts.append("")
         parts.append("## 前几章已发生的事（必须继承，不得与之矛盾）")

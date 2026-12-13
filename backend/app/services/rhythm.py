@@ -122,10 +122,13 @@ def option_text(option: Any) -> str:
 
     parts = [
         _flat(option.get("title")),
+        # 选前只剩一句意图与赌注；`turn_beat_outline` / `cost_paid` 是重排前的
+        # 旧形状，留着兜底（旧快照与旧选项还在被读）。
+        _flat(option.get("action_intent")),
+        _flat(option.get("stakes_and_risk")),
         _flat(option.get("turn_beat_outline")),
         _flat(option.get("risk_or_cost")),
         _flat(option.get("cost_paid")),
-        _flat(option.get("divergence")),
     ]
     return " ".join(part for part in parts if part)
 

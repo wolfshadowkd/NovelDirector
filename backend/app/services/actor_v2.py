@@ -54,8 +54,23 @@ async def run_actor_preview_v2(
     opt_dict = target_opt if isinstance(target_opt, dict) else target_opt.model_dump()
     title = opt_dict.get("title", "")
     location = opt_dict.get("scene_location", "现场")
-    dramatic_intent = opt_dict.get("dramatic_intent", {})
-    turn_outline = opt_dict.get("turn_beat_outline", [])
+    # 选前选项只剩意图：微试演本来就只演"这个人会怎么动、怎么说"，
+    # 不需要结算里的 beat（那还没发生）。旧形状的三个键留作兜底。
+    notes = opt_dict.get("director_notes") or {}
+    legacy_intent = opt_dict.get("dramatic_intent") or {}
+    intent_line = str(
+        opt_dict.get("action_intent")
+        or (opt_dict.get("turn_beat_outline") or [""])[0]
+        or ""
+    )
+    stakes = str(opt_dict.get("stakes_and_risk") or opt_dict.get("risk_or_cost") or "")
+    gap = str(notes.get("information_gap") or legacy_intent.get("information_gap") or "")
+    tone = str(
+        notes.get("tone_hint")
+        or legacy_intent.get("emotional_shift")
+        or legacy_intent.get("dialogue_subtext")
+        or ""
+    )
     opt_id = opt_dict.get("option_id", "A")
 
     if characters is None:
@@ -80,15 +95,13 @@ async def run_actor_preview_v2(
     user_prompt = f"""## 场景情境
 - 发生地点：{location}
 - 方案标题：{title}
-- 核心戏剧冲突：{dramatic_intent.get('dramatic_goal', '')}
-- 情绪变化：{dramatic_intent.get('emotional_shift', '')}
-- 潜台词要求：{dramatic_intent.get('dialogue_subtext', '')}
+- 这条路打算干什么：{intent_line}
+- 机会与风险：{stakes}
+- 语气与潜台词方向：{tone}
+- 人物之间的认知差：{gap}
 
 ## 出场人物档案
 {chr(10).join(char_profiles)}
-
-## 场景核心动作线
-{chr(10).join(f"{i+1}. {b}" for i, b in enumerate(turn_outline))}
 
 请试演本场戏中最具代表性的 80~150 字动作与机锋对白切片："""
 

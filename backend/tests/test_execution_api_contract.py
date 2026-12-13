@@ -110,3 +110,104 @@ def test_execution_view_exposes_beats_and_state_version():
     assert "refine_result" in fields
     statuses = ChapterExecutionContextView.model_fields["status"].annotation
     assert "needs_human" in str(statuses)
+
+
+def test_options_sent_to_the_browser_have_no_director_notes():
+    """`director_notes` 是写给写手的，不能随响应发给作者。
+
+    前端不渲染只是"看不见"，字段仍在 JSON 里，打开 devtools 就剧透了这一拍的
+    认知差。所以视界用 `DirectorOptionView`：字段保留但序列化时剔除。
+    """
+    from app.schemas.execution_v3 import DirectorOptionView
+
+    payload = {
+        "option_id": "A",
+        "strategy_type": "advance_main",
+        "title": "摸黑找罐子",
+        "scene_location": "灶房",
+        "action_intent": "先摸黑摸索一圈，找到空罐",
+        "stakes_and_risk": "被顾言看见窘态",
+        "director_notes": {"information_gap": "她不知道罐子被换过", "tone_hint": "紧绷"},
+    }
+    dumped = DirectorOptionView.model_validate(payload).model_dump(mode="json")
+    assert "director_notes" not in dumped
+    # 写手要用的那份仍然完整（它走的是 DirectorOptionV3，不经视界）
+    from app.schemas.execution_v3 import DirectorOptionV3
+
+    assert DirectorOptionV3.model_validate(payload).director_notes.tone_hint == "紧绷"
+    # 视界真的换成了这个子类，而不是只在测试里建了个模型
+    from typing import get_args
+
+    ann = ChapterExecutionContextView.model_fields["current_options"].annotation
+    assert get_args(ann)[0] is DirectorOptionView
+
+
+def test_view_accepts_option_instances_not_just_dicts():
+    """视界是拿 `DirectorOptionV3` **实例**构造的，子类必须接得住。
+
+    真实事故（2026-12-12）：`current_options` 改成 `DirectorOptionView` 之后，
+    pydantic 只在"输入是同一个类"时直接放行，父类实例交给子类校验被判成
+    `model_type` 错误——整页 500，作者只看到「加载推演上下文失败」。
+    """
+    from app.schemas.execution_v3 import DirectorOptionV3, DirectorOptionView
+
+    opt = DirectorOptionV3(
+        option_id="A",
+        strategy_type="advance_main",
+        title="摸黑找罐子",
+        scene_location="灶房",
+        action_intent="先摸黑摸索一圈",
+        stakes_and_risk="被看见窘态",
+        director_notes={"information_gap": "她不知道罐子被换过", "tone_hint": "紧绷"},
+    )
+    view = DirectorOptionView.model_validate(opt)
+    assert view.action_intent == "先摸黑摸索一圈"
+    assert "director_notes" not in view.model_dump(mode="json")
+
+
+def test_legacy_options_still_render_after_the_split():
+    """旧断点里的选项只有 `turn_beat_outline` / `risk_or_cost`。
+
+    升级后重新打开那一章，不能因为字段改名就把三条路显示成空白——父类的
+    `_coerce_legacy_option` 会把旧字段投影成轻意图，视界子类必须继承它。
+    """
+    from app.schemas.execution_v3 import DirectorOptionView
+
+    legacy = {
+        "option_id": "B",
+        "strategy_type": "reversal",
+        "title": "把罐子摔在地上",
+        "scene_location": "灶房",
+        "turn_beat_outline": ["抓起罐子掂了掂", "当着顾言的面摔下去"],
+        "risk_or_cost": "彻底撕破脸",
+    }
+    opt = DirectorOptionView.model_validate(legacy)
+    assert opt.action_intent == "抓起罐子掂了掂"
+    assert opt.stakes_and_risk == "彻底撕破脸"
+
+
+def test_execution_view_carries_character_display_names():
+    """视界必须带「角色 id → 名字」。
+
+    结算回执的 `character_reconciliations[].character_id`、物资变化的
+    `owner_character_id`、认知获取的 `character_id` 都是结构层主键
+    （`char_mengliu`），而 Bible 不在前端手上——没有这张表，界面只能显示主键。
+    """
+    from app.services.chapter_execution import _character_names
+
+    class _Char:
+        character_id = "char_mengliu"
+        name = "孟骝"
+        baseline_goal = "搜出能交差的东西"
+
+    names = _character_names({"bible": {"characters": [_Char()]}})
+    assert names == {"char_mengliu": "孟骝"}
+    assert "character_names" in ChapterExecutionContextView.model_fields
+
+    # 没名字的角色不进表：前端原样显示 id，不编名字
+    class _Nameless:
+        character_id = "char_x"
+        name = ""
+        baseline_goal = ""
+
+    assert _character_names({"bible": {"characters": [_Nameless()]}}) == {}

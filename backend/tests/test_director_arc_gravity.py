@@ -114,11 +114,9 @@ class TestResolveActiveArc:
 class TestArcGravityBlock:
     def test_block_carries_the_situation_anchors(self):
         block = build_arc_gravity_block(ARC_01)
-        assert "arc_01" in block
+        assert ARC_01["arc_name"] in block
         assert ARC_01["arc_goal"] in block
         assert ARC_01["central_tension"] in block
-        assert ARC_01["exit_state_shift"] in block
-        assert ARC_01["entry_leverage"][0] in block
         assert ARC_01["exit_conditions"][0] in block
 
     def test_block_has_no_chapter_numbers(self):
@@ -127,19 +125,27 @@ class TestArcGravityBlock:
         assert "第 1 卷" not in block
         assert "1-3" not in block
 
-    def test_block_states_the_no_drift_constraint(self):
-        block = build_arc_gravity_block(ARC_01)
-        assert "不得另起与「核心张力」无关的新主线" in block
+    def test_no_drift_constraint_lives_in_the_system_prompt(self):
+        """"不得另起无关主线"是**每条路的共同前提**，所以放在系统提示词里。
+
+        以前写在引力块里，只在给了架构的章节才生效；没给架构的书就完全没有
+        这条约束，模型可以随手开新线。
+        """
+        from app.services.director_v3 import DIRECTOR_SYSTEM_PROMPT
+
+        assert "不得引入与核心张力无关的新主线" in DIRECTOR_SYSTEM_PROMPT
+        # 块里仍然要保留"不得提前兑现"这条——它跟具体兄弟幕绑定
+        block = build_arc_gravity_block(ARC_01, sibling_arcs=[ARC_02])
         assert "不得提前兑现" in block
 
-    def test_block_tells_the_user_owns_the_how(self):
+    def test_block_states_the_goal_is_not_a_plot(self):
+        """块给的是方向，不是情节安排——这句要留在块里，否则模型会照着幕名写戏。"""
         block = build_arc_gravity_block(ARC_01)
-        assert "怎么用由作者决定" in block
-        assert "不要假定某一条解法是对的" in block
+        assert "方向，不是情节安排" in block
 
-    def test_siblings_are_counted(self):
+    def test_siblings_are_listed_as_do_not_preempt(self):
         block = build_arc_gravity_block(ARC_01, sibling_arcs=[ARC_02])
-        assert "后面还有 1 档升级方向" in block
+        assert ARC_02["arc_name"] in block
 
     def test_empty_arc_renders_nothing(self):
         assert build_arc_gravity_block(None) == ""

@@ -26,9 +26,9 @@ import pytest
 
 from app.schemas.arc_blueprint import (
     ChapterBlueprint,
-    ChapterWaypoint,
     ExitHookSpec,
     GravityPull,
+    SceneAffordance,
 )
 from app.services.chapter_execution import (
     _EXECUTION_STATE_CACHE,
@@ -49,14 +49,10 @@ def blueprint() -> ChapterBlueprint:
         target_word_count=2500,
         estimated_turns=3,
         involved_character_ids=["char_mc"],
-        waypoints=[
-            ChapterWaypoint(
-                waypoint_id="wp_1_1", order=1, objective="站台顶棚砸落，林澈抓住护栏避开落石"
-            ),
-            ChapterWaypoint(
-                waypoint_id="wp_1_2", order=2, objective="林澈为救同伴丢下背包，肩头被钢筋划开"
-            ),
-        ],
+        scene_affordances=[
+SceneAffordance(affordance_id="wp_1_1", label="站台顶棚砸落，林澈抓住护栏避开落石"),
+SceneAffordance(affordance_id="wp_1_2", label="林澈为救同伴丢下背包，肩头被钢筋划开"),
+],
         gravity_pull=GravityPull(advance_thread_ids=["thread_01"]),
         director_freedom_space="落石的具体形态与逃生路线的选择",
         exit_hook=ExitHookSpec(hook_type="cliffhanger", hook_target="应急灯只剩 40 分钟"),
@@ -86,7 +82,7 @@ def seeded_context(blueprint):
         "estimated_turns": 3,
         "target_word_count": 2500,
         "current_chars": 0,
-        "pending_waypoints": [w.model_dump(mode="json") for w in blueprint.waypoints],
+        "pending_waypoints": [w.model_dump(mode="json") for w in blueprint.scene_affordances],
         "completed_waypoints": [],
         "freedom_space": blueprint.director_freedom_space,
         "exit_hook": blueprint.exit_hook.model_dump(mode="json"),
@@ -103,13 +99,24 @@ def seeded_context(blueprint):
 
 
 def _patched_engine(render_prose: str):
-    """把渲染和状态引擎都换成桩，只留存盘时序这条真实路径。
+    """把渲染、结算与状态引擎都换成桩，只留存盘时序这条真实路径。
 
     强制关掉摘要先行：这些用例锁的是「正文写完先落断点」的时序，
     走旧的逐回合渲染路径。摘要先行由 tests/test_scene_summary_first.py 覆盖。
+
+    选后结算（`resolve_turn_v3`）也必须打桩：它是一次模型调用，而且要吃
+    真实的 RuntimeState——这里的状态引擎整体是 MagicMock，喂进去只会一路
+    递归取值。本测试不关心它推演出什么，只关心什么时候落库。
     """
+    from app.schemas.execution_v3 import DraftDeltasV3, TurnResolutionV3
+
     render_res = SimpleNamespace(
         prose=render_prose, word_count=len(render_prose), timeline_event_summary=""
+    )
+    resolution = TurnResolutionV3(
+        outcome="partial_success",
+        scene_beats=["林澈扑到闸门前", "他把手伸进缝隙去够插销"],
+        draft_deltas=DraftDeltasV3(timeline_event_summary="林澈够到了插销"),
     )
     return (
         patch("app.services.chapter_execution.settings.chapter_summary_first", False),
@@ -122,6 +129,7 @@ def _patched_engine(render_prose: str):
             "app.services.chapter_execution.apply_state_deltas_v3",
             side_effect=lambda state, *a, **kw: state,
         ),
+        patch("app.services.chapter_execution.resolve_turn_v3", AsyncMock(return_value=resolution)),
     )
 
 
@@ -143,7 +151,7 @@ async def test_turn_is_persisted_before_next_options_are_generated(seeded_contex
     async def boom(*args, **kwargs):
         raise RuntimeError("下一轮选项生成失败：模型超时")
 
-    mode_patch, render_patch, pressure_patch, deltas_patch = _patched_engine(
+    mode_patch, render_patch, pressure_patch, deltas_patch, resolve_patch = _patched_engine(
         "林澈扑到闸门前，铁屑落进领口，他把手伸进缝隙去够插销。"
     )
 
@@ -152,6 +160,7 @@ async def test_turn_is_persisted_before_next_options_are_generated(seeded_contex
         render_patch,
         pressure_patch,
         deltas_patch,
+        resolve_patch,
         patch("app.services.chapter_execution._persist_checkpoint", fake_persist),
         patch("app.services.chapter_execution.generate_director_turn_options", boom),
         pytest.raises(RuntimeError, match="模型超时"),
@@ -187,7 +196,7 @@ async def test_options_are_persisted_after_they_are_generated(seeded_context, bl
     async def stop_after_persist(*args, **kwargs):
         raise RuntimeError("stop-after-persist")
 
-    mode_patch, render_patch, pressure_patch, deltas_patch = _patched_engine(
+    mode_patch, render_patch, pressure_patch, deltas_patch, resolve_patch = _patched_engine(
         "林澈扑到闸门前，铁屑落进领口。"
     )
 
@@ -196,6 +205,7 @@ async def test_options_are_persisted_after_they_are_generated(seeded_context, bl
         render_patch,
         pressure_patch,
         deltas_patch,
+        resolve_patch,
         patch("app.services.chapter_execution._persist_checkpoint", fake_persist),
         patch("app.services.chapter_execution.generate_director_turn_options", fake_options),
         patch(

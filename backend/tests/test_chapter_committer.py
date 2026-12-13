@@ -1,9 +1,8 @@
 """Unit tests for ChapterStateCommitter and Post-Chapter Commit & Rollover."""
 
 
-from app.schemas.arc_blueprint import ChapterBlueprint, ChapterWaypoint, ExitHookSpec, GravityPull
+from app.schemas.arc_blueprint import ChapterBlueprint, ExitHookSpec, GravityPull, SceneAffordance
 from app.schemas.runtime_state import (
-    ChapterEditorialContext,
     ChapterReconciliationOutput,
     CharReconciliation,
     CharacterKnowledgeState,
@@ -72,36 +71,9 @@ def _sample_working_state() -> RuntimeStateV2:
         ),
         narrative_tracker=NarrativeTracker(
             current_chapter_waypoints=[
-                MustHappenCheckItem(requirement_id="wp_1_1", description="搜寻应急发电机", fulfilled=True),
-                MustHappenCheckItem(requirement_id="wp_1_2", description="击退潜入尸怪", fulfilled=False),
-                MustHappenCheckItem(requirement_id="wp_1_3", description="发现地下防空洞暗门", fulfilled=False),
-            ]
+                MustHappenCheckItem(requirement_id="af_1", description="核实老电工身份", fulfilled=False),
+            ],
         ),
-        editorial_context=ChapterEditorialContext(
-            last_beat_ending_state="林越握紧撬棍",
-            recent_phrase_frequency={"惊疑": 5, "倒吸凉气": 3},
-            banned_repetitions_next_beat=["惊疑", "倒吸凉气"],
-        ),
-    )
-
-
-def _sample_reconciliation() -> ChapterReconciliationOutput:
-    return ChapterReconciliationOutput(
-        confirmed_final_location_name="钟楼地下备用防空洞",
-        character_reconciliations=[
-            CharReconciliation(
-                character_id="c_protagonist",
-                actual_end_status="alive",
-                actual_physical_condition="右小腿轻微划伤但已包扎",
-                actual_emotional_state="决然坚定",
-            ),
-            CharReconciliation(
-                character_id="c_friend",
-                actual_end_status="alive",
-                actual_physical_condition="体力透支",
-                actual_emotional_state="心有余悸但燃起希望",
-            ),
-        ],
         emergent_inventory_changes=[
             EmergentInventoryChange(
                 action="gain",
@@ -147,16 +119,61 @@ def _sample_next_blueprint() -> ChapterBlueprint:
         active_conflict_and_pressure="老电工举枪戒备与外部丧尸拍门的双重致命紧迫感",
         target_word_count=2800,
         estimated_turns=3,
-        waypoints=[
-            ChapterWaypoint(waypoint_id="wp_2_1", order=1, objective="核实老电工身份与防空洞电力配电箱状态"),
-            ChapterWaypoint(waypoint_id="wp_2_2", order=2, objective="启动主发电机时遭遇外部声响警告与变异威胁"),
-        ],
+        scene_affordances=[
+SceneAffordance(affordance_id="wp_2_1", label="核实老电工身份与防空洞电力配电箱状态"),
+SceneAffordance(affordance_id="wp_2_2", label="启动主发电机时遭遇外部声响警告与变异威胁"),
+],
         gravity_pull=GravityPull(
-            primary_conflict="资源有限与陌生幸存者的戒备博弈",
-            urgency_clock="发电机启动噪音可能引来变异体",
+            advance_thread_ids=["t1"],
+            tone_anchor="资源有限与陌生幸存者的戒备博弈",
         ),
         director_freedom_space="作者可自由决定与老周的交锋话术及是否分享军用铁铲",
-        exit_hook=ExitHookSpec(hook_type="cliffhanger", hook_target="配电箱背后浮现鲜血涂抹的求救坐标"),
+        exit_hook=ExitHookSpec(hook_type="cliffhanger"),
+    )
+
+
+def _sample_reconciliation() -> ChapterReconciliationOutput:
+    return ChapterReconciliationOutput(
+        confirmed_final_location_name="钟楼地下备用防空洞",
+        character_reconciliations=[
+            CharReconciliation(
+                character_id="c_protagonist",
+                actual_end_status="alive",
+                actual_physical_condition="右小腿轻微划伤但已包扎",
+                actual_emotional_state="决然坚定",
+            )
+        ],
+        emergent_inventory_changes=[
+            EmergentInventoryChange(
+                action="gain",
+                owner_character_id="c_protagonist",
+                item_name="生锈军用铁铲",
+                persistence="standard",
+            ),
+            EmergentInventoryChange(
+                action="use",
+                owner_character_id="c_protagonist",
+                item_name="旧式左轮",
+                persistence="standard",
+            ),
+        ],
+        emergent_knowledge_gains=[
+            EmergentKnowledgeGain(
+                character_id="c_protagonist",
+                fact_key="k_underground_generator",
+                fact="防空洞里还有一台主发电机",
+                persistence="standard",
+            )
+        ],
+        emergent_named_entities=[
+            EmergentNamedEntity(
+                entity_type="character",
+                name="老周",
+                brief_description="守着防空洞电力配电箱的老电工",
+            )
+        ],
+        chapter_ending_physical_anchor="防空洞厚重钢门在身后轰然闭合",
+        chapter_canon_summary="第1章中林越与陈默在废弃钟楼里拿到了军用铁铲。",
     )
 
 
@@ -201,7 +218,7 @@ def test_commit_chapter_and_rollover():
     for wp in committed.narrative_tracker.current_chapter_waypoints:
         # 注意：rollover 之后装入的是下一章的 waypoints，初始 fulfilled 应为 False
         assert wp.fulfilled is False
-        assert wp.requirement_id.startswith("wp_2_")
+        assert wp.requirement_id.startswith("wp_2_")  # 夹具里沿用旧的语义 id
 
     # 7. Rollover 跨章状态检查
     assert committed.chapter_no == 2
@@ -229,13 +246,13 @@ def test_fallback_reconciliation():
         active_conflict_and_pressure="环境黑暗且随时可能有敌人入侵",
         target_word_count=2500,
         estimated_turns=3,
-        waypoints=[
-            ChapterWaypoint(waypoint_id="wp_1_1", order=1, objective="初始探索并排除周边即时物理危险"),
-            ChapterWaypoint(waypoint_id="wp_1_2", order=2, objective="搜寻有用工具并发现暗道关键线索"),
-        ],
-        gravity_pull=GravityPull(primary_conflict="潜伏危险与生存本能", urgency_clock="有限的照明时间"),
+        scene_affordances=[
+SceneAffordance(affordance_id="wp_1_1", label="初始探索并排除周边即时物理危险"),
+SceneAffordance(affordance_id="wp_1_2", label="搜寻有用工具并发现暗道关键线索"),
+],
+        gravity_pull=GravityPull(advance_thread_ids=["t1"], tone_anchor="潜伏危险与生存本能"),
         director_freedom_space="空间自由探索",
-        exit_hook=ExitHookSpec(hook_type="cliffhanger", hook_target="深处传来诡异的低语声"),
+        exit_hook=ExitHookSpec(hook_type="cliffhanger"),
     )
     fallback = _fallback_reconciliation(
         chapter_no=1,

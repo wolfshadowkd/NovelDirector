@@ -150,6 +150,21 @@ async def test_wave_schema_accepts_creation_blocks_for_every_wave():
             assert field in schema["required"], f"{wave} 的 {field} 没有被要求输出"
 
 
+def test_only_wave1_may_create_entities():
+    """结构层扩写不再造人物 / 地点 / 势力 / 道具。
+
+    开局状态（Genesis / 开局包）已经把"书里现在有谁、在哪、手里有什么"定下来了。
+    扩写再造一批只会让 Bible 里多出这一章根本用不到的人——实测一个三章的书：
+    wave2b 造了 3 个地点 + 2 件道具 + 1 个势力，这一章一个都没碰到，Bible 却从
+    3 个地点变成 6 个，界面上的"已补"也跟着提前推满。
+
+    真正需要新实体时走正文里的即兴命名 + 定稿回流（`emergent_named_entities`），
+    那条路上的实体是**用过**的，不是猜的。
+    """
+    assert set(bp.WAVE_CREATION_BLOCKS) == {"wave1"}
+    assert set(bp.WAVE_CREATION_BLOCKS["wave1"]) == {"new_rules", "new_power_systems"}
+
+
 def test_new_entity_order_respects_references():
     """规则先于体系、人物先于关系、地点先于势力：被引用者先写。"""
     order = bp._NEW_ENTITY_ORDER

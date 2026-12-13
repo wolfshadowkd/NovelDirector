@@ -240,9 +240,9 @@ class TestFinalizeWritesChapterStatus:
     async def test_reconcile_marks_chapter_finalized(self):
         from app.schemas.arc_blueprint import (
             ChapterBlueprint,
-            ChapterWaypoint,
             ExitHookSpec,
             GravityPull,
+            SceneAffordance,
         )
 
         blueprint = ChapterBlueprint(
@@ -254,9 +254,9 @@ class TestFinalizeWritesChapterStatus:
             target_word_count=2500,
             estimated_turns=2,
             involved_character_ids=["c1"],
-            waypoints=[
-                ChapterWaypoint(waypoint_id="wp1", order=1, objective="避开落石冲进通道"),
-                ChapterWaypoint(waypoint_id="wp2", order=2, objective="用怀表换一次逃生窗口"),
+            scene_affordances=[
+                SceneAffordance(affordance_id="af_corridor", label="避开落石冲进通道"),
+                SceneAffordance(affordance_id="af_trade", label="用怀表换一次逃生窗口"),
             ],
             gravity_pull=GravityPull(advance_thread_ids=[]),
             director_freedom_space="落石形态",

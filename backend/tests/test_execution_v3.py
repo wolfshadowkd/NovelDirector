@@ -15,14 +15,13 @@ from unittest.mock import AsyncMock, patch
 
 from app.schemas.arc_blueprint import (
     ChapterBlueprint,
-    ChapterWaypoint,
     ExitHookSpec,
     GravityPull,
+    SceneAffordance,
 )
 from app.schemas.execution_v3 import (
     CharacterUpdateV3,
     DirectorOptionV3,
-    DramaticIntentV3,
     InventoryOpV3,
     KnowledgeGainV3,
     RelationshipUpdateV3,
@@ -125,26 +124,14 @@ def sample_chapter_blueprint() -> ChapterBlueprint:
         target_word_count=2500,
         estimated_turns=3,
         involved_character_ids=["c1", "c2"],
-        waypoints=[
-            ChapterWaypoint(
-                waypoint_id="wp_1_1",
-                order=1,
-                objective="识破巡逻队陷阱，与陈默达成突围战术共识",
-                tone_checkpoint="紧张压抑中的并肩默契",
-            ),
-            ChapterWaypoint(
-                waypoint_id="wp_1_2",
-                order=2,
-                objective="在钟楼残骸前正面击退先头追兵，捡起神秘怀表",
-                tone_checkpoint="短兵相接的硬核交锋",
-            ),
-            ChapterWaypoint(
-                waypoint_id="wp_1_3",
-                order=3,
-                objective="启动怀表指针并发现时间重置的端倪",
-                tone_checkpoint="世界观震撼展开",
-            ),
-        ],
+        scene_affordances=[
+SceneAffordance(affordance_id="wp_1_1", label="识破巡逻队陷阱，与陈默达成突围战术共识",
+                tone_checkpoint="紧张压抑中的并肩默契"),
+SceneAffordance(affordance_id="wp_1_2", label="在钟楼残骸前正面击退先头追兵，捡起神秘怀表",
+                tone_checkpoint="短兵相接的硬核交锋"),
+SceneAffordance(affordance_id="wp_1_3", label="启动怀表指针并发现时间重置的端倪",
+                tone_checkpoint="世界观震撼展开"),
+],
         gravity_pull=GravityPull(advance_thread_ids=["t1"]),
         director_freedom_space="突围走位路线，两人的配合对话与临场应变",
         exit_hook=ExitHookSpec(
@@ -171,8 +158,14 @@ def test_fallback_director_options(sample_chapter_blueprint, sample_runtime_stat
     assert options[1].option_id == "B"
     assert options[2].option_id == "C"
     assert options[0].strategy_type == "advance_main"
-    assert len(options[0].turn_beat_outline) >= 2
-    assert options[0].state_deltas.timeline_event_summary != ""
+    # 兜底也是**轻意图**：一句打算干什么 + 一句赌什么，没有 beat、没有状态增量
+    assert len(options[0].action_intent) >= 10
+    assert options[0].stakes_and_risk
+    assert {o.strategy_type for o in options.options} == {
+        "advance_main",
+        "conflict_escalation",
+        "humor_relief",
+    }
 
 
 def test_apply_state_deltas_v3(sample_runtime_state):
@@ -236,9 +229,76 @@ def test_apply_state_deltas_v3(sample_runtime_state):
     assert any(f.fact_key == "clock_secret" for f in c1_know.facts)
 
 
+def test_settlement_condition_changes_reach_the_character_state(sample_runtime_state):
+    """结算说"中了一刀"，状态里就必须真的有一道伤。
+
+    `condition_changes` 走的是 `CharacterUpdateV3.physical_condition`。这个字段
+    曾经不存在：结算把伤口映射进 kwargs，pydantic 默默丢掉，`apply_state_deltas`
+    里那三行赋值就成了永远不执行的死代码——正文写了伤，状态还是"正常"。
+    """
+    from app.schemas.execution_v3 import DraftDeltasV3
+    from app.services.director_v3 import settlement_deltas
+
+    draft = DraftDeltasV3.model_validate(
+        {
+            "character_updates": [
+                {"character_id": "c1", "condition_changes": ["左臂被划开一道口子", "体力见底"]}
+            ],
+            "timeline_event_summary": "林越挨了一刀才抢到电台。",
+        }
+    )
+    new_state = apply_state_deltas_v3(sample_runtime_state, settlement_deltas(draft))
+    assert "左臂被划开一道口子" in new_state.world_snapshot.character_states["c1"].physical_condition
+
+
+def test_settlement_thread_update_is_recorded_without_a_fake_percentage(sample_runtime_state):
+    """剧情线只记"走到哪了"，不记编出来的百分比。
+
+    以前 `thread_progress_updates` 只有 `new_progress: 0.34` 这一个字段，模型每次
+    都得编一个数字；现在结算给的是一句话。状态层把话记下来，`progress` 不动。
+    """
+    from app.schemas.execution_v3 import DraftDeltasV3
+    from app.schemas.runtime_state import ThreadRuntimeState
+    from app.services.director_v3 import settlement_deltas
+
+    sample_runtime_state.narrative_tracker.threads["t1"] = ThreadRuntimeState(
+        thread_id="t1", name="主角身份", thread_type="main"
+    )
+    draft = DraftDeltasV3.model_validate(
+        {
+            "thread_progress_updates": [
+                {"thread_id": "t1", "update": "顾言开始怀疑林越不是原来的林越"}
+            ]
+        }
+    )
+    new_state = apply_state_deltas_v3(sample_runtime_state, settlement_deltas(draft))
+    thread = new_state.narrative_tracker.threads["t1"]
+    assert thread.updates[-1] == "顾言开始怀疑林越不是原来的林越"
+    assert thread.progress == 0.0, "没人量过的进度不该被编一个数出来"
+    assert thread.state == "advancing", "动过的线不该还停在 open"
+
+
+def test_settlement_never_writes_a_placeholder_timeline_fact(sample_runtime_state):
+    """没写 Canon 事实就不记时间线事件。
+
+    旧版兜底写"本回合发生了一次状态位移"——这句话进了正典，后面所有章节都会
+    读到一条谁都能填的空话。
+    """
+    from app.schemas.execution_v3 import DraftDeltasV3
+    from app.services.director_v3 import settlement_deltas
+
+    draft = DraftDeltasV3.model_validate({"timeline_event_summary": ""})
+    deltas = settlement_deltas(draft)
+    assert deltas.timeline_event_summary == ""
+    new_state = apply_state_deltas_v3(sample_runtime_state, deltas)
+    summaries = [e.summary for e in new_state.narrative_tracker.committed_events]
+    assert not any("状态位移" in s for s in summaries)
+    assert summaries == [], "空事实不该留下一条时间线事件"
+
+
 @pytest.mark.asyncio
 async def test_generate_director_options_v3_with_mock(sample_chapter_blueprint, sample_runtime_state):
-    """测试通过 model_gateway 成功返回 DirectorOptionsOutputV3"""
+    """选前只回三条轻意图：状态增量不在这一步产生。"""
     mock_response = AsyncMock()
     mock_response.parsed_json = {
         "options": [
@@ -247,34 +307,11 @@ async def test_generate_director_options_v3_with_mock(sample_chapter_blueprint, 
                 "strategy_type": "advance_main",
                 "title": "正面强攻突围",
                 "scene_location": "地下车库通道",
-                "turn_beat_outline": [
-                    "林越借助汽油桶阻断追兵视野",
-                    "陈默持钢管压制搜查犬",
-                    "两人冲出侧门抵达街道",
-                ],
-                "risk_or_cost": "消耗了仅剩的半桶燃油储备",
-                "dramatic_intent": {
-                    "dramatic_goal": "在追兵包围成型前突围",
-                    "emotional_shift": "压抑到决绝",
-                    "information_gap": "追兵不知地下有暗道",
-                    "dialogue_subtext": "林越催促陈默不要恋战",
-                },
-                "state_deltas": {
-                    "character_updates": [],
-                    "relationship_updates": [],
-                    "inventory_ops": [],
-                    "knowledge_gains": [],
-                    "thread_progress_updates": [],
-                    "foreshadow_ops": [],
-                    "fulfills_waypoint_ids": ["wp_1_1"],
-                    "unlocks_guard_ids": [],
-                    "timeline_event_summary": "林越与陈默引爆汽油桶阻隔追兵，成功逃离地下据点。",
-                },
-                "scores": {
-                    "waypoint_alignment": 9.0,
-                    "character_arc_fit": 8.5,
-                    "tone_and_hook_strength": 8.0,
-                    "novelty": 7.5,
+                "action_intent": "林越借汽油桶挡住追兵视野，直接从侧门冲出去",
+                "stakes_and_risk": "冲出去能抢到半分钟，但仅剩的半桶燃油会全部烧掉",
+                "director_notes": {
+                    "information_gap": "追兵不知道地下还有一条暗道",
+                    "tone_hint": "短句、急促，动作压过对白",
                 },
             }
         ]
@@ -294,7 +331,9 @@ async def test_generate_director_options_v3_with_mock(sample_chapter_blueprint, 
 
         assert len(options) == 1
         assert options[0].title == "正面强攻突围"
-        assert options[0].state_deltas.fulfills_waypoint_ids == ["wp_1_1"]
+        assert options[0].action_intent.startswith("林越借汽油桶")
+        # 选前绝不带状态增量：它只会在作者选定之后对那一条路算一次
+        assert "state_deltas" not in options[0].model_dump()
 
 
 # ---------------------------------------------------------------------------
@@ -635,8 +674,8 @@ async def test_narrator_v3_protagonist_and_no_ghost_character(
 
 
 def test_director_options_output_rejects_duplicate_options():
-    """测试 DirectorOptionsOutputV3 严禁标题或场景细纲雷同复制"""
-    from app.schemas.execution_v3 import DirectorOptionsOutputV3, StateDeltasV3
+    """标题或意图雷同复制都要打回：三条路必须是三条，不是一条说三遍。"""
+    from app.schemas.execution_v3 import DirectorOptionsOutputV3
     import pytest
     from pydantic import ValidationError
 
@@ -645,26 +684,23 @@ def test_director_options_output_rejects_duplicate_options():
         strategy_type="advance_main",
         title="潜入商场避难所",
         scene_location="旧商城",
-        turn_beat_outline=["林越翻越倒塌卷帘门", "避开巡逻哨兵探照灯", "成功进入通风管道"],
-        risk_or_cost="体力消耗",
-        dramatic_intent=DramaticIntentV3(
-            dramatic_goal="潜入内部",
-            emotional_shift="紧张到平复",
-            information_gap="敌不知我入",
-            dialogue_subtext="小心行事",
-        ),
-        state_deltas=StateDeltasV3(timeline_event_summary="林越潜入商场避难所"),
+        action_intent="林越翻过倒塌的卷帘门，从通风管道摸进商场内部",
+        stakes_and_risk="进去能拿到物资，但一旦被发现就是死路",
     )
 
     # 标题重复
-    opt_b_duplicate_title = opt_a.model_copy(update={"option_id": "B", "turn_beat_outline": ["不同动作1", "不同动作2"]})
+    opt_b_duplicate_title = opt_a.model_copy(
+        update={"option_id": "B", "action_intent": "改走地库入口绕进去"}
+    )
     with pytest.raises(ValidationError, match="选项标题重复"):
         DirectorOptionsOutputV3(options=[opt_a, opt_b_duplicate_title])
 
-    # 场景细纲雷同复制（即用户遇到的选项B和选项C内容一模一样）
-    opt_c_duplicate_beats = opt_a.model_copy(update={"option_id": "C", "title": "完全不同的假标题"})
+    # 意图雷同复制（同一件事换三种说法等于只有一条路）
+    opt_c_duplicate_intent = opt_a.model_copy(
+        update={"option_id": "C", "title": "完全不同的假标题"}
+    )
     with pytest.raises(ValidationError, match="雷同复制"):
-        DirectorOptionsOutputV3(options=[opt_a, opt_c_duplicate_beats])
+        DirectorOptionsOutputV3(options=[opt_a, opt_c_duplicate_intent])
 
 
 @pytest.mark.asyncio

@@ -75,7 +75,10 @@ CHECKLIST: tuple[dict[str, str], ...] = (
     },
     {
         "check_id": "C7_prop",
-        "question": "本章「必须出现的具体物」清单里，是否至少出现 2 个？",
+        "question": (
+            "正文里的关键道具与设施是否与本章局面要素一致（没有凭空多出、也没有"
+            "和已发生的状态矛盾）？静态的自洽审查，不要求某几样东西必须出现。"
+        ),
     },
     {
         "check_id": "C8_pov",
@@ -464,8 +467,6 @@ def build_checklist_prompt(
     for item in CHECKLIST:
         lines.append(f"- {item['check_id']}：{item['question']}")
     extra = ""
-    if required_material:
-        extra += f"\n本章必须出现的具体物（C7 用）：{'、'.join(required_material)}"
     if secrecy_items:
         extra += f"\n本章禁止透露的内容（C9 用）：{'；'.join(secrecy_items)}"
     if metrics_block:

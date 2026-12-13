@@ -3,7 +3,7 @@
 在整章终审通过定稿后执行：
 1. LLM 轻量事实核查：对比【章内预期工作态变更】与【最终定稿正文】，输出精准对账补丁（Reconciliation Patch）；
 2. 代码确定性 Commit：合入正式 RuntimeState，递增 state_version 并保存不可变 Canon 快照 + 章客观摘要；
-3. 代码确定性 Rollover：推进到下一章起跑线，装载下一章路标，清理词频惩罚并继承物理衔接锚点。
+3. 代码确定性 Rollover：推进到下一章起跑线，装载下一章的局面要素（无序岔口），清理词频惩罚并继承物理衔接锚点。
 """
 
 from __future__ import annotations
@@ -73,7 +73,7 @@ COMMITTER_SYSTEM_PROMPT = """你是商业网络小说状态机系统的终稿状
       "brief_description": "string（仅记录正文中新出现且后续可能复用的重要具名角色或地点）"
     }
   ],
-  "verified_fulfilled_waypoint_ids": ["string（在终稿正文中确实已经兑现了的 waypoint_id）"],
+  "verified_fulfilled_affordance_ids": ["string（终稿正文里主角真正踩中的局面要素 affordance_id，可以为空）"],
   "unfulfilled_or_dropped_notes": ["string（预期计划过但终稿实际没落地的项，无则 []）"],
   "chapter_ending_physical_anchor": "string（40字以内，精确描述本章最后一句话结束时的物理画面与人物姿态，供下一章第1回合无缝衔接）",
   "chapter_canon_summary": "string（100~150字，客观凝练本章发生的不可逆关键事件与悬念结果，存入长期记忆库）",
@@ -96,9 +96,17 @@ def build_committer_prompts(
     arc_block: str = "",
     volume_block: str = "",
 ) -> tuple[str, str]:
-    waypoints_summary = [
-        {"waypoint_id": w.waypoint_id, "order": w.order, "objective": w.objective}
-        for w in chapter_blueprint.waypoints
+    # 局面要素是**机会**，不是待办：对账只问"正文里真的踩中了哪几个"，
+    # 一个都没踩也是合法答案（旧版 `verified_fulfilled_waypoint_ids` 是在核对
+    # 路标有没有逐条兑现，那套逻辑已随 waypoints 一起删除）。
+    affordances_summary = [
+        {
+            "affordance_id": a.affordance_id,
+            "kind": a.kind,
+            "label": a.label,
+        }
+        for a in chapter_blueprint.scene_affordances
+        if a.affordance_id
     ]
 
     pointers = ""
@@ -112,7 +120,7 @@ def build_committer_prompts(
 
     user_prompt = f"""## 本章预期目标与预期状态汇总
 - 当前章节：第 {chapter_no} 章《{chapter_title}》
-- 预期路标：{json.dumps(waypoints_summary, ensure_ascii=False)}
+- 本章局面要素（正文里踩中哪些就填哪些，一个都没踩也合法）：{json.dumps(affordances_summary, ensure_ascii=False)}
 - 回合期间已记录的工作态变更（Working Deltas）：{json.dumps(working_deltas_summary, ensure_ascii=False)}
 - 现有实体 ID 映射：{json.dumps(char_id_to_name_map, ensure_ascii=False)}
 
@@ -243,7 +251,7 @@ def _fallback_reconciliation(
             )
         )
 
-    fulfilled_wp_ids = [w.waypoint_id for w in chapter_blueprint.waypoints]
+    fulfilled_affordances = [a.affordance_id for a in chapter_blueprint.scene_affordances if a.affordance_id]
     end_anchor = final_chapter_text[-40:].strip() if len(final_chapter_text) > 40 else "主角站在原地，深吸一口气注视着前方变化。"
     summary = f"第{chapter_no}章顺利收官。完成了核心路标推演，各方危机进一步交织，正文最后在紧张氛围中收尾。"
 
@@ -253,7 +261,7 @@ def _fallback_reconciliation(
         emergent_inventory_changes=[],
         emergent_knowledge_gains=[],
         emergent_named_entities=[],
-        verified_fulfilled_waypoint_ids=fulfilled_wp_ids,
+        verified_fulfilled_waypoint_ids=fulfilled_affordances,
         unfulfilled_or_dropped_notes=[],
         chapter_ending_physical_anchor=end_anchor[:120],
         chapter_canon_summary=summary[:350],
@@ -424,7 +432,7 @@ def commit_chapter_and_rollover(
                 )
             )
 
-    # 3. 核验本章路标完成情况（以终稿对账为准）
+    # 3. 核验本章岔口：对账里点了名的要素就当踩中（可以为空）
     verified_set = set(reconcile.verified_fulfilled_waypoint_ids)
     for wp in committed.narrative_tracker.current_chapter_waypoints:
         if wp.requirement_id in verified_set:
@@ -459,14 +467,15 @@ def commit_chapter_and_rollover(
     if next_chapter_blueprint is not None:
         committed.chapter_no = next_chapter_blueprint.chapter_no
         committed.beat_no = 0
-        # 装入下一章的 Waypoints
+        # 装入下一章的岔口清单（局面要素，无序）
         committed.narrative_tracker.current_chapter_waypoints = [
             MustHappenCheckItem(
-                requirement_id=w.waypoint_id,
-                description=w.objective,
+                requirement_id=a.affordance_id,
+                description=a.label,
                 fulfilled=False,
             )
-            for w in next_chapter_blueprint.waypoints
+            for a in next_chapter_blueprint.scene_affordances
+            if a.affordance_id
         ]
         # 清空本章词频惩罚，但继承本章末尾物理画面锚点，保证第 N+1 章开篇无缝衔接
         committed.editorial_context.last_beat_ending_state = (

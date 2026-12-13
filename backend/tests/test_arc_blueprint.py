@@ -5,7 +5,6 @@ from pydantic import ValidationError
 from app.schemas.arc_blueprint import (
     ArcBlueprintV3,
     ChapterBlueprint,
-    ChapterWaypoint,
     ExitHookSpec,
     GravityPull,
     SceneAffordance,
@@ -24,89 +23,53 @@ from app.services.arc_blueprint import generate_arc_blueprint_v3
 from app.services.architecture import normalize_architecture
 
 
-def test_chapter_blueprint_waypoint_ordering_validation():
-    # Valid ordering: 1, 2, 3
-    valid_waypoints = [
-        ChapterWaypoint(
-            waypoint_id="wp_01",
-            order=1,
-            objective="主角在避难所完成初步检查，确认周围暂无威胁",
-            tone_checkpoint="紧张压抑",
-        ),
-        ChapterWaypoint(
-            waypoint_id="wp_02",
-            order=2,
-            objective="发现避难所氧气过滤装置异常报警，危机爆发",
-            tone_checkpoint="危机爆发",
-        ),
-        ChapterWaypoint(
-            waypoint_id="wp_03",
-            order=3,
-            objective="主角找到紧急备用电池，但发现时间出现诡异倒流",
-            tone_checkpoint="悬念未决",
-        ),
-    ]
+def test_chapter_blueprint_has_no_waypoints():
+    """waypoints 已删除：局面卡只由靶心 + 无序要素 + 压力 + 护栏组成。
+
+    旧版每章 2~4 条「必须发生」被写成具体台词，模型为了对齐会把它们逐字抄进
+    导演台选项——选项还没给作者点，这一章已经演完了。这里钉住它不会再回来。
+    """
     chap = ChapterBlueprint(
         chapter_no=1,
         working_title="第一章 绝境初显",
         chapter_goal="确立绝境与核心机制",
         entry_premise="主角在地下避难所苏醒",
         active_conflict_and_pressure="据点防御被异种突破",
-        waypoints=valid_waypoints,
         gravity_pull=GravityPull(advance_thread_ids=["t1"]),
         estimated_turns=3,
         director_freedom_space="允许自由探索避难所角落",
-        exit_hook=ExitHookSpec(hook_type="cliffhanger", hook_target="门外传来重击声"),
+        exit_hook=ExitHookSpec(hook_type="cliffhanger"),
     )
-    assert len(chap.waypoints) == 3
+    assert not hasattr(chap, "waypoints")
+    assert chap.commercial_guardrails.contract_slots == []
+    assert chap.hook_requirement == ""
 
-    # v4.0：路标不再表达顺序，`order` 只作稳定标识——乱序不再让整份蓝图作废，
-    # 而是按位置重排。为一条旧字段丢掉一次 20 秒的生成没有意义。
-    unordered = [
-        ChapterWaypoint(
-            waypoint_id="wp_01",
-            order=1,
-            objective="主角在避难所完成初步检查，确认周围暂无威胁",
-            tone_checkpoint="平静",
-        ),
-        ChapterWaypoint(
-            waypoint_id="wp_03",
-            order=3,
-            objective="主角找到紧急备用电池，但发现时间出现诡异倒流",
-            tone_checkpoint="激变",
-        ),
-    ]
-    loose = ChapterBlueprint(
-        chapter_no=1,
-        working_title="乱序测试",
-        chapter_goal="测试异常排序",
-        entry_premise="起点",
-        active_conflict_and_pressure="冲突压力",
-        waypoints=unordered,
-        gravity_pull=GravityPull(advance_thread_ids=["t1"]),
-        estimated_turns=2,
-        director_freedom_space="自由空间",
-        exit_hook=ExitHookSpec(hook_type="cliffhanger", hook_target="悬念目标"),
-    )
-    assert [w.order for w in loose.waypoints] == [1, 2]
 
-    # 真正该拦的是「同一章两条一模一样的路标」：那不是顺序问题，是内容重复。
-    with pytest.raises(ValidationError):
-        ChapterBlueprint(
-            chapter_no=1,
-            working_title="重复测试",
-            chapter_goal="测试重复路标",
-            entry_premise="起点",
-            active_conflict_and_pressure="冲突压力",
-            waypoints=[
-                ChapterWaypoint(waypoint_id="wp_a", order=1, objective="主角在避难所完成初步检查，确认周围暂无威胁"),
-                ChapterWaypoint(waypoint_id="wp_b", order=2, objective="主角在避难所完成初步检查，确认周围暂无威胁"),
+def test_legacy_waypoints_are_downgraded_not_replayed():
+    """旧快照带 waypoints：只把目标降级成一句靶心补全，不再产生路标与契约槽位。
+
+    旧章节打开时不能因为字段没有了就打不开；但也不能把那份剧本原样装回来。
+    """
+    chap = ChapterBlueprint.model_validate(
+        {
+            "chapter_no": 1,
+            "working_title": "旧章节",
+            "chapter_goal": "",
+            "entry_premise": "起点",
+            "word_window": {"min": 1800, "max": 3200, "target": 2500},
+            "waypoints": [
+                {"waypoint_id": "wp_1_1", "order": 1, "objective": "顶棚砸落", "contract_slots": ["W1"]},
+                {"waypoint_id": "wp_1_2", "order": 2, "objective": "丢下背包"},
+                {"waypoint_id": "wp_1_3", "order": 3, "objective": "冲向出口", "contract_slots": ["机制使用"]},
             ],
-            gravity_pull=GravityPull(advance_thread_ids=["t1"]),
-            estimated_turns=2,
-            director_freedom_space="自由空间",
-            exit_hook=ExitHookSpec(hook_type="cliffhanger", hook_target="悬念目标"),
-        )
+            "exit_hook": {"hook_type": "cliffhanger", "hook_target": "闸门下沉"},
+        }
+    )
+    assert chap.chapter_goal == "顶棚砸落；丢下背包；冲向出口"
+    assert chap.commercial_guardrails.word_window.max == 3200
+    assert chap.commercial_guardrails.contract_slots == ["W1", "W2"]
+    assert chap.commercial_guardrails.hook_requirement == "闸门下沉"
+    assert not hasattr(chap, "waypoints")
 
 
 def test_chapter_blueprint_accepts_affordance_only_chapter():
@@ -129,43 +92,26 @@ def test_chapter_blueprint_accepts_affordance_only_chapter():
         ],
         gravity_pull=GravityPull(advance_thread_ids=["t1"]),
         director_freedom_space="先碰哪张要素",
-        exit_hook=ExitHookSpec(hook_type="cliffhanger", hook_target="应急灯只剩 40 分钟"),
+        exit_hook=ExitHookSpec(hook_type="cliffhanger"),
     )
-    assert chap.waypoints == []
+    assert not hasattr(chap, "waypoints")
     assert chap.has_affordances
     window = chap.effective_word_window
     assert window.min <= window.effective_target <= window.max
 
 
-def test_chapter_waypoint_coerces_string_foreshadow_op_and_short_objective():
-    """验证当模型只给出字符串 foreshadow_op ('f1') 以及 9 字 objective 时，能自愈且合法解析。"""
-    wp = ChapterWaypoint.model_validate({
-        "waypoint_id": "wp_01",
-        "order": 1,
-        "objective": "规则对抗的局限初现",  # 9 个字，不再报 string_too_short
-        "foreshadow_op": "f1",  # 字符串形式，自愈为规范对象
-    })
-    assert wp.objective == "规则对抗的局限初现"
-    assert wp.foreshadow_op is not None
-    assert wp.foreshadow_op.foreshadow_id == "f1"
-    assert wp.foreshadow_op.action == "plant"
-
-
-def test_chapter_waypoint_normalises_slot_labels_the_model_writes_in_chinese():
+def test_guardrails_normalise_slot_labels_the_model_writes_in_chinese():
     """模型会把原则 9 的描述抄进 contract_slots（实测：「机制使用」「代价兑现」）。
 
     这些不是 W1~W4 代号，旧的 Literal 校验会让整份蓝图报废，作者只能重新生成。
     现在按语义归一；认不出的丢掉，但不影响其余字段。
     """
-    wp = ChapterWaypoint.model_validate({
-        "waypoint_id": "wp_01",
-        "order": 1,
-        # 岔口 + 它迫使人做的选择，经常超过旧上限 150 字
-        "objective": "石碑归零后陆鸣必须在原地接受标记和转身跑向回廊之间选，代价是撞翻传单桌" * 5,
-        "contract_slots": ["机制使用", "代价兑现", "W4（带倒计时的钩子）", "再来一次的欲望"],
-    })
-    assert wp.contract_slots == ["W2", "W3", "W4"]
-    assert len(wp.objective) > 150
+    from app.schemas.arc_blueprint import CommercialGuardrails
+
+    g = CommercialGuardrails.model_validate(
+        {"contract_slots": ["机制使用", "代价兑现", "W4（带倒计时的钩子）", "再来一次的欲望"]}
+    )
+    assert g.contract_slots == ["W2", "W3", "W4"]
 
 
 def test_books_without_a_mechanism_are_not_forced_to_show_one():
@@ -309,7 +255,10 @@ async def test_generate_arc_blueprint_v3_fallback():
     assert blueprint.target_arc_id == "arc_01"
     assert len(blueprint.chapters) == 3
     for ch in blueprint.chapters:
-        assert 2 <= len(ch.waypoints) <= 4
+        # 兜底只给结构：无序要素 + 护栏，不写台词，也不再有路标
+        assert len(ch.scene_affordances) >= 3
+        assert not hasattr(ch, "waypoints")
+        assert ch.commercial_guardrails.hook_requirement
         assert 2 <= ch.estimated_turns <= 4
         assert ch.exit_hook.hook_type in [
             "cliffhanger",
@@ -834,13 +783,9 @@ def test_align_chapter_targets_pins_what_the_model_copied_back():
                 target_word_count=2500,
                 estimated_turns=3,
                 involved_character_ids=["c1"],
-                waypoints=[
-                    ChapterWaypoint(waypoint_id=f"wp_{no}_1", order=1, objective="顶棚砸落"),
-                    ChapterWaypoint(waypoint_id=f"wp_{no}_2", order=2, objective="丢下背包"),
-                ],
                 gravity_pull=GravityPull(advance_thread_ids=["t1"]),
                 director_freedom_space="怎么走",
-                exit_hook=ExitHookSpec(hook_type="cliffhanger", hook_target="闸门下沉"),
+                exit_hook=ExitHookSpec(hook_type="cliffhanger"),
             )
             for no in (1, 2, 3)
         ],
@@ -868,13 +813,9 @@ def test_align_chapter_targets_leaves_blueprint_alone_when_it_already_matches():
                 target_word_count=2800,
                 estimated_turns=3,
                 involved_character_ids=["c1"],
-                waypoints=[
-                    ChapterWaypoint(waypoint_id="wp_1_1", order=1, objective="顶棚砸落"),
-                    ChapterWaypoint(waypoint_id="wp_1_2", order=2, objective="丢下背包"),
-                ],
                 gravity_pull=GravityPull(advance_thread_ids=["t1"]),
                 director_freedom_space="怎么走",
-                exit_hook=ExitHookSpec(hook_type="cliffhanger", hook_target="闸门下沉"),
+                exit_hook=ExitHookSpec(hook_type="cliffhanger"),
             )
         ],
     )
@@ -944,3 +885,95 @@ def test_word_window_follows_the_author_chapter_size():
     assert '"min": 2100' in system and '"max": 3500' in system
     assert '"target_word_count": 2500' not in system
     assert "1875" not in user
+
+
+# ---------------------------------------------------------------------------
+# 幽灵角色：involved_character_ids 只能是 Bible 建过档的人
+# ---------------------------------------------------------------------------
+def _ghost_bp(*, ids: list[str]) -> ArcBlueprintV3:
+    return ArcBlueprintV3.model_validate(
+        {
+            "target_arc_id": "arc_01",
+            "arc_summary": "开篇单元",
+            "chapters": [
+                {
+                    "chapter_no": 1,
+                    "working_title": "九哥，借过",
+                    "chapter_goal": "主角在窄道被封时决定硬闯还是绕行",
+                    "entry_premise": "他背着一个人跑进断墙带",
+                    "active_conflict_and_pressure": "落石把窄道封了一半",
+                    "estimated_turns": 3,
+                    "involved_character_ids": ids,
+                    "director_freedom_space": "允许自由选择先碰哪个要素",
+                    "gravity_pull": {"advance_thread_ids": ["t1"]},
+                    "exit_hook": {"hook_type": "cliffhanger", "hook_target": "碎石越掉越快"},
+                }
+            ],
+        }
+    )
+
+
+def test_ghost_character_ids_are_dropped_and_reported():
+    """日志 d61184d1 的实测：char_tanshu 不在 Bible 里，却出现在第 1 章名单上。
+
+    它不会报错，只会在正文里长出一个没档案、没外貌、下一章就对不上的人。
+    """
+    from app.services.arc_blueprint import _drop_ghost_entities
+
+    bp = _ghost_bp(ids=["char_qinjiu", "char_tanshu", "char_qinjiu"])
+    warnings = _drop_ghost_entities(
+        bp, {"characters": [{"character_id": "char_qinjiu", "name": "秦九"}]}
+    )
+
+    assert bp.chapters[0].involved_character_ids == ["char_qinjiu"], "幽灵要剔掉、重复要去重"
+    assert len(warnings) == 1
+    assert "char_tanshu" in warnings[0]
+    assert "未建档" in warnings[0]
+
+
+def test_inactive_backlog_characters_count_as_known():
+    """后备库里登记过的人可以点名上场——他们只是还没登台，不是不存在。"""
+    from app.services.arc_blueprint import _drop_ghost_entities
+
+    bp = _ghost_bp(ids=["char_qinjiu", "char_suli"])
+    warnings = _drop_ghost_entities(
+        bp,
+        {
+            "characters": [
+                {"character_id": "char_qinjiu", "stage": "active"},
+                {"character_id": "char_suli", "stage": "inactive"},
+            ]
+        },
+    )
+
+    assert warnings == []
+    assert bp.chapters[0].involved_character_ids == ["char_qinjiu", "char_suli"]
+
+
+def test_without_any_bible_character_nothing_is_dropped():
+    """Bible 还没建档时无从判断，不要凭空删人。"""
+    from app.services.arc_blueprint import _drop_ghost_entities
+
+    bp = _ghost_bp(ids=["char_a", "char_b"])
+    assert _drop_ghost_entities(bp, {}) == []
+    assert bp.chapters[0].involved_character_ids == ["char_a", "char_b"]
+
+
+def test_character_states_do_not_vouch_for_a_character():
+    """`character_states` 是"这一刻谁在哪"的快照，不能当白名单。
+
+    拿它作证，等于让上一轮模型编出来的幽灵自己给自己背书。
+    """
+    from app.services.arc_blueprint import _drop_ghost_entities
+
+    bp = _ghost_bp(ids=["char_tanshu"])
+    warnings = _drop_ghost_entities(
+        bp,
+        {
+            "characters": [{"character_id": "char_qinjiu"}],
+            "character_states": [{"character_id": "char_tanshu", "location": "涵洞"}],
+        },
+    )
+
+    assert warnings, "只出现在 character_states 里不算建档"
+    assert bp.chapters[0].involved_character_ids == []

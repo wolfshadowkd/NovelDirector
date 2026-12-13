@@ -23,9 +23,9 @@ import pytest
 from app.core.errors import Conflict
 from app.schemas.arc_blueprint import (
     ChapterBlueprint,
-    ChapterWaypoint,
     ExitHookSpec,
     GravityPull,
+    SceneAffordance,
 )
 from app.schemas.execution_v3 import ChapterReviewOutputV3, CheckItem
 from app.services import chapter_execution as ce
@@ -57,10 +57,10 @@ def _blueprint() -> ChapterBlueprint:
         target_word_count=2000,
         estimated_turns=3,
         involved_character_ids=["c1"],
-        waypoints=[
-            ChapterWaypoint(waypoint_id="wp_1", order=1, objective="确认冷柜里还有什么"),
-            ChapterWaypoint(waypoint_id="wp_2", order=2, objective="找到能吃的东西"),
-        ],
+        scene_affordances=[
+SceneAffordance(affordance_id="wp_1", label="确认冷柜里还有什么"),
+SceneAffordance(affordance_id="wp_2", label="找到能吃的东西"),
+],
         gravity_pull=GravityPull(advance_thread_ids=["t1"]),
         director_freedom_space="怎么找、找的顺序",
         exit_hook=ExitHookSpec(hook_type="cliffhanger", hook_target="门外传来脚步"),

@@ -95,6 +95,9 @@ class ThreadRuntimeState(BaseModel):
     thread_type: Literal["main", "secondary", "supporting"] = "main"
     state: ThreadState = "open"
     progress: float = Field(default=0.0, ge=0.0, le=1.0)
+    #: 这条线每一拍走到哪了（结算给的是一句话，不是一个百分比）。
+    #: `progress` 只在有人能真的量出来时才动；这里留的是可回溯的事实。
+    updates: list[str] = Field(default_factory=list)
 
 
 class ForeshadowRuntimeState(BaseModel):
@@ -126,7 +129,8 @@ class NarrativeTracker(BaseModel):
     threads: dict[str, ThreadRuntimeState] = Field(default_factory=dict)
     foreshadows: dict[str, ForeshadowRuntimeState] = Field(default_factory=dict)
     mysteries: dict[str, MysteryRuntimeState] = Field(default_factory=dict)
-    current_chapter_waypoints: list[MustHappenCheckItem] = Field(default_factory=list)  # 逐个记录路标是否已抵达
+    #: 本章的岔口清单（局面要素，无序）。列名沿用旧名：跨章结算与旧快照都读它。
+    current_chapter_waypoints: list[MustHappenCheckItem] = Field(default_factory=list)
     character_arc_progress: dict[str, str] = Field(default_factory=dict)  # 记录各人物当前已触发的最新 stage_id
     unlocked_timeline_guards: list[str] = Field(default_factory=list)  # 已发生并解锁的 guard_id
     committed_events: list[TimelineEventRecord] = Field(default_factory=list)
@@ -207,7 +211,9 @@ class ChapterReconciliationOutput(BaseModel):
     emergent_inventory_changes: list[EmergentInventoryChange] = Field(default_factory=list)
     emergent_knowledge_gains: list[EmergentKnowledgeGain] = Field(default_factory=list)
     emergent_named_entities: list[EmergentNamedEntity] = Field(default_factory=list)
-    verified_fulfilled_waypoint_ids: list[str]
+    #: 已废弃：旧版核对"路标兑现了没有"。现在锚点是局面要素，不再有路标，
+    #: 保留字段只为让旧对账 JSON 仍能解析（默认空数组）。
+    verified_fulfilled_waypoint_ids: list[str] = Field(default_factory=list)
     unfulfilled_or_dropped_notes: list[str] = Field(default_factory=list)
     chapter_ending_physical_anchor: str = Field(max_length=120)
     chapter_canon_summary: str = Field(max_length=350)

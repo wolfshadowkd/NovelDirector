@@ -99,11 +99,15 @@ class Beat(BaseModel):
         turn_no: int,
         option: Any,
         deltas: Any = None,
+        resolution: Any = None,
     ) -> Beat:
-        """从 Director 选项抽一条 Beat。
+        """从「选项 + 结算」抽一条 Beat。
 
-        `turn_beat_outline[0]` 是"这一拍最先发生的事"，也是最能代表本回合的动作。
-        `result` 优先用 timeline_event_summary（客观事实），没有才退回细纲第二条。
+        `action` 取作者选中的**意图**（`action_intent`）：账本要防的是"同一条路
+        又走一遍"，而意图才是那条路的身份；结果与代价来自选后结算。
+
+        旧记录里选项还带着 `turn_beat_outline` / `cost_paid` / `opposition`，
+        一并读掉——断点恢复与回滚都会碰到重排前的历史。
         """
         outline = []
         if isinstance(option, dict):
@@ -114,13 +118,19 @@ class Beat(BaseModel):
         action = str(outline[0]) if outline else ""
         fallback_result = str(outline[1]) if len(outline) > 1 else ""
 
-        summary = ""
-        cost = ""
+        res = resolution if isinstance(resolution, dict) else (
+            resolution.model_dump(mode="json") if hasattr(resolution, "model_dump") else {}
+        )
+        res_deltas = (res or {}).get("draft_deltas") or {}
+        summary = str(res_deltas.get("timeline_event_summary") or "")
+        cost = str((res_deltas.get("cost_paid") or {}).get("summary") or "")
+
         actor = ""
         if deltas is not None:
-            summary = getattr(deltas, "timeline_event_summary", "") or (
-                deltas.get("timeline_event_summary", "") if isinstance(deltas, dict) else ""
-            )
+            if not summary:
+                summary = getattr(deltas, "timeline_event_summary", "") or (
+                    deltas.get("timeline_event_summary", "") if isinstance(deltas, dict) else ""
+                )
             # 有角色状态变更时，取第一个"情绪/状态"变化当代价——它比 risk_or_cost 更接近真实代价
             updates = getattr(deltas, "character_updates", None) or (
                 deltas.get("character_updates", []) if isinstance(deltas, dict) else []
@@ -140,13 +150,14 @@ class Beat(BaseModel):
                 actor = str(
                     getattr(opp, "actor", "") or (opp.get("actor", "") if isinstance(opp, dict) else "")
                 )
-        paid = getattr(option, "cost_paid", None) or (
-            option.get("cost_paid") if isinstance(option, dict) else None
-        )
-        if paid is not None:
-            cost = str(
-                getattr(paid, "cost", "") or (paid.get("cost", "") if isinstance(paid, dict) else "")
+        if not cost:
+            paid = getattr(option, "cost_paid", None) or (
+                option.get("cost_paid") if isinstance(option, dict) else None
             )
+            if paid is not None:
+                cost = str(
+                    getattr(paid, "cost", "") or (paid.get("cost", "") if isinstance(paid, dict) else "")
+                )
         if not cost:
             cost = str(
                 getattr(option, "risk_or_cost", "") or (
@@ -221,6 +232,7 @@ class BeatLedger(BaseModel):
                 turn_no=int(item.get("turn_no") or len(ledger.beats) + 1),
                 option=option,
                 deltas=item.get("state_deltas"),
+                resolution=item.get("resolution"),
             )
             # 优先用专门的短字段；老记录没有 `beat_result`，只能拿 timeline_summary
             # 截一句——那是整段场景摘要，不截会把账本撑成正文。

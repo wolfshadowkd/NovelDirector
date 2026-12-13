@@ -25,9 +25,10 @@ import pytest
 from app.schemas.arc_blueprint import (
     ArcBlueprintV3,
     ChapterBlueprint,
-    ChapterWaypoint,
+    CommercialGuardrails,
     ExitHookSpec,
     GravityPull,
+    SceneAffordance,
 )
 from app.services import arc_blueprint as bp_svc
 
@@ -93,7 +94,11 @@ class TestGateChecklist:
     def test_checklist_spells_out_the_countdown_rule(self):
         text = _prompt(LOCKED_CONTRACT)
         assert "开篇契约自检清单" in text
-        assert "可见倒计时" in text
+        # 2026-12-12：不再硬要「具体数字 + 时间单位」，改要「可感官的紧迫时限信号」。
+        # 数字写死会把下游三套策略的钩子全部绑在同一个画面上（日志 d61184d1）。
+        assert "可感官的紧迫时限信号" in text
+        assert "报点" in text and "灯芯将尽" in text
+        assert "不要为了过关编一个具体数字" in text
         assert "危险即将爆发" in text  # 反例也要给，模型才知道这样写不行
 
     def test_checklist_asks_for_w1_w3_w4_and_not_w2_when_locked(self):
@@ -125,13 +130,17 @@ def _bad_blueprint() -> ArcBlueprintV3:
                 target_word_count=2500,
                 estimated_turns=3,
                 involved_character_ids=["c_1"],
-                waypoints=[
-                    ChapterWaypoint(waypoint_id=f"wp_{no}_1", order=1, objective="威胁逼近"),
-                    ChapterWaypoint(waypoint_id=f"wp_{no}_2", order=2, objective="被迫抉择"),
-                ],
+                scene_affordances=[
+SceneAffordance(affordance_id=f"wp_{no}_1", label="威胁逼近"),
+SceneAffordance(affordance_id=f"wp_{no}_2", label="被迫抉择"),
+],
                 gravity_pull=GravityPull(advance_thread_ids=[]),
                 director_freedom_space="破局手段",
-                exit_hook=ExitHookSpec(hook_type="cliffhanger", hook_target="危险即将爆发"),
+                # 未过关：契约槽位一个没填，钩子也只有一句抽象威胁
+                commercial_guardrails=CommercialGuardrails(
+                    hook_requirement="危险即将爆发",
+                ),
+                exit_hook=ExitHookSpec(hook_type="cliffhanger"),
             )
             for no in (1, 2, 3)
         ],

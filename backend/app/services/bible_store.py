@@ -766,6 +766,15 @@ async def upsert_entities(
             params: dict[str, Any] = {"bid": bible_id, "eid": entity_id}
             for column, value in values.items():
                 if _is_json_column(module, column):
+                    # JSON 列里的**子对象**要合并，不能整块覆盖。
+                    #
+                    # `voice_profile` 就是典型：补 `speech_style` 时如果整块写成
+                    # `{"speech_style": ...}`，上一次补的 `catchphrase` 就没了。
+                    # 演出卡于是永远补不齐——补口吻抹掉口头禅、补口头禅抹掉口吻，
+                    # 每次点「补齐演出卡」都只填一个字段，缺口提示永远挂着。
+                    current = existing.get(column)
+                    if isinstance(value, dict) and isinstance(current, dict):
+                        value = {**current, **value}
                     assignments.append(f"{column} = CAST(:{column} AS jsonb)")
                     params[column] = None if value is None else json_dumps(value)
                 else:

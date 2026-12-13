@@ -18,15 +18,15 @@ import pytest
 from app.core.errors import BeatRepeated
 from app.schemas.arc_blueprint import (
     ChapterBlueprint,
-    ChapterWaypoint,
     ExitHookSpec,
     GravityPull,
+    SceneAffordance,
 )
 from app.schemas.execution_v3 import (
+    DirectorNotesV3,
     DirectorOptionV3,
-    DirectorScoresV3,
-    DramaticIntentV3,
-    StateDeltasV3,
+    DraftDeltasV3,
+    TurnResolutionV3,
 )
 from app.schemas.runtime_state import (
     ChapterEditorialContext,
@@ -49,26 +49,35 @@ def test_jaccard_ignores_punctuation():
     assert jaccard("翻找冷柜", "砸开空罐") < 0.3
 
 
-def test_beat_from_option_prefers_first_outline_beat():
+def test_beat_from_option_uses_the_intent_as_action():
+    """账本记的是**意图**：同一句话再选一次才是真重复。
+
+    选后的结算给"结果"与"代价"，但它不该当 action——否则下一回合拿"意图"
+    去和"结果"比，判重永远对不上。
+    """
     opt = DirectorOptionV3(
         option_id="A",
         strategy_type="advance_main",
         title="翻找冷柜",
         scene_location="厨房",
-        turn_beat_outline=["翻找冷柜", "只找到一只空罐"],
-        risk_or_cost="暴露位置",
-        dramatic_intent=DramaticIntentV3(
-            dramatic_goal="找吃的",
-            emotional_shift="期待到失望",
-            information_gap="罐子为什么是空的",
-            dialogue_subtext="别出声",
+        action_intent="翻找冷柜",
+        stakes_and_risk="暴露位置",
+        director_notes=DirectorNotesV3(
+            information_gap="罐子为什么是空的", tone_hint="压着呼吸"
         ),
-        state_deltas=StateDeltasV3(timeline_event_summary="林巡翻遍冷柜只找到空罐"),
     )
-    beat = Beat.from_option(turn_no=1, option=opt, deltas=opt.state_deltas)
+    res = TurnResolutionV3(
+        outcome="partial_success",
+        scene_beats=["翻找冷柜", "只找到一只空罐"],
+        draft_deltas=DraftDeltasV3(
+            timeline_event_summary="林巡翻遍冷柜只找到空罐",
+            cost_paid={"summary": "冷柜门轴响了一声"},
+        ),
+    )
+    beat = Beat.from_option(turn_no=1, option=opt, resolution=res)
     assert beat.action == "翻找冷柜"
     assert beat.result == "林巡翻遍冷柜只找到空罐"
-    assert beat.cost == "暴露位置"
+    assert beat.cost == "冷柜门轴响了一声"
     assert beat.signature  # 指纹非空，否则判重失效
 
 
@@ -242,10 +251,10 @@ def sample_blueprint() -> ChapterBlueprint:
         target_word_count=2000,
         estimated_turns=3,
         involved_character_ids=["c1"],
-        waypoints=[
-            ChapterWaypoint(waypoint_id="wp_1", order=1, objective="确认冷柜里还有什么"),
-            ChapterWaypoint(waypoint_id="wp_2", order=2, objective="找到能吃的东西"),
-        ],
+        scene_affordances=[
+SceneAffordance(affordance_id="wp_1", label="确认冷柜里还有什么"),
+SceneAffordance(affordance_id="wp_2", label="找到能吃的东西"),
+],
         gravity_pull=GravityPull(advance_thread_ids=["t1"]),
         director_freedom_space="怎么找、找的顺序",
         exit_hook=ExitHookSpec(hook_type="cliffhanger", hook_target="门外传来脚步"),
@@ -258,20 +267,21 @@ def _option(option_id: str, action: str, *, summary: str = "") -> DirectorOption
         strategy_type="advance_main",
         title=action,
         scene_location="废弃厨房",
-        turn_beat_outline=[action, "结果未知"],
-        risk_or_cost="体力消耗",
-        dramatic_intent=DramaticIntentV3(
-            dramatic_goal="活下去",
-            emotional_shift="紧绷",
-            information_gap="还有没有吃的",
-            dialogue_subtext="别出声",
+        action_intent=action,
+        stakes_and_risk="体力消耗",
+        director_notes=DirectorNotesV3(
+            information_gap="还有没有吃的", tone_hint="压着呼吸"
         ),
-        state_deltas=StateDeltasV3(timeline_event_summary=summary or f"{action}完成"),
-        scores=DirectorScoresV3(
-            waypoint_alignment=6.0,
-            character_arc_fit=6.0,
-            tone_and_hook_strength=6.0,
-            novelty=6.0,
+    )
+
+
+def _resolution(action: str, *, summary: str = "") -> TurnResolutionV3:
+    return TurnResolutionV3(
+        outcome="partial_success",
+        scene_beats=[action, "结果未知"],
+        draft_deltas=DraftDeltasV3(
+            timeline_event_summary=summary or f"{action}完成",
+            cost_paid={"summary": "体力消耗"},
         ),
     )
 
@@ -292,7 +302,7 @@ def _ctx(blueprint: ChapterBlueprint, state: RuntimeStateV2, history: list[dict]
         "target_word_count": blueprint.target_word_count,
         "current_chars": 0,
         "current_hanzi": 0,
-        "pending_waypoints": [w.model_dump(mode="json") for w in blueprint.waypoints],
+        "pending_waypoints": ce._affordance_items(blueprint),
         "completed_waypoints": [],
         "freedom_space": blueprint.director_freedom_space,
         "exit_hook": blueprint.exit_hook.model_dump(mode="json"),
@@ -392,8 +402,8 @@ async def test_execute_turn_passes_ledger_and_records_new_beat(
     kwargs = render_mock.await_args.kwargs
     assert "T1｜" in kwargs["beat_ledger_text"]
     assert "翻找冷柜" in kwargs["beat_ledger_text"]
-    # 未达成的路标作为"本回合必须新发生的事"下发
-    assert kwargs["required_new_events"]
+    # 还没碰过的局面要素作为"桌上还有什么"下发（机会，不是待办）
+    assert kwargs["required_new_events"] == ["确认冷柜里还有什么", "找到能吃的东西"]
 
     ledger = ce._EXECUTION_STATE_CACHE[cache_key]["_beat_ledger"]
     assert len(ledger.beats) == 2
@@ -484,7 +494,7 @@ async def test_execute_turn_rejects_stale_state_version(
 def test_required_new_events_skips_objectives_already_played(
     sample_blueprint, sample_runtime_state
 ):
-    """已经演过的路标不再当成"必须新发生"，否则提示词天天喊同一句。"""
+    """已经碰过的要素不再重复下发，否则提示词天天喊同一句。"""
     from app.services.chapter_execution import _required_new_events
 
     ctx = _ctx(sample_blueprint, sample_runtime_state, [])

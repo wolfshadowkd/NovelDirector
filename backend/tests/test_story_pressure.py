@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import pytest
 
-from app.schemas.execution_v3 import CostPaidV3, DivergenceV3, OppositionV3
 from app.schemas.pressure import (
     Antagonist,
     Clock,
@@ -24,12 +23,12 @@ from app.schemas.pressure import (
 from app.services.story_pressure import (
     advance_clock,
     build_l2_block,
+    chapter_context_text,
     next_available,
     parse_chapter_pressure,
     record,
     validate_canon,
     validate_chapter_pressure,
-    validate_matrix,
 )
 
 
@@ -260,73 +259,83 @@ class TestModelOutputAliases:
         assert {c.cost_id for c in cp.available_costs} <= canon_ids
 
 
-class _Opt:
-    def __init__(self, oid, actor, method, cost, later):
-        self.option_id = oid
-        self.opposition = OppositionV3(actor=actor, method=method)
-        self.cost_paid = CostPaidV3(cost=cost)
-        self.divergence = DivergenceV3(three_turns_later=later)
+class TestUnregisteredCostIds:
+    """模型自造的代价 id 不能变成界面上的牌面（2026-12-12 线上实录）。
 
+    那一次蓝图输出的是：
 
-def test_matrix_rejects_isomorphic_options():
-    a = _Opt("A", "刀疤", "正面拦截", "忘记顾言的名字", "备用电源被抢走")
-    b = _Opt("B", "刀疤", "正面拦截", "暴露藏身点", "备用电源被抢走")
-    errs = validate_matrix([a, b])
-    assert any("同构选项" in e for e in errs)
-    assert any("长期分叉相同" in e for e in errs)
+        "available_cost_ids": ["cost_dangji_peie_koujian",
+                               "cost_qinjiu_shangshen",
+                               "cost_item_kaogudao"]
 
-
-def test_matrix_accepts_structurally_different_options():
-    a = _Opt("A", "刀疤", "正面拦截", "忘记顾言的名字", "备用电源被抢走")
-    b = _Opt("B", "拾荒队", "提前设伏", "暴露藏身点", "拾荒队接管入口")
-    c = _Opt("C", "断电", "延迟兑现", "放弃物资", "全楼陷入黑暗")
-    assert validate_matrix([a, b, c]) == []
-
-
-def test_matrix_does_not_punish_a_cost_collision_the_pool_makes_unavoidable():
-    """牌只有 2 张时，三案必然有两案用同一张牌——这不是同构。
-
-    回归（2026-12-08 01:21）：`build_l2_block` 明说「不要试图让三案各用一个
-    不同的 id，改用锚点或状态增量区分」，`validate_matrix` 却仍把 cost 算进
-    「相同」，于是 actor/method 都不同的 A/C 照样被判同构、回灌重试。
-    指令与校验互相矛盾，第一次生成必然白等两分半。
+    canon 的代价表是 `cost_01..05`。旧逻辑把认不出的 id 包成
+    `CostEntry(cost_id=id, action=id, cost=id)`，于是导演台上三张牌全是拼音、
+    还挂着「未登记」，Director 也把这个 slug 当成"付出什么"往正文里抄。
     """
-    cp = _chapter(["cost_01", "cost_02"])
-    a = _Opt("A", "刀疤", "正面拦截", "忘记顾言的名字", "备用电源被抢走")
-    b = _Opt("B", "拾荒队", "提前设伏", "暴露藏身点", "拾荒队接管入口")
-    c = _Opt("C", "断电", "延迟兑现", "忘记顾言的名字", "全楼陷入黑暗")
-    # A/C 共用 cost_01 的代价文本，但拦的人与拦法都不同。
-    assert validate_matrix([a, b, c], cp) == []
 
+    RAW = {
+        "active_antagonist_id": "ant_01",
+        "available_cost_ids": [
+            "cost_dangji_peie_koujian",
+            "cost_qinjiu_shangshen",
+            "cost_item_kaogudao",
+        ],
+        "required_material": ["手电筒", "冷柜", "铁门"],
+    }
 
-def test_matrix_still_rejects_identical_actor_and_method_when_the_pool_is_short():
-    """牌不够只能放过「代价撞车」，不能放过「拦法一样」。"""
-    cp = _chapter(["cost_01", "cost_02"])
-    a = _Opt("A", "刀疤", "正面拦截", "忘记顾言的名字", "备用电源被抢走")
-    b = _Opt("B", "刀疤", "正面拦截", "暴露藏身点", "拾荒队接管入口")
-    c = _Opt("C", "断电", "延迟兑现", "放弃物资", "全楼陷入黑暗")
-    errs = validate_matrix([a, b, c], cp)
-    assert any("同构选项" in e for e in errs)
-    assert any("只有 2 张代价牌" in e for e in errs)
+    def test_slug_ids_are_dropped_not_shown_as_card_text(self):
+        cp = parse_chapter_pressure(self.RAW, canon=_canon(), chapter_no=1)
+        ids = {c.cost_id for c in cp.available_costs}
+        assert not any(i.startswith("cost_dangji") for i in ids)
+        assert not any(i.startswith("cost_qinjiu") for i in ids)
+        assert not any(i.startswith("cost_item") for i in ids)
 
+    def test_slug_ids_are_replaced_from_the_canon_menu(self):
+        cp = parse_chapter_pressure(self.RAW, canon=_canon(), chapter_no=1)
+        canon_ids = {c.cost_id for c in _canon().cost_table}
+        assert len(cp.available_costs) >= 2, "丢掉 slug 后必须补到下限，否则这一章无牌可打"
+        assert {c.cost_id for c in cp.available_costs} <= canon_ids
+        # 补进来的是真代价，不是空壳
+        assert all(c.cost and c.cost != c.cost_id for c in cp.available_costs)
 
-def test_matrix_counts_the_cost_dimension_again_when_cards_are_plentiful():
-    """牌够三案各用一张时，代价撞车仍然是问题——这条不能被上一条放宽掉。"""
-    cp = _chapter(["cost_01", "cost_02", "cost_03"])
-    a = _Opt("A", "刀疤", "正面拦截", "忘记顾言的名字", "备用电源被抢走")
-    b = _Opt("B", "刀疤", "提前设伏", "忘记顾言的名字", "拾荒队接管入口")
-    c = _Opt("C", "断电", "延迟兑现", "放弃物资", "全楼陷入黑暗")
-    errs = validate_matrix([a, b, c], cp)
-    assert any("actor/method/cost 里有 2 项相同" in e for e in errs)
+    def test_degenerate_dict_entry_is_dropped(self):
+        """同一个 slug 被写进三个字段，等于没写代价。"""
+        cp = parse_chapter_pressure(
+            {
+                "active_antagonist_id": "ant_01",
+                "available_costs": [
+                    {"cost_id": "cost_xx", "action": "cost_xx", "cost": "cost_xx"},
+                    {"cost_id": "cost_02", "action": "救人", "cost": "暴露藏身点"},
+                ],
+            },
+            canon=_canon(),
+            chapter_no=1,
+        )
+        assert "cost_xx" not in {c.cost_id for c in cp.available_costs}
+        assert "cost_02" in {c.cost_id for c in cp.available_costs}
 
+    def test_unregistered_id_with_readable_text_is_kept(self):
+        """id 不在 canon、但 action/cost 是人话——这条是可读的，照常保留。
 
-def test_matrix_rejects_already_spent_combination():
-    cp = _chapter()
-    record(cp, turn_no=1, actor="刀疤", method="正面拦截", cost="忘记顾言的名字")
-    a = _Opt("A", "刀疤", "正面拦截", "忘记顾言的名字", "备用电源被抢走")
-    b = _Opt("B", "拾荒队", "提前设伏", "暴露藏身点", "拾荒队接管入口")
-    errs = validate_matrix([a, b], cp)
-    assert any("重复使用了已打过" in e for e in errs)
+        丢掉它会连带丢掉本章真正想要的代价；要丢的只是"只有 id"的那种。
+        """
+        cp = parse_chapter_pressure(
+            {
+                "active_antagonist_id": "ant_01",
+                "available_costs": [
+                    {
+                        "cost_id": "cost_custom_01",
+                        "action": "替人顶罪",
+                        "cost": "在管制会名册上留一笔抹不掉的污点",
+                    },
+                    {"cost_id": "cost_02", "action": "救人", "cost": "暴露藏身点"},
+                ],
+            },
+            canon=_canon(),
+            chapter_no=1,
+        )
+        kept = next(c for c in cp.available_costs if c.cost_id == "cost_custom_01")
+        assert kept.cost == "在管制会名册上留一笔抹不掉的污点"
 
 
 def test_l2_block_carries_cards_and_spent():
@@ -335,8 +344,9 @@ def test_l2_block_carries_cards_and_spent():
     block = build_l2_block(cp, canon)
     assert "谁在拦" in block
     assert "忘记顾言的名字" in block
-    assert "手电筒" in block
     assert "已打过的牌" in block
+    # 具体物不再进牌面：它是局面要素，不是"本回合必须用到的道具"
+    assert "手电筒" not in block
 
 
 def test_l2_block_is_empty_without_pressure():
@@ -453,3 +463,91 @@ def test_l2_block_says_the_deck_is_short_instead_of_demanding_three_ids():
     assert "只有 2 张牌" in block
     assert "不要试图让三案各用一个不同的 id" in block
     assert "追加" in block
+
+
+# ---------------------------------------------------------------------------
+# 牌面按本章场地过滤（日志 d31e9d9b）
+# ---------------------------------------------------------------------------
+def _two_place_canon() -> PressureCanon:
+    """一张属于断墙带的牌 + 一张只属于盐仓过秤房的牌。"""
+    return PressureCanon(
+        genre_kill_rules=[
+            KillRule(
+                rule_id="kr_duanqiang",
+                threat="预制楼板",
+                how_it_kills="先压塌道口空货箱，可走路面一寸寸收窄",
+                how_to_survive="贴墙侧身，别在道心停留",
+                tell="墙缝里的灰簌簌往下掉",
+            ),
+            KillRule(
+                rule_id="kr_yancang",
+                threat="盐仓过秤房铜砝码",
+                how_it_kills="压住后颈，锁骨铁牌锁人，让人死不掉",
+                how_to_survive="别让复秤的人叫到你的号",
+                tell="登记窗的铃响一声",
+            ),
+        ],
+        antagonists=[
+            Antagonist(antagonist_id="ant_01", name="孟骝", want="搜出坐标", method_pool=["客气喊话"])
+        ],
+        cost_table=[
+            CostEntry(cost_id="cost_01", action="硬闯", cost="肩膀裂开"),
+            CostEntry(cost_id="cost_02", action="交涉", cost="欠一份人情"),
+        ],
+    )
+
+
+CHAPTER_ONE = {
+    "entry_premise": "半塌居民楼只剩断墙，秦九背着人跑进断墙带，前方窄道被落石堵了一半。",
+    "active_conflict_and_pressure": "孟骝带人从断墙另一侧压过来；预制楼板随时整片塌落。",
+    "chapter_goal": "他得在窄道合口前决定硬闯还是绕涵洞",
+    "scene_affordances": [
+        {"affordance_id": "af_exit", "kind": "exit", "label": "灰坳涵洞", "detail": "只容侧身"},
+    ],
+    "active_pressure": {"environmental_escalation": "预制楼板随时整片塌落，碎石越掉越快。"},
+}
+
+
+def test_cross_location_card_is_not_dealt():
+    """第 1 章在断墙带，就不该看到盐仓过秤房的铜砝码。"""
+    cp = _chapter()
+    cp.active_antagonist_id = "ant_01"
+    block = build_l2_block(
+        cp, _two_place_canon(), chapter_text=chapter_context_text(CHAPTER_ONE)
+    )
+
+    assert "预制楼板" in block, "属于本章场地的牌必须留下"
+    assert "盐仓过秤房" not in block, "别的场地的牌不许摆上桌"
+
+
+def test_no_matching_card_says_so_instead_of_dealing_everything():
+    """一张都不适配时明说，而不是把全书的环境牌全摆上来。"""
+    cp = _chapter()
+    cp.active_antagonist_id = "ant_01"
+    block = build_l2_block(
+        cp,
+        _two_place_canon(),
+        chapter_text="一间空荡的审讯室，桌上只有一盏灯。",
+    )
+
+    assert "盐仓过秤房" not in block
+    assert "预制楼板" not in block
+    assert "没有已登记的环境压力牌" in block
+
+
+def test_without_chapter_text_the_old_behaviour_is_kept():
+    """老调用点不传本章文本时保持原样——否则所有旧测试与旧章节会突然少牌。"""
+    cp = _chapter()
+    cp.active_antagonist_id = "ant_01"
+    block = build_l2_block(cp, _two_place_canon())
+
+    assert "预制楼板" in block and "盐仓过秤房" in block
+
+
+def test_chapter_context_text_collects_in_scene_facts_only():
+    """上下文只收在场事实：要素与在场压力；不收全书目标，也不收"必须出现的具体物"。"""
+    text = chapter_context_text(CHAPTER_ONE)
+    assert "断墙带" in text
+    assert "灰坳涵洞" in text
+    assert "预制楼板" in text
+    assert chapter_context_text({}) == ""

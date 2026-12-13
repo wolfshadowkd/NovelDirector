@@ -43,6 +43,12 @@ class CharacterUpdateV3(BaseModel):
     status: Optional[str] = None  # alive | dead | missing | unknown | None
     emotional_state: Optional[str] = None
     location_name: Optional[str] = None
+    #: 体感/身体状况（"左臂划伤"、"体力见底"）。
+    #:
+    #: 结算期只给 `condition_changes`（一句话列表），映射到这里才落得进
+    #: `CharacterRuntimeState.physical_condition`。缺这个字段时那一整段映射
+    #: 是死代码——模型写了"中了一刀"，状态里一个字都没变。
+    physical_condition: Optional[str] = None
     stat_changes: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -54,12 +60,41 @@ class RelationshipUpdateV3(BaseModel):
     new_dynamic: Optional[str] = None
 
 
+#: 结算期的道具动作。`pledge`（抵押/押上）不是库存流转，它把一个道具变成
+#: 某种承诺的凭据；旧版只有 gain/lose/use/transfer，模型只能把"押上"硬塞进 use。
+SettlementInventoryAction = Literal["gain", "lose", "use", "pledge", "transfer"]
+
+
 class InventoryOpV3(BaseModel):
     """道具流转操作"""
-    action: InventoryAction
-    owner_character_id: str
-    item_name: str
+    action: InventoryAction | SettlementInventoryAction = "gain"
+    owner_character_id: str = ""
+    item_name: str = ""
     persistence: PersistenceType = "standard"
+
+
+class CharacterUpdateSettlementV3(BaseModel):
+    """结算期角色更新：只写状态与体感变化，**不写好感/信任数值**。"""
+
+    character_id: str = ""
+    status: Optional[str] = None
+    emotional_state: Optional[str] = None
+    location_name: Optional[str] = None
+    condition_changes: list[str] = Field(default_factory=list)
+
+
+class RelationshipUpdateSettlementV3(BaseModel):
+    """关系变化：只写变成什么关系，不写 delta 数字。"""
+
+    character_ids: list[str] = Field(default_factory=list)
+    new_dynamic: Optional[str] = None
+
+
+class ThreadProgressSettlementV3(BaseModel):
+    """剧情线推进：只写方向与一句进展，不写 0.34 这种伪精确数值。"""
+
+    thread_id: str = ""
+    update: str = ""
 
 
 class KnowledgeGainV3(BaseModel):
@@ -71,9 +106,16 @@ class KnowledgeGainV3(BaseModel):
 
 
 class ThreadProgressUpdateV3(BaseModel):
-    """剧情线进度更新"""
+    """剧情线推进。
+
+    结算期只写**这一拍让这条线走到了哪**（`update` 一句话），不写百分比——
+    章中的"进度 0.34"是编出来的，作者也没法验证。`new_progress` 保留给旧响应
+    与需要精确对账的场合；为 None 时状态层只记账、不动那个小数。
+    """
+
     thread_id: str
-    new_progress: float = Field(ge=0.0, le=1.0)
+    new_progress: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    update: str = ""
 
 
 class ForeshadowOpV3(BaseModel):
@@ -91,76 +133,134 @@ class StateDeltasV3(BaseModel):
     knowledge_gains: list[KnowledgeGainV3] = Field(default_factory=list)
     thread_progress_updates: list[ThreadProgressUpdateV3] = Field(default_factory=list)
     foreshadow_ops: list[ForeshadowOpV3] = Field(default_factory=list)
+    #: 已废弃：旧版用于对齐 waypoints 的打分依据。锚点现在只认
+    #: `DivergenceV3.fulfillments`；这里保留是为了让旧请求与旧快照仍能解析。
     fulfills_waypoint_ids: list[str] = Field(default_factory=list)
     unlocks_guard_ids: list[str] = Field(default_factory=list)
-    timeline_event_summary: str = Field(description="一句话客观记录本回合结束时已发生的 Canon 事实")
+    #: 一句话 Canon 事实。允许为空：宁可不记这条时间线事件，也不要写一句
+    #: "本回合发生了一次状态位移"这种谁都能填的占位话污染正典。
+    timeline_event_summary: str = Field(
+        default="", description="一句话客观记录本回合结束时已发生的 Canon 事实"
+    )
 
 
-class DramaticIntentV3(BaseModel):
-    """回合戏剧意图与潜台词"""
-    dramatic_goal: str = Field(description="本场核心戏剧冲突焦点")
-    emotional_shift: str = Field(description="情绪曲线（如：意外->怀疑->克制）")
+class DirectorNotesV3(BaseModel):
+    """给写手看的导演备注：**选前不给作者看**，防止剧透。
+
+    旧版这里挂着 dramatic_goal / emotional_shift / dialogue_subtext，
+    一个选项就要写三段戏剧分析；而作者只看得到标题与动作。拆出来之后，
+    选前的选项只保留「作者需要知道的」两件事。
+    """
+
     information_gap: str = Field(default="", description="本场人物之间的认知差")
-    dialogue_subtext: str = Field(default="", description="人物台词潜台词与互动化学反应")
-
-
-class DirectorScoresV3(BaseModel):
-    """导演选项多维评分 (0~10)"""
-    waypoint_alignment: float = Field(default=8.0, ge=0.0, le=10.0)
-    character_arc_fit: float = Field(default=8.0, ge=0.0, le=10.0)
-    tone_and_hook_strength: float = Field(default=8.0, ge=0.0, le=10.0)
-    novelty: float = Field(default=8.0, ge=0.0, le=10.0)
-
-
-class OppositionV3(BaseModel):
-    """本方案的对抗结构：谁在拦、用什么方式。取自 L1 压力包的组合矩阵。"""
-
-    actor: str = Field(default="", description="谁在拦：对手名，或一条已经成立的环境压力")
-    method: str = Field(default="", description="怎么拦：正面拦截/提前设伏/断退路/制造假象/延迟兑现/针对同伴")
-    target: str = Field(default="", description="它这一拍要拿到什么")
-
-
-class CostPaidV3(BaseModel):
-    """本方案让主角付出的代价。必须具体到可拍。"""
-
-    cost_id: str = ""
-    cost: str = Field(default="", description="付出什么：忘记某个具体的人的名字，而不是「消耗生命力」")
-    irreversible: bool = False
-
-
-class DivergenceV3(BaseModel):
-    """选择的意义。三案如果 `three_turns_later` 相同，交互就是装饰。"""
-
-    fulfills: list[str] = Field(default_factory=list, description="本方案达成的路标（可以不同）")
-    immediate_cost: str = Field(default="", description="当场付出的代价")
-    new_pressure: str = Field(default="", description="引入的新压力/新敌人")
-    three_turns_later: str = Field(default="", description="选它，3 回合后世界有什么不同")
+    tone_hint: str = Field(default="", description="这一场的语气与节奏方向")
 
 
 class DirectorOptionV3(BaseModel):
-    """单次回合场景推进方案"""
+    """选前的**轻意图**：作者挑路，不替它推演结果。
+
+    旧版一个选项里同时有 turn_beat_outline（3~4 句完整动作）+ risk_or_cost +
+    opposition + cost_paid + divergence + dramatic_intent + state_deltas + scores。
+    「付出代价」同一件事在四个字段里各写一遍；三个选项各全量推演一遍状态，
+    作者只选一个，另外两份直接作废；自由输入时三份全废。
+
+    现在选前只回答两件事：**打算干什么**（不写结果）与**机会和风险是什么**。
+    真正落地成 beat、代价与状态增量，都在选定之后对那一条路单独推演
+    （`TurnResolutionV3`）。
+    """
+
     option_id: str = Field(description="A | B | C 或自定义标识")
     strategy_type: StrategyType = "advance_main"
-    title: str = Field(min_length=4, max_length=60, description="8~16字，明确指出本场戏怎么演")
-    scene_location: str = Field(description="本回合发生的具体场景名称")
-    turn_beat_outline: list[str] = Field(
-        min_length=2,
-        max_length=6,
-        description="3~4句按顺序展开的本回合场景动作/交锋简述，支撑600~1000字完整戏份",
+    title: str = Field(min_length=4, max_length=60, description="8~16字，明确指出这条路的走法")
+    scene_location: str = Field(description="这一拍发生在哪里")
+    action_intent: str = Field(
+        default="",
+        description="打算干什么：一句话说清这条路的第一步动作，**不写结果**",
     )
-    risk_or_cost: str = Field(description="选择该方案将带来的代价、隐患或关系张力")
-    dramatic_intent: DramaticIntentV3
-    state_deltas: StateDeltasV3
-    scores: DirectorScoresV3 = Field(default_factory=DirectorScoresV3)
-    # v4.0：从组合矩阵取值的三个维度。可选是为了兼容降级选项与历史数据，
-    # 但真实模型输出缺任一项都会被 services/story_pressure.validate_matrix 拦下重试。
-    opposition: OppositionV3 | None = None
-    cost_paid: CostPaidV3 | None = None
-    divergence: DivergenceV3 | None = None
+    stakes_and_risk: str = Field(
+        default="",
+        description="机会与风险：成了能换到什么、不免要付出或背上什么",
+    )
+    director_notes: DirectorNotesV3 | None = Field(default=None)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_legacy_option(cls, data: Any) -> Any:
+        """旧快照/旧响应：把重字段降级成轻意图，不丢作者已经选过的那条路。
+
+        旧选项的正文骨架在 `turn_beat_outline`，风险在 `risk_or_cost`，
+        认知差在 `dramatic_intent`。这里只搬这三样；`state_deltas` 之类在结算
+        时才需要，选中后由 `resolve_turn` 重新推演。
+        """
+        # 已经构造好的选项（比如视界把 `DirectorOptionV3` 实例交给子类
+        # `DirectorOptionView`）先摊平成 dict。
+        #
+        # pydantic 只在输入是**同一个类**的实例时直接放行；父类实例交给子类
+        # 校验会被判成 `model_type` 错误——而视界正是这么传的，于是整页 500。
+        if isinstance(data, BaseModel):
+            data = data.model_dump()
+        if not isinstance(data, dict):
+            return data
+        data = dict(data)
+
+        if not data.get("action_intent"):
+            outline = data.get("turn_beat_outline") or []
+            if isinstance(outline, str):
+                outline = [outline]
+            first = next((str(b).strip() for b in outline if str(b).strip()), "")
+            if first:
+                data["action_intent"] = first
+        if not data.get("stakes_and_risk"):
+            div = data.get("divergence") if isinstance(data.get("divergence"), dict) else {}
+            data["stakes_and_risk"] = str(
+                data.get("risk_or_cost") or div.get("immediate_cost") or ""
+            )
+        if data.get("director_notes") is None:
+            intent = data.get("dramatic_intent")
+            if isinstance(intent, dict):
+                data["director_notes"] = {
+                    "information_gap": intent.get("information_gap") or "",
+                    "tone_hint": intent.get("emotional_shift") or intent.get("dialogue_subtext") or "",
+                }
+        return data
+
+    @property
+    def turn_beat_outline(self) -> list[str]:
+        """旧字段的投影：只剩一句「打算干什么」。
+
+        只为让仍在读旧字段的调用方（节点账本、节奏器）不至于 500；
+        它们拿到的也只是意图，不是三段已排好的戏。
+        """
+        return [self.action_intent] if self.action_intent else []
+
+    @property
+    def dramatic_intent(self) -> dict[str, Any]:
+        """旧字段的投影：只剩认知差与语气。"""
+        notes = self.director_notes
+        return {
+            "information_gap": notes.information_gap if notes else "",
+            "tone_hint": notes.tone_hint if notes else "",
+        }
+
+    @property
+    def risk_or_cost(self) -> str:
+        return self.stakes_and_risk
+
+
+class DirectorOptionView(DirectorOptionV3):
+    """发给浏览器的选项：**去掉 `director_notes`**。
+
+    备注是写给写手的（认知差、语气方向），说了就等于把这一拍的底牌摊给作者。
+    前端不渲染只是"看不见"，字段还在 JSON 里；这里直接不出现在响应中。
+    旧快照的兼容投影由父类 `_coerce_legacy_option` 负责，所以仍然继承。
+    """
+
+    director_notes: DirectorNotesV3 | None = Field(default=None, exclude=True)
 
 
 class DirectorOptionsOutputV3(BaseModel):
-    """Director v3.0 输出契约"""
+    """Director v3.0 选前输出契约：3 条轻意图。"""
+
     options: list[DirectorOptionV3] = Field(min_length=1, max_length=5)
 
     @model_validator(mode="after")
@@ -169,20 +269,19 @@ class DirectorOptionsOutputV3(BaseModel):
             return self
 
         seen_titles = set()
-        seen_beats = set()
+        seen_intents = set()
         for opt in self.options:
             norm_title = opt.title.strip()
             if norm_title in seen_titles:
                 raise ValueError(f"场景导演选项标题重复: '{norm_title}'，各选项必须提供差异化的剧情切入点")
             seen_titles.add(norm_title)
 
-            # 校验场景细纲动作是否雷同复制
-            beats_str = " ".join(b.strip() for b in opt.turn_beat_outline)
-            if beats_str in seen_beats:
+            intent = opt.action_intent.strip()
+            if intent and intent in seen_intents:
                 raise ValueError(
-                    f"选项 {opt.option_id} 的场景细纲 (turn_beat_outline) 与其它选项雷同复制，违背同题异构原则"
+                    f"选项 {opt.option_id} 的 action_intent 与其它选项雷同复制，违背同题异构原则"
                 )
-            seen_beats.add(beats_str)
+            seen_intents.add(intent)
         return self
 
     def __iter__(self):
@@ -193,6 +292,48 @@ class DirectorOptionsOutputV3(BaseModel):
 
     def __getitem__(self, idx):
         return self.options[idx]
+
+
+class CostPaidV3(BaseModel):
+    """结算时定下的代价：一句话写清付出了什么。"""
+
+    cost_id: str = ""
+    summary: str = Field(default="", description="这一拍让主角付出了什么，一句话说清")
+    irreversible: bool = False
+
+
+class DraftDeltasV3(BaseModel):
+    """选定之后**单线**推演的状态增量。
+
+    只推作者选中的这一条路。旧版在选前把 A/B/C 三条全推一遍，两条直接作废；
+    自由输入时三份全废。这里还去掉了三类无依据的数值：
+    `affinity_delta` / `trust_delta`（对一具尸体加信任度就是这么来的）、
+    `new_progress` 小数（0.34 对叙事毫无意义）、`fulfills_waypoint_ids`（路标已删）。
+    """
+
+    character_updates: list[CharacterUpdateSettlementV3] = Field(default_factory=list)
+    relationship_updates: list[RelationshipUpdateSettlementV3] = Field(default_factory=list)
+    inventory_ops: list[InventoryOpV3] = Field(default_factory=list)
+    knowledge_gains: list[KnowledgeGainV3] = Field(default_factory=list)
+    thread_progress_updates: list[ThreadProgressSettlementV3] = Field(default_factory=list)
+    foreshadow_ops: list[ForeshadowOpV3] = Field(default_factory=list)
+    unlocks_guard_ids: list[str] = Field(default_factory=list)
+    cost_paid: CostPaidV3 | None = None
+    timeline_event_summary: str = Field(default="", description="一句话客观记录本回合结束时的 Canon 事实")
+    #: 这一拍踩中了本章局面要素里的哪几个（可以一个都没有）
+    fulfills_affordance_ids: list[str] = Field(default_factory=list)
+
+
+class TurnResolutionV3(BaseModel):
+    """选后结算：这一条路**真的**怎么走完、留下了什么。"""
+
+    outcome: Literal["full_success", "partial_success", "failure", "escalation"] = "partial_success"
+    scene_beats: list[str] = Field(
+        default_factory=list,
+        max_length=4,
+        description="3~4 句按顺序展开的这一拍动作与交锋，支撑正文渲染",
+    )
+    draft_deltas: DraftDeltasV3 = Field(default_factory=DraftDeltasV3)
 
 
 # ===========================================================================
@@ -440,16 +581,22 @@ from app.schemas.runtime_state import ChapterReconciliationOutput
 
 class TurnExecutionRecord(BaseModel):
     """单回合推进与正文留痕"""
+
     turn_no: int
     selected_option: DirectorOptionV3
     scene_text: str
     word_count: int
-    state_deltas: StateDeltasV3
+    state_deltas: StateDeltasV3 = Field(default_factory=StateDeltasV3)
     timeline_summary: str = ""
     #: 节拍账本里的"结果"（短，≤120 字）。摘要先行模式下 `timeline_summary` 是整段
     #: 场景摘要（300+ 字），直接当"结果"会把账本撑成正文，所以单独存一份短的。
     #: 断点恢复时优先读它，老记录没有这个字段就退回截断的 `timeline_summary`。
     beat_result: str = ""
+    #: 选后单线推演的原始结果。`state_deltas` 是它经状态引擎转译后的形态，
+    #: 而这里留着 beat 与代价——重放、对账、断点恢复都要看"当时到底演了什么"。
+    resolution: TurnResolutionV3 | None = None
+    #: 这一拍踩中的局面要素（旧记录没有这个字段，读的时候按空集处理）
+    fulfills_affordance_ids: list[str] = Field(default_factory=list)
 
 
 class PressureCostView(BaseModel):
@@ -533,11 +680,16 @@ class ChapterExecutionContextView(BaseModel):
     #: 读者口径（汉字数）。两个都返回，前端才不会拿一个数当另一个数用。
     current_hanzi: int = 0
     turn_budget: int
+    #: 本章还没碰过的局面要素（无序的岔口）。键名沿用旧形状供前端读取；
+    #: 语义已变——它们是"桌上有什么"，不是"必须按顺序完成的路标"。
     pending_waypoints: list[dict[str, Any]] = Field(default_factory=list)
     completed_waypoints: list[dict[str, Any]] = Field(default_factory=list)
     freedom_space: str = ""
+    #: 章末钩子（旧字段，只剩 hook_type；hook_target 已不再产生）。
     exit_hook: dict[str, Any] = Field(default_factory=dict)
-    current_options: list[DirectorOptionV3] = Field(default_factory=list)
+    #: 本章商业护栏：字数窗 / 对白配比 / 开篇要求 / 章末钩子**性质标准**。
+    commercial_guardrails: dict[str, Any] = Field(default_factory=dict)
+    current_options: list[DirectorOptionView] = Field(default_factory=list)
     turn_history: list[TurnExecutionRecord] = Field(default_factory=list)
     #: 本章已演过的拍（P1-7 节拍账本）。前端可以拿它做"本章剧情线"侧栏，
     #: 也是提交时 `expected_state_version` 的对照物。
@@ -619,6 +771,13 @@ class ChapterExecutionContextView(BaseModel):
     #: 导演台要能显示「这一关的边界 / 出口 / 时钟 / 已发现的线索」，
     #: 作者才知道自己不是在走一条被写死的路。
     sandbox: Optional[dict[str, Any]] = None
+    #: 角色 ID → 展示名（只含有名字的条目）。
+    #:
+    #: 视界里很多字段带的是结构层主键：结算回执的 `character_reconciliations[].character_id`、
+    #: 物资变化的 `owner_character_id`、认知获取的 `character_id`。这些主键对作者没有
+    #: 意义（`char_mengliu` 不是人名），但前端自己拼不出映射——Bible 不在它手上。
+    #: 所以由后端给一张表，认不出的 id 前端原样显示，谁也不编名字。
+    character_names: dict[str, str] = Field(default_factory=dict)
 
 
 class SelectAndRenderTurnRequest(BaseModel):
