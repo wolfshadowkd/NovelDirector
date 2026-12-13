@@ -286,14 +286,6 @@ def _degrade_payload(payload: dict[str, Any], attempt: int, reason: str) -> dict
             new["max_tokens"] = min(current * 2, THINKING_MAX_TOKENS)
         else:
             new["reasoning_effort"] = _downgrade_effort(new.get("reasoning_effort"))
-    elif reason == "reasoning_heavy":
-        # 想了一大堆、正文一个字没有——这种输出本来就不能用，压到最浅一档
-        new["reasoning_effort"] = "minimal"
-        new["chat_template_kwargs"] = {"enable_thinking": False}
-        new["enable_thinking"] = False
-        base = new.get("temperature")
-        if isinstance(base, (int, float)):
-            new["temperature"] = round(min(float(base) + 0.1, 1.5), 2)
     elif reason == "empty":
         new["chat_template_kwargs"] = {"enable_thinking": False}
         new["enable_thinking"] = False
@@ -301,19 +293,6 @@ def _degrade_payload(payload: dict[str, Any], attempt: int, reason: str) -> dict
         if isinstance(base, (int, float)):
             new["temperature"] = round(min(float(base) + 0.15, 1.5), 2)
     return new
-
-
-def _is_reasoning_heavy(
-    *, reasoning_tokens: int, content_tokens: int, content: str, min_chars: int = 200
-) -> bool:
-    """思考吃掉正文：思考 token 超过正文 3 倍，且正文没写够。
-
-    这是"模型一直在想、就是不动笔"的可观测形态，不是偶发抖动——
-    原样重试只会得到第三份同样长的思考。
-    """
-    if reasoning_tokens <= 0:
-        return False
-    return reasoning_tokens > 3 * max(1, content_tokens) and len(content) < min_chars
 
 
 def _is_loopback(url: str) -> bool:
@@ -1167,8 +1146,8 @@ class ModelGateway:
                         reasoning_text = msg_choice.get("reasoning_content") or ""
                         # 字符数不是 token 数：实测同一段思考 365 字符 = 107 token
                         # （约 3.4 倍）。旧写法 `len()` 直出会把日志虚高 3 倍，
-                        # 并且 `content_tokens = output - reasoning` 被压成 0，
-                        # `_is_reasoning_heavy` 于是误判"想了一大堆、正文没写"。
+                        # 并且 `content_tokens = output - reasoning` 会被压成 0，
+                        # 日志里的「正文多少 token」就不对了。
                         reasoning_tokens = estimate_tokens(reasoning_text)
                     content_tokens = max(0, output_tokens - reasoning_tokens)
 
@@ -1257,41 +1236,6 @@ class ModelGateway:
                         last_error_text = "模型返回空内容"
                         attempt_classified = True
                         raise empty_err
-
-                    # 思考吃掉正文：12k 思考 token 换 419 正文 token，原样重试只是再想一遍
-                    if _is_reasoning_heavy(
-                        reasoning_tokens=reasoning_tokens,
-                        content_tokens=content_tokens,
-                        content=content,
-                    ):
-                        if attempt < max_retries:
-                            logger.warning(
-                                "[ModelGateway] %s 思考过重 (reasoning=%d, content=%d, 第 %d 次)，"
-                                "关闭 thinking 后重试",
-                                node,
-                                reasoning_tokens,
-                                content_tokens,
-                                attempt + 1,
-                            )
-                            last_failure = "reasoning_heavy"
-                            last_status = "ERROR"
-                            last_error_text = (
-                                f"思考过重：思考 {reasoning_tokens} tokens，正文只有 "
-                                f"{content_tokens} tokens"
-                            )
-                            # 这一次的输出是完整的（没被截断），照实记录。
-                            _close_attempt(
-                                "ERROR",
-                                last_error_text,
-                                content=content,
-                                finish_reason=finish_reason,
-                                input_tokens=input_tokens,
-                                output_tokens=output_tokens,
-                                reasoning_tokens=reasoning_tokens,
-                                content_tokens=content_tokens,
-                            )
-                            await asyncio.sleep(0.3)
-                            continue
 
                     parsed = None
                     schema_ok = True

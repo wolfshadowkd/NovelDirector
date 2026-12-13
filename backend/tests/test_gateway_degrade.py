@@ -114,12 +114,6 @@ class TestEffortLadder:
 
 
 class TestOtherFailures:
-    def test_reasoning_heavy_goes_straight_to_minimal(self):
-        """想了 12k token 一个字没写，这种输出本来就不能用，压到最浅。"""
-        out = _degrade_payload(_base(temperature=0.5), attempt=1, reason="reasoning_heavy")
-        assert out["reasoning_effort"] == "minimal"
-        assert out["temperature"] == 0.6
-
     def test_empty_raises_temperature_without_touching_effort(self):
         out = _degrade_payload(_base(temperature=0.5), attempt=1, reason="empty")
         assert "reasoning_effort" not in out

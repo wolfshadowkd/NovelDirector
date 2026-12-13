@@ -49,8 +49,7 @@ class ProviderProfile(BaseModel):
     #: 认 high/medium/low/minimal 四档（见 `model_gateway._EFFORT_LADDER`）。
     #:
     #: 只在**确认是思考模型**的调用上下发（与 `enable_thinking` 同一个条件）。
-    #: 它是**起点不是上限**：截断重试仍会往下挪一档，`reasoning_heavy` 仍会强压
-    #: 到 minimal——否则「设了 high 就一直 high」，思考链吃光预算的问题会回来。
+    #: 它是**起点不是上限**：截断重试仍会往下挪一档，不会「设了 high 就一直 high」。
     reasoning_effort: Literal["auto", "high", "medium", "low", "minimal"] = Field(
         default="auto", description="Thinking effort: auto | high | medium | low | minimal"
     )
