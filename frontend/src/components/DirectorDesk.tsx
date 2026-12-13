@@ -1154,26 +1154,86 @@ export function DirectorDesk({
     return "";
   }, [chapter.status, execCtx]);
 
-  const loadExecutionContext = useCallback(async () => {
-    if (inFlightRef.current) return;
-    inFlightRef.current = true;
-    setExecLoading(true);
-    setExecError(null);
-    try {
-      const ctx = await api.getExecutionContext(projectId, chapter.id);
-      setExecCtx(ctx);
-      // 视图里的 gate_detail 是落库的闸门快照：刷新/重启后靠它恢复缺项清单，
-      // 否则「未通过的检查项」整块会消失，只剩 9 项清单。
-      if (ctx.gate_detail) setGateDetail(ctx.gate_detail);
-    } catch (err) {
-      const msg = errorText(err);
-      console.warn("加载执行上下文失败:", err);
-      setExecError(msg);
-    } finally {
-      inFlightRef.current = false;
-      setExecLoading(false);
-    }
-  }, [projectId, chapter.id]);
+  /** 「最新一次拉取」的序号：谁后发谁赢。
+   *
+   * 自动巡航期间每 3 秒拉一次视图。没有序号的话，一次在回合提交**之前**发出的
+   * 轮询可能晚于提交后的响应返回，把新正文又盖回旧正文——页面上就是「刷新了
+   * 一下又跳回去」。 */
+  const ctxSeqRef = useRef(0);
+
+  /**
+   * 真正的拉取。`silent` 只影响 loading 与错误横幅：轮询是背景动作，不能把
+   * 整页切回「加载中」，也不能因为一次网络抖动就把错误盖在作者正在读的正文上。
+   */
+  const pullExecutionContext = useCallback(
+    async (silent: boolean) => {
+      const seq = ++ctxSeqRef.current;
+      try {
+        const ctx = await api.getExecutionContext(projectId, chapter.id);
+        if (seq !== ctxSeqRef.current) return; // 有更新的一次请求在路上，丢弃这次
+        setExecCtx(ctx);
+        // 视图里的 gate_detail 是落库的闸门快照：刷新/重启后靠它恢复缺项清单，
+        // 否则「未通过的检查项」整块会消失，只剩 9 项清单。
+        if (ctx.gate_detail) setGateDetail(ctx.gate_detail);
+      } catch (err) {
+        const msg = errorText(err);
+        console.warn("加载执行上下文失败:", err);
+        if (!silent) setExecError(msg);
+      }
+    },
+    [projectId, chapter.id]
+  );
+
+  const loadExecutionContext = useCallback(
+    async (opts?: { silent?: boolean }) => {
+      const silent = opts?.silent === true;
+      if (!silent) {
+        if (inFlightRef.current) return;
+        inFlightRef.current = true;
+        setExecLoading(true);
+        setExecError(null);
+      }
+      try {
+        await pullExecutionContext(silent);
+      } finally {
+        if (!silent) {
+          inFlightRef.current = false;
+          setExecLoading(false);
+        }
+      }
+    },
+    [pullExecutionContext]
+  );
+
+  /** 用一次接口响应直接覆盖视图；顺手作废在途轮询，避免旧响应把它盖回去。 */
+  const applyExecutionContext = useCallback((ctx: ChapterExecutionContextView) => {
+    ctxSeqRef.current += 1;
+    setExecCtx(ctx);
+    if (ctx.gate_detail) setGateDetail(ctx.gate_detail);
+  }, []);
+
+  /**
+   * 跑一个耗时动作，期间持续静默刷新视图。
+   *
+   * 自动巡航 / 单回合渲染 / 终审都是「一次请求里跑几十秒到几分钟」，而每推完
+   * 一回合后端就把新状态写进缓存与断点。不轮询的话，从开演到收尾作者看到的是
+   * 同一份旧数据：回合数不动、正文不增、选项还是上一批，看着像卡死。
+   *
+   * 收尾后再拉一次由调用方负责（轮询可能停在最后一回合提交之前）。
+   */
+  const withLiveRefresh = useCallback(
+    async <T,>(task: () => Promise<T>, intervalMs = 3000): Promise<T> => {
+      const timer = window.setInterval(() => {
+        void loadExecutionContext({ silent: true });
+      }, intervalMs);
+      try {
+        return await task();
+      } finally {
+        window.clearInterval(timer);
+      }
+    },
+    [loadExecutionContext]
+  );
 
   useEffect(() => {
     void loadExecutionContext();
@@ -1209,12 +1269,16 @@ export function DirectorDesk({
     setExecBusy(`render-${optionId}`);
     setExecHint(null);
     try {
-      const nextCtx = await api.selectAndRenderTurn(projectId, chapter.id, {
-        option_id: optionId,
-        // 乐观锁：双击「选定并渲染」时第二次会被 409 挡住，不会渲染两遍同一拍
-        expected_state_version: execCtx?.state_version,
-      });
-      setExecCtx(nextCtx);
+      // 一回合要跑一次结算 + 一次渲染（几十秒）。期间轮询让正文与回合数先动起来，
+      // 而不是等整条链路走完才「啪」地换一屏。
+      const nextCtx = await withLiveRefresh(() =>
+        api.selectAndRenderTurn(projectId, chapter.id, {
+          option_id: optionId,
+          // 乐观锁：双击「选定并渲染」时第二次会被 409 挡住，不会渲染两遍同一拍
+          expected_state_version: execCtx?.state_version,
+        })
+      );
+      applyExecutionContext(nextCtx);
       onChanged();
     } catch (err) {
       if (err instanceof ApiError && err.code === "BEAT_REPEATED") {
@@ -1242,17 +1306,24 @@ export function DirectorDesk({
 
   async function handleRunAutopilot() {
     setExecBusy("autopilot");
+    setExecHint(null);
     try {
-      const autoRes = await api.runAutopilot(projectId, chapter.id, { max_edits: 1 });
+      // 巡航一次请求跑完整章（可能几分钟、十几回合）。以前这里只在**全部跑完**
+      // 之后才 `loadExecutionContext()`，于是整个过程中作者盯着一个转圈的按钮，
+      // 回合数、正文、选项一样不动——分不清「在写」和「卡死」。
+      const autoRes = await withLiveRefresh(() =>
+        api.runAutopilot(projectId, chapter.id, { max_edits: 1 })
+      );
       setLocalNotice(
         `🚀 自动巡航已完成本章全部推演！共推进 ${autoRes.turns_executed} 回合，正文已达 ${autoRes.final_word_count} 字。`
       );
-      await loadExecutionContext();
-      onChanged();
     } catch (err) {
       setLocalNotice(errorText(err));
     } finally {
       setExecBusy(null);
+      // 收尾再拉一次：轮询可能停在最后一次提交之前，闸门与精修的结果要这一次才齐。
+      await loadExecutionContext({ silent: true });
+      onChanged();
     }
   }
 
@@ -1261,8 +1332,10 @@ export function DirectorDesk({
     setExecHint(null);
     setCommitError(null);
     try {
-      const finalCtx = await api.finalizeChapterGate(projectId, chapter.id, 1);
-      setExecCtx(finalCtx);
+      const finalCtx = await withLiveRefresh(() =>
+        api.finalizeChapterGate(projectId, chapter.id, 1)
+      );
+      applyExecutionContext(finalCtx);
       setGateDetail(finalCtx.gate_detail ?? null);
       onChanged();
     } catch (err) {
@@ -1298,8 +1371,8 @@ export function DirectorDesk({
     setRefineError(null);
     setCommitError(null);
     try {
-      const next = await api.refineChapterWithAI(projectId, chapter.id);
-      setExecCtx(next);
+      const next = await withLiveRefresh(() => api.refineChapterWithAI(projectId, chapter.id));
+      applyExecutionContext(next);
       setGateDetail(next.gate_detail ?? null);
       const r = next.refine_result;
       if (!r) {
@@ -1420,10 +1493,12 @@ export function DirectorDesk({
     if (reason === null) return;
     setExecBusy("pressure");
     try {
-      const res = await api.regenerateChapterPressure(projectId, chapter.id, {
-        reason,
-        keep_spent: true,
-      });
+      const res = await withLiveRefresh(() =>
+        api.regenerateChapterPressure(projectId, chapter.id, {
+          reason,
+          keep_spent: true,
+        })
+      );
       setLocalNotice(
         res.persisted
           ? "🔄 本章压力包已重出并写回蓝图。"
@@ -1456,7 +1531,9 @@ export function DirectorDesk({
     }
     setExecBusy("plan");
     try {
-      const res = await api.regenerateChapterPlan(projectId, chapter.id);
+      const res = await withLiveRefresh(() =>
+        api.regenerateChapterPlan(projectId, chapter.id)
+      );
       if (!res.ok) {
         setLocalNotice(`重排失败：${res.error}`);
         return;
@@ -1491,7 +1568,7 @@ export function DirectorDesk({
   async function handlePrepareCast() {
     setExecBusy("cast");
     try {
-      const res = await api.prepareChapterCast(projectId, chapter.id);
+      const res = await withLiveRefresh(() => api.prepareChapterCast(projectId, chapter.id));
       if (res.error && !res.written) {
         setLocalNotice(`补全失败：${res.error}`);
         return;
@@ -1959,6 +2036,15 @@ export function DirectorDesk({
             </div>
           </div>
 
+          {/* 巡航进行中的实时进度。按钮上只有一个转圈图标，作者看不出跑到哪了；
+              这些数字来自 3 秒一次的静默轮询，会随着后端每推完一回合往上走。 */}
+          {execBusy === "autopilot" && execCtx && (
+            <p className="muted small" style={{ margin: "4px 0 12px", paddingLeft: "2px" }}>
+              🚀 正在巡演：第 {execCtx.current_turn} 回合，正文 {execCtx.current_chars} 字。
+              每推完一回合自动刷新，请勿关闭页面。
+            </p>
+          )}
+
           {/* 重排被挡的原因单独一行：塞进上面那行会把它挤成两行高，而且窄屏时
               会把巡航按钮压成竖排字。 */}
           {planLockedReason && (
@@ -1988,7 +2074,7 @@ export function DirectorDesk({
               {execError && !execCtx && (
                 <div style={{ textAlign: "center", padding: "30px 20px", background: "rgba(217, 124, 109, 0.10)", borderRadius: "8px", border: "1px solid var(--bad)", marginBottom: "16px" }}>
                   <p style={{ color: "var(--bad)", fontWeight: 600, margin: "0 0 12px" }}>⚠️ 加载推演上下文失败：{execError}</p>
-                  <button type="button" className="primary small" onClick={loadExecutionContext}>
+                  <button type="button" className="primary small" onClick={() => void loadExecutionContext()}>
                     🔄 重试加载推演台
                   </button>
                 </div>
