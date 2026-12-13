@@ -179,7 +179,27 @@ export default function App() {
       api.getChapters(id),
       api.getState(id),
     ]);
-    let chapterRows = loadedChapters;
+
+    // 先把「书本身」画出来，再去排第一章。
+    //
+    // 这两步的顺序曾经反着：`openNextChapter` 跑完才 `setDetail`。而它是**一次
+    // LLM 调用**（现场排第 1 章的局面卡，日志里 40~60 秒），这段时间 `detail`
+    // 一直是 null，页面就停在书架上——作者刚点完「建立故事」，看到的是主页面，
+    // 只会以为建书失败或按钮没生效。
+    //
+    // 现在：书一到就进工作区（tab / 内核 / 圣经都能看），第一章由导演台显示
+    // 「正在排第一章的局面卡…」。`openingChapter` 本来就是为这件事准备的。
+    setDetail(projectDetail);
+    setState(stateData);
+    setChapters(loadedChapters);
+    // 只在一章都没有时才写 null：`onCreated` 可能已经塞了一个 firstChapterId，
+    // 这里若无条件覆盖会把它抹掉。
+    if (loadedChapters.length > 0) {
+      setChapterId((current) =>
+        current && loadedChapters.some((c) => c.id === current) ? current : loadedChapters[0].id,
+      );
+    }
+
     // 一章都没有：这本书刚建完，或者卷结构没排骨架。第一章的局面卡只在
     // 「真要开写」的这一刻排，吃的是当时的真实状态——所以由导演台现场开章。
     // 已归档的书不自动长出新章（那会把「看旧书」变成一次写库）；还没建完的
@@ -187,12 +207,18 @@ export default function App() {
     const canOpenFirstChapter =
       projectDetail.project.status !== "archived" &&
       projectDetail.project.status !== "planning";
-    if (chapterRows.length === 0 && canOpenFirstChapter) {
+    if (loadedChapters.length === 0 && canOpenFirstChapter) {
       setOpeningChapter(true);
       try {
         const opened = await api.openNextChapter(id);
         if (opened.chapter_id) {
-          chapterRows = await api.getChapters(id);
+          const chapterRows = await api.getChapters(id);
+          setChapters(chapterRows);
+          setChapterId((current) =>
+            current && chapterRows.some((c) => c.id === current)
+              ? current
+              : chapterRows[0]?.id ?? opened.chapter_id,
+          );
         } else if (opened.error) {
           setError(`第一章的局面卡没排出来：${opened.error}`);
         }
@@ -200,14 +226,6 @@ export default function App() {
         setOpeningChapter(false);
       }
     }
-    setDetail(projectDetail);
-    setChapters(chapterRows);
-    setState(stateData);
-    setChapterId((current) =>
-      current && chapterRows.some((c) => c.id === current)
-        ? current
-        : chapterRows[0]?.id ?? null,
-    );
   }, []);
 
   useEffect(() => {
@@ -428,7 +446,7 @@ export default function App() {
             }}
           />
         </ErrorBoundary>
-      ) : view === "shelf" || !projectId || !detail || detail.project.id !== projectId ? (
+      ) : view === "shelf" || !projectId ? (
         <Bookshelf
           genres={genres}
           onOpen={(book) => openProject(book.id)}
@@ -441,6 +459,22 @@ export default function App() {
           }}
           onError={setError}
         />
+      ) : !detail || detail.project.id !== projectId ? (
+        // 已经在工作区视图、但书还没到手：**不能**回落到书架。
+        // 回落会让「刚建完书」看起来像「建书失败，被踢回主页面」。
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "center", minHeight: "55vh" }}>
+          <div style={{ textAlign: "center", maxWidth: 440 }}>
+            <Spinner label="正在打开这本书…" />
+            {error && (
+              <p className="muted small" style={{ marginTop: 14, color: "var(--bad)", lineHeight: 1.7 }}>
+                {error}
+              </p>
+            )}
+            <button className="ghost small" style={{ marginTop: 14 }} onClick={backToShelf}>
+              ← 回到书架
+            </button>
+          </div>
+        </div>
       ) : (
         <div className="workspace">
           <aside className="sidebar">

@@ -1454,7 +1454,7 @@ export function Manuscript({
           右侧随身看板（Context Inspector 320px）
          ======================================================== */}
       <aside className="manuscript-side">
-        {/* 本章契约与路标 */}
+        {/* 本章创作契约（不再有路标：蓝图只给要素与钩子） */}
         <Card title="本章创作契约" subtitle="大纲规划的核心交付目标与约束。">
           <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
             <div className="review-gate-metric">

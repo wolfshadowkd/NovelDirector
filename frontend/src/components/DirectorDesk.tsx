@@ -138,6 +138,19 @@ function textOf(item: unknown): string {
 }
 
 /**
+ * 内部 id → 作者能读的短标签。
+ *
+ * 局面要素的 label 是「名字：一段解释」，路标的 objective 是一整句事实；
+ * 直接铺进锚点行会把卡片撑成一堵墙，所以只取冒号前的名字（或整句截断），
+ * 完整文本放在 `title` 里。认不出时退回 id 本身——宁可露出 id，也不编一个名字。
+ */
+function shortLabel(text: string | undefined | null, fallback: string, limit = 18): string {
+  const clean = (text ?? "").split("：")[0].trim();
+  if (!clean) return fallback;
+  return clean.length > limit ? `${clean.slice(0, limit)}…` : clean;
+}
+
+/**
  * 两段文本是否是"同一段话"（忽略空白差异）。
  *
  * 摘要先行模式下，一回合的 `timeline_summary` 与 `scene_text` 指向同一个字符串，
@@ -259,10 +272,88 @@ function SandboxCard({ sandbox }: { sandbox: Sandbox }) {
 }
 
 /**
+ * 长文本折叠：默认压到 N 行，**真溢出时**才给「展开」。
+ *
+ * 用 ResizeObserver 量而不是按字数估算：同样 40 个汉字，在 300px 的右栏里是
+ * 3 行，在 900px 里是 1 行——字数阈值必然错一边。短文本也不该挂一个点了
+ * 没反应的按钮。
+ */
+function ClampText({
+  text,
+  lines = 2,
+  expandAll = false,
+  style,
+}: {
+  text: string;
+  lines?: number;
+  expandAll?: boolean;
+  style?: React.CSSProperties;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const [overflowing, setOverflowing] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
+
+  // 外部的「展开全部 / 收起全部」是**命令**，不是状态镜像：点了就整体切一次。
+  useEffect(() => {
+    setExpanded(expandAll);
+  }, [expandAll]);
+
+  useEffect(() => {
+    const el = ref.current;
+    // 展开态下 scrollHeight === clientHeight，量出来永远是"没溢出"，
+    // 会把「收起」按钮自己抹掉——所以展开时保留上一次的测量结果。
+    if (!el || expanded) return;
+    const measure = () => setOverflowing(el.scrollHeight - el.clientHeight > 1);
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [text, expanded, lines]);
+
+  return (
+    <div style={{ minWidth: 0 }}>
+      <div
+        ref={ref}
+        style={{
+          display: "-webkit-box",
+          WebkitBoxOrient: "vertical",
+          WebkitLineClamp: expanded ? undefined : lines,
+          overflow: "hidden",
+          overflowWrap: "anywhere",
+          ...style,
+        }}
+      >
+        {text}
+      </div>
+      {(overflowing || expanded) && (
+        <button
+          type="button"
+          onClick={() => setExpanded((v) => !v)}
+          style={{
+            background: "none",
+            border: "none",
+            padding: 0,
+            marginTop: 2,
+            color: "var(--accent)",
+            fontSize: 11,
+            cursor: "pointer",
+            opacity: 0.85,
+          }}
+        >
+          {expanded ? "收起 ▴" : "展开 ▾"}
+        </button>
+      )}
+    </div>
+  );
+}
+
+/**
  * L1 压力包卡片：这一章"谁在拦 / 怎么拦 / 让我付什么 / 还剩多久"。
  *
- * 以前这里只有一段静态说明文字——作者看不到这本书到底有哪些对手、哪些代价、
- * 倒计时还剩多少，也就无从判断 Director 是不是在拿同一张牌反复打。
+ * 右栏只有 ~300px 可用，而模型写出来的「代价 / 到期后果 / 环境压力」常常是
+ * 整段中文——铺开会把这张卡撑成一屏，作者反而看不到"还剩几张牌"。
+ * 所以：长句一律压到 2 行（`ClampText`），牌面改成紧凑行，方法论收进
+ * 「说明」折叠里。
  */
 function PressurePackCard({
   pressure,
@@ -276,12 +367,42 @@ function PressurePackCard({
   /** 后端闸门报的「压力耗尽」（来自 gate_detail），比前端推算的更权威 */
   exhaustedFlag: boolean;
 }) {
+  const [expandAll, setExpandAll] = useState(false);
+  const [showNotes, setShowNotes] = useState(false);
   const exhausted = exhaustedFlag || !!pressure?.exhausted;
 
+  const shell: React.CSSProperties = {
+    background: "#161a22",
+    border: "1px solid var(--line)",
+    borderRadius: "8px",
+    padding: "12px 14px",
+    // 不自己留 marginBottom：右栏是 flex column + gap，再叠一层会上下不对称。
+  };
+  const row: React.CSSProperties = {
+    display: "flex",
+    gap: 8,
+    alignItems: "flex-start",
+    marginBottom: 10,
+  };
+  const rowLabel: React.CSSProperties = {
+    flex: "0 0 42px",
+    fontSize: "11px",
+    color: "var(--muted)",
+    letterSpacing: "0.04em",
+    paddingTop: 2,
+  };
+  const rowBody: React.CSSProperties = {
+    flex: "1 1 auto",
+    minWidth: 0,
+    fontSize: "12px",
+    color: "var(--text)",
+    lineHeight: 1.65,
+  };
+
   const header = (
-    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "10px" }}>
-      <span style={{ fontSize: "14px", fontWeight: 600, color: "var(--accent)" }}>
-        🗡️ 本章压力包（L1 对抗结构）
+    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 10 }}>
+      <span style={{ fontSize: "14px", fontWeight: 600, color: "var(--accent)", minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+        🗡️ 本章压力包
       </span>
       <button
         type="button"
@@ -289,26 +410,12 @@ function PressurePackCard({
         onClick={onRegenerate}
         disabled={busy}
         title="牌打完了（PressureExhausted）或对手不够硬时，只重出这一章，不动同 arc 的其他章"
+        style={{ flex: "0 0 auto", whiteSpace: "nowrap" }}
       >
-        {busy ? <Spinner label="重出中…" /> : "🔄 重出本章压力包"}
+        {busy ? <Spinner label="重出中…" /> : "🔄 重出"}
       </button>
     </div>
   );
-
-  const shell: React.CSSProperties = {
-    background: "#161a22",
-    border: "1px solid var(--line)",
-    borderRadius: "8px",
-    padding: "14px 16px",
-    marginBottom: "16px",
-  };
-  const rowLabel: React.CSSProperties = {
-    fontSize: "11px",
-    color: "var(--muted)",
-    letterSpacing: "0.04em",
-    paddingTop: "2px",
-  };
-  const rowBody: React.CSSProperties = { fontSize: "12px", color: "var(--text)", lineHeight: 1.75 };
 
   if (!pressure) {
     return (
@@ -334,119 +441,177 @@ function PressurePackCard({
       {header}
 
       {exhausted && (
-        <div style={{ fontSize: "12px", color: "var(--bad)", marginBottom: "10px", lineHeight: 1.7 }}>
-          ⚠️ 本章的牌已打完、升级阶梯也用完了。Director 这一拍只能硬编或重复上一张——
-          点上面按钮换一批牌。
+        <div style={{ fontSize: "12px", color: "var(--bad)", marginBottom: 10, lineHeight: 1.6 }}>
+          ⚠️ 牌已打完、阶梯也用完了。Director 这一拍只能硬编或重复上一张——点右上角换一批牌。
         </div>
       )}
 
       {/* 对手：它要什么、这一章它想达成什么 */}
-      <div style={{ display: "grid", gridTemplateColumns: "64px minmax(0, 1fr)", gap: "10px", marginBottom: "10px" }}>
+      <div style={row}>
         <div style={rowLabel}>对手</div>
         <div style={rowBody}>
-          <div style={{ color: "var(--text)", fontWeight: 600 }}>
+          {/* 只显示名字。`char_mengliu` / `ant_01` 是结构层主键，铺在名字后面
+              对作者没有信息量，只是噪音；排查问题时需要它，所以放进 tooltip。 */}
+          <div
+            style={{ color: "var(--text)", fontWeight: 600 }}
+            title={pressure.antagonist_id ? `对手 id：${pressure.antagonist_id}` : undefined}
+          >
             {pressure.antagonist_name || "（未命名）"}
-            {pressure.antagonist_id && pressure.antagonist_id !== pressure.antagonist_name && (
-              <span style={{ color: "var(--muted)", fontWeight: 400, marginLeft: "6px" }}>{pressure.antagonist_id}</span>
-            )}
           </div>
           {pressure.antagonist_want && (
-            <div style={{ color: "var(--muted)" }}>要：{pressure.antagonist_want}</div>
+            // 前缀写进 text 里而不是另起一个 span：ClampText 的根节点是 block，
+            // 分开写会让「要：」自己占一行。
+            <ClampText
+              text={`要：${pressure.antagonist_want}`}
+              lines={2}
+              expandAll={expandAll}
+              style={{ color: "var(--muted)" }}
+            />
           )}
           {pressure.antagonist_intent && (
-            <div style={{ color: "var(--muted)" }}>本章：{pressure.antagonist_intent}</div>
+            <ClampText
+              text={`本章：${pressure.antagonist_intent}`}
+              lines={2}
+              expandAll={expandAll}
+              style={{ color: "var(--muted)" }}
+            />
           )}
         </div>
       </div>
 
       {/* 倒计时：剩余 / 可见信号 / 到期后果 */}
       {clock && (clock.name || clock.clock_id) && (
-        <div style={{ display: "grid", gridTemplateColumns: "64px minmax(0, 1fr)", gap: "10px", marginBottom: "10px" }}>
+        <div style={row}>
           <div style={rowLabel}>倒计时</div>
           <div style={rowBody}>
-            <div style={{ color: "var(--text)", fontWeight: 600 }}>
-              {clock.name || clock.clock_id}
-              <span style={{ color: remain <= 0 ? "var(--bad)" : "var(--accent)", fontWeight: 600, marginLeft: "8px" }}>
+            <div style={{ display: "flex", justifyContent: "space-between", gap: 8, alignItems: "baseline" }}>
+              <span style={{ color: "var(--text)", fontWeight: 600, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                {clock.name || clock.clock_id}
+              </span>
+              <span style={{ color: remain <= 0 ? "var(--bad)" : "var(--accent)", fontWeight: 600, flex: "0 0 auto" }}>
                 剩 {remain.toFixed(1)}
-                {total > 0 ? ` / ${total.toFixed(0)}` : ""} 小时
+                {total > 0 ? ` / ${total.toFixed(0)}` : ""}h
               </span>
             </div>
             {total > 0 && (
-              <div style={{ height: "4px", background: "var(--line)", borderRadius: "2px", margin: "6px 0", overflow: "hidden" }}>
+              <div style={{ height: "4px", background: "var(--line)", borderRadius: "2px", margin: "5px 0 4px", overflow: "hidden" }}>
                 <div
                   style={{
                     width: `${pct * 100}%`,
                     height: "100%",
-                    background: pct > 0.4 ? "var(--warn)" : "var(--bad)",
+                    background: remain <= 0 ? "var(--bad)" : "var(--accent)",
                   }}
                 />
               </div>
             )}
-            {clock.visible_signal && <div style={{ color: "var(--muted)" }}>信号：{clock.visible_signal}</div>}
-            {clock.on_expire && <div style={{ color: "var(--warn)" }}>到期：{clock.on_expire}</div>}
+            {clock.visible_signal && (
+              <div style={{ color: "var(--muted)", fontSize: 11 }}>
+                <ClampText text={`信号：${clock.visible_signal}`} lines={2} expandAll={expandAll} />
+              </div>
+            )}
+            {clock.on_expire && (
+              <div style={{ color: "var(--warn)", fontSize: 11 }}>
+                <ClampText text={`到期：${clock.on_expire}`} lines={2} expandAll={expandAll} />
+              </div>
+            )}
           </div>
         </div>
       )}
 
-      {/* 可打的牌：打过的划掉而不是隐藏——"还剩什么"要能一眼看出来 */}
-      <div style={{ display: "grid", gridTemplateColumns: "64px minmax(0, 1fr)", gap: "10px", marginBottom: "10px" }}>
+      {/* 可打的牌：打过的划掉而不是隐藏——"还剩什么"要能一眼看出来。
+          牌面以「代价 + 触发场景」为主，id 只进 tooltip：代价 id 可能是模型
+          自造的（canon 里没有），既没有展示名，长度也不可控。 */}
+      <div style={row}>
         <div style={rowLabel}>
-          可打的牌
+          牌
           <div style={{ color: usedCount > 0 ? "var(--warn)" : "var(--muted)" }}>
             {usedCount}/{pressure.costs.length}
           </div>
         </div>
-        <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
-          {pressure.costs.length === 0 && <div style={rowBody}>（本章无可用代价）</div>}
-          {pressure.costs.map((c) => (
-            <div
-              key={c.cost_id || c.action}
-              style={{
-                display: "grid",
-                gridTemplateColumns: "76px minmax(0, 1fr)",
-                gap: "8px",
-                padding: "6px 8px",
-                background: c.spent ? "#141821" : "var(--bg)",
-                border: `1px solid ${c.spent ? "var(--line-soft)" : "var(--line)"}`,
-                borderRadius: "6px",
-                opacity: c.spent ? 0.55 : 1,
-                fontSize: "12px",
-                lineHeight: 1.7,
-              }}
-            >
-              <div style={{ color: c.spent ? "var(--muted)" : "var(--accent)", fontFamily: "ui-monospace, monospace" }}>
-                {c.cost_id || "—"}
-                {c.spent && <div style={{ color: "var(--muted)", fontSize: "11px" }}>已用</div>}
-              </div>
-              <div style={{ minWidth: 0, color: c.spent ? "var(--muted)" : "var(--text)" }}>
-                <div style={{ textDecoration: c.spent ? "line-through" : "none" }}>{c.cost}</div>
-                <div style={{ color: "var(--muted)", fontSize: "11px" }}>
-                  {c.action && <>触发：{c.action}　</>}
-                  {c.irreversible && <span style={{ color: "var(--bad)" }}>不可逆</span>}
+        <div style={{ ...rowBody, display: "flex", flexDirection: "column", gap: 6 }}>
+          {pressure.costs.length === 0 && <div style={{ fontSize: 12 }}>（本章无可用代价）</div>}
+          {pressure.costs.map((c) => {
+            // 未登记的 id 在解析时会被当成文案本身（cost === cost_id）。
+            // 这时如实标一下，作者才知道不是页面坏了。
+            const unregistered = !!c.cost_id && c.cost === c.cost_id;
+            return (
+              <div
+                key={c.cost_id || c.action}
+                title={c.cost_id ? `代价 id：${c.cost_id}` : undefined}
+                style={{
+                  borderLeft: `3px solid ${c.spent ? "var(--line)" : "var(--accent)"}`,
+                  paddingLeft: 8,
+                  opacity: c.spent ? 0.55 : 1,
+                  minWidth: 0,
+                }}
+              >
+                <div style={{ display: "flex", gap: 6, alignItems: "baseline", minWidth: 0 }}>
+                  <div style={{ flex: "1 1 auto", minWidth: 0 }}>
+                    <ClampText
+                      text={c.cost || c.cost_id || "（无描述）"}
+                      lines={2}
+                      expandAll={expandAll}
+                      style={{
+                        color: c.spent ? "var(--muted)" : "var(--text)",
+                        textDecoration: c.spent ? "line-through" : "none",
+                        fontSize: 12,
+                      }}
+                    />
+                  </div>
+                  {unregistered && (
+                    <span style={{ flex: "0 0 auto", color: "var(--muted)", fontSize: 10 }}>未登记</span>
+                  )}
+                  {c.spent && (
+                    <span
+                      style={{
+                        flex: "0 0 auto",
+                        color: "var(--muted)",
+                        fontSize: 10,
+                        border: "1px solid var(--line)",
+                        borderRadius: 4,
+                        padding: "0 4px",
+                      }}
+                    >
+                      已用
+                    </span>
+                  )}
                 </div>
+                {((c.action && c.action !== c.cost) || c.irreversible) && (
+                  <div style={{ display: "flex", gap: 6, alignItems: "baseline", color: "var(--muted)", fontSize: 11, lineHeight: 1.6 }}>
+                    <div style={{ flex: "1 1 auto", minWidth: 0 }}>
+                      {c.action && c.action !== c.cost && (
+                        <ClampText text={`触发：${c.action}`} lines={1} expandAll={expandAll} />
+                      )}
+                    </div>
+                    {c.irreversible && (
+                      <span style={{ flex: "0 0 auto", color: "var(--bad)", fontSize: 10 }}>不可逆</span>
+                    )}
+                  </div>
+                )}
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       </div>
 
       {/* 已打过的牌：判重依据。没有就整段不出现，避免空标题 */}
       {pressure.spent.length > 0 && (
-        <div style={{ display: "grid", gridTemplateColumns: "64px minmax(0, 1fr)", gap: "10px", marginBottom: "10px" }}>
+        <div style={row}>
           <div style={rowLabel}>已打过</div>
-          <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
+          <div style={{ ...rowBody, display: "flex", flexDirection: "column", gap: 4 }}>
             {pressure.spent.map((s, i) => (
-              <div key={`spent-${s.turn_no}-${i}`} style={{ fontSize: "12px", color: "var(--muted)", lineHeight: 1.7 }}>
-                <span style={{ color: "var(--accent)", marginRight: "6px" }}>T{s.turn_no}</span>
-                {s.actor || "—"} / {s.method || "—"} / {s.cost || "—"}
+              <div key={`spent-${s.turn_no}-${i}`} style={{ display: "flex", gap: 6, alignItems: "baseline", fontSize: 12, color: "var(--muted)", lineHeight: 1.6 }}>
+                <span style={{ color: "var(--accent)", flex: "0 0 auto" }}>T{s.turn_no}</span>
+                <div style={{ flex: "1 1 auto", minWidth: 0 }}>
+                  <ClampText text={`${s.actor || "—"} / ${s.method || "—"} / ${s.cost || "—"}`} lines={2} expandAll={expandAll} />
+                </div>
               </div>
             ))}
             {/* 早期账本只存了模型写的描述文本，没存代价 id，对不上具体牌面。
                 这里如实说明，否则「已打过 1」配「已用 0/2」看起来像记账坏了。 */}
             {pressure.spent.length > usedCount && (
-              <div style={{ fontSize: "11px", color: "var(--muted)", lineHeight: 1.7 }}>
-                其中 {pressure.spent.length - usedCount} 条是早期记录（只存描述文本、没有代价 id），
-                对不上具体牌面；之后的回合会按 id 记账。
+              <div style={{ fontSize: 11, color: "var(--muted)", lineHeight: 1.6 }}>
+                其中 {pressure.spent.length - usedCount} 条是早期记录（只有描述文本、没有代价 id），对不上具体牌面。
               </div>
             )}
           </div>
@@ -455,15 +620,21 @@ function PressurePackCard({
 
       {/* 升级阶梯：只显示下一级 + 总数，全列出来会把卡片撑成文档 */}
       {pressure.next_escalation && (
-        <div style={{ display: "grid", gridTemplateColumns: "64px minmax(0, 1fr)", gap: "10px", marginBottom: "10px" }}>
+        <div style={{ ...row, marginBottom: 8 }}>
           <div style={rowLabel}>下一级</div>
           <div style={{ ...rowBody, color: "var(--accent)" }}>
-            <span style={{ color: "var(--warn)", fontWeight: 600 }}>L{pressure.next_escalation.level}</span>{" "}
-            {pressure.next_escalation.new_pressure}
+            <div style={{ display: "flex", gap: 6, alignItems: "flex-start" }}>
+              <span style={{ color: "var(--warn)", fontWeight: 600, flex: "0 0 auto" }}>L{pressure.next_escalation.level}</span>
+              <div style={{ flex: "1 1 auto", minWidth: 0 }}>
+                <ClampText text={pressure.next_escalation.new_pressure} lines={2} expandAll={expandAll} />
+              </div>
+            </div>
             {pressure.next_escalation.new_cost && (
-              <span style={{ color: "var(--muted)" }}>（同时新增代价：{pressure.next_escalation.new_cost}）</span>
+              <div style={{ color: "var(--muted)", fontSize: 11 }}>
+                <ClampText text={`新增代价：${pressure.next_escalation.new_cost}`} lines={1} expandAll={expandAll} />
+              </div>
             )}
-            <div style={{ color: "var(--muted)", fontSize: "11px" }}>
+            <div style={{ color: "var(--muted)", fontSize: 11 }}>
               触发：{pressure.next_escalation.trigger || "本章常规代价用完"}
               {pressure.escalation_ladder.length > 1 && `　共 ${pressure.escalation_ladder.length} 级`}
             </div>
@@ -471,26 +642,391 @@ function PressurePackCard({
         </div>
       )}
 
-      {/* 必现物 + 环境压力：这两项是 C7_prop 与"这个世界怎么杀人"的依据 */}
-      {pressure.required_material.length > 0 && (
-        <div style={{ display: "grid", gridTemplateColumns: "64px minmax(0, 1fr)", gap: "10px", marginBottom: "6px" }}>
-          <div style={rowLabel}>必现物</div>
-          <div style={{ ...rowBody, color: "var(--muted)" }}>{pressure.required_material.join("、")}</div>
-        </div>
-      )}
+      {/* 环境压力：「这个世界怎么杀人」。具体道具不在这里列成必现清单——
+          道具属于本章局面要素，作者碰到才写，碰不到不强求。 */}
       {pressure.kill_rules.length > 0 && (
-        <div style={{ display: "grid", gridTemplateColumns: "64px minmax(0, 1fr)", gap: "10px" }}>
-          <div style={rowLabel}>环境压力</div>
-          <div style={{ ...rowBody, color: "var(--muted)", fontSize: "11px" }}>
-            {pressure.kill_rules.join("　·　")}
+        <div style={{ ...row, marginBottom: 8 }}>
+          <div style={rowLabel}>环境</div>
+          <div style={{ ...rowBody, color: "var(--muted)", fontSize: 11 }}>
+            <ClampText text={pressure.kill_rules.join("　·　")} lines={2} expandAll={expandAll} />
           </div>
         </div>
       )}
 
-      <div className="muted small" style={{ marginTop: "10px", lineHeight: 1.7 }}>
-        对手、手段、代价与倒计时由 L0 压力法则派生，Director 每回合从中选一张<b>没打过</b>的牌；
-        牌打完时必须升级，而不是重复上一张。
+      {/* 底部工具行：整体展开 + 方法论说明（默认收起，它不是数据） */}
+      <div style={{ display: "flex", alignItems: "center", gap: 10, marginTop: 4, borderTop: "1px solid var(--line-soft)", paddingTop: 8 }}>
+        <button
+          type="button"
+          onClick={() => setExpandAll((v) => !v)}
+          style={{ background: "none", border: "none", padding: 0, color: "var(--accent)", fontSize: 11, cursor: "pointer" }}
+        >
+          {expandAll ? "收起全部 ▴" : "展开全部 ▾"}
+        </button>
+        <button
+          type="button"
+          onClick={() => setShowNotes((v) => !v)}
+          style={{ background: "none", border: "none", padding: 0, color: "var(--muted)", fontSize: 11, cursor: "pointer" }}
+        >
+          ⓘ 这套牌怎么来的
+        </button>
       </div>
+      {showNotes && (
+        <div className="muted small" style={{ marginTop: 6, lineHeight: 1.7, fontSize: 11 }}>
+          对手、手段、代价与倒计时由 L0 压力法则派生，Director 每回合从中选一张<b>没打过</b>的牌；
+          牌打完时必须升级，而不是重复上一张。
+        </div>
+      )}
+    </div>
+  );
+}
+
+/**
+ * 局面要素：摆在桌上的东西，**可以碰也可以不碰**，没有先后。
+ *
+ * 这里不标「第 1 / 2 / 3 步」——标了它就变成待办清单，作者会以为必须按序走完。
+ * 打过的用 ✅ 而不是隐藏：「还剩什么」要能一眼看出来。
+ */
+function AffordanceChips({ execCtx }: { execCtx: ChapterExecutionContextView }) {
+  const done = execCtx.completed_waypoints ?? [];
+  const pending = execCtx.pending_waypoints ?? [];
+  if (done.length === 0 && pending.length === 0) return null;
+
+  const chipStyle = (landed: boolean): React.CSSProperties => ({
+    background: landed ? "rgba(116, 191, 156, 0.15)" : "rgba(212, 169, 85, 0.15)",
+    border: `1px solid ${landed ? "var(--good)" : "var(--warn)"}`,
+    color: landed ? "var(--good)" : "var(--warn)",
+    padding: "3px 7px",
+    borderRadius: "4px",
+    fontSize: "12px",
+    lineHeight: 1.55,
+    cursor: "help",
+    maxWidth: "100%",
+    overflowWrap: "anywhere",
+  });
+  const titleOf = (wp: { kind?: string | null; detail?: string | null; trigger?: string | null }) =>
+    [wp.kind, wp.detail, wp.trigger && `触发：${wp.trigger}`].filter(Boolean).join("\n");
+
+  return (
+    <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
+      {done.map((wp, i) => (
+        <span key={`comp-${i}`} title={titleOf(wp)} style={chipStyle(true)}>
+          ✅ {wp.objective}
+        </span>
+      ))}
+      {pending.map((wp, i) => (
+        <span key={`pend-${i}`} title={titleOf(wp)} style={chipStyle(false)}>
+          ○ {wp.objective}
+        </span>
+      ))}
+    </div>
+  );
+}
+
+/**
+ * 右栏「本章局面」：这一章要论证什么、什么时候可以收、桌上摆着什么。
+ *
+ * 这三样都是**读一次就够**的背景，不是每回合都要点的动作——所以它们从
+ * 中栏搬到了右栏。中栏只留「现在该做什么」。
+ */
+function ChapterSituationCard({ execCtx }: { execCtx: ChapterExecutionContextView }) {
+  const strategy = execCtx.chapter_strategy;
+  const slots = strategy ? (strategy.slot_plan ?? strategy.scene_slots) : [];
+  const hasChips =
+    (execCtx.pending_waypoints?.length ?? 0) + (execCtx.completed_waypoints?.length ?? 0) > 0;
+
+  if (!strategy && !hasChips) return null;
+
+  return (
+    <Card title="🧭 本章局面" subtitle="策略由局面卡派生；要素无序，碰不碰由你决定">
+      {execCtx.convergence && (
+        <div style={{ marginBottom: 8 }}>
+          <Badge
+            tone={
+              execCtx.convergence.mode === "converge"
+                ? "warn"
+                : execCtx.convergence.mode === "advance"
+                  ? "accent"
+                  : "good"
+            }
+          >
+            {execCtx.convergence.overrun
+              ? "🔥 回合已超软预算：这一场必须收出钩子"
+              : execCtx.convergence.mode === "converge"
+                ? "🔻 本场是预算内最后一拍：收束并留钩子"
+                : execCtx.convergence.mode === "advance"
+                  ? "⚠️ 余量 1 场：至少一个方案要推进锚点"
+                  : "余量充足"}
+          </Badge>
+        </div>
+      )}
+
+      {strategy && (
+        <div style={{ fontSize: 12, lineHeight: 1.75, display: "flex", flexDirection: "column", gap: 6 }}>
+          <div>
+            <span className="muted">🎯 目标　</span>
+            <b>{strategy.chapter_goal}</b>
+          </div>
+          <div>
+            <span className="muted">⚔️ 冲突　</span>
+            {strategy.central_conflict}
+          </div>
+          <div>
+            <span className="muted">
+              🎬 功能位
+              {execCtx.convergence
+                ? `（第 ${execCtx.convergence.next_scene} / ${execCtx.convergence.scene_budget} 场）`
+                : `（${strategy.scene_budget} 场）`}
+              ：
+            </span>
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 4, marginTop: 4 }}>
+              {slots.map((slot) => {
+                const active = execCtx.convergence?.next_scene === slot.index;
+                return (
+                  <span
+                    key={slot.index}
+                    title={slot.function}
+                    style={{
+                      padding: "1px 6px",
+                      borderRadius: 4,
+                      border: `1px solid ${active ? "var(--accent)" : "var(--line)"}`,
+                      color: active ? "var(--accent)" : "var(--muted)",
+                      fontSize: 11,
+                    }}
+                  >
+                    {slot.index}.{slot.label ?? slot.kind}
+                  </span>
+                );
+              })}
+            </div>
+          </div>
+          {execCtx.anchor_closure && !execCtx.anchor_closure.all_must_hit_landed && (
+            <div style={{ color: "var(--warn)" }}>
+              🪝 没拿到（转成章末压力）：
+              {execCtx.anchor_closure.carried_to_hook.map((x) => x.label || x.anchor_id).join("；")}
+            </div>
+          )}
+          {execCtx.exit_state && (
+            <div
+              style={{ color: execCtx.exit_state.can_close ? "var(--good)" : "var(--muted)" }}
+              title={execCtx.exit_state.hook_reasons.join("；")}
+            >
+              📐 {execCtx.exit_state.current_chars} / {execCtx.exit_state.word_window.min}~
+              {execCtx.exit_state.word_window.max} 字 ·{" "}
+              {execCtx.exit_state.can_close ? "可以把这一章收在这里" : execCtx.exit_state.reason}
+            </div>
+          )}
+        </div>
+      )}
+
+      {hasChips && (
+        <div style={{ marginTop: strategy ? 10 : 0 }}>
+          <div className="muted small" style={{ marginBottom: 6 }}>
+            🎲 桌面上的要素：
+          </div>
+          <AffordanceChips execCtx={execCtx} />
+        </div>
+      )}
+    </Card>
+  );
+}
+
+/** 本章节拍账本：让作者一眼看到「已经演过什么」，也是判重的依据。 */
+function BeatsLedger({ beats }: { beats: ChapterExecutionContextView["beats"] }) {
+  if (!beats || beats.length === 0) return null;
+  return (
+    <Card title={`🧭 已演过的拍（${beats.length}）`} subtitle="重复的拍会在渲染前被拦下">
+      <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
+        {beats.map((b) => (
+          // 两行卡片而不是五列平铺：动作和结果都是整句中文，平铺时
+          // 五列会互相挤到看不清（结果一度是 300 字的整段摘要）。
+          <div
+            key={`beat-${b.turn_no}`}
+            style={{
+              display: "grid",
+              gridTemplateColumns: "44px minmax(0, 1fr)",
+              gap: "8px",
+              padding: "8px 10px",
+              background: "var(--bg)",
+              border: "1px solid var(--line)",
+              borderRadius: "6px",
+              fontSize: "12px",
+              lineHeight: 1.7,
+            }}
+          >
+            <div style={{ textAlign: "center", borderRight: "1px solid var(--line)", paddingRight: "6px" }}>
+              <div style={{ color: "var(--accent)", fontWeight: 700 }}>T{b.turn_no}</div>
+              <div
+                title={b.actor}
+                style={{ color: "var(--muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+              >
+                {b.actor || "—"}
+              </div>
+            </div>
+            <div style={{ minWidth: 0, color: "var(--text)", overflowWrap: "anywhere" }}>
+              <div>{b.action || "（未标注）"}</div>
+              <div style={{ color: "var(--muted)" }}>↳ {b.result || "（未记录）"}</div>
+              <div style={{ color: "var(--warn)" }}>↳ 代价：{b.cost || "无"}</div>
+            </div>
+          </div>
+        ))}
+      </div>
+    </Card>
+  );
+}
+
+/**
+ * 回合方案（3 选 1）：整页**唯一**的动作区，所以放在中栏第 3 位，
+ * 而不是排在报告、账本、压力包后面。
+ */
+function OptionsDeck({
+  execCtx,
+  execBusy,
+  actorPreviews,
+  actorBusy,
+  onRefreshOptions,
+  onActorPreview,
+  onSelectAndRender,
+}: {
+  execCtx: ChapterExecutionContextView;
+  execBusy: string | null;
+  actorPreviews: Record<string, string>;
+  actorBusy: Record<string, boolean>;
+  onRefreshOptions: () => void;
+  onActorPreview: (optionId: string) => void;
+  onSelectAndRender: (optionId: string) => void;
+}) {
+  if (execCtx.status !== "in_progress") return null;
+
+  return (
+    <div className="v3-options-deck" style={{ marginBottom: "20px" }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "12px" }}>
+        <h4 style={{ margin: 0, color: "var(--accent)" }}>
+          🎯 第 {execCtx.current_turn} 回合场景推进方案 (3选1)
+        </h4>
+        <button
+          className="ghost small"
+          onClick={onRefreshOptions}
+          disabled={!!execBusy}
+          title="重新构思本回合的三个方案"
+        >
+          {execBusy === "options" ? <Spinner label="刷新中…" /> : "🎲 重新构思选项"}
+        </button>
+      </div>
+
+      {/* 策略已定、但场景方案没生成出来：必须显式说出来并给重试入口。
+          以前这种情况整个请求 422，前端丢掉响应，页面停在"选策略"那一屏，
+          作者看到的是"点了没反应"——而服务端策略其实已经存下了。 */}
+      {execCtx.option_generation_error && (
+        <div
+          style={{
+            background: "rgba(217, 124, 109, 0.12)",
+            border: "1px solid var(--bad)",
+            borderRadius: "8px",
+            padding: "12px 14px",
+            marginBottom: "12px",
+            fontSize: "13px",
+            color: "var(--bad)",
+          }}
+        >
+          <b>策略已生效，但场景方案没生成出来。</b>
+          <div style={{ marginTop: "6px", whiteSpace: "pre-wrap", lineHeight: 1.7 }}>
+            {execCtx.option_generation_error}
+          </div>
+          <button
+            type="button"
+            className="ghost small"
+            style={{ marginTop: "10px" }}
+            onClick={onRefreshOptions}
+            disabled={!!execBusy}
+          >
+            {execBusy === "options" ? <Spinner label="重试中…" /> : "🎲 重新生成场景方案"}
+          </button>
+        </div>
+      )}
+
+      {!execCtx.current_options || execCtx.current_options.length === 0 ? (
+        <div style={{ textAlign: "center", padding: "24px 16px", background: "var(--panel)", borderRadius: "8px", border: "1px dashed var(--line)" }}>
+          <p className="muted" style={{ margin: "0 0 12px" }}>当前回合暂无可用方案，点击下方按钮开始构思。</p>
+          <button type="button" className="primary small" onClick={onRefreshOptions} disabled={!!execBusy}>
+            {execBusy === "options" ? <Spinner label="构思中…" /> : "🎲 立即构思场景推进方案"}
+          </button>
+        </div>
+      ) : (
+        <div style={{ display: "flex", flexDirection: "column", gap: "14px" }}>
+          {execCtx.current_options.map((opt, optIdx) => (
+            <div key={opt.option_id} style={{ background: "var(--panel)", border: "1px solid var(--line)", borderRadius: "8px", padding: "16px" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: "10px", gap: 8, flexWrap: "wrap" }}>
+                <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap", minWidth: 0 }}>
+                  {/* 序号而不是 `option_id`：`opt_1` 是提交时回传的主键，
+                      作者选方案时看的是「第几个」。id 留在 tooltip 里。 */}
+                  <span
+                    title={`方案 id：${opt.option_id}`}
+                    style={{ background: "var(--accent)", color: "#111", padding: "2px 8px", borderRadius: "4px", fontWeight: 700, fontSize: "13px" }}
+                  >
+                    方案 {optIdx + 1}
+                  </span>
+                  <Badge tone={TYPE_TONE[opt.strategy_type] || "neutral"}>
+                    {TYPE_LABEL[opt.strategy_type] || opt.strategy_type}
+                  </Badge>
+                  <b style={{ fontSize: "16px", color: "var(--text)" }}>{opt.title}</b>
+                </div>
+                <span className="muted small" style={{ background: "var(--panel-2)", padding: "2px 8px", borderRadius: "4px" }}>
+                  📍 {opt.scene_location}
+                </span>
+              </div>
+
+              {/* 这条路打算干什么。**只有意图，没有结果**：
+                  选前不告诉作者「主角会成功/失败」，那正是要选的东西。 */}
+              <div style={{ background: "#13151b", padding: "10px 14px", borderRadius: "6px", marginBottom: "10px" }}>
+                <div className="muted small" style={{ marginBottom: "6px" }}>🎬 这一步打算做什么：</div>
+                <div style={{ lineHeight: 1.7, color: "#ddd" }}>
+                  {opt.action_intent || "（这一条没写清楚要做什么，建议重新构思）"}
+                </div>
+              </div>
+
+              {/* 机会与风险 */}
+              {opt.stakes_and_risk && (
+                <div style={{ color: "var(--warn)", fontSize: "12px", marginBottom: "10px" }}>
+                  ⚠️ <b>机会与风险：</b>{opt.stakes_and_risk}
+                </div>
+              )}
+
+              {/* Actor 微试演片段 */}
+              {actorPreviews[opt.option_id] && (
+                <div style={{ background: "rgba(201, 169, 107, 0.08)", border: "1px dashed #c9a96b", borderRadius: "6px", padding: "10px 14px", marginBottom: "12px", fontSize: "13px", lineHeight: 1.6, color: "var(--accent)" }}>
+                  <div style={{ fontWeight: 600, marginBottom: "4px" }}>🎭 微试演对白片段 (Actor v2.0)：</div>
+                  {actorPreviews[opt.option_id]}
+                </div>
+              )}
+
+              {/* 操作按钮组 */}
+              <div style={{ display: "flex", justifyContent: "flex-end", gap: "10px", marginTop: "12px", borderTop: "1px solid #252b36", paddingTop: "10px", flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  className="ghost"
+                  onClick={() => onActorPreview(opt.option_id)}
+                  disabled={actorBusy[opt.option_id]}
+                >
+                  {actorBusy[opt.option_id] ? <Spinner label="试演中…" /> : "🎭 微试演 (Actor v2.0)"}
+                </button>
+                <button
+                  type="button"
+                  className="primary"
+                  onClick={() => onSelectAndRender(opt.option_id)}
+                  disabled={!!execBusy}
+                  style={{ background: "#c9a96b", color: "#111", fontWeight: 600 }}
+                >
+                  {execBusy === `render-${opt.option_id}` ? (
+                    <Spinner label="渲染中 (~800字)…" />
+                  ) : (
+                    "✍️ 选定并渲染场景 (Narrator v3.0)"
+                  )}
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 }
@@ -517,13 +1053,13 @@ export function DirectorDesk({
   // ==================== Execution Tier v3.0 State ====================
   const [execCtx, setExecCtx] = useState<ChapterExecutionContextView | null>(null);
   const [execLoading, setExecLoading] = useState(false);
+  /** 复盘区是否展开（默认收起，见下方 reviewAttention 的自动展开） */
+  const [reviewOpen, setReviewOpen] = useState(false);
   const [execError, setExecError] = useState<string | null>(null);
   const [execBusy, setExecBusy] = useState<string | null>(null);
   /** 精修失败原因就地显示在按钮下面：报告区在页面底部，顶部那条 notice 常常在视野外，
    *  于是"点了没反应"实际上是"错误提示在屏幕上方"。 */
   const [refineError, setRefineError] = useState<string | null>(null);
-  /** 策略操作的在途标记：'gen' 表示正在重出三组策略，其余是正在选定的 strategy_id */
-  const [strategyBusy, setStrategyBusy] = useState<string | null>(null);
   const [actorPreviews, setActorPreviews] = useState<Record<string, string>>({});
   const [actorBusy, setActorBusy] = useState<Record<string, boolean>>({});
   /** 闸门没过时的缺项清单（来自 409 GATE_FAILED 的 details，或视图里的 gate_detail） */
@@ -569,6 +1105,55 @@ export function DirectorDesk({
     [execCtx?.review_result]
   );
 
+  /**
+   * 岔口/锚点的内部 id → 作者能读的名字。
+   *
+   * 优先级：本章局面要素的名字（`objective`）→ 锚点池标签 → id 本身。
+   * `divergence.fulfillments` 与 `anchor_states` 都是结构层的主键，直接铺进界面
+   * 只会看到 `af_exit_huidong`。认不出就保留 id，不编名字。
+   */
+  function anchorLabelOf(anchorId: string): string {
+    const waypoints = [...(execCtx?.pending_waypoints ?? []), ...(execCtx?.completed_waypoints ?? [])];
+    const waypoint = waypoints.find((w) => w.waypoint_id === anchorId);
+    if (waypoint?.objective) return shortLabel(waypoint.objective, anchorId, 24);
+    const anchor = execCtx?.anchor_pool?.find((a) => a.anchor_id === anchorId);
+    return shortLabel(anchor?.label, anchorId, 24);
+  }
+
+  /**
+   * 角色 id → 名字。
+   *
+   * 结算回执、物资变化、认知获取带的都是主键；Bible 不在前端，映射只能由后端给
+   * （`execCtx.character_names`）。认不出就原样显示 id——宁可露出主键，也不编名字。
+   */
+  function nameOfCharacter(characterId: string | undefined | null): string {
+    const id = (characterId ?? "").trim();
+    if (!id) return "—";
+    return execCtx?.character_names?.[id] ?? id;
+  }
+
+  /**
+   * 能不能重排这一章的局面卡。
+   *
+   * 局面卡换了、正文还是按旧卡写的——两边对不上，而作者多半没意识到这一点。
+   * 所以已经演过回合 / 写过正文 / 已定稿的章一律不给重排，并把原因写在按钮旁边，
+   * 而不是让按钮点下去再报错。
+   */
+  const planLockedReason = useMemo(() => {
+    if (chapter.status === "finalized" || chapter.status === "published") {
+      return "本章已定稿入库，重排会让正文与局面卡对不上";
+    }
+    if (!execCtx) return "";
+    if (
+      (execCtx.beats?.length ?? 0) > 0 ||
+      execCtx.current_chars > 0 ||
+      execCtx.current_turn > 1
+    ) {
+      return "本章已经演过回合，重排会让已写的内容与局面卡对不上";
+    }
+    return "";
+  }, [chapter.status, execCtx]);
+
   const loadExecutionContext = useCallback(async () => {
     if (inFlightRef.current) return;
     inFlightRef.current = true;
@@ -605,42 +1190,6 @@ export function DirectorDesk({
       setLocalNotice(errorText(err));
     } finally {
       setExecBusy(null);
-    }
-  }
-
-  /** 重出 3 组章节策略。策略层只给目标/冲突/锚点/功能位，不给情节。 */
-  async function handleRefreshStrategies() {
-    setStrategyBusy("gen");
-    try {
-      await api.generateChapterStrategies(projectId, chapter.id, true);
-      // 策略列表在 ctx 里，重出后必须重新拉上下文，否则界面还显示旧的三组
-      const ctx = await api.getExecutionContext(projectId, chapter.id);
-      setExecCtx(ctx);
-    } catch (err) {
-      setLocalNotice(errorText(err));
-    } finally {
-      setStrategyBusy(null);
-    }
-  }
-
-  /** 选定策略：后端据此重建锚点窗口、按策略预算重排场景，并生成第一批选项。 */
-  async function handleSelectStrategy(strategyId: string) {
-    setStrategyBusy(strategyId);
-    try {
-      const ctx = await api.selectChapterStrategy(projectId, chapter.id, strategyId);
-      setExecCtx(ctx);
-      // 策略成功、方案失败是两件事：页面照常切到"已定策略"，但必须把原因说出来，
-      // 否则作者看到的就是"点了没反应"。
-      if (ctx.option_generation_error) {
-        setLocalNotice(
-          `策略已生效，但场景方案没生成出来：${ctx.option_generation_error}`
-        );
-      }
-      onChanged();
-    } catch (err) {
-      setLocalNotice(errorText(err));
-    } finally {
-      setStrategyBusy(null);
     }
   }
 
@@ -889,6 +1438,88 @@ export function DirectorDesk({
   }
 
   /**
+   * 重排这一章的局面卡（单元剧情弧 + 桌面上的要素）。
+   *
+   * 顺序由后端保证：先判这一章涉及的 Bible 模块扩写完没有，没写完先补扩写，
+   * 再排卡。所以这个按钮可能一次跑好几分钟——它挂在任务面板里，可以中途终止。
+   */
+  async function handleRegeneratePlan() {
+    if (
+      !window.confirm(
+        "重新生成本章规划会换掉这一章的局面卡（靶心 / 要素 / 章末钩子），" +
+          "已生成的回合方案作废。\n" +
+          "如果这一章涉及的 Bible 还没扩写完，会先补扩写——可能要跑几分钟。\n\n" +
+          "继续？"
+      )
+    ) {
+      return;
+    }
+    setExecBusy("plan");
+    try {
+      const res = await api.regenerateChapterPlan(projectId, chapter.id);
+      if (!res.ok) {
+        setLocalNotice(`重排失败：${res.error}`);
+        return;
+      }
+      const parts = [`🔄 已重排本章规划${res.title ? `：《${res.title}》` : ""}`];
+      if (res.bible_wave_labels.length > 0) {
+        parts.push(`先补了故事圣经扩写（${res.bible_wave_labels.join(" / ")}）`);
+      }
+      if (res.bible_error) {
+        parts.push(`⚠️ 扩写失败，已按现有档案排卡：${res.bible_error}`);
+      }
+      if (res.warnings.length > 0) {
+        parts.push(`降级交付 ${res.warnings.length} 条，见局面卡警告`);
+      }
+      setLocalNotice(parts.join("；"));
+      await loadExecutionContext();
+      onChanged();
+    } catch (err) {
+      setLocalNotice(errorText(err));
+    } finally {
+      setExecBusy(null);
+    }
+  }
+
+  /**
+   * 就地补齐本章的演出卡。
+   *
+   * 开章排局面卡时已经自动跑过一次（新章）；这里服务的是**预补上线前就开着的章**——
+   * 那条「演出卡还缺」原来只叫作者去故事圣经手填，于是它一直挂着。补完直接把最新
+   * 缺口写回视图，不重新拉整个上下文（那会把作者正在看的回合方案也刷掉）。
+   */
+  async function handlePrepareCast() {
+    setExecBusy("cast");
+    try {
+      const res = await api.prepareChapterCast(projectId, chapter.id);
+      if (res.error && !res.written) {
+        setLocalNotice(`补全失败：${res.error}`);
+        return;
+      }
+      const names = res.filled.map((f) => f.name || f.entity_id).join("、");
+      // 缺口清单是"还缺什么"，不是"补了什么"：补完还剩人缺字段时要说清楚，
+      // 否则作者看到提示没消失，会以为按钮没生效（而实际上模型只补了其中几个）。
+      const left = res.performance_gaps?.length ?? 0;
+      const base =
+        res.written > 0
+          ? `🎭 已补齐 ${res.written} 个实体的演出卡：${names}`
+          : "🎭 没有需要补的字段。";
+      setLocalNotice(
+        left > 0 ? `${base} 还有 ${left} 个实体缺字段，可再点一次补齐。` : base
+      );
+      if (res.performance_gaps) {
+        setExecCtx((prev) =>
+          prev ? { ...prev, performance_gaps: res.performance_gaps } : null
+        );
+      }
+    } catch (err) {
+      setLocalNotice(errorText(err));
+    } finally {
+      setExecBusy(null);
+    }
+  }
+
+  /**
    * 跨章结算。
    *
    * `allowOverrideChain`：后端回 `GATE_NOT_PASSED` 时自动接着弹人工放行。
@@ -1034,6 +1665,31 @@ export function DirectorDesk({
   }
 
   const notice = localNotice;
+
+  /* 复盘区（质量闸门 / 精修 / 终稿对账）默认收起：写第一场时它一个字都用不上，
+     却占了中栏将近一半的高度。章节走到需要复盘的节点时自动展开一次，
+     之后作者可以自己收起来。 */
+  const reviewAttention =
+    execCtx?.status === "turns_completed" ||
+    execCtx?.status === "needs_human" ||
+    execCtx?.status === "finalized" ||
+    !!execCtx?.review_result;
+
+  useEffect(() => {
+    if (reviewAttention) setReviewOpen(true);
+  }, [reviewAttention]);
+
+  const reviewSummary = execCtx?.review_result
+    ? execCtx.review_result.overall_pass
+      ? "终审通过"
+      : `${execCtx.review_result.checks?.filter((c) => !c.passed).length ?? 0} 项未过`
+    : execCtx?.status === "finalized"
+      ? "已定稿"
+      : execCtx?.status === "turns_completed"
+        ? "待终审"
+        : execCtx?.status === "needs_human"
+          ? "待你定夺"
+          : "未开始";
 
   return (
     <div className="desk-grid desk-grid-3">
@@ -1213,42 +1869,103 @@ export function DirectorDesk({
         >
           {notice && <p className="notice-box" style={{ marginBottom: 12 }}>{notice}</p>}
 
-          {/* V3 Execution Action Header */}
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: "16px", background: "var(--bg-soft)", padding: "10px 14px", borderRadius: "8px", border: "1px solid var(--line)" }}>
-            <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
-              <span style={{ fontWeight: 600, color: "var(--accent)", fontSize: "14px" }}>
-                🚀 动态场景回合推演台 (Director v3.0)
-              </span>
-              <span className="muted small" style={{ borderLeft: "1px solid #333", paddingLeft: "10px" }}>
-                基于大纲航标与叙事契约的双通道智能导演系统
-              </span>
+          {/* V3 Execution Action Header
+              两行布局：标题 + 版本徽标一行，副标题在下面**换行**而不是被
+              省略成「基…」。按钮组用 flex-wrap 掉到第二行，不跟副标题抢
+              横向空间——窄屏时先牺牲排版密度，不牺牲信息。 */}
+          <div
+            style={{
+              display: "flex",
+              flexWrap: "wrap",
+              alignItems: "center",
+              gap: "10px 12px",
+              marginBottom: "14px",
+              background: "var(--bg-soft)",
+              padding: "10px 14px",
+              borderRadius: "8px",
+              border: "1px solid var(--line)",
+            }}
+          >
+            <div style={{ flex: "1 1 220px", minWidth: 0 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                <span
+                  style={{
+                    fontWeight: 700,
+                    color: "var(--accent)",
+                    fontSize: 14,
+                    whiteSpace: "nowrap",
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                  }}
+                >
+                  🚀 动态场景回合推演台
+                </span>
+                <Badge tone="accent">Director v3.0</Badge>
+              </div>
+              <div className="muted" style={{ fontSize: 12, lineHeight: 1.55, marginTop: 2 }}>
+                先定这一章怎么打，再逐场选路：局面卡给方向，三张方案卡给分岔。
+              </div>
             </div>
-            {execCtx && (
+            <div style={{ display: "flex", alignItems: "center", gap: 10, flexShrink: 0, marginLeft: "auto" }}>
+              {/* 重排按钮常驻：锁住时也留着，让作者看得到「为什么不能重排」，
+                  而不是按钮凭空消失。锁的原因放在下面单独一行，不跟按钮抢横向空间。 */}
               <button
                 type="button"
-                className="primary"
-                onClick={handleRunAutopilot}
-                disabled={!!execBusy || execCtx.status === "finalized" || chapter.status === "finalized"}
-                style={{
-                  background:
-                    execCtx.status === "finalized" || chapter.status === "finalized"
-                      ? "var(--line-soft)"
-                      : "linear-gradient(135deg, var(--accent), #a8894f)",
-                  border: "none",
-                  color: execCtx.status === "finalized" || chapter.status === "finalized" ? "var(--muted)" : "#111",
-                  fontWeight: 700,
-                }}
+                className="ghost small"
+                onClick={handleRegeneratePlan}
+                disabled={!!execBusy || !!planLockedReason}
+                title={
+                  planLockedReason ||
+                  "重排这一章的局面卡（单元剧情弧 + 桌面要素 + 章末钩子）。若本章涉及的 Bible 还没扩写完，会先补扩写再排卡"
+                }
+                style={{ whiteSpace: "nowrap", flexShrink: 0 }}
               >
-                {execBusy === "autopilot" ? (
-                  <Spinner label="巡航跑完全章中…" />
-                ) : execCtx.status === "finalized" || chapter.status === "finalized" ? (
-                  "🔒 本章已定稿入库"
+                {execBusy === "plan" ? (
+                  <Spinner label="重排中…" />
+                ) : planLockedReason ? (
+                  "🔒 无法重排"
                 ) : (
-                  "🚀 自动巡航跑完全章 (Autopilot)"
+                  "🔄 重新生成本章规划"
                 )}
               </button>
-            )}
+              {execCtx && (
+                <button
+                  type="button"
+                  className="primary"
+                  onClick={handleRunAutopilot}
+                  disabled={!!execBusy || execCtx.status === "finalized" || chapter.status === "finalized"}
+                  title="从当前回合起自动选路、渲染，一路跑到本章收尾"
+                  style={{
+                    background:
+                      execCtx.status === "finalized" || chapter.status === "finalized"
+                        ? "var(--line-soft)"
+                        : "linear-gradient(135deg, var(--accent), #a8894f)",
+                    border: "none",
+                    color: execCtx.status === "finalized" || chapter.status === "finalized" ? "var(--muted)" : "#111",
+                    fontWeight: 700,
+                    whiteSpace: "nowrap",
+                    flexShrink: 0,
+                  }}
+                >
+                  {execBusy === "autopilot" ? (
+                    <Spinner label="巡航跑完全章中…" />
+                  ) : execCtx.status === "finalized" || chapter.status === "finalized" ? (
+                    "🔒 本章已定稿入库"
+                  ) : (
+                    "🚀 自动巡航跑完全章"
+                  )}
+                </button>
+              )}
+            </div>
           </div>
+
+          {/* 重排被挡的原因单独一行：塞进上面那行会把它挤成两行高，而且窄屏时
+              会把巡航按钮压成竖排字。 */}
+          {planLockedReason && (
+            <p className="muted small" style={{ margin: "-8px 0 12px", paddingLeft: "2px" }}>
+              🔒 重新生成本章规划已锁定：{planLockedReason}
+            </p>
+          )}
 
           <div className="v3-execution-container">
               {execLoading && !execCtx && (
@@ -1279,7 +1996,7 @@ export function DirectorDesk({
 
               {/* 引力坐标系与时钟标头 */}
               {execCtx && (
-                <div style={{ background: "var(--panel)", border: "1px solid #c9a96b", borderRadius: "8px", padding: "16px", marginBottom: "16px" }}>
+                <div style={{ background: "var(--panel)", border: "1px solid #c9a96b", borderRadius: "8px", padding: "12px 14px", marginBottom: "14px" }}>
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", borderBottom: "1px solid var(--line)", paddingBottom: "10px", marginBottom: "10px" }}>
                     <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
                       <span style={{ fontSize: "16px", fontWeight: 700, color: "var(--accent)" }}>
@@ -1317,231 +2034,29 @@ export function DirectorDesk({
                     </div>
                   </div>
 
-                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "12px", fontSize: "13px", marginBottom: "12px" }}>
-                    <div style={{ background: "var(--bg-soft)", padding: "8px 12px", borderRadius: "6px" }}>
+                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "10px", fontSize: "12px" }}>
+                    <div style={{ background: "var(--bg-soft)", padding: "6px 10px", borderRadius: "6px", lineHeight: 1.6 }}>
                       <span style={{ color: "var(--accent)", fontWeight: 600 }}>🎨 自由推演空间：</span>
                       <span style={{ color: "#ccc" }}>{execCtx.freedom_space || "作者与导演临场博弈策略"}</span>
                     </div>
-                    <div style={{ background: "var(--bg-soft)", padding: "8px 12px", borderRadius: "6px" }}>
-                      <span style={{ color: "var(--warn)", fontWeight: 600 }}>🪝 章末引力钩子：</span>
-                      <span style={{ color: "#ccc" }}>{execCtx.exit_hook?.hook_target || "向下一章抛出悬念"}</span>
+                    <div style={{ background: "var(--bg-soft)", padding: "6px 10px", borderRadius: "6px", lineHeight: 1.6 }}>
+                      <span style={{ color: "var(--warn)", fontWeight: 600 }}>🪝 章末钩子要求：</span>
+                      {/* 钩子只定性质，不定那一帧的画面：写死画面等于替作者决定结局 */}
+                      <span style={{ color: "#ccc" }}>
+                        {execCtx.commercial_guardrails?.hook_requirement || "必须卡在一个更坏的局面上"}
+                      </span>
                     </div>
                   </div>
 
-                  {/* 必须发生的事：本章局面卡里"不写就不成立"的那几条。
-                      它们没有先后顺序——作者先碰哪条都合法，所以这里不标「路标 1 / 2 / 3」。 */}
-                  {(execCtx.pending_waypoints?.length ?? 0) > 0 ||
-                  (execCtx.completed_waypoints?.length ?? 0) > 0 ? (
-                    <div style={{ marginTop: "8px" }}>
-                      <div className="muted small" style={{ marginBottom: "6px" }}>
-                        📌 本章必须发生的事（无先后顺序）：
-                      </div>
-                      <div style={{ display: "flex", flexWrap: "wrap", gap: "8px" }}>
-                        {(execCtx.completed_waypoints ?? []).map((wp, i) => (
-                          <span key={`comp-${i}`} style={{ background: "rgba(116, 191, 156, 0.15)", border: "1px solid var(--good)", color: "var(--good)", padding: "4px 8px", borderRadius: "4px", fontSize: "12px" }}>
-                            ✅ {wp.objective}
-                          </span>
-                        ))}
-                        {(execCtx.pending_waypoints ?? []).map((wp, i) => (
-                          <span key={`pend-${i}`} style={{ background: "rgba(212, 169, 85, 0.15)", border: "1px solid var(--warn)", color: "var(--warn)", padding: "4px 8px", borderRadius: "4px", fontSize: "12px" }}>
-                            ○ {wp.objective} {wp.unlocks_timeline_guard ? `(🔓 解锁: ${wp.unlocks_timeline_guard})` : ""}
-                          </span>
-                        ))}
-                      </div>
-                    </div>
-                  ) : null}
+                  {/* 局面要素 chips 已搬到右栏「本章局面」：它们是背景，不是每回合
+                      都要点的动作。中栏这一条只留「第几场 / 预算 / 已写字数」，
+                      一屏之内不换行。 */}
                 </div>
               )}
 
-              {/* 章节策略（P2/P3）：先定「这一章怎么论证」，再逐场设计场景。
-                  没有策略层时，三个选项只能靠局部爽感取胜，整章方向没人负责。 */}
-              {execCtx && execCtx.chapter_strategy && (
-                <div style={{ background: "var(--panel)", border: "1px solid var(--accent)", borderRadius: "8px", padding: "14px 16px", marginBottom: "16px" }}>
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "10px" }}>
-                    <span style={{ fontSize: "14px", fontWeight: 600, color: "var(--accent)" }}>
-                      🧭 本章策略
-                      {execCtx.strategy_source === "derived" ? (
-                        <span style={{ color: "var(--muted)", fontWeight: 400 }}>（蓝图派生，尚未选定）</span>
-                      ) : (
-                        <span style={{ color: "var(--good)", fontWeight: 400 }}>（已选定）</span>
-                      )}
-                    </span>
-                    <div style={{ display: "flex", gap: "8px" }}>
-                      {execCtx.convergence && (
-                        <Badge
-                          tone={
-                            execCtx.convergence.mode === "converge"
-                              ? "warn"
-                              : execCtx.convergence.mode === "advance"
-                                ? "accent"
-                                : "good"
-                          }
-                        >
-                          {execCtx.convergence.overrun
-                            ? "🔥 回合已超软预算：这一场必须收出钩子"
-                            : execCtx.convergence.mode === "converge"
-                            ? "🔻 本场是预算内最后一拍：收束并留钩子"
-                            : execCtx.convergence.mode === "advance"
-                              ? "⚠️ 余量 1 场：至少一个方案要推进锚点"
-                              : "余量充足"}
-                        </Badge>
-                      )}
-                      <button
-                        type="button"
-                        className="ghost small"
-                        onClick={handleRefreshStrategies}
-                        disabled={!!strategyBusy || execCtx.status === "finalized"}
-                        title="重出三组策略：只给目标 / 冲突 / 锚点 / 场景功能位，不含任何情节"
-                      >
-                        {strategyBusy === "gen" ? <Spinner label="构思中…" /> : "🔄 换 3 组策略"}
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* 待选：先选策略，场景选项才有意义 */}
-                  {execCtx.strategy_pending_selection && (execCtx.strategy_options?.length ?? 0) === 0 ? (
-                    // 还没生成过三组策略。这里**不自动生成**——打开导演台只是一次读库，
-                    // 三组策略要由作者点按钮才跑（一次调用 3~5 分钟）。
-                    <div style={{ textAlign: "center", padding: "20px 16px", background: "var(--bg)", borderRadius: "6px", border: "1px dashed var(--line)" }}>
-                      <p className="muted" style={{ margin: "0 0 12px", fontSize: "12px", lineHeight: 1.8 }}>
-                        本章还没定策略。先让导演台出 3 组「这一章怎么论证」的方案
-                        （目标 / 冲突 / 锚点 / 场景功能位，不含任何情节），选定之后再逐场构思场景。
-                      </p>
-                      <button type="button" className="primary small" onClick={handleRefreshStrategies} disabled={!!strategyBusy}>
-                        {strategyBusy === "gen" ? <Spinner label="构思中…" /> : "🧭 生成 3 组章节策略"}
-                      </button>
-                    </div>
-                  ) : execCtx.strategy_pending_selection && (execCtx.strategy_options?.length ?? 0) > 0 ? (
-                    <div style={{ display: "grid", gap: "10px" }}>
-                      <div className="muted small">
-                        选一组策略再开始写。三组比的是「本章怎么论证」，不是「本章演什么」——
-                        选定之后场景才逐场按需生成。
-                      </div>
-                      {(execCtx.strategy_options ?? []).map((s) => (
-                        <div
-                          key={s.strategy_id}
-                          style={{ background: "var(--bg)", border: "1px solid var(--line)", borderRadius: "6px", padding: "12px" }}
-                        >
-                          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "6px" }}>
-                            <span style={{ fontWeight: 600, color: "var(--accent)" }}>
-                              {s.strategy_id}「{s.title || s.chapter_goal}」
-                            </span>
-                            <button
-                              type="button"
-                              className="ghost small"
-                              onClick={() => handleSelectStrategy(s.strategy_id)}
-                              disabled={!!strategyBusy}
-                            >
-                              {strategyBusy === s.strategy_id ? <Spinner label="应用中…" /> : "选定这组"}
-                            </button>
-                          </div>
-                          <div style={{ fontSize: "12px", color: "var(--text)", lineHeight: 1.8 }}>
-                            <div>🎯 目标：{s.chapter_goal}</div>
-                            <div>⚔️ 冲突：{s.central_conflict}</div>
-                            <div>
-                              🎬 {s.scene_budget} 场：
-                              {(s.slot_plan ?? s.scene_slots).map((slot) => (
-                                <span key={slot.index} style={{ marginLeft: "6px", color: "var(--accent)" }}>
-                                  {slot.index}.{slot.label ?? slot.kind}
-                                </span>
-                              ))}
-                            </div>
-                            {s.divergence && <div style={{ color: "var(--muted)" }}>↳ {s.divergence}</div>}
-                            {s.risk && <div style={{ color: "var(--warn)" }}>⚠️ {s.risk}</div>}
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  ) : (
-                    <div style={{ fontSize: "12px", color: "var(--text)", lineHeight: 1.8 }}>
-                      <div>
-                        🎯 目标：<b>{execCtx.chapter_strategy.chapter_goal}</b>
-                      </div>
-                      <div>⚔️ 冲突：{execCtx.chapter_strategy.central_conflict}</div>
-                      <div>
-                        🎬 场景功能位（
-                        {execCtx.convergence
-                          ? `第 ${execCtx.convergence.next_scene} / ${execCtx.convergence.scene_budget} 场`
-                          : `${execCtx.chapter_strategy.scene_budget} 场`}
-                        ）：
-                        {(execCtx.chapter_strategy.slot_plan ?? execCtx.chapter_strategy.scene_slots).map((slot) => {
-                          const active = execCtx.convergence?.next_scene === slot.index;
-                          return (
-                            <span
-                              key={slot.index}
-                              title={slot.function}
-                              style={{
-                                marginLeft: "6px",
-                                padding: "1px 6px",
-                                borderRadius: "4px",
-                                border: `1px solid ${active ? "var(--accent)" : "var(--line)"}`,
-                                color: active ? "var(--accent)" : "var(--muted)",
-                              }}
-                            >
-                              {slot.index}.{slot.label ?? slot.kind}
-                            </span>
-                          );
-                        })}
-                      </div>
-                      {/* 锚点窗口：窗口过了没落地，就只能改走替代项或转成章末压力 */}
-                      {(execCtx.anchor_states?.length ?? 0) > 0 && (
-                        <div style={{ marginTop: "6px" }}>
-                          ⚓ 锚点窗口：
-                          {execCtx.anchor_states!.map((a) => {
-                            const tone =
-                              a.status === "fulfilled"
-                                ? "var(--good)"
-                                : a.status === "due"
-                                  ? "var(--warn)"
-                                  : a.status === "missed"
-                                    ? "var(--bad)"
-                                    : "var(--muted)";
-                            const label =
-                              a.status === "fulfilled"
-                                ? "已落地"
-                                : a.status === "due"
-                                  ? "本场可落地"
-                                  : a.status === "missed"
-                                    ? "窗口已过"
-                                    : "未到窗口";
-                            return (
-                              <span key={a.anchor_id} style={{ marginLeft: "8px", color: tone }}>
-                                {a.anchor_id} 第{a.window[0]}~{a.window[1]}场（{label}）
-                              </span>
-                            );
-                          })}
-                        </div>
-                      )}
-                      {execCtx.anchor_closure && !execCtx.anchor_closure.all_must_hit_landed && (
-                        <div style={{ marginTop: "6px", color: "var(--warn)" }}>
-                          🪝 没拿到（转成章末压力）：
-                          {execCtx.anchor_closure.carried_to_hook
-                            .map((x) => x.label || x.anchor_id)
-                            .join("；")}
-                        </div>
-                      )}
-                      {/* 收尾判定：这一章什么时候可以收，不只看走了几场 */}
-                      {execCtx.exit_state && (
-                        <div
-                          style={{
-                            marginTop: "6px",
-                            color: execCtx.exit_state.can_close ? "var(--good)" : "var(--muted)",
-                          }}
-                          title={execCtx.exit_state.hook_reasons.join("；")}
-                        >
-                          📐 字数 {execCtx.exit_state.current_chars} /
-                          {" "}
-                          {execCtx.exit_state.word_window.min}~{execCtx.exit_state.word_window.max}
-                          {" · "}
-                          {execCtx.exit_state.can_close
-                            ? "可以把这一章收在这里"
-                            : execCtx.exit_state.reason}
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
-              )}
+              {/* 本章策略（目标 / 冲突 / 功能位 / 收尾判定）已搬到右栏「本章局面」。
+                  它是一章读一次的背景，不是每回合都要点的动作；留在中栏会把
+                  真正的动作区（回合方案）挤到第 10 屏。 */}
 
               {/* 针对性提示：409 的具体原因（哪一拍重复了 / 版本已过期） */}
               {execHint && (
@@ -1553,90 +2068,46 @@ export function DirectorDesk({
                 </div>
               )}
 
-              {/* 当前舞台：三个方案是在这一关里挑路，不是在往同一个结局上赶 */}
-              {execCtx?.sandbox && <SandboxCard sandbox={execCtx.sandbox} />}
+              {/* 当前舞台搬到「待处理」之后、回合方案之前：它是选路的前提
+                  （这一关的边界、出口、在走的钟），不是一条待办。 */}
 
               {/* 演出卡缺口：本章上场的角色缺外貌/声线时，正文里的写手会自己现编，
-                  下一章就对不上。只提示、不阻断——补全走圣经那边的手动入口。 */}
+                  下一章就对不上。只提示、不阻断——就地可以补，补不上也照写。 */}
               {execCtx && (execCtx.performance_gaps?.length ?? 0) > 0 && (
                 <div style={{ background: "var(--panel)", border: "1px solid var(--warn)", borderRadius: "8px", padding: "12px 16px", marginBottom: "16px" }}>
-                  <div style={{ fontSize: "14px", fontWeight: 600, color: "var(--warn)", marginBottom: "6px" }}>
-                    🎭 本章上场角色的演出卡还缺
-                  </div>
-                  <div style={{ fontSize: "12px", color: "var(--text)", lineHeight: 1.8 }}>
-                    {execCtx.performance_gaps!.map((g) => (
-                      <div key={`${g.module}:${g.entity_id}`}>
-                        {g.name || g.entity_id}：{g.missing.join("、")}
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: "12px" }}>
+                    <div style={{ flex: "1 1 auto", minWidth: 0 }}>
+                      <div style={{ fontSize: "14px", fontWeight: 600, color: "var(--warn)", marginBottom: "6px" }}>
+                        🎭 本章上场角色的演出卡还缺
                       </div>
-                    ))}
-                    <div style={{ color: "var(--muted)", marginTop: "4px" }}>
-                      缺这些也能写，但正文会临场现编外观与口吻，后面几章容易对不上。可先到「故事圣经」补齐。
-                    </div>
-                  </div>
-                </div>
-              )}
-
-              {/* 压力包（L1）：本章的对抗者 / 手段 / 代价 / 倒计时 / 已打过的牌 */}
-              {execCtx && (
-                <PressurePackCard
-                  pressure={execCtx.pressure}
-                  busy={execBusy === "pressure"}
-                  exhaustedFlag={!!execCtx.gate_detail?.pressure_exhausted}
-                  onRegenerate={handleRegeneratePressure}
-                />
-              )}
-
-              {/* 本章节拍账本：让作者一眼看到"已经演过什么"，也是判重的依据 */}
-              {execCtx && execCtx.beats && execCtx.beats.length > 0 && (
-                <div style={{ background: "var(--panel)", border: "1px solid var(--line)", borderRadius: "8px", padding: "14px 16px", marginBottom: "16px" }}>
-                  <div style={{ fontSize: "14px", fontWeight: 600, color: "var(--accent)", marginBottom: "8px" }}>
-                    🧭 本章已演过的拍（{execCtx.beats.length}）
-                  </div>
-                  <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
-                    {execCtx.beats.map((b) => (
-                      // 两行卡片而不是五列平铺：动作和结果都是整句中文，平铺时
-                      // 五列会互相挤到看不清（结果一度是 300 字的整段摘要）。
-                      <div
-                        key={`beat-${b.turn_no}`}
-                        style={{
-                          display: "grid",
-                          gridTemplateColumns: "56px minmax(0, 1fr)",
-                          gap: "10px",
-                          padding: "8px 10px",
-                          background: "var(--bg)",
-                          border: "1px solid var(--line)",
-                          borderRadius: "6px",
-                          fontSize: "12px",
-                          lineHeight: 1.75,
-                        }}
-                      >
-                        <div style={{ textAlign: "center", borderRight: "1px solid var(--line)", paddingRight: "8px" }}>
-                          <div style={{ color: "var(--accent)", fontWeight: 700 }}>T{b.turn_no}</div>
-                          <div
-                            title={b.actor}
-                            style={{
-                              color: "var(--muted)",
-                              overflow: "hidden",
-                              textOverflow: "ellipsis",
-                              whiteSpace: "nowrap",
-                            }}
-                          >
-                            {b.actor || "—"}
+                      <div style={{ fontSize: "12px", color: "var(--text)", lineHeight: 1.8 }}>
+                        {execCtx.performance_gaps!.map((g) => (
+                          <div key={`${g.module}:${g.entity_id}`} style={{ overflowWrap: "anywhere" }}>
+                            {g.name || g.entity_id}：{g.missing.join("、")}
                           </div>
-                        </div>
-                        <div style={{ minWidth: 0, color: "var(--text)" }}>
-                          <div style={{ color: "var(--text)" }}>{b.action || "（未标注）"}</div>
-                          <div style={{ color: "var(--muted)" }}>↳ 结果：{b.result || "（未记录）"}</div>
-                          <div style={{ color: "var(--warn)" }}>↳ 代价：{b.cost || "无"}</div>
+                        ))}
+                        <div style={{ color: "var(--muted)", marginTop: "4px" }}>
+                          缺这些也能写，但正文会临场现编外观与口吻，后面几章容易对不上。
+                          点右边一次补齐（只填空，不覆盖你已经写过的字）。
                         </div>
                       </div>
-                    ))}
-                  </div>
-                  <div className="muted small" style={{ marginTop: "8px" }}>
-                    这些拍已经发生过了，后续回合不得重演——重复的拍会在渲染前被拦下。
+                    </div>
+                    <button
+                      type="button"
+                      className="ghost small"
+                      onClick={handlePrepareCast}
+                      disabled={!!execBusy}
+                      title="按本章上场清单补全外貌 / 口吻 / 地点感官 / 道具外观，只写空字段"
+                      style={{ flex: "0 0 auto" }}
+                    >
+                      {execBusy === "cast" ? <Spinner label="补全中…" /> : "🎭 补齐演出卡"}
+                    </button>
                   </div>
                 </div>
               )}
+
+              {/* 压力包与节拍账本已搬到右栏「对抗 / 进度」。它们回答的是
+                  「这一章在和谁打、已经打过什么」，不是「现在该点哪个」。 */}
 
               {/* needs_human：闸门两轮不过，停在这里等作者决策 */}
               {execCtx && execCtx.status === "needs_human" && (
@@ -1715,6 +2186,23 @@ export function DirectorDesk({
                 </div>
               )}
 
+              {/* 当前舞台：三个方案是在这一关里挑路，不是在往同一个结局上赶。
+                  放在动作区正上方——边界 / 出口 / 在走的钟是选路的前提。 */}
+              {execCtx?.sandbox && <SandboxCard sandbox={execCtx.sandbox} />}
+
+              {/* 回合方案：整页唯一的动作区，排在第 3 位，一屏之内可见。 */}
+              {execCtx && (
+                <OptionsDeck
+                  execCtx={execCtx}
+                  execBusy={execBusy}
+                  actorPreviews={actorPreviews}
+                  actorBusy={actorBusy}
+                  onRefreshOptions={handleRefreshOptions}
+                  onActorPreview={handleActorPreview}
+                  onSelectAndRender={handleSelectAndRender}
+                />
+              )}
+
               {execCtx && execCtx.turn_history && execCtx.turn_history.length > 0 && (
                 <div style={{ display: "flex", flexDirection: "column", gap: "16px", marginBottom: "20px" }}>
                   <div style={{ fontSize: "14px", fontWeight: 600, color: "var(--accent)" }}>
@@ -1730,6 +2218,18 @@ export function DirectorDesk({
                         </div>
                         <span className="muted small">{th.word_count} 字</span>
                       </div>
+                      {/* 这一拍真的碰到了什么。以前这个信息藏在选项的 state_deltas 里，
+                          选前就剧透；现在只在结算之后，从 resolution 里读。 */}
+                      {(th.fulfills_affordance_ids ?? []).length > 0 && (
+                        <div style={{ fontSize: "12px", color: "var(--good)", marginBottom: "10px" }}>
+                          🎯 <b>这一拍碰到：</b>{" "}
+                          {(th.fulfills_affordance_ids ?? []).map((aid) => (
+                            <span key={aid} title={`岔口 id：${aid}`} style={{ marginRight: "8px" }}>
+                              {anchorLabelOf(aid)}
+                            </span>
+                          ))}
+                        </div>
+                      )}
                       {/* Canon 事实记录：只有在它和下面的正文**不是同一段话**时才单独显示。
                           摘要先行模式下两者是同一个字符串，印两遍纯属噪声。 */}
                       {th.timeline_summary && !sameText(th.timeline_summary, th.scene_text) && (
@@ -1745,6 +2245,42 @@ export function DirectorDesk({
                 </div>
               )}
 
+              {/* 复盘区：质量闸门 / 精修 / 终稿对账。默认收起——写第一场时这些
+                  一个都用不上，却占了中栏将近一半高度；章节走到 turns_completed /
+                  needs_human / finalized，或已有 review_result 时自动展开。 */}
+              {execCtx && (
+                <div style={{ marginBottom: 16 }}>
+                  <button
+                    type="button"
+                    onClick={() => setReviewOpen((v) => !v)}
+                    style={{
+                      width: "100%",
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 10,
+                      justifyContent: "space-between",
+                      background: "var(--bg-soft)",
+                      border: "1px solid var(--line)",
+                      borderRadius: 8,
+                      padding: "10px 14px",
+                      cursor: "pointer",
+                      color: "var(--text)",
+                      fontSize: 14,
+                      fontWeight: 600,
+                      textAlign: "left",
+                    }}
+                  >
+                    <span>🧾 复盘与交付 · 质量闸门 / 精修 / 终稿对账</span>
+                    <span style={{ display: "flex", alignItems: "center", gap: 10, fontWeight: 400 }}>
+                      <span className="muted small">{reviewSummary}</span>
+                      <span style={{ color: "var(--accent)" }}>{reviewOpen ? "收起 ▴" : "展开 ▾"}</span>
+                    </span>
+                  </button>
+                </div>
+              )}
+
+              {reviewOpen && (
+                <>
               {/* 质量闸门报告与终审区 (Quality Gate & Reviewer v3.0) */}
               {execCtx && (execCtx.status === "turns_completed" || execCtx.status === "finalized" || execCtx.status === "needs_human" || execCtx.review_result) && (
                 <div style={{ background: "var(--bg-soft)", border: "1px solid var(--accent)", borderRadius: "8px", padding: "18px", marginBottom: "20px" }}>
@@ -2190,7 +2726,12 @@ export function DirectorDesk({
                             {execCtx.reconciliation_result.character_reconciliations.map((cr) => (
                               <div key={cr.character_id} style={{ background: "#11161f", padding: "8px 10px", borderRadius: "4px", fontSize: "12px" }}>
                                 <div style={{ display: "flex", justifyContent: "space-between", marginBottom: "4px" }}>
-                                  <b style={{ color: "var(--text)" }}>{cr.character_id}</b>
+                                  <b
+                                    style={{ color: "var(--text)" }}
+                                    title={`角色 id：${cr.character_id}`}
+                                  >
+                                    {nameOfCharacter(cr.character_id)}
+                                  </b>
                                   <Badge tone={cr.actual_end_status === "alive" ? "good" : "bad"}>{cr.actual_end_status}</Badge>
                                 </div>
                                 <div style={{ color: "var(--muted)" }}>身体: <span style={{ color: "var(--text)" }}>{cr.actual_physical_condition || "健康平稳"}</span></div>
@@ -2213,7 +2754,7 @@ export function DirectorDesk({
                               <ul style={{ margin: 0, paddingLeft: "16px", fontSize: "12px" }}>
                                 {execCtx.reconciliation_result.emergent_inventory_changes.map((item, i) => (
                                   <li key={i} style={{ color: "var(--text)" }}>
-                                    [{item.action === "gain" ? "获得" : "消耗/失去"}] {item.owner_character_id}: {item.item_name}
+                                    [{item.action === "gain" ? "获得" : "消耗/失去"}] {nameOfCharacter(item.owner_character_id)}: {item.item_name}
                                   </li>
                                 ))}
                               </ul>
@@ -2230,7 +2771,7 @@ export function DirectorDesk({
                               <ul style={{ margin: 0, paddingLeft: "16px", fontSize: "12px" }}>
                                 {execCtx.reconciliation_result.emergent_knowledge_gains.map((kg, i) => (
                                   <li key={i} style={{ color: "var(--text)" }}>
-                                    {kg.character_id}: {kg.fact}
+                                    {nameOfCharacter(kg.character_id)}: {kg.fact}
                                   </li>
                                 ))}
                               </ul>
@@ -2258,248 +2799,15 @@ export function DirectorDesk({
                   )}
                 </div>
               )}
-
-              {/* 回合选项推进区 (Director v3.0 Options) */}
-              {execCtx && execCtx.status === "in_progress" && (
-                <div className="v3-options-deck" style={{ marginBottom: "20px" }}>
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "12px" }}>
-                    <h4 style={{ margin: 0, color: "var(--accent)" }}>
-                      🎯 第 {execCtx.current_turn} 回合场景推进方案 (3选1)
-                    </h4>
-                    <button
-                      className="ghost small"
-                      onClick={handleRefreshOptions}
-                      disabled={!!execBusy || !!execCtx.strategy_pending_selection}
-                      title={
-                        execCtx.strategy_pending_selection
-                          ? "先定策略：三个方案要论证的东西还没确定，现在构思只能靠局部爽感取胜"
-                          : "重新构思本回合的三个方案"
-                      }
-                    >
-                      {execBusy === "options" ? <Spinner label="刷新中…" /> : "🎲 重新构思选项"}
-                    </button>
-                  </div>
-
-                  {/* 策略已定、但场景方案没生成出来：必须显式说出来并给重试入口。
-                      以前这种情况整个请求 422，前端丢掉响应，页面停在"选策略"那一屏，
-                      作者看到的是"点了没反应"——而服务端策略其实已经存下了。 */}
-                  {execCtx.option_generation_error && (
-                    <div
-                      style={{
-                        background: "rgba(217, 124, 109, 0.12)",
-                        border: "1px solid var(--bad)",
-                        borderRadius: "8px",
-                        padding: "12px 14px",
-                        marginBottom: "12px",
-                        fontSize: "13px",
-                        color: "var(--bad)",
-                      }}
-                    >
-                      <b>策略已生效，但场景方案没生成出来。</b>
-                      <div style={{ marginTop: "6px", whiteSpace: "pre-wrap", lineHeight: 1.7 }}>
-                        {execCtx.option_generation_error}
-                      </div>
-                      <button
-                        type="button"
-                        className="ghost small"
-                        style={{ marginTop: "10px" }}
-                        onClick={handleRefreshOptions}
-                        disabled={!!execBusy}
-                      >
-                        {execBusy === "options" ? <Spinner label="重试中…" /> : "🎲 重新生成场景方案"}
-                      </button>
-                    </div>
-                  )}
-
-                  {(!execCtx.current_options || execCtx.current_options.length === 0) ? (
-                    <div style={{ textAlign: "center", padding: "24px 16px", background: "var(--panel)", borderRadius: "8px", border: "1px dashed var(--line)" }}>
-                      {execCtx.strategy_pending_selection ? (
-                        // 策略没定就生成场景，等于让三个方案先于「这一章要论证什么」出现。
-                        // 入口只留上方策略卡那一个按钮，避免两处同样的 CTA 打架。
-                        <p className="muted" style={{ margin: 0 }}>
-                          {execCtx.strategy_options?.length
-                            ? "先在上方选定一组章节策略，再构思场景推进方案。"
-                            : "先在上方生成并选定一组章节策略，再构思场景推进方案。"}
-                        </p>
-                      ) : (
-                        <>
-                          <p className="muted" style={{ margin: "0 0 12px" }}>当前回合暂无可用方案，点击下方按钮开始构思。</p>
-                          <button type="button" className="primary small" onClick={handleRefreshOptions} disabled={!!execBusy}>
-                            {execBusy === "options" ? <Spinner label="构思中…" /> : "🎲 立即构思场景推进方案"}
-                          </button>
-                        </>
-                      )}
-                    </div>
-                  ) : (
-                    <div style={{ display: "flex", flexDirection: "column", gap: "14px" }}>
-                      {execCtx.current_options.map((opt) => (
-                      <div key={opt.option_id} style={{ background: "var(--panel)", border: "1px solid var(--line)", borderRadius: "8px", padding: "16px", transition: "border-color 0.2s" }}>
-                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: "10px" }}>
-                          <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-                            <span style={{ background: "var(--accent)", color: "#111", padding: "2px 8px", borderRadius: "4px", fontWeight: 700, fontSize: "13px" }}>
-                              {opt.option_id}
-                            </span>
-                            <Badge tone={TYPE_TONE[opt.strategy_type] || "neutral"}>
-                              {TYPE_LABEL[opt.strategy_type] || opt.strategy_type}
-                            </Badge>
-                            <b style={{ fontSize: "16px", color: "var(--text)" }}>{opt.title}</b>
-                          </div>
-                          <span className="muted small" style={{ background: "var(--panel-2)", padding: "2px 8px", borderRadius: "4px" }}>
-                            📍 {opt.scene_location}
-                          </span>
-                        </div>
-
-                        {/* 场景交锋动作蓝图 */}
-                        <div style={{ background: "#13151b", padding: "10px 14px", borderRadius: "6px", marginBottom: "10px" }}>
-                          <div className="muted small" style={{ marginBottom: "6px" }}>🎬 场景行动交锋流程：</div>
-                          <ol style={{ margin: 0, paddingLeft: "18px", lineHeight: 1.6, color: "#ccc" }}>
-                            {opt.turn_beat_outline && opt.turn_beat_outline.map((step, sIdx) => (
-                              <li key={sIdx}>{step}</li>
-                            ))}
-                          </ol>
-                        </div>
-
-                        {/* 戏剧意图与潜台词 */}
-                        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "8px", fontSize: "12px", marginBottom: "10px" }}>
-                          <div style={{ color: "var(--accent)" }}>🎭 <b>冲突焦点：</b>{opt.dramatic_intent?.dramatic_goal}</div>
-                          <div style={{ color: "var(--muted)" }}>🌊 <b>情绪走向：</b>{opt.dramatic_intent?.emotional_shift}</div>
-                          {opt.dramatic_intent?.information_gap && (
-                            <div style={{ color: "var(--accent)" }}>🔍 <b>信息差：</b>{opt.dramatic_intent.information_gap}</div>
-                          )}
-                          {opt.dramatic_intent?.dialogue_subtext && (
-                            <div style={{ color: "var(--accent)" }}>💬 <b>潜台词：</b>{opt.dramatic_intent.dialogue_subtext}</div>
-                          )}
-                        </div>
-
-                        {/* 代价与风险 */}
-                        {opt.risk_or_cost && (
-                          <div style={{ color: "var(--warn)", fontSize: "12px", marginBottom: "10px" }}>
-                            ⚠️ <b>代价/隐患：</b>{opt.risk_or_cost}
-                          </div>
-                        )}
-
-                        {/* 强类型状态增量 */}
-                        {opt.state_deltas?.fulfills_waypoint_ids && opt.state_deltas.fulfills_waypoint_ids.length > 0 && (
-                          <div style={{ fontSize: "12px", color: "var(--good)", marginBottom: "10px" }}>
-                            🎯 <b>可能撞上的岔口：</b> {opt.state_deltas.fulfills_waypoint_ids.join(", ")}
-                          </div>
-                        )}
-
-                        {/* Actor 微试演片段 */}
-                        {actorPreviews[opt.option_id] && (
-                          <div style={{ background: "rgba(201, 169, 107, 0.08)", border: "1px dashed #c9a96b", borderRadius: "6px", padding: "10px 14px", marginBottom: "12px", fontSize: "13px", lineHeight: 1.6, color: "var(--accent)" }}>
-                            <div style={{ fontWeight: 600, marginBottom: "4px" }}>🎭 微试演对白片段 (Actor v2.0)：</div>
-                            {actorPreviews[opt.option_id]}
-                          </div>
-                        )}
-
-                        {/* 操作按钮组 */}
-                        <div style={{ display: "flex", justifyContent: "flex-end", gap: "10px", marginTop: "12px", borderTop: "1px solid #252b36", paddingTop: "10px" }}>
-                          <button
-                            type="button"
-                            className="ghost"
-                            onClick={() => handleActorPreview(opt.option_id)}
-                            disabled={actorBusy[opt.option_id]}
-                          >
-                            {actorBusy[opt.option_id] ? <Spinner label="试演中…" /> : "🎭 微试演 (Actor v2.0)"}
-                          </button>
-                          <button
-                            type="button"
-                            className="primary"
-                            onClick={() => handleSelectAndRender(opt.option_id)}
-                            disabled={!!execBusy}
-                            style={{ background: "#c9a96b", color: "#111", fontWeight: 600 }}
-                          >
-                            {execBusy === `render-${opt.option_id}` ? (
-                              <Spinner label="渲染中 (~800字)…" />
-                            ) : (
-                              "✍️ 选定并渲染场景 (Narrator v3.0)"
-                            )}
-                          </button>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                  )}
-                </div>
+                </>
               )}
+
             </div>
         </Card>
       </div>
 
-      {/* ------------------------------------------------ 右栏：本章的岔口与推进状态 */}
+      {/* ------------------------------------------------ 右栏：进度 / 局面 / 对抗 */}
       <aside className="desk-col desk-right">
-        <Card
-          title="本章的岔口"
-          subtitle="这一章里真实存在、可以被撞上的麻烦；没走到不是缺陷"
-          actions={
-            <button className="ghost small" onClick={loadExecutionContext} disabled={execLoading}>
-              刷新
-            </button>
-          }
-        >
-          {(!execCtx || (!execCtx.completed_waypoints?.length && !execCtx.pending_waypoints?.length)) ? (
-            <Empty>暂无岔口数据，章节蓝图加载完成后将展示这一章可以撞上的麻烦。</Empty>
-          ) : (
-            <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
-              {execCtx.completed_waypoints?.map((wp, idx) => (
-                <div
-                  key={`completed-${idx}`}
-                  style={{
-                    background: "#121b15",
-                    border: "1px solid #27ae60",
-                    borderRadius: "6px",
-                    padding: "8px 10px",
-                    fontSize: "13px",
-                  }}
-                >
-                  <div style={{ display: "flex", alignItems: "center", gap: "6px", marginBottom: "4px" }}>
-                    <Badge tone="good">岔口 {wp.order || idx + 1} · 已撞上</Badge>
-                    <span style={{ fontWeight: 600, color: "var(--good)" }}>{wp.objective}</span>
-                  </div>
-                  {wp.tone_checkpoint && (
-                    <div className="muted small" style={{ fontSize: "11px" }}>
-                      基调核验点：{wp.tone_checkpoint}
-                    </div>
-                  )}
-                  {wp.unlocks_timeline_guard && (
-                    <div className="muted small" style={{ fontSize: "11px" }}>
-                      🔒 解锁禁区：{wp.unlocks_timeline_guard}
-                    </div>
-                  )}
-                </div>
-              ))}
-              {execCtx.pending_waypoints?.map((wp, idx) => (
-                <div
-                  key={`pending-${idx}`}
-                  style={{
-                    background: "var(--bg-soft)",
-                    border: "1px solid var(--line)",
-                    borderRadius: "6px",
-                    padding: "8px 10px",
-                    fontSize: "13px",
-                  }}
-                >
-                  <div style={{ display: "flex", alignItems: "center", gap: "6px", marginBottom: "4px" }}>
-                    <Badge tone="neutral">岔口 {wp.order || idx + 1} · 还没撞上</Badge>
-                    <span style={{ fontWeight: 600 }}>{wp.objective}</span>
-                  </div>
-                  {wp.tone_checkpoint && (
-                    <div className="muted small" style={{ fontSize: "11px" }}>
-                      基调核验点：{wp.tone_checkpoint}
-                    </div>
-                  )}
-                  {wp.unlocks_timeline_guard && (
-                    <div className="muted small" style={{ fontSize: "11px" }}>
-                      🔒 解锁禁区：{wp.unlocks_timeline_guard}
-                    </div>
-                  )}
-                </div>
-              ))}
-            </div>
-          )}
-        </Card>
-
         <Card title="本章推进状态">
           <dl className="kv">
             <dt>章节状态</dt>
@@ -2529,6 +2837,22 @@ export function DirectorDesk({
             </button>
           )}
         </Card>
+
+        {/* 本章局面：这一章要论证什么、什么时候可以收、桌上摆着什么 */}
+        {execCtx && <ChapterSituationCard execCtx={execCtx} />}
+
+        {/* 对抗：对手 / 手段 / 代价 / 倒计时 / 已打过的牌 */}
+        {execCtx && (
+          <PressurePackCard
+            pressure={execCtx.pressure}
+            busy={execBusy === "pressure"}
+            exhaustedFlag={!!execCtx.gate_detail?.pressure_exhausted}
+            onRegenerate={handleRegeneratePressure}
+          />
+        )}
+
+        {/* 进度：已经演过哪些拍（判重依据） */}
+        {execCtx && <BeatsLedger beats={execCtx.beats} />}
       </aside>
     </div>
   );

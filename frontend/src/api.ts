@@ -15,7 +15,7 @@ function idempotency(prefix: string): string {
  * 而漏掉的那个恰好是自动巡航这种最该能停的（它一次请求连发 N 次调用）。
  *
  * 只传 id、不传标题：HTTP 头必须是 ASCII，而任务名是中文。标题由后端用网关里的
- * `task_name` 填——那本来就是「制定单元剧情弧与章节路标蓝图」这种给人看的名字，
+ * `task_name` 填——那本来就是「制定单元剧情弧与局面卡」这种给人看的名字，
  * 比前端猜一个准。
  */
 function taskHeaders(): Record<string, string> {
@@ -1655,8 +1655,12 @@ export const api = {
       { method: "POST" },
     ),
 
-  /** 生成本章 3 组章节策略（目标 / 冲突 / 锚点 / 场景功能位 / 钩子指向）。
-   * 策略层不含任何情节——场景要等策略定了才有意义。
+  /** 读本章策略。策略层默认关闭（见后端 `chapter_strategy_enabled`）：这个入口
+   *  只会回读蓝图派生的那一组（S0），不再调模型出三套。
+   *
+   *  为什么不再出三套（日志 d61184d1 / d31e9d9b）：蓝图已经把 waypoints 与
+   *  exit_hook 定死，三套策略的 anchor_ids 与 hook_target 全部同构，选哪套都一样；
+   *  真正的分化在第一回合的行动选项里（硬闯 / 交涉 / 险中求变）。
    */
   generateChapterStrategies: (
     projectId: string,
@@ -1668,7 +1672,7 @@ export const api = {
       { method: "POST" },
     ),
 
-  /** 选定一组策略：后端据此重建锚点窗口、按策略预算重排场景并生成第一批选项。 */
+  /** 选定一组策略（仅在策略层显式打开时使用；默认路径没有这一步）。 */
   selectChapterStrategy: (projectId: string, chapterId: string, strategyId: string) =>
     request<import("./types").ChapterExecutionContextView>(
       `/api/projects/${projectId}/chapters/${chapterId}/execution/strategy/select`,
@@ -1764,6 +1768,42 @@ export const api = {
         keep_spent: payload.keep_spent ?? true,
       }),
     }),
+
+  /** 重新生成这一章的规划（单元剧情弧 + 局面卡）。
+   * 后端会先判这一章涉及的 Bible 模块是否扩写完，没写完先补扩写再排卡。
+   * 返回 `{ok, chapter_no, title, bible_waves, bible_error, error, warnings}`。
+   */
+  regenerateChapterPlan: (projectId: string, chapterId: string) =>
+    request<{
+      ok: boolean;
+      chapter_no: number;
+      title: string;
+      /** 先补了哪几波 Bible 扩写（空 = 本来就齐） */
+      bible_waves: string[];
+      /** 同上，但换成给人看的名字（「人物与关系」），界面用这个 */
+      bible_wave_labels: string[];
+      /** 扩写失败原因（非空时界面要显示，但排卡照常进行） */
+      bible_error: string;
+      error: string;
+      warnings: string[];
+    }>(`/api/projects/${projectId}/chapters/${chapterId}/plan/regenerate`, {
+      method: "POST",
+    }),
+
+  /** 补齐本章上场实体的演出卡（外貌 / 口吻 / 地点感官 / 道具外观）。
+   * 返回 `{chapter_no, cast, filled, deferred, written, error, performance_gaps?}`；
+   * 补成功后 `performance_gaps` 是补完的最新缺口（通常为空）。
+   */
+  prepareChapterCast: (projectId: string, chapterId: string) =>
+    request<{
+      chapter_no: number;
+      cast: string[];
+      filled: { module: string; entity_id: string; name: string; fields: string[] }[];
+      deferred: string[];
+      written: number;
+      error: string;
+      performance_gaps?: { module: string; entity_id: string; name: string; missing: string[] }[];
+    }>(`/api/projects/${projectId}/chapters/${chapterId}/cast/prepare`, { method: "POST" }),
 
   commitAndRolloverChapter: (projectId: string, chapterId: string) =>
     request<import("./types").ChapterExecutionContextView>(

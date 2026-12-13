@@ -2482,9 +2482,11 @@ tbody tr:last-child td {
 
 /* ------------------------------------------------------------ director desk */
 
-/* 三栏：左目标树 / 中推进 / 右脚本卡（PRD 15.6）。 */
+/* 三栏：左目标树 / 中推进 / 右局面·对抗·进度（PRD 15.6）。
+   右栏从 320px 加宽到 344px：本章策略与压力包搬进来之后，64px 的标签列
+   + 牌面文字在 320px 下会挤成每行两个字。 */
 .desk-grid-3 {
-  grid-template-columns: 268px minmax(0, 1fr) 320px;
+  grid-template-columns: 268px minmax(0, 1fr) 344px;
   gap: 16px;
 }
 
@@ -2969,6 +2971,11 @@ tbody tr:last-child td {
   .desk-right {
     grid-column: 1 / -1;
     position: static;
+    /* 掉到第二行之后，四张卡（局面 / 对抗 / 进度 / 节拍）不该拉成四条
+       超宽横条：改成自适应多列，宽度够就并排。 */
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(288px, 1fr));
+    align-items: start;
   }
 }
 

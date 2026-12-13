@@ -3121,23 +3121,46 @@ export interface ForeshadowOp {
   note: string;
 }
 
-export interface ChapterWaypoint {
+/**
+ * 界面上「可以碰的局面要素」的形状。
+ *
+ * 键名沿用旧的 `waypoint_id`（前端与断点恢复都读它），语义已变：
+ * 局面要素无序、不是待办，碰不碰、先碰哪个由作者决定。
+ */
+export interface ChapterAffordance {
   waypoint_id: string;
-  order: number;
   objective: string;
-  tone_checkpoint?: string | null;
-  unlocks_timeline_guard?: string | null;
-  foreshadow_op?: ForeshadowOp | null;
+  kind?: "exit" | "opportunity" | "pressure" | "leverage";
+  detail?: string;
+  trigger?: string | null;
 }
 
+/** @deprecated 旧名，仅为老引用保留；用 `ChapterAffordance`。 */
+export type ChapterWaypoint = ChapterAffordance;
+
+/** 引力方向：这一章要往哪推，不给步骤与结局。 */
 export interface GravityPull {
   advance_thread_ids: string[];
-  target_character_arc_stage_id?: string | null;
+  /** 自然撞上时可顺带点出的伏笔：机会，不是任务 */
+  foreshadow_opportunities?: string[];
+  tone_anchor?: string;
 }
 
+/** 商业护栏：决定「写到什么时候算一章」，不决定「这一章写什么」。 */
+export interface CommercialGuardrails {
+  word_window: WordWindow;
+  dialogue_ratio?: string;
+  onboarding_rules?: string;
+  /** 章末钩子的**性质标准**，不是那一帧的画面 */
+  hook_requirement?: string;
+  /** 开篇三章契约槽位 */
+  contract_slots?: Array<"W1" | "W2" | "W3" | "W4">;
+}
+
+/** 章末落脚点（只剩类型；具体画面由 `hook_requirement` 管）。 */
 export interface ExitHookSpec {
   hook_type: BlueprintHookType;
-  hook_target: string;
+  hook_target?: string;
 }
 
 export interface ChapterBlueprint {
@@ -3149,10 +3172,19 @@ export interface ChapterBlueprint {
   target_word_count: number;
   estimated_turns: number;
   involved_character_ids: string[];
-  waypoints: ChapterWaypoint[];
+  scene_affordances?: SceneAffordanceSpec[];
   gravity_pull: GravityPull;
   director_freedom_space: string;
   exit_hook: ExitHookSpec;
+  commercial_guardrails?: CommercialGuardrails;
+}
+
+export interface SceneAffordanceSpec {
+  affordance_id: string;
+  kind: "exit" | "opportunity" | "pressure" | "leverage";
+  label: string;
+  detail?: string;
+  trigger?: string | null;
 }
 
 export interface ForeshadowWindowSpec {
@@ -3235,30 +3267,40 @@ export interface StateDeltasV3 {
   timeline_event_summary: string;
 }
 
-export interface DramaticIntentV3 {
-  dramatic_goal: string;
-  emotional_shift: string;
-  information_gap?: string;
-  dialogue_subtext?: string;
+/** 导演写给写手的两条提示，**不给作者看**：说了就剧透。 */
+export interface DirectorNotesV3 {
+  information_gap: string;
+  tone_hint: string;
 }
 
-export interface DirectorScoresV3 {
-  waypoint_alignment: number;
-  character_arc_fit: number;
-  tone_and_hook_strength: number;
-  novelty: number;
-}
-
+/** 选前的**轻意图**：作者只挑「走哪条路」，不预先读结局。
+ *
+ * 旧版一个选项里塞了 turn_beat_outline（3~4 句完整动作）+ risk_or_cost +
+ * state_deltas + scores，三个方案各推演一遍状态，作者只选一个——另外两份全废。
+ * 现在结果、代价、状态增量都在选定之后由后端 `TurnResolutionV3` 单线结算。
+ */
 export interface DirectorOptionV3 {
   option_id: string;
   strategy_type: StrategyTypeV3;
   title: string;
   scene_location: string;
-  turn_beat_outline: string[];
-  risk_or_cost: string;
-  dramatic_intent: DramaticIntentV3;
-  state_deltas: StateDeltasV3;
-  scores: DirectorScoresV3;
+  /** 打算干什么：一句话说清第一步动作，不含结果。 */
+  action_intent: string;
+  /** 机会与风险：成了换到什么、不免要背上什么。 */
+  stakes_and_risk: string;
+  director_notes?: DirectorNotesV3 | null;
+}
+
+/** 选定之后、对那一条路单独推演的结算结果。 */
+export interface TurnResolutionV3 {
+  outcome: "full_success" | "partial_success" | "failure" | "escalation";
+  /** 这一拍真正发生的 3~4 个动作，写手按这个顺序落笔。 */
+  scene_beats: string[];
+  draft_deltas: {
+    cost_paid?: { summary: string; irreversible: boolean } | null;
+    timeline_event_summary?: string;
+    fulfills_affordance_ids?: string[];
+  };
 }
 
 export interface ActorPreviewResponse {
@@ -3347,6 +3389,10 @@ export interface TurnExecutionRecord {
   timeline_summary: string;
   /** 节拍账本里的"结果"：短句，≤120 字。界面不要拿 timeline_summary 当结果用。 */
   beat_result?: string;
+  /** 选定后单线结算的结果（旧快照可能没有）。 */
+  resolution?: TurnResolutionV3 | null;
+  /** 这一拍真正碰到的岔口（affordance id）。 */
+  fulfills_affordance_ids?: string[];
 }
 
 /** Reviewer v3.0 的一条二值检查项。 */
@@ -3572,7 +3618,6 @@ export interface PressurePack {
   escalation_ladder: PressureEscalation[];
   /** 本章常规代价用完后必须升级到的那一档 */
   next_escalation?: PressureEscalation | null;
-  required_material: string[];
   /** 牌打完、阶梯也用完：Director 无法再从矩阵取组合 */
   exhausted: boolean;
 }
@@ -3674,7 +3719,8 @@ export interface StyleEditorView {
   version_snapshot?: Record<string, unknown>;
 }
 
-export interface ChapterExecutionContextView {  project_id: string;
+export interface ChapterExecutionContextView {
+  project_id: string;
   chapter_id: string;
   chapter_no: number;
   working_title: string;
@@ -3686,10 +3732,12 @@ export interface ChapterExecutionContextView {  project_id: string;
   /** 读者口径（汉字数）。两个都返回，别拿一个数当另一个用。 */
   current_hanzi?: number;
   turn_budget: number;
-  pending_waypoints: ChapterWaypoint[];
-  completed_waypoints: ChapterWaypoint[];
+  pending_waypoints: ChapterAffordance[];
+  completed_waypoints: ChapterAffordance[];
   freedom_space: string;
   exit_hook: ExitHookSpec;
+  /** 本章商业护栏：字数窗 / 对白配比 / 开篇要求 / 章末钩子**性质标准** */
+  commercial_guardrails?: CommercialGuardrails | null;
   current_options: DirectorOptionV3[];
   turn_history: TurnExecutionRecord[];
   /** 本章已演过的拍，用于「本章剧情线」与防复读提示 */
@@ -3776,6 +3824,14 @@ export interface ChapterExecutionContextView {  project_id: string;
    * 没有「这一关走不出去」的边界，也没有不等人的钟。
    */
   sandbox?: Sandbox | null;
+  /**
+   * 角色 id → 展示名。
+   *
+   * 结算回执的 `character_id`、物资变化的 `owner_character_id`、认知获取的
+   * `character_id` 都是结构层主键，界面直接显示只会看到 `char_mengliu`。
+   * Bible 不在前端手上，映射由后端给；认不出的 id 原样显示，不编名字。
+   */
+  character_names?: Record<string, string>;
 }
 
 export interface CharReconciliation {
@@ -3988,7 +4044,7 @@ export interface DecisionProposeResponse {
 /** 一个正在跑（或刚结束）的长任务。对应后端 app/core/task_registry.py。 */
 export interface TaskView {
   task_id: string;
-  /** 给人看的任务名，由后端用网关的 task_name 填（例如「制定单元剧情弧与章节路标蓝图」）。 */
+  /** 给人看的任务名，由后端用网关的 task_name 填（例如「制定单元剧情弧与局面卡」）。 */
   label: string;
   method: string;
   path: string;
