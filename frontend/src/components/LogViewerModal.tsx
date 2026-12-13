@@ -1454,44 +1454,129 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                       </div>
                     </details>
 
-                    {/* OUTPUT Section */}
-                    <div>
+                    {/* OUTPUT Section：先给结构化结果，再给原始文本。
+                        调用方真正消费的是 `parsed_json`；`raw_content` 往往是它的
+                        原文重复（还带代码块围栏、思考残留），所以有解析结果时默认
+                        收起 raw，没有解析结果时（散文、纯文本）才默认展开 raw。 */}
+                    <div
+                      style={{
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 8,
+                      }}
+                    >
                       <div
                         style={{
                           fontSize: 13,
                           fontWeight: 600,
                           color: "var(--good)",
-                          marginBottom: 6,
                         }}
                       >
                         📤 完整大模型输出 (Generated Output)
                       </div>
-                      <div
-                        style={{
-                          backgroundColor: "var(--bg)",
-                          border: "1px solid var(--line-soft)",
-                          borderRadius: 6,
-                          padding: "12px",
-                        }}
-                      >
-                        <pre
+
+                      {selectedLlmLog.output.parsed_json != null && (
+                        <details
+                          open
                           style={{
-                            margin: 0,
-                            whiteSpace: "pre-wrap",
-                            wordBreak: "break-word",
-                            fontSize: 12,
-                            fontFamily: "monospace",
-                            color: "var(--text)",
-                            lineHeight: 1.5,
+                            backgroundColor: "var(--bg)",
+                            border: "1px solid var(--line-soft)",
+                            borderRadius: 6,
+                            padding: "10px 12px",
                           }}
                         >
-                          {selectedLlmLog.output.raw_content || "（无原始内容）"}
-                        </pre>
-                      </div>
+                          <summary
+                            style={{
+                              cursor: "pointer",
+                              userSelect: "none",
+                              fontSize: 12,
+                              fontWeight: 600,
+                              color: "var(--good)",
+                            }}
+                          >
+                            🧩 结构化解析结果 (Parsed JSON)
+                            <span
+                              style={{
+                                fontSize: 11,
+                                color: "var(--muted)",
+                                fontWeight: 400,
+                                marginLeft: 6,
+                              }}
+                            >
+                              调用方实际消费的内容，点击展开/收起
+                            </span>
+                          </summary>
+                          <pre
+                            style={{
+                              margin: 0,
+                              marginTop: 8,
+                              whiteSpace: "pre-wrap",
+                              wordBreak: "break-word",
+                              fontSize: 11,
+                              fontFamily: "monospace",
+                              color: "var(--good)",
+                              lineHeight: 1.5,
+                            }}
+                          >
+                            {JSON.stringify(selectedLlmLog.output.parsed_json, null, 2)}
+                          </pre>
+                        </details>
+                      )}
+
+                      {(selectedLlmLog.output.raw_content ||
+                        selectedLlmLog.output.parsed_json == null) && (
+                        <details
+                          open={selectedLlmLog.output.parsed_json == null}
+                          style={{
+                            backgroundColor: "var(--bg)",
+                            border: "1px solid var(--line-soft)",
+                            borderRadius: 6,
+                            padding: "10px 12px",
+                          }}
+                        >
+                          <summary
+                            style={{
+                              cursor: "pointer",
+                              userSelect: "none",
+                              fontSize: 12,
+                              fontWeight: 600,
+                              color: "var(--text)",
+                            }}
+                          >
+                            📄 原始输出 (Raw)
+                            <span
+                              style={{
+                                fontSize: 11,
+                                color: "var(--muted)",
+                                fontWeight: 400,
+                                marginLeft: 6,
+                              }}
+                            >
+                              {selectedLlmLog.output.raw_content
+                                ? `${selectedLlmLog.output.raw_content.length} 字符，点击展开/收起`
+                                : "点击展开/收起"}
+                            </span>
+                          </summary>
+                          <pre
+                            style={{
+                              margin: 0,
+                              marginTop: 8,
+                              whiteSpace: "pre-wrap",
+                              wordBreak: "break-word",
+                              fontSize: 12,
+                              fontFamily: "monospace",
+                              color: "var(--text)",
+                              lineHeight: 1.5,
+                            }}
+                          >
+                            {selectedLlmLog.output.raw_content || "（无原始内容）"}
+                          </pre>
+                        </details>
+                      )}
 
                       {!selectedLlmLog.output.raw_content &&
-                        !selectedLlmLog.output.parsed_json && (
-                          <div style={{ fontSize: 12, color: "var(--warn)", marginTop: 6 }}>
+                        selectedLlmLog.output.parsed_json == null && (
+                          <div style={{ fontSize: 12, color: "var(--warn)" }}>
                             {selectedLlmLog.status === "PENDING"
                               ? "模型还没有返回，所以这里暂时是空的。「输入」一栏已经是真实发出的请求。"
                               : selectedLlmLog.status === "ABANDONED"
@@ -1505,29 +1590,6 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                               : "这条调用没有输出内容。旧版本把空输出记成 SUCCESS，修复后新记录会标为 EMPTY。"}
                           </div>
                         )}
-
-                      {Boolean(selectedLlmLog.output.parsed_json) && (
-                        <div style={{ marginTop: 10 }}>
-                          <div style={{ fontSize: 12, color: "var(--muted)", marginBottom: 4 }}>
-                            结构化解析结果 (Parsed JSON):
-                          </div>
-                          <pre
-                            style={{
-                              margin: 0,
-                              backgroundColor: "var(--bg)",
-                              border: "1px solid var(--line)",
-                              borderRadius: 6,
-                              padding: "10px",
-                              fontSize: 11,
-                              fontFamily: "monospace",
-                              color: "var(--good)",
-                              overflowX: "auto",
-                            }}
-                          >
-                            {JSON.stringify(selectedLlmLog.output.parsed_json, null, 2)}
-                          </pre>
-                        </div>
-                      )}
                     </div>
                   </>
                 ) : (
