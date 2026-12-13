@@ -302,6 +302,7 @@ async def test_refine_still_failing_saves_a_refined_draft_not_a_rejected_one(mon
 
     async def fake_save(session, project_id, chapter_id, text, review, ctx_, **kwargs):
         saved.update(text=text, review=review, **kwargs)
+        return True
 
     monkeypatch.setattr(ce, "run_chapter_editor", AsyncMock(return_value=REFINED))
     monkeypatch.setattr(
@@ -324,6 +325,7 @@ async def test_refine_still_failing_saves_a_refined_draft_not_a_rejected_one(mon
     assert saved["text"] == REFINED
     assert ctx["refine_result"].verdict_after == "REWRITE"
     assert set(ctx["refine_result"].remaining_checks) == {"C3_event", "C6_repeat"}
+    assert ctx["refine_result"].rejected_draft_saved is True
     assert "2 项未过" in ctx["refine_result"].note
 
 
@@ -562,7 +564,7 @@ async def test_refine_falls_back_to_whole_text_and_reports_off_target_changes(mo
 
     monkeypatch.setattr(ce, "run_chapter_editor", AsyncMock(return_value=rewritten))
     monkeypatch.setattr(ce, "run_reviewer_v3", AsyncMock(return_value=_review("C3_event")))
-    monkeypatch.setattr(ce, "_save_rejected_draft", AsyncMock())
+    monkeypatch.setattr(ce, "_save_rejected_draft", AsyncMock(return_value=True))
     monkeypatch.setattr(ce, "_write_current_version", AsyncMock(return_value=True))
     monkeypatch.setattr(
         ce, "get_or_create_execution_context", AsyncMock(return_value="VIEW")
@@ -578,3 +580,123 @@ async def test_refine_falls_back_to_whole_text_and_reports_off_target_changes(mo
     assert result.off_target, "病灶外的改动必须被列出来，不能悄悄发生"
     # off_target 列的是**原稿里**被改掉、又没有任何检查项指向的句子
     assert any("冷柜发出空洞的回响" in s for s in result.off_target)
+
+
+# ---------------------------------------------------------------------------
+# 未过闸草稿落库：真实函数（不许 monkeypatch 掉）
+#
+# 2026-12-13 第 1 章实证：`_save_rejected_draft` 的形参叫 `text`，遮蔽了
+# 模块级导入的 `sqlalchemy.text`，函数里 `text("INSERT ...")` 变成在对正文
+# 字符串做调用，每次抛 `'str' object is not callable`，被 except 吞成一条
+# warning。本文件上面所有 mock 了 `_save_rejected_draft` 的用例都测不到它把
+# 函数替换掉了——这里直接调用真实函数，只把 session 换成记录型的假对象。
+# ---------------------------------------------------------------------------
+
+
+class _RecordingSession:
+    """只记录 execute 的入参；execute 收到的第一个实参若不是 TextClause，立即露馅。"""
+
+    def __init__(self, *, fail: bool = False) -> None:
+        self.calls: list[tuple[object, object]] = []
+        self.committed = False
+        self.rolled_back = False
+        self._fail = fail
+
+    async def execute(self, stmt, params=None):
+        if self._fail:
+            raise RuntimeError("db down")
+        self.calls.append((stmt, params))
+
+    async def commit(self) -> None:
+        self.committed = True
+
+    async def rollback(self) -> None:
+        self.rolled_back = True
+
+
+def _stub_fetch_one(monkeypatch) -> None:
+    monkeypatch.setattr(
+        ce,
+        "fetch_one",
+        AsyncMock(side_effect=[{"next_ver": 4}, {"state_version": 9}]),
+    )
+
+
+@pytest.mark.asyncio
+async def test_save_rejected_draft_really_inserts_the_prose(monkeypatch):
+    """正文必须真的走 INSERT INTO chapter_versions，且返回 True。"""
+    _stub_fetch_one(monkeypatch)
+    session = _RecordingSession()
+    prose = "他把白布拉平，字念到一半，忽然停住。"
+    review = _review("C3_event")
+
+    ok = await ce._save_rejected_draft(
+        session, "p1", "c1", prose, review, {}, gate_status="refined"
+    )
+
+    assert ok is True
+    assert session.committed is True
+    assert session.rolled_back is False
+    assert len(session.calls) == 2
+
+    insert_stmt, insert_params = session.calls[0]
+    # 这正是原来爆掉的地方：形参遮蔽后，这里会是 str 而不是 TextClause。
+    assert type(insert_stmt).__name__ == "TextClause"
+    assert "INSERT INTO chapter_versions" in str(insert_stmt)
+    assert insert_params["content"] == prose
+    assert insert_params["cnt"] == ce.count_words(prose)
+    assert insert_params["ver"] == 4
+    assert insert_params["sv"] == 9
+    assert insert_params["gate_status"] == "refined"
+    assert "FALSE" in str(insert_stmt), "未过闸草稿必须以 is_current=false 落库"
+
+    update_stmt, update_params = session.calls[1]
+    assert type(update_stmt).__name__ == "TextClause"
+    assert "UPDATE chapters" in str(update_stmt)
+    assert "C3_event" in update_params["detail"], "gate_detail 快照要一起写走"
+
+
+@pytest.mark.asyncio
+async def test_save_rejected_draft_failure_reports_false_and_rolls_back(monkeypatch, caplog):
+    """落库失败必须返回 False 并回滚，不许再静默成功。"""
+    import logging
+
+    _stub_fetch_one(monkeypatch)
+    session = _RecordingSession(fail=True)
+
+    with caplog.at_level(logging.ERROR, logger="noveldirector.chapter_execution"):
+        ok = await ce._save_rejected_draft(
+            session, "p1", "c1", "正文草稿", _review("C3_event"), {}
+        )
+
+    assert ok is False
+    assert session.rolled_back is True
+    assert session.committed is False
+    assert "保存未过闸草稿失败" in caplog.text
+    assert "RuntimeError" in caplog.text, "要带堆栈：只有一行消息定位不了根因"
+
+
+@pytest.mark.asyncio
+async def test_refine_reports_when_the_rejected_draft_could_not_be_saved(monkeypatch):
+    """精稿落库失败时，`note` 必须明说，`rejected_draft_saved` 必须为 False。"""
+    pid, cid = "p_refine_unsaved", "c_refine_unsaved"
+    ctx = _ctx(pid, cid, _review("C3_event"))
+    _install(pid, cid, ctx)
+
+    monkeypatch.setattr(ce, "run_chapter_editor", AsyncMock(return_value=REFINED))
+    monkeypatch.setattr(
+        ce, "run_reviewer_v3", AsyncMock(return_value=_review("C3_event"))
+    )
+    monkeypatch.setattr(ce, "_save_rejected_draft", AsyncMock(return_value=False))
+    monkeypatch.setattr(
+        ce, "get_or_create_execution_context", AsyncMock(return_value="VIEW")
+    )
+    try:
+        await ce.refine_chapter_with_ai(AsyncMock(), pid, cid, user_id="u")
+    finally:
+        _drop(pid, cid)
+
+    result = ctx["refine_result"]
+    assert result.rejected_draft_saved is False
+    assert "落库失败" in result.note
+    assert "内存" in result.note

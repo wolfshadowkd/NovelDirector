@@ -2748,18 +2748,28 @@ async def finalize_chapter_quality_gate(
         # 未过闸：草稿要留（3 个回合的工作不能静默消失），但绝不能冒充定稿。
         ctx["status"] = "needs_human"
         ctx["gate_detail"] = _gate_detail(review_output, cold)
-        await _save_rejected_draft(session, project_id, chapter_id, final_text, review_output, ctx)
+        draft_saved = bool(
+            await _save_rejected_draft(
+                session, project_id, chapter_id, final_text, review_output, ctx
+            )
+        )
         failed = [c.model_dump() for c in review_output.checks if not c.passed]
+        draft_note = (
+            "草稿已保留，可重出该层或人工放行。"
+            if draft_saved
+            else "草稿落库失败：正文仍在当前会话内存中，请不要关闭页面，"
+            "先复制正文或重试保存，再考虑重出该层或人工放行。"
+        )
         raise ConflictGateFailed(
             f"本章未通过质量闸门（清单 {len(failed)} 项未达标，病灶在 {review_output.route} 层；"
-            f"冷读者判决 {cold.verdict}），草稿已保留，可重出该层或人工放行。",
+            f"冷读者判决 {cold.verdict}），{draft_note}",
             details={
                 "verdict": review_output.verdict,
                 "route": review_output.route,
                 "failed_checks": failed,
                 "must_add": review_output.rewrite_brief.get("must_add", []),
                 "cold_reader": cold.model_dump(),
-                "draft_saved": True,
+                "draft_saved": draft_saved,
                 "override_endpoint": f"/api/projects/{project_id}/chapters/{chapter_id}/execution/override-gate",
             },
         )
@@ -3164,6 +3174,8 @@ async def _refine_chapter_impl(
 
     passed = new_review.verdict == "PASS" and (cold is None or cold.verdict == "PASS")
     remaining = [c.check_id for c in new_review.checks if not c.passed]
+    # 只有未过闸分支会写这份精稿；其余分支保持 None，表示「这一轮没尝试落库」。
+    rejected_draft_saved: bool | None = None
 
     if passed:
         # 复检通过 → 写成唯一的 current 版本，作者点「确认定稿」时 commit-rollover
@@ -3182,15 +3194,17 @@ async def _refine_chapter_impl(
         await _persist_gate_detail(session, chapter_id, new_review, cold)
     else:
         ctx["status"] = "needs_human"
-        await _save_rejected_draft(
-            session,
-            project_id,
-            chapter_id,
-            edited,
-            new_review,
-            ctx,
-            gate_status="refined",
-            cold=cold,
+        rejected_draft_saved = bool(
+            await _save_rejected_draft(
+                session,
+                project_id,
+                chapter_id,
+                edited,
+                new_review,
+                ctx,
+                gate_status="refined",
+                cold=cold,
+            )
         )
         if new_review.verdict == "PASS":
             note = (
@@ -3202,6 +3216,11 @@ async def _refine_chapter_impl(
                 f"复检仍有 {len(remaining)} 项未过：{'、'.join(remaining)}。"
                 "可以再点一次精修；连续两轮无改善时，说明病灶不在文字层。"
             )
+        if rejected_draft_saved is False:
+            note += (
+                "注意：这份精稿落库失败，只存在于当前会话内存中，关闭页面后无法恢复，"
+                "请先复制正文或重试保存。"
+            )
 
     ctx["gate_detail"] = _gate_detail(new_review, cold)
     ctx["refine_round"] = round_no
@@ -3211,6 +3230,7 @@ async def _refine_chapter_impl(
         remaining_checks=remaining,
         verdict_after=new_review.verdict,
         cold_verdict=(cold.verdict if cold is not None else ""),
+        rejected_draft_saved=rejected_draft_saved,
         note=note,
     )
     return await get_or_create_execution_context(
@@ -3446,13 +3466,13 @@ async def _save_rejected_draft(
     session: AsyncSession,
     project_id: str,
     chapter_id: str,
-    text: str,
+    content: str,
     review: Any,
     ctx: dict[str, Any],
     *,
     gate_status: str = "rejected",
     cold: Any = None,
-) -> None:
+) -> bool:
     """未过闸的草稿落库：`is_current=false` + `gate_status`。
 
     为什么必须存：作者刚点了三四个回合，正文明明存在内存里，重开会话就没了——
@@ -3460,6 +3480,15 @@ async def _save_rejected_draft(
 
     `gate_status` 默认 `rejected`（闸门自动闭环）；作者手动「一键精修」产生的稿子
     传 `refined`，版本历史里就能分清"机器判死的"和"作者让 AI 改过一轮的"。
+
+    返回是否真的落库成功（失败已回滚）。调用方必须据此如实向作者报告，不许
+    假定成功——以前这里吞异常返回 `None`，调用方写死 `draft_saved=True`，
+    结果是草稿一次都没存住、界面还说「草稿已保留」。
+
+    正文形参名叫 `content` 不叫 `text`：同名形参会遮蔽模块级导入的
+    `sqlalchemy.text`，函数里的 `text("INSERT ...")` 会变成在对正文字符串
+    做调用，直接抛 `'str' object is not callable`（2026-12-13 第 1 章实证，
+    autopilot 409 前置的那条 warning 就是它）。
     """
     try:
         ver_row = await fetch_one(
@@ -3485,8 +3514,8 @@ async def _save_rejected_draft(
                 "cid": chapter_id,
                 "pid": project_id,
                 "ver": next_ver,
-                "content": text,
-                "cnt": count_words(text),
+                "content": content,
+                "cnt": count_words(content),
                 "sv": state_ver,
                 "gate_status": gate_status,
             },
@@ -3501,9 +3530,14 @@ async def _save_rejected_draft(
             },
         )
         await session.commit()
-    except Exception as exc:  # noqa: BLE001
+        return True
+    except Exception:  # noqa: BLE001
         await session.rollback()
-        logger.warning("gate: 保存未过闸草稿失败：%s", exc)
+        # logger.exception 带堆栈：只记一行消息的话，下次有人再踩同类坑时无从定位。
+        logger.exception(
+            "gate: 保存未过闸草稿失败（已回滚；正文只存在于当前会话内存，重启后会丢）"
+        )
+        return False
 
 
 def _gate_detail(review: Any, cold: Any = None) -> dict[str, Any]:

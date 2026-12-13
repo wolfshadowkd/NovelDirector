@@ -568,6 +568,10 @@ class ChapterRefineResult(BaseModel):
     off_target: list[str] = Field(default_factory=list)
     #: 护栏拦下的原因。非空表示这一稿被拒绝、原稿已保留（`changed` 必为 False）。
     guard: str = ""
+    #: 未过闸精稿落库（`_save_rejected_draft`）是否成功。`None` 表示这一轮没走
+    #: 这条路径（复检通过 / 被护栏拦下 / 无改动）；`False` 表示落库失败，正文只
+    #: 在当前会话内存里，`note` 里会明说，不许假装存好了。
+    rejected_draft_saved: bool | None = None
     #: 给作者看的一句话结论。
     note: str = ""
 
