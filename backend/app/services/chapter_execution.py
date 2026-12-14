@@ -42,7 +42,6 @@ from app.schemas.chapter_strategy import (
     hook_ready,
 )
 from app.schemas.execution_v3 import (
-    ActorPreviewResponse,
     AutopilotRunResponse,
     ChapterExecutionContextView,
     ChapterRefineResult,
@@ -58,7 +57,6 @@ from app.schemas.execution_v3 import (
 )
 from app.schemas.runtime_state import RuntimeStateV2
 from app.schemas.pressure import ChapterPressure, PressureCanon, PressureExhausted
-from app.services.actor_v2 import run_actor_preview_v2
 from app.services.beat_ledger import Beat, BeatLedger, clip_result
 from app.services.rhythm import classify_track, derive_rhythm, is_pure_pressure, rhythm_block
 from app.services.chapter_strategy import (
@@ -1854,37 +1852,6 @@ async def generate_director_turn_options(
         _IN_FLIGHT_OPTION_GENERATIONS.pop(cache_key, None)
 
 
-async def preview_actor_turn(
-    session: AsyncSession,
-    project_id: str,
-    chapter_id: str,
-    option_id: str,
-    user_id: str | None = None,
-) -> ActorPreviewResponse:
-    """触发 Actor v2.0 对选定方案执行微试演。"""
-    cache_key = f"{project_id}:{chapter_id}"
-    ctx = _EXECUTION_STATE_CACHE.get(cache_key)
-    if not ctx:
-        await get_or_create_execution_context(session, project_id, chapter_id, user_id=user_id)
-        ctx = _EXECUTION_STATE_CACHE[cache_key]
-
-    target_opt = None
-    for opt_data in ctx["current_options"]:
-        if opt_data.get("option_id") == option_id:
-            target_opt = DirectorOptionV3.model_validate(opt_data)
-            break
-
-    if not target_opt:
-        raise NotFound("director option not found", details={"option_id": option_id})
-
-    return await run_actor_preview_v2(
-        session=session,
-        selected_option=target_opt,
-        runtime_state=ctx["runtime_state"],
-        user_id=user_id,
-    )
-
-
 async def execute_turn_select_and_render(
     session: AsyncSession,
     project_id: str,
@@ -2323,6 +2290,7 @@ async def _render_chapter_prose(
     ctx: dict[str, Any],
     *,
     user_id: str | None = None,
+    render_mode: str = "polish",
 ) -> str:
     """把 `scene_summaries` **一次**渲染成整章正文，写回 `ctx["full_prose"]`。
 
@@ -2356,6 +2324,7 @@ async def _render_chapter_prose(
         contract=ctx.get("contract"),
         previous_chapter_tail=ctx.get("previous_chapter_tail"),
         closing_pressure=_closing_pressure_text(ctx),
+        render_mode=render_mode,
         user_id=user_id,
     )
     if not prose.strip():
@@ -2576,6 +2545,7 @@ async def render_chapter_prose_from_scenes(
     chapter_id: str,
     user_id: str | None = None,
     target_word_count: int | None = None,
+    render_mode: str = "polish",
 ) -> dict[str, Any]:
     """V3 章节的整章成稿：排一个渲染任务，渲染器把场景摘要写成正文。
 
@@ -2616,6 +2586,7 @@ async def render_chapter_prose_from_scenes(
         chapter_id,
         beats_total=len(ctx["scene_summaries"]),
         target_word_count=word_target,
+        render_mode=render_mode,
     )
     return {
         "queued": True,
@@ -2630,6 +2601,7 @@ async def _render_and_store_chapter_prose(
     chapter_id: str,
     user_id: str | None = None,
     target_word_count: int | None = None,
+    render_mode: str = "polish",
 ) -> dict[str, Any]:
     """场景摘要 → 整章正文 → 当前版本。后台任务与同步路径共用。"""
     cache_key = f"{project_id}:{chapter_id}"
@@ -2640,7 +2612,9 @@ async def _render_and_store_chapter_prose(
     if target_word_count:
         ctx["target_word_count"] = int(target_word_count)
     ctx["prose_rendered"] = False
-    prose = await _render_chapter_prose(session, ctx, user_id=user_id)
+    prose = await _render_chapter_prose(
+        session, ctx, user_id=user_id, render_mode=render_mode
+    )
     # 这一版还没过闸：与「一键精修」的中间稿同一个标记（`gate_status='draft'`），
     # 不能被下游当成已过闸的定稿版本。
     version = await _write_current_version(

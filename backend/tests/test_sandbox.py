@@ -443,9 +443,10 @@ async def test_v3_chapter_with_turn_scenes_can_render_prose(client, project, ses
 
     prose = "他把传单翻过来，背面那行字是灰的。" * 20
 
-    async def fake_render(session, ctx_in, *, user_id=None):
+    async def fake_render(session, ctx_in, *, user_id=None, render_mode="polish"):
         # 真实实现会在 `ctx_in` 上写回正文与字数；这里至少写回正文，
         # 字数由生产代码自己从渲染结果里数。
+        assert render_mode in ("polish", "verbatim_light")
         ctx_in["full_prose"] = prose
         ctx_in["prose_rendered"] = True
         return prose

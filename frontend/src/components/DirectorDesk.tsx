@@ -172,11 +172,15 @@ const TYPE_LABEL: Record<string, string> = {
   reversal: "反转",
 };
 
-const TYPE_TONE: Record<string, "accent" | "good" | "warn" | "bad" | "neutral"> = {
-  advance_main: "accent",
-  character_growth: "good",
-  conflict_escalation: "warn",
-  reversal: "bad",
+//: 方案卡左侧色条。只用来区分"这条路是什么性质"，配合小字类型名一起看；
+//: 不承担任何评分含义（评分已经在选前整体删掉了）。
+const STRATEGY_BAR_COLOR: Record<string, string> = {
+  advance_main: "#c9a96b",
+  character_growth: "#79c0ff",
+  conflict_escalation: "#d97c6d",
+  foreshadow: "#d2a8ff",
+  relief_humor: "#7ee787",
+  reversal: "#e3b341",
 };
 
 /** FR-ONB-08 三档篇幅。文案只描述叙事密度，具体字数由平台区间反推。 */
@@ -875,41 +879,57 @@ function BeatsLedger({ beats }: { beats: ChapterExecutionContextView["beats"] })
 }
 
 /**
- * 回合方案（3 选 1）：整页**唯一**的动作区，所以放在中栏第 3 位，
- * 而不是排在报告、账本、压力包后面。
+ * 回合方案（3 选 1）。
+ *
+ * # 为什么这么"轻"
+ *
+ * 这是导演台上唯一要作者动手的地方，也是最容易把阅读打断的地方。以前每张卡
+ * 都带序号徽章、标题、类型徽章、地点标签、「这一步打算做什么」框、机会与风险、
+ * 微试演按钮和渲染按钮——八层信息压在一个只用来"选一条路"的控件上，正文被
+ * 挤到屏幕外。
+ *
+ * 现在的规则：
+ * - 卡片默认只给**一句行动意图**和**发生地点**，其余全部收起；
+ * - 三张卡都没有按钮。点中一张，才展开它自己的风险详情与唯一的动作按钮；
+ * - 「机会与风险」只在 hover / 聚焦时以浮层出现；浮层弹向远离正文的一侧。
+ *
+ * 风险为什么不直接写在卡上：三条路的区分度本来就靠它，写在卡上等于把答案摊开，
+ * 沉浸感立刻消失。做成按需浮层，是在"不剧透"和"选得动"之间取的交点。
  */
 function OptionsDeck({
   execCtx,
   execBusy,
-  actorPreviews,
-  actorBusy,
+  selectedOptionId,
+  onSelect,
   onRefreshOptions,
-  onActorPreview,
   onSelectAndRender,
+  stakesSide = "up",
 }: {
   execCtx: ChapterExecutionContextView;
   execBusy: string | null;
-  actorPreviews: Record<string, string>;
-  actorBusy: Record<string, boolean>;
+  selectedOptionId: string | null;
+  onSelect: (optionId: string | null) => void;
   onRefreshOptions: () => void;
-  onActorPreview: (optionId: string) => void;
   onSelectAndRender: (optionId: string) => void;
+  /** 风险浮层往哪边弹：选项在正文上方时往上，在正文下方时往下。 */
+  stakesSide?: "up" | "down";
 }) {
   if (execCtx.status !== "in_progress") return null;
 
   return (
-    <div className="v3-options-deck" style={{ marginBottom: "20px" }}>
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "12px" }}>
-        <h4 style={{ margin: 0, color: "var(--accent)" }}>
-          🎯 第 {execCtx.current_turn} 回合场景推进方案 (3选1)
+    <div className="v3-options-deck" style={{ marginBottom: "24px" }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "10px" }}>
+        <h4 style={{ margin: 0, color: "var(--accent)", fontSize: "15px", fontWeight: 600 }}>
+          第 {execCtx.current_turn} 回合 · 接下来怎么走
         </h4>
         <button
           className="ghost small"
           onClick={onRefreshOptions}
           disabled={!!execBusy}
           title="重新构思本回合的三个方案"
+          style={{ fontSize: "12px", opacity: 0.7 }}
         >
-          {execBusy === "options" ? <Spinner label="刷新中…" /> : "🎲 重新构思选项"}
+          {execBusy === "options" ? <Spinner label="刷新中…" /> : "🎲 换一批"}
         </button>
       </div>
 
@@ -939,7 +959,7 @@ function OptionsDeck({
             onClick={onRefreshOptions}
             disabled={!!execBusy}
           >
-            {execBusy === "options" ? <Spinner label="重试中…" /> : "🎲 重新生成场景方案"}
+            {execBusy === "options" ? <Spinner label="重试中…" /> : "🎲 重新生成"}
           </button>
         </div>
       )}
@@ -948,83 +968,104 @@ function OptionsDeck({
         <div style={{ textAlign: "center", padding: "24px 16px", background: "var(--panel)", borderRadius: "8px", border: "1px dashed var(--line)" }}>
           <p className="muted" style={{ margin: "0 0 12px" }}>当前回合暂无可用方案，点击下方按钮开始构思。</p>
           <button type="button" className="primary small" onClick={onRefreshOptions} disabled={!!execBusy}>
-            {execBusy === "options" ? <Spinner label="构思中…" /> : "🎲 立即构思场景推进方案"}
+            {execBusy === "options" ? <Spinner label="构思中…" /> : "🎲 立即构思"}
           </button>
         </div>
       ) : (
-        <div style={{ display: "flex", flexDirection: "column", gap: "14px" }}>
-          {execCtx.current_options.map((opt, optIdx) => (
-            <div key={opt.option_id} style={{ background: "var(--panel)", border: "1px solid var(--line)", borderRadius: "8px", padding: "16px" }}>
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: "10px", gap: 8, flexWrap: "wrap" }}>
-                <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap", minWidth: 0 }}>
-                  {/* 序号而不是 `option_id`：`opt_1` 是提交时回传的主键，
-                      作者选方案时看的是「第几个」。id 留在 tooltip 里。 */}
-                  <span
-                    title={`方案 id：${opt.option_id}`}
-                    style={{ background: "var(--accent)", color: "#111", padding: "2px 8px", borderRadius: "4px", fontWeight: 700, fontSize: "13px" }}
-                  >
-                    方案 {optIdx + 1}
-                  </span>
-                  <Badge tone={TYPE_TONE[opt.strategy_type] || "neutral"}>
+        <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
+          {execCtx.current_options.map((opt) => {
+            const active = selectedOptionId === opt.option_id;
+            const busy = execBusy === `render-${opt.option_id}`;
+            return (
+              <div
+                key={opt.option_id}
+                className={`v3-option-card${active ? " is-active" : ""}${
+                  stakesSide === "down" ? " is-stakes-down" : ""
+                }`}
+                role="button"
+                tabIndex={0}
+                aria-pressed={active}
+                onClick={() => onSelect(active ? null : opt.option_id)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    onSelect(active ? null : opt.option_id);
+                  }
+                }}
+                style={{
+                  position: "relative",
+                  background: active ? "var(--bg-soft)" : "var(--panel)",
+                  border: `1px solid ${active ? "var(--accent)" : "var(--line)"}`,
+                  borderLeft: `3px solid ${STRATEGY_BAR_COLOR[opt.strategy_type] || "var(--line)"}`,
+                  borderRadius: "8px",
+                  padding: "12px 14px",
+                  cursor: "pointer",
+                  transition: "background 120ms, border-color 120ms",
+                }}
+              >
+                {/* 地点 + 类型：一行小字，是选路的第一判据，不该藏。
+                    `option_id` 只留在 tooltip 里——作者看的是"在哪儿、做什么"。 */}
+                <div
+                  className="muted small"
+                  title={`方案 id：${opt.option_id}`}
+                  style={{ display: "flex", gap: 10, alignItems: "center", marginBottom: 4, fontSize: "12px" }}
+                >
+                  <span>📍 {opt.scene_location || "现场"}</span>
+                  <span style={{ opacity: 0.7 }}>
                     {TYPE_LABEL[opt.strategy_type] || opt.strategy_type}
-                  </Badge>
-                  <b style={{ fontSize: "16px", color: "var(--text)" }}>{opt.title}</b>
+                  </span>
                 </div>
-                <span className="muted small" style={{ background: "var(--panel-2)", padding: "2px 8px", borderRadius: "4px" }}>
-                  📍 {opt.scene_location}
-                </span>
+
+                {/* 唯一的主文案。不再套「这一步打算做什么：」的标签框。 */}
+                <div style={{ lineHeight: 1.7, color: active ? "var(--text)" : "#ccd" }}>
+                  {opt.action_intent || "（这一条没写清楚要做什么，建议换一批）"}
+                </div>
+
+                {/* 风险浮层：hover / 键盘聚焦时出现。弹的方向跟着选项区的位置走：
+                    选项在正文之前（第 1 回合）向上弹，在正文之后（已写过回合）向下弹，
+                    两边都保证不盖住正文。 */}
+                {opt.stakes_and_risk && (
+                  <div className="v3-option-stakes">
+                    <span className="v3-option-stakes-trigger" tabIndex={0} aria-label="机会与风险">
+                      ⓘ
+                    </span>
+                    <div className="v3-option-stakes-popover" role="tooltip">
+                      <b>机会与风险</b>
+                      <div>{opt.stakes_and_risk}</div>
+                    </div>
+                  </div>
+                )}
+
+                {/* 展开区：只有被选中的那一张才有按钮。三张卡同时挂按钮，是
+                    "选项太重"最主要的原因——它让每一次阅读都像在填表。 */}
+                {active && (
+                  <div
+                    style={{
+                      display: "flex",
+                      justifyContent: "flex-end",
+                      gap: "10px",
+                      marginTop: "12px",
+                      borderTop: "1px solid var(--line-soft)",
+                      paddingTop: "10px",
+                    }}
+                  >
+                    <button
+                      type="button"
+                      className="primary"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onSelectAndRender(opt.option_id);
+                      }}
+                      disabled={!!execBusy}
+                      style={{ background: "#c9a96b", color: "#111", fontWeight: 600 }}
+                    >
+                      {busy ? <Spinner label="写下去…" /> : "✍️ 写下去"}
+                    </button>
+                  </div>
+                )}
               </div>
-
-              {/* 这条路打算干什么。**只有意图，没有结果**：
-                  选前不告诉作者「主角会成功/失败」，那正是要选的东西。 */}
-              <div style={{ background: "#13151b", padding: "10px 14px", borderRadius: "6px", marginBottom: "10px" }}>
-                <div className="muted small" style={{ marginBottom: "6px" }}>🎬 这一步打算做什么：</div>
-                <div style={{ lineHeight: 1.7, color: "#ddd" }}>
-                  {opt.action_intent || "（这一条没写清楚要做什么，建议重新构思）"}
-                </div>
-              </div>
-
-              {/* 机会与风险 */}
-              {opt.stakes_and_risk && (
-                <div style={{ color: "var(--warn)", fontSize: "12px", marginBottom: "10px" }}>
-                  ⚠️ <b>机会与风险：</b>{opt.stakes_and_risk}
-                </div>
-              )}
-
-              {/* Actor 微试演片段 */}
-              {actorPreviews[opt.option_id] && (
-                <div style={{ background: "rgba(201, 169, 107, 0.08)", border: "1px dashed #c9a96b", borderRadius: "6px", padding: "10px 14px", marginBottom: "12px", fontSize: "13px", lineHeight: 1.6, color: "var(--accent)" }}>
-                  <div style={{ fontWeight: 600, marginBottom: "4px" }}>🎭 微试演对白片段 (Actor v2.0)：</div>
-                  {actorPreviews[opt.option_id]}
-                </div>
-              )}
-
-              {/* 操作按钮组 */}
-              <div style={{ display: "flex", justifyContent: "flex-end", gap: "10px", marginTop: "12px", borderTop: "1px solid #252b36", paddingTop: "10px", flexWrap: "wrap" }}>
-                <button
-                  type="button"
-                  className="ghost"
-                  onClick={() => onActorPreview(opt.option_id)}
-                  disabled={actorBusy[opt.option_id]}
-                >
-                  {actorBusy[opt.option_id] ? <Spinner label="试演中…" /> : "🎭 微试演 (Actor v2.0)"}
-                </button>
-                <button
-                  type="button"
-                  className="primary"
-                  onClick={() => onSelectAndRender(opt.option_id)}
-                  disabled={!!execBusy}
-                  style={{ background: "#c9a96b", color: "#111", fontWeight: 600 }}
-                >
-                  {execBusy === `render-${opt.option_id}` ? (
-                    <Spinner label="渲染中 (~800字)…" />
-                  ) : (
-                    "✍️ 选定并渲染场景 (Narrator v3.0)"
-                  )}
-                </button>
-              </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
     </div>
@@ -1060,12 +1101,13 @@ export function DirectorDesk({
   /** 精修失败原因就地显示在按钮下面：报告区在页面底部，顶部那条 notice 常常在视野外，
    *  于是"点了没反应"实际上是"错误提示在屏幕上方"。 */
   const [refineError, setRefineError] = useState<string | null>(null);
-  const [actorPreviews, setActorPreviews] = useState<Record<string, string>>({});
-  const [actorBusy, setActorBusy] = useState<Record<string, boolean>>({});
+  const [selectedOptionId, setSelectedOptionId] = useState<string | null>(null);
   /** 闸门没过时的缺项清单（来自 409 GATE_FAILED 的 details，或视图里的 gate_detail） */
   const [gateDetail, setGateDetail] = useState<ChapterGateDetail | null>(null);
   /** 最近一次 409 的针对性提示，比笼统的 errorText 更有用 */
   const [execHint, setExecHint] = useState<string | null>(null);
+  const [streamStage, setStreamStage] = useState<string | null>(null);
+  const [renderMode, setRenderMode] = useState<"polish" | "verbatim_light">("polish");
   /** 跨章结算失败的原因，就地显示在按钮上方。
    *  报告区在页面底部，顶部那条 notice 常常在视野外——作者点了「确认定稿并跨章」
    *  看到的就是"没反应"，实际是错误提示在屏幕另一头。 */
@@ -1172,6 +1214,13 @@ export function DirectorDesk({
         const ctx = await api.getExecutionContext(projectId, chapter.id);
         if (seq !== ctxSeqRef.current) return; // 有更新的一次请求在路上，丢弃这次
         setExecCtx(ctx);
+        // 方案集合可能被换掉（换一批 / 推进后重新生成）：选中的那条如果已经
+        // 不在新集合里，就必须失效。否则卡片看着能点，点开却没有按钮。
+        setSelectedOptionId((prev) =>
+          prev && (ctx.current_options ?? []).some((o) => o.option_id === prev)
+            ? prev
+            : null
+        );
         // 视图里的 gate_detail 是落库的闸门快照：刷新/重启后靠它恢复缺项清单，
         // 否则「未通过的检查项」整块会消失，只剩 9 项清单。
         if (ctx.gate_detail) setGateDetail(ctx.gate_detail);
@@ -1253,32 +1302,22 @@ export function DirectorDesk({
     }
   }
 
-  async function handleActorPreview(optionId: string) {
-    setActorBusy((prev) => ({ ...prev, [optionId]: true }));
-    try {
-      const res = await api.actorPreviewTurn(projectId, chapter.id, optionId);
-      setActorPreviews((prev) => ({ ...prev, [optionId]: res.preview_dialogue_and_action }));
-    } catch (err) {
-      setLocalNotice(errorText(err));
-    } finally {
-      setActorBusy((prev) => ({ ...prev, [optionId]: false }));
-    }
-  }
-
   async function handleSelectAndRender(optionId: string) {
     setExecBusy(`render-${optionId}`);
     setExecHint(null);
+    setStreamStage("正在结算行动与生成轻演绎...");
     try {
-      // 一回合要跑一次结算 + 一次渲染（几十秒）。期间轮询让正文与回合数先动起来，
-      // 而不是等整条链路走完才「啪」地换一屏。
-      const nextCtx = await withLiveRefresh(() =>
-        api.selectAndRenderTurn(projectId, chapter.id, {
-          option_id: optionId,
-          // 乐观锁：双击「选定并渲染」时第二次会被 409 挡住，不会渲染两遍同一拍
-          expected_state_version: execCtx?.state_version,
-        })
-      );
+      // 一次请求跑完「确定性结算 + 这一拍轻演绎」，几十秒起步。后端只在回合
+      // 落库后回上下文，中间没有可推进度，所以这里只置忙、不轮询。
+      const nextCtx = await api.selectAndRenderTurn(projectId, chapter.id, {
+        option_id: optionId,
+        // 乐观锁：双击「选定并渲染」时第二次会被 409 挡住，不会渲染两遍同一拍
+        expected_state_version: execCtx?.state_version,
+      });
       applyExecutionContext(nextCtx);
+      // 新一批方案落地后旧选中项已不存在：不清掉的话下一次点开会落在
+      // 一个不存在的 option_id 上，按钮永远出不来。
+      setSelectedOptionId(null);
       onChanged();
     } catch (err) {
       if (err instanceof ApiError && err.code === "BEAT_REPEATED") {
@@ -1299,6 +1338,40 @@ export function DirectorDesk({
       } else {
         setLocalNotice(errorText(err));
       }
+    } finally {
+      setExecBusy(null);
+      setStreamStage(null);
+    }
+  }
+
+  async function handleRenderChapterFromScenes(mode: "polish" | "verbatim_light") {
+    setExecBusy(`render-chapter-${mode}`);
+    setExecHint(null);
+    try {
+      const started = await api.renderFromScenes(projectId, chapter.id, {
+        render_mode: mode,
+      });
+      const jobId = started.render_job_id;
+      for (let i = 0; i < 90; i++) {
+        await new Promise((r) => setTimeout(r, 1500));
+        const job = await api.renderJob(projectId, chapter.id, jobId);
+        if (job.status === "succeeded") {
+          await loadExecutionContext({ silent: true });
+          onChanged();
+          setLocalNotice(
+            mode === "verbatim_light"
+              ? "🎭 已按「原味实录模式」完成整章轻量衔接成稿，可前往「正文与校审」查看或直接触发质检。"
+              : "✨ 已按「小说精修模式」完成整章统筹精修成稿，可前往「正文与校审」查看或直接触发质检。"
+          );
+          return;
+        }
+        if (job.status === "failed" || job.status === "cancelled") {
+          throw new Error(job.error || "整章成稿任务失败或已取消");
+        }
+      }
+      throw new Error("整章成稿超时，请稍后刷新查看。");
+    } catch (err) {
+      setLocalNotice(errorText(err));
     } finally {
       setExecBusy(null);
     }
@@ -2276,58 +2349,220 @@ export function DirectorDesk({
                   放在动作区正上方——边界 / 出口 / 在走的钟是选路的前提。 */}
               {execCtx?.sandbox && <SandboxCard sandbox={execCtx.sandbox} />}
 
-              {/* 回合方案：整页唯一的动作区，排在第 3 位，一屏之内可见。 */}
-              {execCtx && (
+              {/* 选项区位置按"读到哪"决定，而不是固定一处：
+                  - **第 1 回合还没写正文**：前面没有任何可读的东西，选项必须在上方，
+                    否则一进页面看到的是一堆历史空卡片；
+                  - **已经有写过的回合**：先让作者把上一拍读完，紧接着才是"接下来怎么走"。
+                    读 → 选，不断裂。 */}
+              {execCtx && !(execCtx.turn_history && execCtx.turn_history.length > 0) && (
                 <OptionsDeck
                   execCtx={execCtx}
                   execBusy={execBusy}
-                  actorPreviews={actorPreviews}
-                  actorBusy={actorBusy}
+                  selectedOptionId={selectedOptionId}
+                  onSelect={setSelectedOptionId}
                   onRefreshOptions={handleRefreshOptions}
-                  onActorPreview={handleActorPreview}
                   onSelectAndRender={handleSelectAndRender}
                 />
+              )}
+
+              {streamStage && (
+                <div
+                  style={{
+                    background: "rgba(163, 113, 247, 0.1)",
+                    border: "1px solid rgba(163, 113, 247, 0.35)",
+                    borderRadius: "8px",
+                    padding: "10px 14px",
+                    marginBottom: "14px",
+                    display: "flex",
+                    alignItems: "center",
+                    gap: "10px",
+                    fontSize: "13px",
+                    color: "#d2a8ff",
+                  }}
+                >
+                  <Spinner label={streamStage} />
+                </div>
               )}
 
               {execCtx && execCtx.turn_history && execCtx.turn_history.length > 0 && (
                 <div style={{ display: "flex", flexDirection: "column", gap: "16px", marginBottom: "20px" }}>
                   <div style={{ fontSize: "14px", fontWeight: 600, color: "var(--accent)" }}>
-                    📖 本章已生成场景流 ({execCtx.turn_history.length} 个回合)
+                    📖 本章轻演绎互动流 ({execCtx.turn_history.length} 个回合)
                   </div>
-                  {execCtx.turn_history.map((th) => (
-                    <div key={th.turn_no} style={{ background: "var(--panel)", border: "1px solid var(--line)", borderRadius: "8px", padding: "16px" }}>
-                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", borderBottom: "1px solid var(--line-soft)", paddingBottom: "8px", marginBottom: "12px" }}>
-                        <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-                          <Badge tone="accent">第 {th.turn_no} 回合</Badge>
-                          <b style={{ fontSize: "15px", color: "var(--accent)" }}>{th.selected_option?.title || `回合 ${th.turn_no}`}</b>
-                          <span className="muted small">📍 {th.selected_option?.scene_location || "现场"}</span>
+                  {execCtx.turn_history.map((th) => {
+                    const invOps = th.state_deltas?.inventory_ops ?? [];
+                    const charUpdates = th.state_deltas?.character_updates ?? [];
+                    const relUpdates = th.state_deltas?.relationship_updates ?? [];
+                    const knowGains = th.state_deltas?.knowledge_gains ?? [];
+                    const hasBubbles =
+                      invOps.length > 0 ||
+                      charUpdates.length > 0 ||
+                      relUpdates.length > 0 ||
+                      knowGains.length > 0;
+
+                    return (
+                      <div key={th.turn_no} style={{ background: "var(--panel)", border: "1px solid var(--line)", borderRadius: "8px", padding: "16px" }}>
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", borderBottom: "1px solid var(--line-soft)", paddingBottom: "8px", marginBottom: "12px", gap: "8px", flexWrap: "wrap" }}>
+                          <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                            <Badge tone="accent">第 {th.turn_no} 回合</Badge>
+                            <b style={{ fontSize: "15px", color: "var(--accent)" }}>{th.selected_option?.title || `回合 ${th.turn_no}`}</b>
+                            <span className="muted small">📍 {th.selected_option?.scene_location || "现场"}</span>
+                          </div>
+                          <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                            <span className="muted small">{th.word_count} 字</span>
+                          </div>
                         </div>
-                        <span className="muted small">{th.word_count} 字</span>
+                        {/* 这一拍真的碰到了什么。以前这个信息藏在选项的 state_deltas 里，
+                            选前就剧透；现在只在结算之后，从 resolution 里读。 */}
+                        {(th.fulfills_affordance_ids ?? []).length > 0 && (
+                          <div style={{ fontSize: "12px", color: "var(--good)", marginBottom: "10px" }}>
+                            🎯 <b>这一拍碰到：</b>{" "}
+                            {(th.fulfills_affordance_ids ?? []).map((aid) => (
+                              <span key={aid} title={`岔口 id：${aid}`} style={{ marginRight: "8px" }}>
+                                {anchorLabelOf(aid)}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                        {/* Canon 事实记录：只有在它和下面的正文**不是同一段话**时才单独显示。
+                            摘要先行模式下两者是同一个字符串，印两遍纯属噪声。 */}
+                        {th.timeline_summary && !sameText(th.timeline_summary, th.scene_text) && (
+                          <div style={{ background: "rgba(201, 169, 107, 0.1)", borderLeft: "3px solid #c9a96b", padding: "6px 10px", fontSize: "12px", color: "#ddd", marginBottom: "12px" }}>
+                            📖 <b>Canon 事实记录：</b> {th.timeline_summary}
+                          </div>
+                        )}
+                        <div style={{ lineHeight: 1.8, fontSize: "14px", color: "var(--text)", whiteSpace: "pre-wrap" }}>
+                          {th.scene_text}
+                        </div>
+
+                        {hasBubbles && (
+                          <div style={{ display: "flex", flexWrap: "wrap", gap: "6px", marginTop: "12px", paddingTop: "10px", borderTop: "1px dashed var(--line-soft)" }}>
+                            {invOps.map((op, i) => (
+                              <span
+                                key={`inv-${i}`}
+                                style={{
+                                  fontSize: "11px",
+                                  padding: "2px 8px",
+                                  borderRadius: "999px",
+                                  background: op.action === "gain" ? "rgba(63, 185, 80, 0.14)" : "rgba(210, 153, 34, 0.14)",
+                                  border: `1px solid ${op.action === "gain" ? "rgba(63, 185, 80, 0.4)" : "rgba(210, 153, 34, 0.4)"}`,
+                                  color: op.action === "gain" ? "#7ee787" : "#e3b341",
+                                }}
+                              >
+                                {op.action === "gain" ? "🎒 +获得" : op.action === "lose" ? "📤 -失去" : "🔧 使用"}：{op.item_name}
+                              </span>
+                            ))}
+                            {relUpdates.map((rel, i) => (
+                              <span
+                                key={`rel-${i}`}
+                                style={{
+                                  fontSize: "11px",
+                                  padding: "2px 8px",
+                                  borderRadius: "999px",
+                                  background: "rgba(163, 113, 247, 0.14)",
+                                  border: "1px solid rgba(163, 113, 247, 0.4)",
+                                  color: "#d2a8ff",
+                                }}
+                              >
+                                💬 关系变化：{rel.new_dynamic || `${rel.character_ids.join("⇄")} (好感${rel.affinity_delta >= 0 ? "+" : ""}${rel.affinity_delta})`}
+                              </span>
+                            ))}
+                            {charUpdates
+                              .filter((cu) => cu.emotional_state || cu.status)
+                              .map((cu, i) => (
+                                <span
+                                  key={`char-${i}`}
+                                  style={{
+                                    fontSize: "11px",
+                                    padding: "2px 8px",
+                                    borderRadius: "999px",
+                                    background: "rgba(88, 166, 255, 0.12)",
+                                    border: "1px solid rgba(88, 166, 255, 0.35)",
+                                    color: "#79c0ff",
+                                  }}
+                                >
+                                  🎭 {cu.character_id}：{cu.emotional_state || cu.status}
+                                </span>
+                              ))}
+                            {knowGains.map((kg, i) => (
+                              <span
+                                key={`know-${i}`}
+                                style={{
+                                  fontSize: "11px",
+                                  padding: "2px 8px",
+                                  borderRadius: "999px",
+                                  background: "rgba(201, 169, 107, 0.14)",
+                                  border: "1px solid rgba(201, 169, 107, 0.4)",
+                                  color: "#e3c78a",
+                                }}
+                              >
+                                💡 情报：{kg.fact}
+                              </span>
+                            ))}
+                          </div>
+                        )}
                       </div>
-                      {/* 这一拍真的碰到了什么。以前这个信息藏在选项的 state_deltas 里，
-                          选前就剧透；现在只在结算之后，从 resolution 里读。 */}
-                      {(th.fulfills_affordance_ids ?? []).length > 0 && (
-                        <div style={{ fontSize: "12px", color: "var(--good)", marginBottom: "10px" }}>
-                          🎯 <b>这一拍碰到：</b>{" "}
-                          {(th.fulfills_affordance_ids ?? []).map((aid) => (
-                            <span key={aid} title={`岔口 id：${aid}`} style={{ marginRight: "8px" }}>
-                              {anchorLabelOf(aid)}
-                            </span>
-                          ))}
-                        </div>
-                      )}
-                      {/* Canon 事实记录：只有在它和下面的正文**不是同一段话**时才单独显示。
-                          摘要先行模式下两者是同一个字符串，印两遍纯属噪声。 */}
-                      {th.timeline_summary && !sameText(th.timeline_summary, th.scene_text) && (
-                        <div style={{ background: "rgba(201, 169, 107, 0.1)", borderLeft: "3px solid #c9a96b", padding: "6px 10px", fontSize: "12px", color: "#ddd", marginBottom: "12px" }}>
-                          📖 <b>Canon 事实记录：</b> {th.timeline_summary}
-                        </div>
-                      )}
-                      <div style={{ lineHeight: 1.8, fontSize: "14px", color: "var(--text)", whiteSpace: "pre-wrap" }}>
-                        {th.scene_text}
+                    );
+                  })}
+
+                  {/* 已写过回合时，选项区接在正文后面：上一拍刚读完，"接下来怎么走"
+                      就在眼前，不必滚回页面顶部重新找路。风险浮层因此改向下弹。 */}
+                  {execCtx && (
+                    <OptionsDeck
+                      execCtx={execCtx}
+                      execBusy={execBusy}
+                      selectedOptionId={selectedOptionId}
+                      onSelect={setSelectedOptionId}
+                      onRefreshOptions={handleRefreshOptions}
+                      onSelectAndRender={handleSelectAndRender}
+                      stakesSide="down"
+                    />
+                  )}
+
+                  {/* 整章统筹成稿操作栏：支持「小说精修」与「原味实录」双模式 */}
+                  {execCtx.status !== "finalized" && !execCtx.is_committed && (
+                    <div
+                      style={{
+                        background: "var(--bg-soft)",
+                        border: "1px solid var(--line)",
+                        borderRadius: "8px",
+                        padding: "12px 14px",
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        flexWrap: "wrap",
+                        gap: "10px",
+                      }}
+                    >
+                      <div style={{ fontSize: "12px", color: "var(--muted)", lineHeight: 1.5 }}>
+                        <b style={{ color: "var(--text)", fontSize: "13px" }}>🎬 整章成稿渲染</b>
+                        <div>交互推演完成后，可按全局视角一次统稿出章（跨回合去重 + 打磨章末钩子）。</div>
+                      </div>
+                      <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+                        <select
+                          value={renderMode}
+                          onChange={(e) => setRenderMode(e.target.value as "polish" | "verbatim_light")}
+                          disabled={!!execBusy}
+                          style={{ fontSize: "12px", padding: "5px 8px", borderRadius: "6px" }}
+                        >
+                          <option value="polish">✨ 小说精修模式（2500~2800字）</option>
+                          <option value="verbatim_light">🎭 原味实录模式（保留轻演绎）</option>
+                        </select>
+                        <button
+                          type="button"
+                          className="primary small"
+                          onClick={() => handleRenderChapterFromScenes(renderMode)}
+                          disabled={!!execBusy}
+                        >
+                          {execBusy?.startsWith("render-chapter-") ? (
+                            <Spinner label="整章渲染中…" />
+                          ) : (
+                            "📜 生成本章正文"
+                          )}
+                        </button>
                       </div>
                     </div>
-                  ))}
+                  )}
                 </div>
               )}
 

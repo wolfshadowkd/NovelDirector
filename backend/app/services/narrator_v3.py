@@ -34,28 +34,26 @@ from app.services.style_context import build_style_context, render_context_block
 
 logger = logging.getLogger("noveldirector.narrator_v3")
 
-SCENE_SUMMARY_SYSTEM_PROMPT = """你是商业网文的场景结构设计师。
+SCENE_SUMMARY_SYSTEM_PROMPT = """你是商业互动小说（文字游戏化共创）的现场轻演绎执笔师。
 
 ## 任务
-你**不写正文**。把本回合的叙事意图拆成 3~6 个 beat，并给出 300~500 字的场景摘要。
+根据本回合选定的行动方案与结算结果，写一段 **200~350 字的高浓度现场轻演绎片段**（`summary`），同时拆出 3~6 个结构化 `beats` 供后续整章统稿与防复读账本使用。
 
-## 铁律
-1. 摘要写"发生了什么"，不写"怎么写的"。禁止比喻、氛围铺陈、心理独白、形容词堆砌。
-2. 每个 beat 必须是一次**读者能看见的状态位移**：谁做了什么 → 谁阻止 → 结果 → 付出了什么。
-3. beat 之间必须是**因果串联**，不能是三件并列的事。后一个 beat 的起因必须是前一个 beat 的结果。
-4. 只写本回合**新发生**的事。凡在【本章已经演过的内容】里出现过的动作、道具、台词，
-   一律不许再出现，也不许换个说法重演。
-5. `prop` 只填本 beat 真正被使用或改变的道具。同一个道具在全章只能被"得到"一次。
-6. **相邻两个 beat 不能是同一个状态位移换了说法。**"他确认情感被吞掉了"和"他确认情感
-   还在"如果是同一拍的两种措辞，只留一个；如果是真的两件事，必须写清中间多出了什么
-   （谁出现、谁说了什么、代价落在谁身上）。这条不满足，下游正文会逐字重复两遍。
-7. `dialogue` 必须是人物会**当真说出口**的话，用引号括起来。心里话、旁白、舞台指示
-   （如"（他意识到某件事）"）一律不放这里，放 `subtext`。这一拍没人说话就留空——
-   宁可空着，也不要填一句概括。台词是正文里最便宜的事件，一句假台词会让整拍白写。
-8. 输出 JSON，不要任何解释。
+## 轻演绎片段（summary）铁律
+1. **带妆走戏，不是干瘪大纲**：必须有真实画面动作、1~2 句贴合人物声线的灵魂对白、以及局势的瞬间碰撞，让玩家像玩《极乐迪斯科》/高品质互动文字游戏一样立刻感受到世界回应。
+2. **严控篇幅（200~350 字）**：砍掉所有拖沓的环境铺垫、重复心理独白和形容词堆砌，每一句都只写“这一步选择带来的直接碰撞、台词交锋与局势位移”。
+3. **绝对禁止复读**：凡在【本章已经演过的内容】里出现过的动作、道具、台词，一律不许再演，也不许换个说法重演。
+
+## 结构化 beats 铁律
+1. 每个 beat 必须是一次**读者能看见的状态位移**：谁做了什么 → 谁阻止 → 结果 → 付出了什么。
+2. beat 之间必须是**因果串联**，后一个 beat 的起因必须是前一个 beat 的结果。
+3. `prop` 只填本 beat 真正被使用或改变的道具。同一个道具在全章只能被"得到"一次。
+4. **相邻两个 beat 不能是同一个状态位移换了说法。**
+5. `dialogue` 必须是人物会**当真说出口**的话，用引号括起来；这一拍没人说话就留空。
+6. 输出 JSON，不要任何解释。
 
 ## 输出格式
-{"summary": "300~500 字场景摘要",
+{"summary": "200~350 字高浓度现场轻演绎片段（有动作、有真实对白、有局势碰撞）",
  "beats": [{"action": "陈屿做了什么",
             "dialogue": "“人物当真的会说出口的话”（没有说话就留空）",
             "subtext": "这句台词底下真正在表达什么（没有就留空）",
@@ -835,6 +833,19 @@ async def summarize_turn_scene_v3(
     )
 
 
+CHAPTER_LIGHT_STITCH_PROMPT = """你是商业互动小说的轻量统稿编辑。
+
+## 任务
+玩家已经通过多个回合完成了本章的「轻演绎实录」片段。请**最大程度保留玩家交互时的原始台词、动作节奏与爽感**，仅做以下轻量加工：
+1. 删掉各回合交界处的重复动作、重复道具描写或车轱辘话；
+2. 在回合切换处补 1~2 句自然的动作/时间衔接，使整章读起来连贯流畅；
+3. 轻微打磨章末最后一句话，使其成为自然的悬念钩子；
+4. 严禁大段注水改写或重写已有对白。
+
+## 输出格式
+输出 JSON：`{"prose": "轻量衔接后的完整章节正文"}`，不要任何解释。"""
+
+
 async def render_chapter_from_scenes(
     session: AsyncSession,
     *,
@@ -848,21 +859,63 @@ async def render_chapter_from_scenes(
     contract: StoryContractV2 | dict[str, Any] | None = None,
     previous_chapter_tail: str | None = None,
     closing_pressure: str = "",
+    render_mode: str = "polish",
     user_id: str | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
     """把整章的场景清单**一次**渲染成正文。
 
-    返回 `(prose, plan)`，`plan` 是实际使用的 beat 字数配额，便于排查
-    "某个 beat 写飞了"这类问题。
-
-    为什么必须一次调用：分次渲染时，第 2 次看不到第 1 次到底写了什么细节，
-    于是"捡到的手表"会被再捡一遍。一次调用时全部 beat 同时在上下文里，
-    道具与动作的连续性由模型自己盯住。
+    `render_mode`:
+    - `"polish"`（默认）：小说精修模式，按 beat 字数配额扩展至目标字数并统稿润色。
+    - `"verbatim_light"`：原味实录模式，保留 90%+ 轻演绎原文，仅做轻量衔接与跨回合去重。
     """
     scene_dicts = [s if isinstance(s, dict) else s.model_dump() for s in scenes]
     plan = _plan_beat_budgets(scene_dicts, target_word_count)
     if not plan:
         return "", []
+
+    if render_mode == "verbatim_light":
+        raw_fragments = [
+            str(s.get("summary") or "").strip()
+            for s in scene_dicts
+            if str(s.get("summary") or "").strip()
+        ]
+        if not raw_fragments:
+            return "", plan
+        joined_raw = "\n\n".join(raw_fragments)
+        try:
+            stitch_prompt = (
+                f"## 第 {chapter_no} 章《{chapter_title}》\n"
+                f"## 各回合轻演绎实录（共 {len(raw_fragments)} 段）\n"
+                + "\n\n---\n\n".join(
+                    f"【回合 {s.get('turn_no', idx + 1)}】\n{str(s.get('summary') or '').strip()}"
+                    for idx, s in enumerate(scene_dicts)
+                    if str(s.get("summary") or "").strip()
+                )
+            )
+            res = await model_gateway.chat_completion(
+                node="narrator",
+                task_name=f"原味实录轻量衔接 (Narrator v3.1 第 {chapter_no} 章)",
+                messages=[
+                    {"role": "system", "content": CHAPTER_LIGHT_STITCH_PROMPT},
+                    {"role": "user", "content": stitch_prompt},
+                ],
+                session=session,
+                user_id=user_id,
+                prompt_template="narrator_chapter_light_stitch",
+                prompt_version="v3.1",
+                temperature=0.45,
+                max_tokens=_CHAPTER_RENDER_MAX_TOKENS,
+                response_format={"type": "json_object"},
+                reasoning_effort_cap="low",
+            )
+            parsed = res.parsed_json if res is not None else None
+            if isinstance(parsed, dict) and str(parsed.get("prose") or "").strip():
+                return str(parsed["prose"]).strip(), plan
+            if res is not None and res.content.strip():
+                return res.content.strip(), plan
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("原味实录轻量衔接失败，退回直接拼接: %s", exc)
+        return joined_raw, plan
 
     c_dict = contract.model_dump() if isinstance(contract, StoryContractV2) else (contract or {})
     # 四层风格一次组装：整章渲染是真正出稿的节点，项目级 / 人物级 / 场景级

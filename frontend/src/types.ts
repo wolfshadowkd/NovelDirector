@@ -3303,12 +3303,6 @@ export interface TurnResolutionV3 {
   };
 }
 
-export interface ActorPreviewResponse {
-  option_id: string;
-  preview_dialogue_and_action: string;
-  cost_seconds: number;
-}
-
 export interface ReviewerScoresV2 {
   hook_and_cliffhanger: number;
   tone_and_emotion_fit: number;

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Literal
+
 from fastapi import APIRouter
 from pydantic import BaseModel, Field
 
@@ -11,8 +13,6 @@ from app.services import working_state as working_state_service
 from app.services import chapter_execution as chapter_execution_service
 from app.services import render as render_service
 from app.schemas.execution_v3 import (
-    ActorPreviewRequest,
-    ActorPreviewResponse,
     AutopilotRunRequest,
     AutopilotRunResponse,
     ChapterExecutionContextView,
@@ -436,21 +436,6 @@ async def regenerate_chapter_pressure(
     )
 
 
-@router.post("/chapters/{chapter_id}/execution/actor-preview")
-async def actor_preview_option(
-    project_id: str,
-    chapter_id: str,
-    payload: ActorPreviewRequest,
-    session: SessionDep,
-    user: UserDep,
-) -> ActorPreviewResponse:
-    """按需调用 Actor v2.0 对选定方案执行微试演（80~150字交锋台词）。"""
-    await project_service.get_project(session, project_id, str(user["id"]))
-    return await chapter_execution_service.preview_actor_turn(
-        session, project_id, chapter_id, payload.option_id, user_id=str(user["id"])
-    )
-
-
 @router.post("/chapters/{chapter_id}/execution/select-and-render")
 async def select_and_render_turn(
     project_id: str,
@@ -569,6 +554,10 @@ class RenderFromScenesRequest(BaseModel):
     """V3 章节的整章成稿：可选覆盖目标字数，不传就用本章字数规划。"""
 
     target_word_count: int | None = None
+    # 两种成稿口味：`polish` 按字数配额扩写润色；`verbatim_light` 保留轻演绎
+    # 原文、只做衔接与去重。限定字面量，拼错的模式名返回 422，而不是静默
+    # 退化成 `polish` 让作者以为切了档。
+    render_mode: Literal["polish", "verbatim_light"] = "polish"
 
 
 @router.post("/chapters/{chapter_id}/execution/render-from-scenes")
@@ -595,6 +584,7 @@ async def render_chapter_from_turn_scenes(
         chapter_id,
         user_id=str(user["id"]),
         target_word_count=(payload.target_word_count if payload else None),
+        render_mode=(payload.render_mode if payload else "polish"),
     )
 
 

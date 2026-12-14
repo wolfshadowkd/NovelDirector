@@ -2,10 +2,9 @@
 
 覆盖：
 1. Director v3.0: 选项生成、重试降级与强类型 StateDeltas 应用
-2. Actor v2.0: 按需微试演生成与无 think 模式
-3. Narrator v3.0: 600~1000 字场景渲染与防复读词黑名单
-4. Reviewer v2.0 & ChapterEditor: 终审打分与定向精修闭环
-5. Chapter Execution: 单回合执行流与 Autopilot 自动巡航模式
+2. Narrator v3.0: 600~1000 字场景渲染与防复读词黑名单
+3. Reviewer v2.0 & ChapterEditor: 终审打分与定向精修闭环
+4. Chapter Execution: 单回合执行流与 Autopilot 自动巡航模式
 """
 
 from __future__ import annotations
@@ -39,7 +38,6 @@ from app.schemas.runtime_state import (
     RuntimeStateV2,
     WorldSnapshotCore,
 )
-from app.services.actor_v2 import run_actor_preview_v2
 from app.services.director_v3 import (
     _fallback_director_options,
     apply_state_deltas_v3,
@@ -334,35 +332,6 @@ async def test_generate_director_options_v3_with_mock(sample_chapter_blueprint, 
         assert options[0].action_intent.startswith("林越借汽油桶")
         # 选前绝不带状态增量：它只会在作者选定之后对那一条路算一次
         assert "state_deltas" not in options[0].model_dump()
-
-
-# ---------------------------------------------------------------------------
-# 2. Actor v2.0 按需微试演测试
-# ---------------------------------------------------------------------------
-
-@pytest.mark.asyncio
-async def test_actor_preview_v2(sample_runtime_state):
-    """测试 Actor 微试演，确认无 think 模式和输出结构"""
-    mock_response = AsyncMock()
-    mock_response.content = "陈默一把拽住林越的胳膊，压低嗓子道：'外头至少三条狗，你现在出去就是送死！' 林越没有回头，只是冷静地推开枪栓：'再等三十秒，连送死的机会都没了。'"
-
-    option = _fallback_director_options(
-        None, current_turn=1, is_final_turn=False, runtime_state=sample_runtime_state
-    )[0]
-
-    with patch("app.services.model_gateway.model_gateway.chat_completion", return_value=mock_response) as mock_call:
-        res = await run_actor_preview_v2(
-            session=AsyncMock(),
-            selected_option=option,
-            runtime_state=sample_runtime_state,
-        )
-
-        assert res.option_id == option.option_id
-        assert "陈默" in res.preview_dialogue_and_action
-        assert "林越" in res.preview_dialogue_and_action
-        # 验证调用参数传入了 no_think=True
-        call_kwargs = mock_call.call_args[1]
-        assert call_kwargs.get("no_think") is True
 
 
 # ---------------------------------------------------------------------------
@@ -831,3 +800,79 @@ async def test_generated_options_are_written_to_the_checkpoint(
     assert len(saved_ctx["current_options"]) == 3
 
     _EXECUTION_STATE_CACHE.pop(cache_key, None)
+
+
+@pytest.mark.asyncio
+async def test_render_chapter_from_scenes_verbatim_light_mode():
+    """原味实录模式：保留各回合轻演绎片段并调用轻量衔接。"""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, patch
+
+    from app.services.narrator_v3 import render_chapter_from_scenes
+
+    scenes = [
+        {
+            "turn_no": 1,
+            "summary": "他推开铁门，冷风灌进衣领。“别动。”门口的人举起手电。",
+            "beats": [{"action": "推开铁门与守卫对峙", "weight": 2}],
+        },
+        {
+            "turn_no": 2,
+            "summary": "他亮出旧铜牌，对方脸色微变，侧身让出半步。",
+            "beats": [{"action": "亮出旧铜牌通行", "weight": 2}],
+        },
+    ]
+    fake_resp = SimpleNamespace(
+        parsed_json={"prose": "他推开铁门，冷风灌进衣领。“别动。”门口的人举起手电。\n\n他亮出旧铜牌，对方脸色微变，侧身让出半步。"},
+        content="",
+    )
+    with patch("app.services.narrator_v3.model_gateway.chat_completion", AsyncMock(return_value=fake_resp)):
+        prose, plan = await render_chapter_from_scenes(
+            AsyncMock(),
+            chapter_no=1,
+            scenes=scenes,
+            render_mode="verbatim_light",
+        )
+    assert "旧铜牌" in prose
+    assert len(plan) == 2
+
+
+@pytest.mark.asyncio
+async def test_render_from_scenes_forwards_render_mode_to_job(
+    sample_chapter_blueprint, monkeypatch
+):
+    """整章成稿的 `render_mode` 必须一路传到任务。
+
+    漏传的后果不是报错而是静默：两种模式产出同一份稿子，作者以为切了
+    「原味实录」，拿到的还是精修稿。
+    """
+    from app.services import chapter_execution as ce
+
+    project_id, chapter_id = "test_p_mode", "test_c_mode"
+    cache_key = f"{project_id}:{chapter_id}"
+    captured: dict[str, object] = {}
+
+    async def fake_start(
+        session, pid, cid, *, beats_total, target_word_count=None, render_mode="polish"
+    ):
+        captured["render_mode"] = render_mode
+        captured["target_word_count"] = target_word_count
+        return "job_1"
+
+    monkeypatch.setattr(ce.render_service, "start_scene_render_job", fake_start)
+    ce._EXECUTION_STATE_CACHE[cache_key] = {
+        "project_id": project_id,
+        "chapter_id": chapter_id,
+        "blueprint": sample_chapter_blueprint,
+        "scene_summaries": [{"turn_no": 1, "summary": "开场"}],
+        "status": "in_progress",
+    }
+    try:
+        out = await ce.render_chapter_prose_from_scenes(
+            AsyncMock(), project_id, chapter_id, render_mode="verbatim_light"
+        )
+    finally:
+        ce._EXECUTION_STATE_CACHE.pop(cache_key, None)
+
+    assert captured["render_mode"] == "verbatim_light"
+    assert out["render_job_id"] == "job_1"

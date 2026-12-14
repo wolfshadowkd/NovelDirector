@@ -1450,6 +1450,7 @@ async def start_scene_render_job(
     *,
     beats_total: int,
     target_word_count: int | None = None,
+    render_mode: str = "polish",
 ) -> str:
     """给 V3 章节排一个「场景摘要 → 整章正文」的后台任务，返回任务 id。
 
@@ -1500,13 +1501,16 @@ async def start_scene_render_job(
                     "beats_total": beats_total,
                     "beats_done": 0,
                     "target_word_count": target_word_count,
+                    "render_mode": render_mode,
                 }
             ),
         )
 
     job_id = str(job["id"])
     task = asyncio.create_task(
-        _run_background_scene_render(project_id, chapter_id, job_id, target_word_count)
+        _run_background_scene_render(
+            project_id, chapter_id, job_id, target_word_count, render_mode
+        )
     )
     _BACKGROUND_RENDERS[job_id] = task
     task.add_done_callback(lambda _t: _BACKGROUND_RENDERS.pop(job_id, None))
@@ -1518,13 +1522,19 @@ async def _run_background_scene_render(
     chapter_id: str,
     job_id: str,
     target_word_count: int | None = None,
+    render_mode: str = "polish",
 ) -> None:
     from app.db.session import SessionLocal
 
     try:
         async with SessionLocal() as background_session:
             await _execute_scene_render(
-                background_session, project_id, chapter_id, job_id, target_word_count
+                background_session,
+                project_id,
+                chapter_id,
+                job_id,
+                target_word_count,
+                render_mode,
             )
     except Exception:
         logger.exception(
@@ -1539,6 +1549,7 @@ async def _execute_scene_render(
     chapter_id: str,
     job_id: str,
     target_word_count: int | None = None,
+    render_mode: str = "polish",
 ) -> None:
     """后台任务体：整章成稿 → 写当前版本 → 任务收尾（成功或失败都落库）。"""
     from app.services import chapter_execution
@@ -1555,7 +1566,11 @@ async def _execute_scene_render(
 
     try:
         outcome = await chapter_execution._render_and_store_chapter_prose(
-            session, project_id, chapter_id
+            session,
+            project_id,
+            chapter_id,
+            target_word_count=target_word_count,
+            render_mode=render_mode,
         )
     except asyncio.CancelledError:
         # 作者点「终止」：`cancel_render_job` 已经把行写成 cancelled 并取消了

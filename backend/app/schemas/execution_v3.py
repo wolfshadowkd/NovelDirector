@@ -337,21 +337,6 @@ class TurnResolutionV3(BaseModel):
 
 
 # ===========================================================================
-# 2. Actor v2.0: 按需微试演
-# ===========================================================================
-
-class ActorPreviewRequest(BaseModel):
-    option_id: str
-    target_character_ids: list[str] = Field(default_factory=list)
-
-
-class ActorPreviewResponse(BaseModel):
-    option_id: str
-    preview_dialogue_and_action: str
-    cost_seconds: float = 0.0
-
-
-# ===========================================================================
 # 3. Narrator v3.0: 场景执笔与防复读
 # ===========================================================================
 

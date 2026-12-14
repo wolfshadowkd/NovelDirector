@@ -602,13 +602,21 @@ export const api = {
    * 这类章节在 `beats` 表里没有行，逐拍渲染无从下手；成稿本身要跑 30~60 秒，
    * 所以走同一个 `render_jobs` 队列，进度、失败原因、终止都不用另做一套。
    */
-  renderFromScenes: (projectId: string, chapterId: string) =>
+  renderFromScenes: (
+    projectId: string,
+    chapterId: string,
+    options?: {
+      target_word_count?: number;
+      render_mode?: "polish" | "verbatim_light";
+    },
+  ) =>
     request<{
       queued: boolean;
       render_job_id: string;
       beats_total: number;
     }>(`/api/projects/${projectId}/chapters/${chapterId}/execution/render-from-scenes`, {
       method: "POST",
+      body: options ? JSON.stringify(options) : undefined,
     }),
   /** 本章最近一次渲染任务：刷新页面后靠它把进度/失败原因找回来。 */
   latestRenderJob: (projectId: string, chapterId: string) =>
@@ -1679,15 +1687,6 @@ export const api = {
       {
         method: "POST",
         body: JSON.stringify({ strategy_id: strategyId }),
-      },
-    ),
-
-  actorPreviewTurn: (projectId: string, chapterId: string, optionId: string) =>
-    request<import("./types").ActorPreviewResponse>(
-      `/api/projects/${projectId}/chapters/${chapterId}/execution/actor-preview`,
-      {
-        method: "POST",
-        body: JSON.stringify({ option_id: optionId }),
       },
     ),
 

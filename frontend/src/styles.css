@@ -5155,3 +5155,81 @@ button.gate-action.is-audit:hover:not(:disabled) {
   gap: 8px;
   margin-bottom: 6px;
 }
+
+/* ---------------------------------------------------------------------------
+   回合方案卡（v3-option-card）
+
+   目标只有一个：让"选一条路"这件事不再占据整块屏幕。卡片默认是一行意图，
+   hover / 点开才给细节。风险浮层默认向上弹（选项在正文上方时，下方就是正文）；
+   选项移到正文下方后由 `.is-stakes-down` 改成向下弹——两边都不许盖住正文。
+   ------------------------------------------------------------------------- */
+
+.v3-option-card {
+  outline: none;
+}
+
+.v3-option-card:hover {
+  background: var(--bg-soft);
+}
+
+.v3-option-card:focus-visible {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px rgba(201, 169, 107, 0.25);
+}
+
+/* 风险提示：右上角的 ⓘ + 向上展开的浮层。 */
+.v3-option-stakes {
+  position: absolute;
+  top: 10px;
+  right: 12px;
+}
+
+.v3-option-stakes-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  font-size: 12px;
+  color: var(--warn);
+  border: 1px solid rgba(210, 153, 34, 0.5);
+  background: rgba(210, 153, 34, 0.1);
+  cursor: help;
+  user-select: none;
+}
+
+.v3-option-stakes-popover {
+  display: none;
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 8px);
+  width: min(340px, 70vw);
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(210, 153, 34, 0.55);
+  background: #1b1a14;
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.7;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  z-index: 30;
+  pointer-events: none;
+}
+
+.v3-option-stakes-popover b {
+  display: block;
+  color: var(--warn);
+  margin-bottom: 4px;
+}
+
+.v3-option-stakes:hover .v3-option-stakes-popover,
+.v3-option-stakes:focus-within .v3-option-stakes-popover {
+  display: block;
+}
+
+/* 选项区在正文下方时，浮层改向下弹：上方是作者刚读完的段落。 */
+.v3-option-card.is-stakes-down .v3-option-stakes-popover {
+  bottom: auto;
+  top: calc(100% + 8px);
+}
