@@ -7,7 +7,7 @@ import os
 import uuid as uuid_module
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -70,6 +70,142 @@ class ReviewScores(BaseModel):
     total_score: float
     hard_checks: dict[str, Any] = {}
     text_checks: dict[str, Any] = {}
+
+
+#: Reviewer 节点的输出契约。**必须**随提示词一起交给模型。
+#:
+#: 这里原来只在内联提示词里列了七个维度名（"对 hook/emotion_fit/... 进行评分并给出
+#: 结构化 JSON"），既没给 key 结构也没说量纲。模型于是自己猜出一套形状：
+#: `{"chapter_review": {"scores": {"hook": {"score": 8, "verdict": ..., "evidence": [...]}}}}`
+#: ——分数不是数字而是对象、没有 `total_score`、外面还多包一层。`ReviewScores`
+#: 校验失败，整份真实评审被丢弃，再由 `fake_llm.review_scores` 的 70~100 假分顶替，
+#: 并因 `model_degraded` 把闸门判死（2026-12-13 第 1 章，日志 `reviewer returned
+#: malformed scores`）。契约只写在模型看得见的地方，才不会再出现两套定义。
+REVIEWER_JSON_CONTRACT = """{
+  "chapter_review": {
+    "word_count": "integer（本章正文字数）",
+    "scores": {
+      "hook": "number（0~100，整数或一位小数）",
+      "emotion_fit": "number（0~100）",
+      "pacing": "number（0~100）",
+      "payoff_density": "number（0~100）",
+      "ooc": "number（0~100）",
+      "water": "number（0~100）",
+      "pov": "number（0~100）"
+    },
+    "total_score": "number（0~100，七个维度的加权或算术平均）",
+    "key_issues": ["string（必须修的问题，按严重度排序）"],
+    "revision_priority": ["string（P0/P1/P2 开头的修改指令）"],
+    "overall": {"grade": "string（A/B/C/D）", "summary": "string（一到两句结论）"}
+  }
+}"""
+
+
+def _coerce_review_scores(parsed: Any) -> ReviewScores | None:
+    """把模型返回的审稿 JSON 收敛成 `ReviewScores`；收敛不了返回 None。
+
+    ## 为什么不是直接 `ReviewScores.model_validate`
+
+    模型猜形状是常态，而且猜法**部分是对的**：七个维度名和后端 `ReviewDimensions`
+    一一对应，只是值多包了一层 `{"score": 8, "verdict": ..., "evidence": [...]}`，
+    外面还多套了一个 `chapter_review`，并且没给 `total_score`。严格校验会把这份
+    质量很高的评审整份丢掉——丢掉之后拿假分数顶替，等于用「JSON 键名没对上」
+    否掉一个真实的 6 分制判决。
+
+    ## 收敛规则（每一条都必须能说清在替模型做什么）
+
+    1. **剥外层包装**：`chapter_review` / `review` / `result` 里包着实参时取出来。
+    2. **只认已知维度**，值可以是 `number`、`"8"`、`{"score": 8}`、`{"score": "8/10"}`。
+    3. **量纲统一到百分制**：已知维度全部 <= 10 且至少有一个的时候，按 10 分制
+       ×10 换算；否则视为已是百分制。这条判据写在这里而不是提示词里，是因为
+       模型自报的量纲不可信，而**七维全 <= 10 不可能是刻意打的百分制低分**
+       （那意味着七项全部不及格，模型会明说）。
+    4. **总分为均值**：给了 `total_score` 且是合法数字就用；给了但不是数字（包括
+       `{"score": 88}`）就取 `.score`；都没有就按七维均值算。**只做聚合，不编造**——
+       均值是这七个数本身的结果，不是凭空造的新分数。
+    5. 缺任何一个维度都返回 None：少一维的均值不是这一章的分数。
+    """
+    if not isinstance(parsed, dict):
+        return None
+
+    # 1. 剥外层包装
+    for wrapper in ("chapter_review", "review", "result"):
+        inner = parsed.get(wrapper)
+        if isinstance(inner, dict):
+            parsed = inner
+            break
+
+    raw_scores = parsed.get("scores")
+    if not isinstance(raw_scores, dict):
+        # 已经是后端自己的形状（`dimensions` + `total_score`）：契约本就是它，
+        # 不必绕一圈收敛，直接交回 pydantic 校验。
+        if isinstance(parsed.get("dimensions"), dict):
+            try:
+                return ReviewScores.model_validate(parsed)
+            except Exception:  # noqa: BLE001 - 校验不过就按「解不了」处理
+                return None
+        return None
+
+    def _to_number(value: Any) -> float | None:
+        """`8` / `"8"` / `"8/10"` / `{"score": 8}` → float；其它一律 None。"""
+        if isinstance(value, dict):
+            value = value.get("score")
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, (int, float)):
+            return float(value)
+        if isinstance(value, str):
+            head = value.strip().split("/")[0].strip()
+            try:
+                return float(head)
+            except ValueError:
+                return None
+        return None
+
+    dims: dict[str, float] = {}
+    for name in REVIEW_DIMENSIONS:
+        # 缺任一维度就放弃：少一维的均值不是这一章的分数。
+        if name not in raw_scores:
+            return None
+        number = _to_number(raw_scores[name])
+        if number is None:
+            return None
+        dims[name] = number
+
+    # 3. 量纲统一：七维全不超过 10 → 视为 10 分制
+    is_ten_scale = bool(dims) and all(v <= 10.0 for v in dims.values())
+    if is_ten_scale:
+        dims = {k: v * 10 for k, v in dims.items()}
+
+    mean = sum(dims.values()) / len(dims) if dims else 0.0
+    # 4. 总分：取模型给的，没有就按七维均值；与均值差太远则不信自报值。
+    total = _to_number(parsed.get("total_score"))
+    if total is not None and is_ten_scale:
+        # dims 已换算成百分制，total 若仍是 10 分制也要跟着换算
+        total *= 10
+    if total is None or abs(total - mean) > 50:
+        # 自报总分与七维均值差得太远，说明量纲仍不一致（例如 dims 是 10 分制
+        # 而 total 写了 88）。以七维均值为准：它是能逐个核对的。
+        total = mean
+
+    hard: dict[str, Any] = {}
+    overall = parsed.get("overall")
+    if isinstance(overall, dict):
+        grade = str(overall.get("grade") or "").strip()
+        if grade:
+            hard["review_grade"] = grade
+        summary = str(overall.get("summary") or "").strip()
+        if summary:
+            hard["review_summary"] = summary
+    return ReviewScores(
+        dimensions={k: round(v, 1) for k, v in dims.items()},
+        total_score=round(total, 1),
+        hard_checks=hard,
+        text_checks={
+            "key_issues": [str(x) for x in (parsed.get("key_issues") or [])],
+            "revision_priority": [str(x) for x in (parsed.get("revision_priority") or [])],
+        },
+    )
 
 
 def _review_scores_from_cache(cached: Any) -> ReviewScores | None:
@@ -1725,7 +1861,14 @@ async def review_chapter(
                     "你是商业网文平台的校审专家（Reviewer节点）。\n"
                     "请根据网文商业标准评估章节正文，对hook(悬念/钩子), emotion_fit(情绪拟合), pacing(节奏), "
                     "payoff_density(爽点增量), ooc(角色一致性), water(去水度), pov(视角稳定)进行评分并给出结构化JSON。\n"
-                    "在评估【hook】时，请重点核查本章结尾是否有效兑现了大纲预定的悬念钩子；在评估【ooc】时，核查台词是否千人一面。"
+                    "在评估【hook】时，请重点核查本章结尾是否有效兑现了大纲预定的悬念钩子；在评估【ooc】时，核查台词是否千人一面。\n\n"
+                    "## 输出 JSON Schema\n"
+                    "必须严格按下面的结构输出：七个维度的值都是 **0~100 的分数**，不是对象、不是 10 分制；"
+                    "`total_score` 必填，是七个维度的算术平均。\n"
+                    f"{REVIEWER_JSON_CONTRACT}\n"
+                    "只输出合法 JSON 对象（首字符 `{`，尾字符 `}`），不要 Markdown 围栏，不要解释。\n"
+                    "维度值里可以附 `verdict` / `evidence` / `deductions` 作为说明，"
+                    "但 `score` 必须是数字——校验器只读这个数字。"
                 ),
             },
             {
@@ -1757,25 +1900,62 @@ async def review_chapter(
             prompt_template="chapter_review",
             prompt_version="v1",
             response_format="json_object",
-            fallback_fn=lambda: fake_llm.review_scores(content_text, [b for b in beat_types if b]),
+            # 真实模型失败时不再拿 `fake_llm.review_scores` 顶替：假分数是固定的
+            # 70~100 分制，会被当成真实判决去放行/拦截正文。fallback 只留给
+            # fake provider 自己用（见下方 `is_fake_provider` 分支）。
+            fallback_fn=(
+                (lambda: fake_llm.review_scores(content_text, [b for b in beat_types if b]))
+                if model_config_manager.get_config().provider == "fake"
+                else None
+            ),
         )
         await session.commit()
         is_fake_provider = model_config_manager.get_config().provider == "fake"
-        validated = None
-        if isinstance(res.parsed_json, dict):
-            try:
-                validated = ReviewScores.model_validate(res.parsed_json)
-            except ValidationError as exc:
-                logger.warning(
-                    "reviewer returned malformed scores chapter=%s errors=%s",
-                    chapter_id,
-                    exc.errors()[:3],
-                )
+        validated = _coerce_review_scores(res.parsed_json)
         if validated is None:
-            degraded_review = not is_fake_provider
-            validated = ReviewScores.model_validate(
-                fake_llm.review_scores(content_text, [b for b in beat_types if b])
+            # 第一次就是给了 schema 的：还解不了说明模型没按契约输出（常见是
+            # JSON 被截断或字段完全跑偏）。带一次显式重试，而不是直接判死。
+            retry = await model_gateway.invoke(
+                node="reviewer",
+                messages=[
+                    *messages,
+                    {
+                        "role": "user",
+                        "content": (
+                            "上一次输出无法解析。请**只**重新输出一个符合上述 Schema 的 JSON 对象："
+                            "`scores` 下七个维度的值必须是 0~100 的数字，`total_score` 必填为七个数的平均。"
+                            "不要任何解释文字。"
+                        ),
+                    },
+                ],
+                project_id=project_id,
+                chapter_id=chapter_id,
+                user_id=user_id,
+                session=session,
+                prompt_template="chapter_review_retry",
+                prompt_version="v1",
+                response_format="json_object",
             )
+            await session.commit()
+            validated = _coerce_review_scores(retry.parsed_json)
+        if validated is None:
+            if is_fake_provider:
+                validated = _coerce_review_scores(
+                    fake_llm.review_scores(content_text, [b for b in beat_types if b])
+                )
+            if validated is None:
+                # 两次都没解出来：如实报告「这一章没有被评过」，而不是用一个
+                # 编出来的分数冒充判决。`model_degraded` 表达的是"评分不可用"，
+                # 调用方据此禁止自动放行——这才是失败应有的状态。
+                degraded_review = True
+                validated = ReviewScores(
+                    dimensions={k: 0.0 for k in REVIEW_DIMENSIONS},
+                    total_score=0.0,
+                    hard_checks={},
+                    text_checks={
+                        "key_issues": ["审稿模型两次都未按契约返回可解析的评分"],
+                    },
+                )
     scores = validated.model_dump()
 
     async with transaction(session):
