@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import logging
+import re
 
 from typing import Any, Literal, Optional
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -324,37 +325,12 @@ class DraftDeltasV3(BaseModel):
     fulfills_affordance_ids: list[str] = Field(default_factory=list)
 
 
-class TurnResolutionV3(BaseModel):
-    """选后结算：这一条路**真的**怎么走完、留下了什么。"""
-
-    outcome: Literal["full_success", "partial_success", "failure", "escalation"] = "partial_success"
-    scene_beats: list[str] = Field(
-        default_factory=list,
-        max_length=4,
-        description="3~4 句按顺序展开的这一拍动作与交锋，支撑正文渲染",
-    )
-    draft_deltas: DraftDeltasV3 = Field(default_factory=DraftDeltasV3)
-
-
-# ===========================================================================
-# 3. Narrator v3.0: 场景执笔与防复读
-# ===========================================================================
-
-class TurnRenderResponse(BaseModel):
-    chapter_no: int
-    turn_no: int
-    prose: str
-    word_count: int
-    timeline_event_summary: str
-    banned_repetitions_added: list[str] = Field(default_factory=list)
-
-
 class SceneBeat(BaseModel):
     """一个 beat = 一次读者能看见的状态位移。
 
-    摘要先行之后，正文只在整章末尾渲染一次，所以 beat 必须带够**具体信息**
-    （动作 / 台词钩子 / 道具）。只有摘要没有 beat，渲染就会退化成"把梗概
-    扩写成散文"——比逐回合渲染更差。
+    beat 由**结算**（`TurnResolutionV3`）产出，是这一拍唯一的叙事事实来源：
+    互动片段与最终正文都是它的两次渲染。选前的选项不含 beat，摘要节点也不许
+    新增 beat——否则作者在互动层看到的手册、听到的台词，可能根本不在成稿里。
     """
 
     beat_no: int = 0
@@ -375,6 +351,17 @@ class SceneBeat(BaseModel):
     #: 叙事重要性 1~3，决定整章渲染时这个 beat 分到多少字。
     weight: int = Field(default=1, ge=1, le=3)
 
+    def __init__(self, **data: Any) -> None:
+        super().__init__(**data)
+
+    @model_validator(mode="after")
+    def _strip_second_person(self) -> "SceneBeat":
+        # 互动层用第二人称「你」，成稿跟随 `pov_mode`。beat 是两者的公共上游，
+        # 必须 POV 中性：写进 beat 的「你」会被渲染器原样带进第三人称正文。
+        self.action = _neutralize_pov(self.action)
+        self.dialogue = _neutralize_pov(self.dialogue)
+        return self
+
     @field_validator("dialogue")
     @classmethod
     def _dialogue_must_be_quoted(cls, value: str) -> str:
@@ -391,6 +378,54 @@ class SceneBeat(BaseModel):
             return text
         logger.warning("beat 的 dialogue 没有引号，已视为空台词: %r", text[:40])
         return ""
+
+
+#: beat 里不许出现的第二人称主语。「你」只能活在互动片段里：成稿按用户设定的
+#: POV（默认第三人称有限）渲染，把互动层的「你」带进去就是视角穿帮。
+_POV_SECOND_PERSON = re.compile(r"你(?!们)")
+
+
+def _neutralize_pov(text: str) -> str:
+    """把 beat 里的第二人称降级成中性主语。
+
+    不做"你 → 他/她"的猜测：beat 里本来就不该有主语不明的人称，模型写了
+    「你推开门」，说明它把互动层的人称带进了结构层。这里只把它换成「主角」，
+    让渲染器按 `pov_mode` 重新指派视角，而不是在结构层先钉死一个人。
+    """
+    if not text or not _POV_SECOND_PERSON.search(text):
+        return text
+    return _POV_SECOND_PERSON.sub("主角", text)
+
+
+class TurnResolutionV3(BaseModel):
+    """选后结算：这一条路**真的**怎么走完、留下了什么。
+
+    `scene_beats` 是结构化 beat，不再是几句自由文本：互动片段与最终正文
+    都从它渲染，作者在互动层看到的动作、台词、道具，成稿里必然有对应。
+    """
+
+    outcome: Literal["full_success", "partial_success", "failure", "escalation"] = "partial_success"
+    scene_beats: list[SceneBeat] = Field(
+        default_factory=list,
+        max_length=5,
+        description="2~4 个按顺序展开的 beat：谁做了什么 → 世界怎么回。不写结果总结",
+    )
+    #: 这一拍结束时人和物停在哪。互动层与整章渲染都靠它接缝。
+    end_state: str = Field(default="", description="谁在哪、手上还有什么、还剩多久")
+    draft_deltas: DraftDeltasV3 = Field(default_factory=DraftDeltasV3)
+
+
+# ===========================================================================
+# 3. Narrator v3.0: 场景执笔与防复读
+# ===========================================================================
+
+class TurnRenderResponse(BaseModel):
+    chapter_no: int
+    turn_no: int
+    prose: str
+    word_count: int
+    timeline_event_summary: str
+    banned_repetitions_added: list[str] = Field(default_factory=list)
 
 
 class SceneStyleDirectives(BaseModel):
@@ -418,16 +453,28 @@ class SceneStyleDirectives(BaseModel):
 
 
 class TurnSceneSummary(BaseModel):
-    """一回合的场景摘要，取代过去"每回合渲染 600~1000 字正文"。
+    """一回合的互动片段（`summary`）+ 从结算抄来的一份 beat 清单。
 
-    为什么是摘要：逐回合渲染时，一次 500 秒的渲染跑完才发现闸门不过，整章重来；
-    而摘要 30 秒、改一个场景的成本是改一段正文的十分之一。正文留到最后一次成稿。
+    两层职责必须分清：
+
+    * **互动层**（`summary`）：第二人称「你」的沉浸式短片段，150~250 字，只给
+      作者当下"看见世界怎么回应"。它是参考稿，不进最终正文，也不参与字数判据。
+    * **结构层**（`beats` / `end_state`）：全部来自选后结算，是这一拍唯一的叙事
+      事实。整章成稿按 `pov_mode` 从这里重写。
+
+    为什么两层的 beat 是同一份：如果互动片段由模型自由发挥、成稿另起一套 beat，
+    作者在互动层看到的手册、听到的台词就可能不在成稿里。这里只做**复制**，不做
+    再生成——摘要节点只负责"演成短片段"，不许新增事实。
     """
 
     turn_no: int
-    summary: str = Field(default="", description="300~500 字，只写发生了什么，不写怎么写的")
+    summary: str = Field(
+        default="",
+        description="150~250 字第二人称互动片段：一句对白、一个具体动作，收在提问或半拍上",
+    )
+    #: 从 `TurnResolutionV3.scene_beats` 原样抄来的结构层。摘要节点不得改写。
     beats: list[SceneBeat] = Field(default_factory=list)
-    end_state: str = Field(default="", description="本回合结束时的处境：谁在哪、还剩什么、剩多久")
+    end_state: str = Field(default="", description="从结算抄来：谁在哪、还剩什么、剩多久")
     #: 场景级风格指令。没有特殊要求时留空对象。
     scene_style_directives: SceneStyleDirectives = Field(default_factory=SceneStyleDirectives)
 

@@ -268,8 +268,10 @@ class ChapterBlueprint(BaseModel):
     active_conflict_and_pressure: str = ""
     target_word_count: int = Field(default=2500, ge=1500, le=5000)
     #: 本章回合**软预算**（v4.0）：它只决定"最多再排几场"，不再单独决定"本章结束"。
-    #: 真正的收尾判据见 `chapter_strategy.evaluate_exit`（字数窗口 + 钩子就绪）。
-    estimated_turns: int = Field(default=3, ge=2, le=6)
+    #: 真正的收尾判据见 `chapter_strategy.evaluate_exit`（拍数够 + 钩子就绪）。
+    #: 上限 4：一章 8~10 拍、每回合 2~3 拍，3~4 个回合正好。给到 6 会让一拍被摊薄
+    #: 到 130 字，只能靠注水凑数。
+    estimated_turns: int = Field(default=3, ge=2, le=4)
     #: 局面卡：摆在桌面上的物理要素，无先后顺序（v4.0）。锚点池只从这里派生。
     scene_affordances: list[SceneAffordance] = Field(default_factory=list)
     involved_character_ids: list[str] = Field(default_factory=list)

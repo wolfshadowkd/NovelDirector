@@ -461,7 +461,12 @@ class ChapterExitState(BaseModel):
     can_close: bool
     reason: str = ""
     word_window: WordWindow
+    #: 已经**成稿**的字数。互动片段不计入——它只是参考稿，不是正文。
     current_chars: int
+    #: 本章已产出的 beat 数（结构层，来自结算）。收尾判据用它，不用片段字数。
+    beats_total: int = 0
+    #: 要收尾至少需要多少 beat，由字数窗口目标按 `CHARS_PER_BEAT` 折算。
+    beats_needed: int = 0
     hook_ready: bool = False
     hook_reasons: list[str] = Field(default_factory=list)
     overrun: bool = False
@@ -595,6 +600,28 @@ def hook_ready(
     return bool(reasons), reasons
 
 
+#: 一个 beat 在成稿里大致占多少字。
+#:
+#: 第 1 章成稿是 15 拍 / 2163 字 = 133 字/拍：一拍只够一句动作加一句解释，于是被迫
+#: 注水，相邻两拍互相复述。300 字/拍才够一次完整交锋或一次情绪转折。收尾判据把它
+#: 折算成"这一章至少需要几拍"，而不是去量互动片段的字数。
+CHARS_PER_BEAT = 300
+
+
+def beats_needed_for(word_window: WordWindow) -> int:
+    """按目标字数折算这一章至少需要多少拍。
+
+    用 `target` 而不是 `min`：`min` 是"允许收章的下限"，不是"写好一章的素材量"。
+    1800 字下限折算出来只有 6 拍，2 个回合就收，后半章没东西可写。
+    """
+    target = int(getattr(word_window, "target", 0) or 0)
+    if target <= 0:
+        target = int(getattr(word_window, "min", 0) or 0)
+    if target <= 0:
+        return 0
+    return max(1, -(-target // CHARS_PER_BEAT))
+
+
 def evaluate_exit(
     *,
     current_chars: int,
@@ -602,39 +629,62 @@ def evaluate_exit(
     scene_budget: int,
     word_window: WordWindow,
     hook: tuple[bool, Sequence[str]] = (False, ()),
+    beats_total: int = 0,
+    beats_needed: int = 0,
 ) -> ChapterExitState:
     """本章能不能收在这里。
 
-    只有 `can_close` 为真才允许切章。做不到时给的是**下一场怎么演**的指令，
-    不是"请再写一章"：`overrun` 让下一场进入加压收束，而不是把作者卡在原地。
+    两个判据，缺一不可：
+
+    * **素材够不够**：已经产出的 beat 数够不够写成一章（按 `CHARS_PER_BEAT`
+      折算）。互动片段的字数**不算**——它是参考稿，不是正文；拿它判收章会得到
+      「片段够长、成稿才 1200 字」的残章。
+    * **钩子成不成立**：见 `hook_ready`。
+
+    做不到时给的是**下一场怎么演**的指令，不是"请再写一章"：`overrun` 让下一场
+    进入加压收束，而不是把作者卡在原地。
+
+    `beats_needed=0` 时退回旧的按字数判据，兼容只传字数的调用方。
     """
     ready, reasons = (bool(hook[0]), [str(r) for r in (hook[1] or ())])
     overrun = int(used_scenes) > int(scene_budget)
     at_last_scene = int(used_scenes) == int(scene_budget)
 
-    can_close = False
-    reason = ""
-    if current_chars < word_window.min:
-        reason = (
+    if beats_needed > 0:
+        enough_material = int(beats_total) >= int(beats_needed)
+        gap_reason = (
+            f"拍数还差 {int(beats_needed) - int(beats_total)} 拍（已写 {int(beats_total)} 拍，"
+            f"目标 {int(beats_needed)} 拍 ≈ {word_window.target} 字）：继续演，不要在这里收章"
+        )
+    else:
+        enough_material = current_chars >= word_window.min
+        gap_reason = (
             f"字数还差 {word_window.min - current_chars} 字（当前 {current_chars}，"
             f"窗口 {word_window.min}~{word_window.max}）：继续演，不要在这里收章"
         )
+
+    can_close = False
+    reason = ""
+    if not enough_material:
+        reason = gap_reason
     elif not ready:
         reason = "这一场收得太干净了：本章还缺一个让读者想翻下一章的钩子"
     else:
-        # 到没到回合软预算都不妨碍收章：字数够、钩子成立，就该收。
+        # 到没到回合软预算都不妨碍收章：素材够、钩子成立，就该收。
         can_close = True
-        reason = "字数进入窗口，且章末有真钩子"
+        reason = "拍数够了，且章末有真钩子"
 
     return ChapterExitState(
         can_close=can_close,
         reason=reason,
         word_window=word_window,
         current_chars=int(current_chars),
+        beats_total=int(beats_total),
+        beats_needed=int(beats_needed),
         hook_ready=ready,
         hook_reasons=reasons,
         overrun=overrun or at_last_scene,
-        short=current_chars < word_window.min,
+        short=not enough_material,
         used_scenes=int(used_scenes),
         scene_budget=int(scene_budget),
     )

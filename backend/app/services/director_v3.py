@@ -28,6 +28,7 @@ from app.schemas.execution_v3 import (
     DraftDeltasV3,
     InventoryOpV3,
     RelationshipUpdateV3,
+    SceneBeat,
     StateDeltasV3,
     ThreadProgressUpdateV3,
     TurnResolutionV3,
@@ -113,26 +114,42 @@ RESOLUTION_SYSTEM_PROMPT = """你是商业网文共创系统的场景结算节�
 
 ## 任务
 作者已经从 3 条路里选定了一条。请只把**这一条路**推演成一次可写的场景：
-3~4 句按顺序发生的 beat，以及这一拍真实留下的状态变化。
+2~4 个按顺序发生的结构化 beat、这一拍结束时人和物停在哪，以及真实留下的状态变化。
+
+这些 beat 是这一拍**唯一的叙事事实来源**：互动片段会把它们演成一段第二人称短镜头，
+整章成稿会按用户设定的视角重写它们。两层都不会新增事实，所以 beat 必须写全。
 
 ## 核心原则
 1. 只推这一条路。不要顺手把别的可能也写进来，不要在结尾暗示"如果当初"。
 2. 动作必须落地，不能停在意图：
-   - 每句 beat 写清「谁做了什么 → 世界怎么回」，不写心理总结，不写"他感到……"。
+   - 每个 beat 写清「谁做了什么 → 世界怎么回」，不写心理总结，不写"他感到……"。
    - 结果可以失败、可以只成功一半、也可以引出更大的麻烦；但必须与选定的 action_intent 同一件事。
-3. 代价写实、写一次：`cost_paid.summary` 一句话，说清这一拍失去了什么
+3. **beat 必须视角中性**：用人物姓名或身份写，不要写「你」。互动层才用第二人称；
+   成稿会按第三人称等用户设定重写，beat 里的「你」会被原样带进正文，造成视角穿帮。
+4. 台词写真的：`dialogue` 必须是人物会当场说出口的话，用引号括起来
+   （例如：“别碰那个。”）。这一拍没人说话就留空，不要在 `dialogue` 里写描述。
+5. 代价写实、写一次：`cost_paid.summary` 一句话，说清这一拍失去了什么
    （东西 / 时间 / 关系 / 机会 / 身体上的痕迹）。不要在这里重复 beat 里已经写过的整段描述。
-4. 状态增量必须与 beat 一致：beat 里没发生的事，不许写进 draft_deltas。
+6. 状态增量必须与 beat 一致：beat 里没发生的事，不许写进 draft_deltas。
    - 不给死人加好感度、不给尸体加信任度；
    - 剧情线推进只写一句方向（`update`），不要编 0.34 这种小数；
    - 不要输出路标 / 要素完成情况，也不要给任何 0~10 的评分。
-5. 未解锁的 timeline_guards 除非这一拍真的触发，否则不得写其结果。
-6. `outcome` 只能取：full_success / partial_success / failure / escalation。
+7. 未解锁的 timeline_guards 除非这一拍真的触发，否则不得写其结果。
+8. `outcome` 只能取：full_success / partial_success / failure / escalation。
 
 ## 输出 JSON Schema
 {
   "outcome": "full_success | partial_success | failure | escalation",
-  "scene_beats": ["string（3~4句，按顺序：谁做了什么 → 世界怎么回）"],
+  "scene_beats": [
+    {
+      "action": "string（谁做了什么 → 世界怎么回，禁止出现「你」）",
+      "dialogue": "“string（人物真的会说出口的话，用引号；没有就留空）”",
+      "subtext": "string（这句台词底下的意思，没有就留空）",
+      "prop": "string（本 beat 用到或改变的道具，没有就留空）",
+      "weight": "1 | 2 | 3（1=过场，2=推进，3=本章高潮）"
+    }
+  ],
+  "end_state": "string（这一拍结束时：谁在哪、手上还有什么、还剩多久）",
   "draft_deltas": {
     "character_updates": [
       {
@@ -1035,7 +1052,11 @@ async def resolve_turn_v3(
 
 
 def _fallback_resolution(selected_option: Any) -> TurnResolutionV3:
-    """fake provider 兜底：只把选中的意图展开成两三句，不编数值。"""
+    """**仅 fake provider（测试替身）**使用：把选中的意图展开成结构。
+
+    生产路径不走这里：真实模型的失败由网关重试，重试耗尽后 `resolve_turn_v3`
+    直接抛 `HardValidationFailed`，不会拿这个函数编一份"看起来成功"的结算。
+    """
     opt = (
         selected_option
         if isinstance(selected_option, dict)
@@ -1046,10 +1067,11 @@ def _fallback_resolution(selected_option: Any) -> TurnResolutionV3:
     return TurnResolutionV3(
         outcome="partial_success",
         scene_beats=[
-            f"{intent}",
-            f"{place}的局势因此变动，原来的退路少了一条。",
-            "这一步只换来一次喘息，新的麻烦已经在眼前。",
+            SceneBeat(beat_no=1, action=intent, weight=2),
+            SceneBeat(beat_no=2, action=f"{place}的局势因此变动，原来的退路少了一条。", weight=2),
+            SceneBeat(beat_no=3, action="这一步只换来一次喘息，新的麻烦已经在眼前。", weight=1),
         ],
+        end_state=f"{place}：退路少了一条，麻烦还在眼前",
         draft_deltas=DraftDeltasV3(
             timeline_event_summary=f"{place}：{intent[:40]}",
             cost_paid=CostPaidV3(summary="用掉了一次机会，也留下了一处痕迹。", irreversible=False),
