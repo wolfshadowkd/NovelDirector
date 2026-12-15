@@ -402,6 +402,16 @@ async def confirm_contract(
 
     if not isinstance(contract, dict) or not contract:
         raise Conflict("Contract 为空，不能确认", details={"project_id": project_id})
+    # 文风护栏是整本书的宪法：缺 style_and_tone_guard / tone_rules 的契约不能确认。
+    # 以前确认环节什么都不查，一份没有文风约束的契约直接落库，运行时只打 WARNING。
+    if not contract_document_service.is_structural_contract(contract):
+        guard_errors = contract_constitution.contract_style_guard_problems(contract)
+        if guard_errors:
+            raise HardValidationFailed(
+                "这份契约缺少文风护栏（style_and_tone_guard.tone_rules），不能确认。"
+                "请重新编译契约后再确认。",
+                details={"project_id": project_id, "errors": guard_errors},
+            )
     row = await fetch_one(session, "SELECT setup_state FROM projects WHERE id = :pid", pid=project_id)
     setup = (row or {}).get("setup_state") or {}
     drafts = setup.get("drafts") or {}

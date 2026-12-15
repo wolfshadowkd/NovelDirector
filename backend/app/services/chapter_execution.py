@@ -540,6 +540,19 @@ async def _load_or_init_runtime_state(
     return rs, bible_doc, contract_doc, arch_doc
 
 
+async def _load_confirmed_kernel(session: AsyncSession, project_id: str) -> dict[str, Any]:
+    """已确认的内核：文风护栏缺失时的兜底来源（`style_context` 从
+    `story_identity.narrative_tone` 派最小护栏），压力法则也读它。"""
+    from app.services import kernel as kernel_service
+
+    try:
+        kernel_view = await kernel_service.current_kernel(session, project_id)
+        return kernel_view.get("confirmed") or kernel_view.get("kernel") or {}
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("kernel: 读取已确认内核失败（护栏兜底将退回原始字段）：%s", exc)
+        return {}
+
+
 def _affordance_items(blueprint: ChapterBlueprint) -> list[dict[str, Any]]:
     """把局面要素摊成界面/断点用的清单。
 
@@ -729,6 +742,7 @@ async def get_or_create_execution_context(
             "contract": contract_doc,
             "bible": bible_doc,
             "architecture": arch_doc,
+            "kernel": await _load_confirmed_kernel(session, project_id),
             "previous_chapter_tail": previous_tail,
             "current_turn": blueprint.estimated_turns if is_chapter_finalized else 1,
             "estimated_turns": blueprint.estimated_turns,
@@ -2229,6 +2243,7 @@ async def execute_turn_select_and_render(
             chapter_title=ctx.get("working_title") or "",
             contract=ctx.get("contract"),
             bible=ctx.get("bible"),
+            kernel=ctx.get("kernel"),
             current_turn=current_turn,
             estimated_turns=estimated_turns,
             selected_option=selected_opt,
@@ -2520,6 +2535,7 @@ async def _render_chapter_prose(
         pov_mode=str(ctx.get("pov_mode") or "third_limited"),
         bible=ctx.get("bible"),
         contract=ctx.get("contract"),
+        kernel=ctx.get("kernel"),
         previous_chapter_tail=ctx.get("previous_chapter_tail"),
         closing_pressure=_closing_pressure_text(ctx),
         render_mode=render_mode,
@@ -2865,6 +2881,7 @@ async def finalize_chapter_quality_gate(
         contract=ctx.get("contract"),
         blueprint=blueprint,
         bible=ctx.get("bible"),
+        kernel=ctx.get("kernel"),
         runtime_state=ctx.get("runtime_state"),
         user_id=user_id,
         max_edits=max_edits,
@@ -3013,6 +3030,7 @@ async def propose_style_edit_for_chapter(
             chapter_text=str(ctx["full_prose"]),
             contract=ctx.get("contract"),
             bible=ctx.get("bible"),
+            kernel=ctx.get("kernel"),
             beats=beats or None,
             chapter_type=getattr(ctx.get("blueprint"), "chapter_type", "") or "mixed",
             user_id=user_id,

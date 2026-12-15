@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.errors import HardValidationFailed, NotFound
 from app.db.session import fetch_one
 from app.schemas.contract_document import ContractDocument, ContractDocumentView
+from app.schemas.contract_v2 import StyleAndToneGuard
 from app.services.arch_v2 import contract_constitution as constitution
 
 
@@ -46,6 +47,18 @@ def validate_document(raw: Any) -> tuple[ContractDocument, list[dict[str, str]]]
     normalized, problems = constitution.normalize_contract(
         raw if isinstance(raw, dict) else {}
     )
+    # 文风护栏不合法时不让整份文档校验炸掉（那会把作者已经确认的规则也一起丢掉）：
+    # 维度原样保留，问题进 problems，确认闸门（`enforce_compiled`）会拦住它。
+    guard = normalized.get("style_and_tone_guard")
+    if guard is not None:
+        try:
+            normalized["style_and_tone_guard"] = StyleAndToneGuard.model_validate(guard)
+        except Exception as exc:  # noqa: BLE001
+            problems = [
+                *(problems or []),
+                f"style_and_tone_guard 不合法：{exc}",
+            ]
+            normalized.pop("style_and_tone_guard", None)
     document = ContractDocument.model_validate(normalized)
     # `problems` 是作者要看的文字，`ContractProblem` 是接口的形状。
     return document, [
@@ -143,13 +156,14 @@ async def write_raw_contract_document(
     return {"document": payload, "hash": document_hash(payload)}
 
 
-#: 结构契约 v2 的护栏字段。任一存在就说明这不是 Baseline Contract v0。
+#: 结构契约 v2 的护栏字段。任一存在就说明这不是 Baseline Contract v0——
+#: 但 `style_and_tone_guard` 除外：现行八类约束文档也带它（项目级文风护栏），
+#: 不能单凭这一项把八类文档误判成 v2（会把规则数读成 0、把作者确认的规则藏掉）。
 _STRUCTURAL_GUARD_KEYS = (
     "timeline_guards",
     "secrecy_guards",
     "character_voice_guards",
     "structural_obligations",
-    "style_and_tone_guard",
 )
 
 
@@ -258,4 +272,14 @@ def enforce_compiled(document: ContractDocument) -> None:
             "这份契约一条规则都没有，不能作为已确认的契约落库。"
             "请回第 4 步重新编译，或确认是否漏了内核/设定。",
             details={"label": "叙事契约"},
+        )
+    # 文风护栏是整本书的宪法：缺失 / 缺 tone_rules 的契约不能确认。
+    # 以前这里不查，一份没有 style_and_tone_guard 的文档照样落库，
+    # 运行时 style_context 只打一条 WARNING 就放行了。
+    guard = getattr(document, "style_and_tone_guard", None)
+    if not guard or not (guard.tone_rules if hasattr(guard, "tone_rules") else []):
+        raise HardValidationFailed(
+            "这份契约缺少文风护栏（style_and_tone_guard.tone_rules），不能作为已确认的契约落库。"
+            "请回第 5 步重新编译契约。",
+            details={"label": "叙事契约", "missing": "style_and_tone_guard.tone_rules"},
         )

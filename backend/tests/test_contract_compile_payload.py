@@ -11,6 +11,9 @@
 
 from __future__ import annotations
 
+import asyncio
+from unittest.mock import AsyncMock
+
 import pytest
 
 from app.services import contract_constitution as cc
@@ -223,3 +226,123 @@ def test_compile_route_carries_project_id_in_the_path():
     paths = set(app.openapi()["paths"])
     assert "/api/projects/{project_id}/contract/baseline" in paths
     assert "/api/contract/baseline" not in paths
+
+
+# ---------------------------------------------------------------------------
+# 文风护栏闸：缺 style_and_tone_guard 必须重试，两次都缺直接报错
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_a_contract_without_style_guard_sends_it_back_then_raises(
+    client, project, session_factory, monkeypatch
+):
+    """模型输出缺 style_and_tone_guard → 带指令重试一次；两次都缺 → 报错。
+
+    真实故障（2026-12-15 14:25:55）：契约编译的原始输出 13201 字符里没有
+    `style_and_tone_guard` 键，编译与确认都没拦住，运行时只打 WARNING。
+    """
+    from app.services.arch_v2 import contract_constitution
+    from app.services.model_gateway import GatewayResponse
+
+    calls: list[str] = []
+
+    async def fake_chat_completion(**kwargs):
+        calls.append(kwargs["messages"][-1]["content"])
+        return GatewayResponse(
+            content="{}",
+            parsed_json={
+                "narrative_constraints": {
+                    "identity": [{"rule": "保持基调", "level": "principle", "source": "kernel"}]
+                }
+            },
+            node="contract",
+            provider="openai_compatible",
+            model="m",
+            latency_ms=1,
+        )
+
+    monkeypatch.setattr(
+        "app.services.model_gateway.model_gateway.chat_completion",
+        fake_chat_completion,
+    )
+    # conftest 默认把 provider 设成 fake；这条测的是真实模型路径。
+    monkeypatch.setattr(
+        "app.services.arch_v2.contract_constitution.model_config_manager.get_config",
+        lambda: type("C", (), {"provider": "openai_compatible"})(),
+    )
+
+    async with session_factory() as session:
+        with pytest.raises(Exception) as excinfo:
+            await contract_constitution.compile_contract(
+                session,
+                project["project"]["id"],
+                kernel={
+                    "story_identity": {
+                        "narrative_tone": ["冷峻"],
+                        "primary_genre": "末世",
+                        "title": "雾港",
+                    }
+                },
+                bible={},
+                genesis={},
+                persist=False,
+            )
+
+    assert len(calls) == 2, "第一次缺护栏后必须带指令重试一次"
+    assert "style_and_tone_guard" in calls[1]
+    assert "tone_rules" in calls[1]
+    assert "文风护栏" in str(excinfo.value)
+
+
+@pytest.mark.asyncio
+async def test_a_contract_with_style_guard_is_kept(
+    client, project, session_factory, monkeypatch
+):
+    """模型给了合规护栏，它必须原样留在落库文档里（以前整块被丢掉）。"""
+    from app.services.arch_v2 import contract_constitution
+    from app.services.model_gateway import GatewayResponse
+
+    async def fake_chat_completion(**kwargs):
+        return GatewayResponse(
+            content="{}",
+            parsed_json={
+                "narrative_constraints": {
+                    "identity": [{"rule": "保持基调", "level": "principle", "source": "kernel"}]
+                },
+                "style_and_tone_guard": {
+                    "tone_rules": ["冷峻克制，短句收束"],
+                    "banned_jargon_or_cliches": ["恐怖如斯"],
+                },
+            },
+            node="contract",
+            provider="openai_compatible",
+            model="m",
+            latency_ms=1,
+        )
+
+    monkeypatch.setattr(
+        "app.services.model_gateway.model_gateway.chat_completion",
+        fake_chat_completion,
+    )
+    monkeypatch.setattr(
+        "app.services.arch_v2.contract_constitution.model_config_manager.get_config",
+        lambda: type("C", (), {"provider": "openai_compatible"})(),
+    )
+
+    async with session_factory() as session:
+        result = await contract_constitution.compile_contract(
+            session,
+            project["project"]["id"],
+            kernel={
+                "story_identity": {
+                    "narrative_tone": ["冷峻"],
+                    "primary_genre": "末世",
+                    "title": "雾港",
+                }
+            },
+            bible={},
+            genesis={},
+            persist=False,
+        )
+    guard = result["contract"]["style_and_tone_guard"]
+    assert guard["tone_rules"] == ["冷峻克制，短句收束"]
+    assert guard["banned_jargon_or_cliches"] == ["恐怖如斯"]

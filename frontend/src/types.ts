@@ -1680,6 +1680,8 @@ export interface ContractDocument {
   conflict_resolution: ContractConflictResolution;
   unresolved_constraints: ContractUnresolved[];
   change_policy: Record<string, string>;
+  /** 项目级文风护栏（全书宪法）。缺失时确认闸门会拦住。 */
+  style_and_tone_guard?: StyleAndToneGuard | null;
 }
 
 /** 编译结果。`source=fallback` 表示模型没给可用结果，用的是确定性基线。 */
@@ -2815,6 +2817,17 @@ export interface CharacterVoiceGuard {
 export interface StyleAndToneGuard {
   tone_rules: string[];
   banned_jargon_or_cliches: string[];
+  /** v2.1 分层扩展：缺省时后端按空子对象处理。 */
+  narrative_voice?: Record<string, unknown>;
+  prose_style?: Record<string, unknown>;
+  dialogue_style?: Record<string, unknown>;
+  emotional_expression?: Record<string, unknown>;
+  pacing_style?: Record<string, unknown>;
+  genre_expression?: Record<string, unknown>;
+  project_specific_avoidances?: string[];
+  baseline_exceptions?: Array<{ rule_id: string; reason?: string; scope?: string }>;
+  thresholds?: Record<string, Record<string, number>>;
+  provenance?: Record<string, string>;
 }
 
 export interface RuleCeiling {

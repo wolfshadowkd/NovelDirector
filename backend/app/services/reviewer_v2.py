@@ -1093,6 +1093,7 @@ async def _apply_style_pass(
     beats: list[dict[str, Any]] | None,
     chapter_type: str,
     user_id: str | None,
+    kernel: dict[str, Any] | None = None,
 ) -> tuple[str, ChapterReviewOutputV3]:
     """结构闸门过了之后，再跑一遍风格审计与精修，把结论并回 review。
 
@@ -1109,6 +1110,7 @@ async def _apply_style_pass(
         chapter_text=current_text,
         contract=contract,
         bible=bible,
+        kernel=kernel,
         beats=beats,
         structure_passed=review.verdict == "PASS",
         chapter_type=chapter_type,
@@ -1152,6 +1154,7 @@ async def finalize_chapter_with_gate(
     style_pass: bool = False,
     chapter_type: str = "mixed",
     beats: list[dict[str, Any]] | None = None,
+    kernel: dict[str, Any] | None = None,
 ) -> tuple[str, ChapterReviewOutputV3, ChapterEditorResult | None]:
     """质量闸门闭环。
 
@@ -1189,6 +1192,7 @@ async def finalize_chapter_with_gate(
                     review=review,
                     contract=contract,
                     bible=bible,
+                    kernel=kernel,
                     beats=beats,
                     chapter_type=chapter_type,
                     user_id=user_id,

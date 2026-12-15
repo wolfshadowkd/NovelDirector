@@ -45,6 +45,10 @@ def _contract_document() -> dict[str, Any]:
                 }
             ]
         },
+        "style_and_tone_guard": {
+            "tone_rules": ["冷峻克制，短句收束"],
+            "banned_jargon_or_cliches": [],
+        },
         "conflict_resolution": {},
         "unresolved_constraints": [],
         "change_policy": {},
@@ -64,7 +68,11 @@ class _ContractResponse:
                     "override_policy": "需作者授权",
                 }
             ]
-        }
+        },
+        "style_and_tone_guard": {
+            "tone_rules": ["冷峻克制，短句收束"],
+            "banned_jargon_or_cliches": [],
+        },
     }
     provider = "openai"
 

@@ -88,8 +88,50 @@ def _pick_scenes(scenes: list[dict[str, Any]], scene_id: str | None) -> list[dic
     return matched or scenes
 
 
-def _guard_of(contract: Any) -> tuple[StyleAndToneGuard | None, dict[str, Any]]:
-    """取出并解析契约里的项目级风格护栏，失败时退回原始字典。"""
+def _guard_from_kernel(kernel: Any, raw_guard: dict[str, Any]) -> StyleAndToneGuard | None:
+    """护栏解析失败时的兜底：从已确认内核重派一份最小护栏。
+
+    以前这里 `return None`：日志里一条 WARNING 之后整本书就没有文风约束了
+    （2026-12-15 14:25:55，`input_value={}`，契约里根本没有 style_and_tone_guard）。
+    内核里至少有 `story_identity.narrative_tone`（已确认的基调），拿它补出
+    `tone_rules` 比裸奔诚实：作者确认过的是「这本书的基调」，不是「没有基调」。
+    连内核基调都没有时返回 None（交给下层 baseline 兜）。
+    """
+    kernel_dict = _as_dict(kernel)
+    identity = kernel_dict.get("story_identity") if isinstance(kernel_dict, dict) else None
+    identity = identity if isinstance(identity, dict) else {}
+    tones = identity.get("narrative_tone")
+    tone_list = (
+        [str(t).strip() for t in tones if str(t).strip()]
+        if isinstance(tones, list)
+        else [str(tones).strip()] if str(tones or "").strip() else []
+    )
+    if not tone_list:
+        # 原始护栏里哪怕只有 tone_rules 也要用上
+        tone_list = [
+            str(x).strip() for x in (raw_guard.get("tone_rules") or []) if str(x).strip()
+        ]
+    if not tone_list:
+        return None
+    return StyleAndToneGuard(
+        tone_rules=tone_list[:4],
+        banned_jargon_or_cliches=[
+            str(x).strip()
+            for x in (raw_guard.get("banned_jargon_or_cliches") or [])
+            if str(x).strip()
+        ],
+        provenance={"source": "kernel.story_identity.narrative_tone", "status": "fallback"},
+    )
+
+
+def _guard_of(
+    contract: Any, kernel: Any = None
+) -> tuple[StyleAndToneGuard | None, dict[str, Any]]:
+    """取出并解析契约里的项目级风格护栏。
+
+    解析失败（存量契约缺 tone_rules / 整块缺失）时**不再裸奔**：
+    先尝试用已确认内核的 `narrative_tone` 派一份最小护栏，内核也没有才退回原始字段。
+    """
     raw = _as_dict(contract).get("style_and_tone_guard") or {}
     if isinstance(raw, StyleAndToneGuard):
         return raw, raw.model_dump(mode="json")
@@ -97,9 +139,16 @@ def _guard_of(contract: Any) -> tuple[StyleAndToneGuard | None, dict[str, Any]]:
     try:
         return StyleAndToneGuard.model_validate(raw_dict), raw_dict
     except Exception as exc:  # noqa: BLE001
-        # 存量契约可能缺 tone_rules（min_length=1）。不能因此让整章渲染挂掉，
-        # 但也不能假装它不存在：降级成原始字段照样注入。
-        logger.warning("StyleAndToneGuard 解析失败，按原始字段降级使用: %s", exc)
+        fallback = _guard_from_kernel(kernel, raw_dict)
+        if fallback is not None:
+            logger.warning(
+                "StyleAndToneGuard 解析失败（%s），回退到已确认内核的基调护栏：%s",
+                exc,
+                fallback.tone_rules,
+            )
+            return fallback, fallback.model_dump(mode="json")
+        # 内核也没有基调：退回原始字段（至少不静默丢掉已有的写法要求）。
+        logger.warning("StyleAndToneGuard 解析失败，且内核无可派基调，按原始字段使用: %s", exc)
         return None, raw_dict
 
 
@@ -230,11 +279,14 @@ def build_style_context(
     bible: dict[str, Any] | None = None,
     scenes: list[Any] | None = None,
     scene_id: str | None = None,
+    kernel: dict[str, Any] | None = None,
 ) -> dict[str, str]:
     """按任务投影组装四层风格上下文。
 
     返回的每个值都是可直接插进提示词的文本（空字符串表示该层不适用或没有内容）。
     调用方不需要知道四层怎么来的，只负责插值。
+
+    `kernel` 只用于护栏缺失时的兜底（已确认的 `narrative_tone`），不改变正常路径。
     """
     task = (task_type or "").strip() or "narrator"
     layers = _TASK_LAYERS.get(task)
@@ -246,7 +298,7 @@ def build_style_context(
     picked_scenes = _pick_scenes(scene_dicts, scene_id) if layers["scene"] else []
     bible_dict = _as_dict(bible)
 
-    guard, guard_raw = _guard_of(contract)
+    guard, guard_raw = _guard_of(contract, kernel)
     voice_profiles = (
         _select_voice_profiles(bible_dict, picked_scenes) if layers["voice"] else []
     )

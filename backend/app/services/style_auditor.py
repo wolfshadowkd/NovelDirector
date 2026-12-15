@@ -129,6 +129,7 @@ async def run_style_auditor(
     chapter_text: str,
     contract: Any = None,
     bible: dict[str, Any] | None = None,
+    kernel: dict[str, Any] | None = None,
     beats: list[dict[str, Any]] | None = None,
     violations: list[dict[str, Any]] | None = None,
     user_id: str | None = None,
@@ -145,6 +146,7 @@ async def run_style_auditor(
         task_type="style_auditor",
         contract=contract,
         bible=bible,
+        kernel=kernel,
     )
     context_block = render_context_block(style_ctx)
 

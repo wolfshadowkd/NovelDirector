@@ -286,6 +286,7 @@ async def render_turn_scene_v3(
     chapter_title: str = "",
     contract: StoryContractV2 | dict[str, Any] | None = None,
     bible: dict[str, Any] | None = None,
+    kernel: dict[str, Any] | None = None,
     target_word_count: int = 2500,
     current_chars: int = 0,
     turn_budget: int | None = None,
@@ -399,6 +400,7 @@ async def render_turn_scene_v3(
             contract=contract,
             bible=bible,
             scenes=None,
+            kernel=kernel,
         )
     )
 
@@ -863,6 +865,7 @@ async def render_chapter_from_scenes(
     pov_mode: str = "third_limited",
     bible: dict[str, Any] | None = None,
     contract: StoryContractV2 | dict[str, Any] | None = None,
+    kernel: dict[str, Any] | None = None,
     previous_chapter_tail: str | None = None,
     closing_pressure: str = "",
     render_mode: str = "polish",
@@ -894,6 +897,7 @@ async def render_chapter_from_scenes(
             contract=contract,
             bible=bible,
             scenes=scene_dicts,
+            kernel=kernel,
         )
     )
     secrecy = [

@@ -113,6 +113,7 @@ async def run_style_editor(
     audit: StyleAuditReport,
     contract: Any = None,
     bible: dict[str, Any] | None = None,
+    kernel: dict[str, Any] | None = None,
     beats: list[dict[str, Any]] | None = None,
     canon_constraints: list[str] | None = None,
     user_id: str | None = None,
@@ -125,6 +126,7 @@ async def run_style_editor(
         task_type="style_editor",
         contract=contract,
         bible=bible,
+        kernel=kernel,
     )
     context_block = render_context_block(style_ctx)
 
@@ -333,6 +335,7 @@ async def run_style_pass(
     chapter_text: str,
     contract: Any = None,
     bible: dict[str, Any] | None = None,
+    kernel: dict[str, Any] | None = None,
     beats: list[dict[str, Any]] | None = None,
     violations: list[dict[str, Any]] | None = None,
     max_editor_rounds: int = 1,
@@ -358,6 +361,7 @@ async def run_style_pass(
         chapter_text=chapter_text,
         contract=contract,
         bible=bible,
+        kernel=kernel,
         beats=beats,
         violations=violations,
         user_id=user_id,
@@ -387,6 +391,7 @@ async def run_style_pass(
         audit=audit,
         contract=contract,
         bible=bible,
+        kernel=kernel,
         beats=beats,
         user_id=user_id,
     )
@@ -443,6 +448,7 @@ async def run_style_pass(
         chapter_text=new_text,
         contract=contract,
         bible=bible,
+        kernel=kernel,
         beats=beats,
         violations=violations,
         user_id=user_id,
@@ -492,6 +498,7 @@ async def propose_style_edit(
     chapter_text: str,
     contract: Any = None,
     bible: dict[str, Any] | None = None,
+    kernel: dict[str, Any] | None = None,
     beats: list[dict[str, Any]] | None = None,
     chapter_type: str = "mixed",
     user_id: str | None = None,
@@ -511,6 +518,7 @@ async def propose_style_edit(
         chapter_text=chapter_text,
         contract=contract,
         bible=bible,
+        kernel=kernel,
         beats=beats,
         user_id=user_id,
     )
@@ -531,6 +539,7 @@ async def propose_style_edit(
         audit=audit,
         contract=contract,
         bible=bible,
+        kernel=kernel,
         beats=beats,
         user_id=user_id,
     )

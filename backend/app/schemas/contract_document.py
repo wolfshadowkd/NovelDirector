@@ -39,6 +39,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from app.schemas.contract_v2 import StyleAndToneGuard
+
 ContractCategory = Literal[
     "identity",
     "character",
@@ -170,6 +172,9 @@ class ContractDocument(BaseModel):
     )
     unresolved_constraints: list[ContractUnresolved] = Field(default_factory=list)
     change_policy: ContractChangePolicy = Field(default_factory=ContractChangePolicy)
+    #: 项目级文风护栏（全书宪法）。运行时 `style_context` 从这里读；
+    #: 缺失时 `enforce_compiled` 会拦住确认，不再让残缺契约静默放行。
+    style_and_tone_guard: StyleAndToneGuard | None = None
 
     def all_rules(self) -> list[ContractRule]:
         """按八类固定顺序摊平，空分类不出现。"""

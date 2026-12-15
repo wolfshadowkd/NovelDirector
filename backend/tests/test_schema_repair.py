@@ -90,3 +90,51 @@ def test_no_changes_on_already_valid_dict():
     repaired, changes = align_dict_to_schema(data, SimpleParent)
     assert changes == []
     assert repaired == data
+
+
+# ---------------------------------------------------------------------------
+# 契约文风护栏：缺整块 style_and_tone_guard 不能被相似度对齐放过
+# ---------------------------------------------------------------------------
+# 2026-12-15 14:25:55：渲染时 `StyleAndToneGuard 解析失败，input_value={}`，
+# 日志里契约编译那次原始输出（13201 字符）根本没有 style_and_tone_guard 键。
+# 整块缺失的嵌套对象，`align_dict_to_schema` 的相似度对齐补不出来——所以
+# 契约编译必须用真实 `StyleAndToneGuard` schema 做强校验，缺了就重试或报错。
+
+class _GuardProbe(BaseModel):
+    narrative_constraints: dict = Field(default_factory=dict)
+    style_and_tone_guard: dict
+
+
+def test_missing_nested_object_is_not_repaired_by_similarity():
+    """对照：相似度对齐修得了键名漂移，修不了整块缺失。"""
+    raw = {"narrative_constraints": {"identity": []}}
+    repaired, _changes = align_dict_to_schema(raw, _GuardProbe)
+    with pytest.raises(Exception):
+        _GuardProbe.model_validate(repaired)
+
+
+def test_contract_style_guard_problems_reports_missing_block():
+    from app.services.arch_v2 import contract_constitution as cc
+
+    errors = cc.contract_style_guard_problems({"narrative_constraints": {"identity": []}})
+    assert errors and "style_and_tone_guard" in errors[0]
+
+
+def test_contract_style_guard_problems_reports_empty_tone_rules():
+    from app.services.arch_v2 import contract_constitution as cc
+
+    errors = cc.contract_style_guard_problems(
+        {"style_and_tone_guard": {"tone_rules": []}}
+    )
+    assert errors and "tone_rules" in errors[0]
+
+
+def test_contract_style_guard_problems_accepts_valid_guard():
+    from app.services.arch_v2 import contract_constitution as cc
+
+    assert (
+        cc.contract_style_guard_problems(
+            {"style_and_tone_guard": {"tone_rules": ["冷峻克制，短句收束"]}}
+        )
+        == []
+    )

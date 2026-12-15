@@ -40,6 +40,7 @@ from app.services.contract import (
     STRUCTURAL,
     STRUCTURAL_PREFIX,
 )
+from app.schemas.contract_v2 import StyleAndToneGuard
 from app.services.kernel import clean_novel_title
 from app.services.model_gateway import GatewayResponse, model_gateway
 
@@ -418,6 +419,12 @@ def normalize_contract(
         "unresolved_constraints": unresolved,
         "change_policy": _change_policy(item.get("change_policy")),
     }
+    # 项目级文风护栏：模型给了就原样保留（形状交给 StyleAndToneGuard 校验），
+    # 不给就留空——由 `contract_style_guard_problems` / 编译闸门报出来。
+    # 以前这里整块丢掉了：模型交上来就算有，进库与下游谁都看不到。
+    guard = item.get("style_and_tone_guard")
+    if guard is not None:
+        document["style_and_tone_guard"] = guard
     return document, problems
 
 
@@ -586,6 +593,13 @@ def as_contract_document(document: dict[str, Any]) -> dict[str, Any]:
         "conflict_resolution": _conflict_resolution(document.get("conflict_resolution")),
         "unresolved_constraints": unresolved,
         "change_policy": _change_policy(document.get("change_policy")),
+        # 文风护栏原样透传：它是 Project StyleAndToneGuard 的唯一权威，
+        # 丢了它整本书的运行时就没有文风约束（style_context 会报解析失败）。
+        **(
+            {"style_and_tone_guard": document["style_and_tone_guard"]}
+            if document.get("style_and_tone_guard") is not None
+            else {}
+        ),
     }
 
 
@@ -695,6 +709,48 @@ Contract 按需覆盖以下八类，某一类在本故事里没有特殊要求�
     "pacing_and_experience": [],
     "content_and_quality": []
   },
+  "style_and_tone_guard": {
+    "tone_rules": ["1~4 条可执行的写法要求，不能为空"],
+    "banned_jargon_or_cliches": ["破坏本书基调的禁词 / 套话"],
+    "narrative_voice": {
+      "narrative_tone": "本书的叙事基调",
+      "narrative_distance": "close | medium | far",
+      "narrator_personality": "叙述者的态度与性格",
+      "emotional_attitude": "情绪处理方式"
+    },
+    "prose_style": {
+      "sentence_rhythm": "句式节奏",
+      "paragraph_rhythm": "段落节奏",
+      "description_density": "sparse | moderate | dense",
+      "figurative_language": "比喻使用习惯",
+      "language_preference": "用词偏好"
+    },
+    "dialogue_style": {
+      "naturalness": "对白自然度",
+      "character_distinction": "不同人物说话的区分度",
+      "exposition": "设定信息怎么交代",
+      "dialogue_rhythm": "对白节奏"
+    },
+    "emotional_expression": {
+      "preferred_methods": ["action", "dialogue", "specific_details", "internal_thought"],
+      "principle": "情绪表达原则",
+      "psychological_description": "心理描写尺度"
+    },
+    "pacing_style": {
+      "description": "节奏总述",
+      "dialogue": "对白节奏",
+      "suspense": "悬念处理"
+    },
+    "genre_expression": {
+      "humor": "幽默方式",
+      "horror": "惊悚 / 恐怖手法",
+      "notes": []
+    },
+    "project_specific_avoidances": [],
+    "baseline_exceptions": [],
+    "thresholds": {"mixed": {"simile_per_500": 2.5, "dialogue_ratio": 0.2, "min_events": 3}},
+    "provenance": {"source": "kernel+bible", "status": "pending_author"}
+  },
   "conflict_resolution": {
     "priority_principles": [],
     "exception_rules": [],
@@ -707,6 +763,11 @@ Contract 按需覆盖以下八类，某一类在本故事里没有特殊要求�
     "unknown_fact_handling": ""
   }
 }
+
+**`style_and_tone_guard` 是必填字段**，它定义这本书「该写成什么样」，是后续每一章正文渲染都会读的文风护栏：
+
+- `tone_rules`（**必填，1~4 条，不能为空**）：从已确认内核的 `narrative_tone` 与 Bible 的基调提炼的可执行写法要求。
+- 其余子块按本书实际需要填写；没有特殊要求时给空对象 / 空数组，但 **`style_and_tone_guard` 本身与 `tone_rules` 不能缺**。
 
 每条约束使用以下结构：
 
@@ -891,7 +952,43 @@ def _fallback_document(
         "narrative_constraints": grouped,
         "unresolved_constraints": [],
         "change_policy": {},
+        "style_and_tone_guard": _guard_from_kernel(kernel or {}),
     }
+
+
+def _guard_from_kernel(kernel: dict[str, Any]) -> dict[str, Any]:
+    """从已确认的内核派一份最小文风护栏（只给 fake provider 与降级兜底用）。"""
+    identity = kernel.get("story_identity") if isinstance(kernel, dict) else None
+    identity = identity if isinstance(identity, dict) else {}
+    tones = identity.get("narrative_tone")
+    tone_list = (
+        [str(t).strip() for t in tones if str(t).strip()]
+        if isinstance(tones, list)
+        else [str(tones).strip()] if str(tones or "").strip() else []
+    )
+    if not tone_list:
+        tone_list = ["保持已确认的叙事基调与类型一致性"]
+    return StyleAndToneGuard(
+        tone_rules=tone_list[:4],
+        provenance={"source": "kernel.story_identity.narrative_tone", "status": "derived"},
+    ).model_dump(mode="json")
+
+
+def contract_style_guard_problems(raw: Any) -> list[str]:
+    """契约里的 `style_and_tone_guard` 是否齐备（缺失 / 缺 tone_rules）。
+
+    它必须是 **Pydantic 强校验** 而不是 `align_dict_to_schema` 的相似度对齐：
+    「整块缺失的嵌套对象」相似度对齐补不出来，于是一份没有文风约束的契约
+    就这么过了编译和确认，运行时只打一条 WARNING 就放行。
+    """
+    guard = raw.get("style_and_tone_guard") if isinstance(raw, dict) else None
+    if not isinstance(guard, dict) or not guard:
+        return ["契约缺少 style_and_tone_guard（全书文风护栏），请补齐"]
+    try:
+        StyleAndToneGuard.model_validate(guard)
+    except Exception as exc:  # noqa: BLE001
+        return [f"style_and_tone_guard 不合法：{exc}"]
+    return []
 
 
 async def compile_contract(
@@ -1008,6 +1105,71 @@ async def compile_contract(
             problems = [*baseline_problems, f"{reason}：已按已确认的内核回落到确定性基线"]
         else:
             problems = [*problems, "本次没有编译出任何规则，且内核也派生不出基线"]
+
+    # 文风护栏闸：缺 style_and_tone_guard / tone_rules 是硬缺陷。
+    # 真实模型第一次缺了就带明确指令重试一次；两次都缺 → 报错，
+    # 绝不让一份没有文风约束的契约流到确认与运行时。
+    guard_errors = contract_style_guard_problems(document)
+    if guard_errors and not used_fallback:
+        if model_config_manager.get_config().provider == "fake":
+            problems = [*problems, *guard_errors]
+        else:
+            retry_response: GatewayResponse | None = None
+            try:
+                retry_response = await model_gateway.chat_completion(
+                    node="contract",
+                    messages=[
+                        {"role": "system", "content": SYSTEM_PROMPT},
+                        {
+                            "role": "user",
+                            "content": _user_prompt(
+                                kernel=kernel, bible=bible, genesis=genesis
+                            )
+                            + "\n\n【重试】上一次输出缺少 `style_and_tone_guard`（全书文风护栏）。"
+                            "请在顶层补上 `style_and_tone_guard` 对象，其中 `tone_rules` 是 1~4 条"
+                            "可执行的写法要求（字符串数组），`banned_jargon_or_cliches` 是禁用的"
+                            "套话/八股（字符串数组）。其余内容保持不变，重新输出**完整** JSON：",
+                        },
+                    ],
+                    session=session,
+                    user_id=user_id,
+                    prompt_template="architecture_contract_guard_retry",
+                    prompt_version="v2",
+                    temperature=0.2,
+                    max_tokens=16384,
+                    response_format={"type": "json_object"},
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("contract: 补齐文风护栏的重试调用失败：%s", exc)
+            retry_raw: Any = (
+                retry_response.parsed_json
+                if retry_response and retry_response.parsed_json
+                else None
+            )
+            retry_doc: dict[str, Any] | None = None
+            if isinstance(retry_raw, dict):
+                retry_doc, retry_problems = normalize_contract(
+                    retry_raw,
+                    contract_type=contract_type,
+                    scope=scope,
+                    kernel=kernel,
+                    genesis=genesis,
+                    bible=bible,
+                )
+            if (
+                retry_doc is not None
+                and not contract_style_guard_problems(retry_doc)
+                and any(retry_doc["narrative_constraints"].values())
+            ):
+                document = retry_doc
+                problems = retry_problems
+                guard_errors = []
+            else:
+                raise HardValidationFailed(
+                    "契约编译失败：模型两次都没有给出 style_and_tone_guard.tone_rules"
+                    "（全书文风护栏），不能确认一份没有文风约束的契约。请重试。",
+                    details={"label": "叙事契约", "errors": guard_errors},
+                )
 
     if persist and not problems:
         await _persist(session, project_id, document, user_id=user_id)

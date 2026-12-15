@@ -98,6 +98,8 @@ export const ContractCard: React.FC<{
   const doc = document as ContractDocument;
   const constraints = doc.narrative_constraints ?? {};
   const total = CATEGORY_ORDER.reduce((sum, key) => sum + (constraints[key]?.length ?? 0), 0);
+  const guard = doc.style_and_tone_guard;
+  const guardMissing = !guard || (guard.tone_rules?.length ?? 0) === 0;
 
   return (
     <div style={{ display: "grid", gap: 12 }}>
@@ -109,6 +111,16 @@ export const ContractCard: React.FC<{
               .map((p) => (typeof p === "string" ? p : p.issue))
               .filter(Boolean)
               .join("；")}
+          </span>
+        </div>
+      )}
+
+      {guardMissing && (
+        <div className="check-banner" style={{ background: "rgba(217,124,109,0.14)", borderColor: "var(--bad)", color: "var(--bad)" }}>
+          <b>⚠️ 文风护栏缺失</b>
+          <span>
+            这份契约没有 style_and_tone_guard.tone_rules（全书文风要求）。
+            确认之后正文将没有项目级文风约束——请重新编译契约，补齐后再确认。
           </span>
         </div>
       )}
@@ -127,6 +139,26 @@ export const ContractCard: React.FC<{
       >
         {doc.contract_purpose && (
           <p style={{ ...MUTED, marginBottom: 12, color: "var(--text-soft)" }}>{doc.contract_purpose}</p>
+        )}
+
+        {!guardMissing && guard && (
+          <section style={{ marginBottom: 14 }}>
+            <h4 className="section-title" style={{ marginTop: 0 }}>
+              文风护栏
+            </h4>
+            <div className="contract-rules">
+              {guard.tone_rules.map((rule) => (
+                <div key={rule} className="contract-rule">
+                  <div className="contract-rule-body">{rule}</div>
+                </div>
+              ))}
+              {(guard.banned_jargon_or_cliches ?? []).length > 0 && (
+                <div style={{ ...MUTED }}>
+                  禁用套话：{guard.banned_jargon_or_cliches.join("、")}
+                </div>
+              )}
+            </div>
+          </section>
         )}
 
         {total === 0 ? (
@@ -214,11 +246,18 @@ export const ContractCard: React.FC<{
 
       {onConfirm && (
         <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
-          <button className="primary" onClick={onConfirm} disabled={busy}>
+          <button
+            className="primary"
+            onClick={onConfirm}
+            disabled={busy || guardMissing}
+            title={guardMissing ? "先重新编译契约，补齐文风护栏" : undefined}
+          >
             {busy ? "处理中…" : "✓ 确认创作契约，进入规划"}
           </button>
           <span className="muted small">
-            确认只锁定规则，不改动内核、开局与圣经：它们仍是各自事实的唯一来源。
+            {guardMissing
+              ? "文风护栏缺失：补齐后才能确认。"
+              : "确认只锁定规则，不改动内核、开局与圣经：它们仍是各自事实的唯一来源。"}
           </span>
         </div>
       )}

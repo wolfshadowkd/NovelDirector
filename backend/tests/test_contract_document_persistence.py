@@ -114,6 +114,10 @@ def _raw_document(rules: list[dict] | None = None, **overrides) -> dict:
         "narrative_constraints": {
             "world_and_canon": [_raw_rule()] if rules is None else rules,
         },
+        "style_and_tone_guard": {
+            "tone_rules": ["冷峻克制，短句收束"],
+            "banned_jargon_or_cliches": [],
+        },
         "unresolved_constraints": [],
         "change_policy": {},
     }
@@ -482,3 +486,33 @@ async def test_complete_refuses_an_empty_contract_and_writes_nothing(client, ses
         ).mappings().one()
     assert int(bibles["c"]) == 0, "回滚后不该留下圣经行"
     assert project["status"] == "planning", "回滚后草稿仍是立项中"
+
+
+def test_enforce_compiled_refuses_a_contract_without_style_guard():
+    """没有文风护栏的契约不能被确认：作者确认的是这本书的宪法，不能缺斤短两。"""
+    document, _ = service.validate_document(_raw_document(style_and_tone_guard=None))
+    assert document.style_and_tone_guard is None
+    with pytest.raises(HardValidationFailed) as excinfo:
+        service.enforce_compiled(document)
+    assert "文风护栏" in str(excinfo.value)
+    assert (excinfo.value.details or {}).get("missing") == "style_and_tone_guard.tone_rules"
+
+
+def test_enforce_compiled_accepts_a_document_with_guard():
+    document, _ = service.validate_document(_raw_document())
+    assert document.style_and_tone_guard is not None
+    service.enforce_compiled(document)
+
+
+@pytest.mark.asyncio
+async def test_contract_confirm_step_refuses_a_contract_without_style_guard(
+    client, project
+):
+    """确认步骤（`/architecture/contract/confirm-step`）也要拦：护栏为空不许确认。"""
+    pid = project["project"]["id"]
+    response = await client.post(
+        f"/api/projects/{pid}/architecture/contract/confirm-step",
+        json={"contract": _raw_document(style_and_tone_guard=None)},
+    )
+    assert response.status_code == 422, response.text
+    assert "文风护栏" in response.text
