@@ -46,8 +46,6 @@ class UpdateModelConfigRequest(BaseModel):
     ) = None
     #: 思考链开关：auto（按名称白名单 + 端点位置推断）| on | off。
     thinking_mode: Literal["auto", "on", "off"] | None = None
-    #: 已从界面移除，保留字段只为兼容旧客户端与离线兜底。
-    fallback_to_fake: bool | None = None
     #: 两个档位（local / openai_compatible）各自的连接参数，一次提交、一次保存。
     profiles: dict[str, ProviderProfile] | None = None
 

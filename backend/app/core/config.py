@@ -118,8 +118,6 @@ class Settings(BaseSettings):
     llm_timeout: float = 60.0
     llm_temperature: float = 0.7
     llm_max_tokens: int = 16384
-    # When local model is unavailable or encounters error, gracefully fallback to fake
-    llm_fallback_to_fake: bool = True
 
     @field_validator("log_dir", mode="after")
     @classmethod

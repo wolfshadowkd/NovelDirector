@@ -26,8 +26,7 @@ class ProviderProfile(BaseModel):
     """一个 provider 档位的连接参数。
 
     本地模型和远程端点各自保存一份：切回本地时不会带着远程的 Key，切到远程时
-    也不会被本地的 127.0.0.1 覆盖。`provider` 本身与 `fallback_to_fake` 属于
-    全局选择，不进档位。
+    也不会被本地的 127.0.0.1 覆盖。`provider` 本身属于全局选择，不进档位。
     """
 
     base_url: str = Field(
@@ -89,10 +88,6 @@ class ModelConfigSchema(BaseModel):
     #: 思考链开关，随档位保存（本地模型与远程端点可以各自不同）。
     thinking_mode: Literal["auto", "on", "off"] = Field(
         default="auto", description="Thinking mode: auto | on | off"
-    )
-    #: 保留给离线兜底，但不再暴露成配置项：模型不可用时是否降级由服务端决定。
-    fallback_to_fake: bool = Field(
-        default=True, description="Fallback to deterministic generator if model errors"
     )
     #: 每个 provider 各自保存的连接参数，切换时互不覆盖。
     profiles: dict[str, ProviderProfile] = Field(default_factory=dict)
@@ -157,7 +152,6 @@ class ModelConfigManager:
             timeout=settings.llm_timeout,
             temperature=settings.llm_temperature,
             max_tokens=settings.llm_max_tokens,
-            fallback_to_fake=settings.llm_fallback_to_fake,
         )
         # 两个档位的初始值：与当前配置同属一档的用环境变量，另一档留空等作者填。
         self._profiles: dict[str, ProviderProfile] = {
@@ -229,10 +223,6 @@ class ModelConfigManager:
         self._profiles[provider] = profile
         self._config = ModelConfigSchema(
             provider=provider,
-            # 降级开关不再是配置项；仍接受显式传入（测试与 .env 会用到）。
-            fallback_to_fake=bool(
-                updates.get("fallback_to_fake", self._config.fallback_to_fake)
-            ),
             **profile.model_dump(),
             profiles=dict(self._profiles),
         )

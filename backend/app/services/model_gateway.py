@@ -353,7 +353,6 @@ class GatewayResponse(BaseModel):
     output_tokens: int = 0
     reasoning_tokens: int = 0
     content_tokens: int = 0
-    fallback: bool = False
     error: str | None = None
     usage_record_id: int | None = None
 
@@ -645,7 +644,12 @@ async def _record_usage(
 
 
 class ModelGateway:
-    """Gateway for all LLM calls supporting local models (Ollama/vLLM), OpenAI-compatible, and fake fallback."""
+    """所有 LLM 调用的唯一入口。
+
+    支持本地模型（Ollama/vLLM）与 OpenAI 兼容端点。重试耗尽后**直接抛错**：
+    不存在「降级成确定性内容」的分支，作者要么拿到模型真实产出，要么收到失败。
+    `provider=fake` 是测试替身：它把 `fallback_fn` 的返回值当模型输出返回。
+    """
 
     async def invoke(
         self,
@@ -662,6 +666,7 @@ class ModelGateway:
         response_format: str | dict[str, Any] | None = None,  # "json_object" | None
         temperature: float | None = None,
         max_tokens: int | None = None,
+        #: 仅 `provider=fake` 使用：返回测试替身内容。真实 provider 忽略此参数。
         fallback_fn: Callable[[], Any] | None = None,
         idempotency_key: str | None = None,
         render_job_id: str | None = None,
@@ -770,7 +775,6 @@ class ModelGateway:
                 latency_ms=latency_ms,
                 input_tokens=sum(len(m.get("content", "")) for m in messages),
                 output_tokens=tokens_approx,
-                fallback=False,
                 usage_record_id=usage_id,
             )
 
@@ -1416,7 +1420,6 @@ class ModelGateway:
                         output_tokens=output_tokens,
                         reasoning_tokens=reasoning_tokens,
                         content_tokens=content_tokens,
-                        fallback=False,
                         usage_record_id=usage_id,
                     )
 
@@ -1548,78 +1551,8 @@ class ModelGateway:
         )
         err_msg = f"{type(exc).__name__}: {exc!s}"
 
-        if (config.fallback_to_fake or fallback_fn) and fallback_fn:
-            fallback_res = fallback_fn()
-            fb_content = ""
-            fb_parsed = None
-            if isinstance(fallback_res, str):
-                fb_content = fallback_res
-            elif isinstance(fallback_res, (dict, list)):
-                fb_parsed = fallback_res
-                fb_content = json.dumps(fallback_res, ensure_ascii=False)
-            else:
-                fb_content = str(fallback_res)
-
-            log_llm_interaction(
-                node=node,
-                task_name=task_name,
-                provider=f"{config.provider}_fallback",
-                model=model_name,
-                base_url=config.base_url,
-                project_id=project_id,
-                chapter_id=chapter_id,
-                beat_id=beat_id,
-                round_no=round_no,
-                messages=outbound_messages,
-                parameters=_params_now(),
-                raw_content=fb_content or last_content,
-                parsed_json=fb_parsed,
-                latency_ms=latency_ms,
-                input_tokens=sum(len(m.get("content", "")) for m in messages),
-                output_tokens=len(fb_content),
-                status="FALLBACK",
-                error=err_msg,
-                entry_id=attempt_entry_id,
-            )
-            # 兜底也是「跑完了」：作者能拿到结果，任务不该挂在运行中。
-            _finish_task("succeeded", err_msg)
-
-            usage_id = await _record_usage(
-                session,
-                user_id=user_id,
-                project_id=project_id,
-                node=node,
-                model=f"{model_name}(fallback)",
-                provider=config.provider,
-                request_id=request_id,
-                prompt_template=prompt_template,
-                prompt_version=prompt_version,
-                input_tokens=sum(len(m.get("content", "")) for m in messages),
-                output_tokens=len(fb_content),
-                latency_ms=latency_ms,
-                # The model failed; the text is a deterministic stand-in, so
-                # a cost report must not count this row as a clean call.
-                schema_ok=False,
-                idempotency_key=idempotency_key,
-                render_job_id=render_job_id,
-                round_no=round_no,
-            )
-
-            return GatewayResponse(
-                content=fb_content,
-                parsed_json=fb_parsed,
-                node=node,
-                provider=config.provider,
-                model=model_name,
-                latency_ms=latency_ms,
-                input_tokens=sum(len(m.get("content", "")) for m in messages),
-                output_tokens=len(fb_content),
-                fallback=True,
-                error=err_msg,
-                usage_record_id=usage_id,
-            )
-
-        # Re-raise if no fallback configured
+        # 重试耗尽：如实记录这次失败再抛出去，调用方决定是重试还是提示作者。
+        # 这里不再有「降级成确定性内容」的分支：一份编出来的成功响应比报错更糟。
         log_llm_interaction(
             node=node,
             task_name=task_name,

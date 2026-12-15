@@ -389,8 +389,6 @@ export interface RenderJob {
   progress: number;
   chapter_version_id: string | null;
   word_count: number | null;
-  degraded: boolean;
-  degraded_beats: string[];
   error: string | null;
   created_at: string;
   updated_at?: string | null;
@@ -771,7 +769,6 @@ export interface ProviderProfile {
 export interface ModelConfig extends ProviderProfile {
   /** 当前生效档位：local | openai_compatible（fake 只由服务端 env 控制） */
   provider: string;
-  fallback_to_fake: boolean;
   /** 每个档位已保存的连接参数，切换时互不覆盖 */
   profiles?: Record<string, ProviderProfile>;
 }
@@ -3501,6 +3498,10 @@ export interface ChapterExitState {
   reason: string;
   word_window: WordWindow;
   current_chars: number;
+  /** 本章已产出的 beat 数（结构层，来自结算）。收尾判据看拍数，不看片段字数。 */
+  beats_total: number;
+  /** 收尾至少需要的 beat 数（按字数窗口目标 / 300 折算） */
+  beats_needed: number;
   hook_ready: boolean;
   /** 钩子成立的结构依据：未落地锚点 / 未偿代价 / 秘密外泄 / 倒计时禁区 */
   hook_reasons: string[];
