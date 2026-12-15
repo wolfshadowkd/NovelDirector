@@ -149,10 +149,6 @@ export interface ActiveSessionState {
   round_no?: number;
   turn_id?: string | null;
   filtered_count?: number;
-  /** `degraded` 的原因（见 `DirectorOptionBatch.degrade_reason`）。刷新后也要保住。 */
-  degraded?: boolean;
-  degrade_reason?: string | null;
-  degrade_reason_text?: string | null;
   /** 上一轮已提交、还没生成下一批选项时为 true。 */
   needs_options?: boolean;
   goal?: {
@@ -437,14 +433,6 @@ export interface DirectorOptionBatch {
   round_no: number;
   turn_no: number;
   turn_id: string | null;
-  degraded?: boolean;
-  /**
-   * `degraded` 为什么为真。`degraded` 只回答「选项卡是不是模型给的」，
-   * 不回答「模型最近怎么了」——超时该等、格式坏该换一批、全被规则拦下则
-   * 换一批也没用。前端按它分文案，不要把这三种情况说成同一句。
-   */
-  degrade_reason?: string | null;
-  degrade_reason_text?: string | null;
   /**
    * 这一批被丢掉的选项。`reason` 以 `filtered:` 开头的是**模型写过**、
    * 被状态规则拦下的（带 `title`/`rules`/`details`）；其余是模型层故障。
@@ -466,8 +454,7 @@ export interface DirectorOptionBatch {
 export interface DirectorPreview {
   text: string | null;
   cached: boolean;
-  /** 超时降级：不阻塞作者，给一句提示让他直接看状态变更。 */
-  degraded?: boolean;
+  /** 超时：不阻塞作者，给一句提示让他直接看状态变更。 */
   reason?: string;
   hint?: string;
   latency_ms?: number;
@@ -851,7 +838,6 @@ export interface LLMLogEntry {
   status:
     | "PENDING"
     | "SUCCESS"
-    | "FALLBACK"
     | "ERROR"
     | "EMPTY"
     | "ABANDONED"
@@ -3370,12 +3356,28 @@ export interface RefineEdit {
   skip_reason?: string;
 }
 
+/** 一回合已落地的实质状态变化（简化折叠条用；只含真变了的项）。 */
+export interface TurnUpdateView {
+  inventory: { action: string; item_name: string; owner: string }[];
+  relationships: { characters: string[]; new_dynamic: string }[];
+  knowledge: { character: string; fact: string }[];
+  characters: {
+    character: string;
+    status?: string;
+    emotional_state?: string;
+    location_name?: string;
+    physical_condition?: string;
+  }[];
+}
+
 export interface TurnExecutionRecord {
   turn_no: number;
   selected_option: DirectorOptionV3;
   scene_text: string;
   word_count: number;
   state_deltas: StateDeltasV3;
+  /** 真的发生了的更新（道具 / 关系 / 情报 / 角色状态）。旧快照没有此字段。 */
+  updates?: TurnUpdateView | null;
   /** 整段场景摘要（Canon 事实记录），摘要先行模式下 300+ 字 */
   timeline_summary: string;
   /** 节拍账本里的"结果"：短句，≤120 字。界面不要拿 timeline_summary 当结果用。 */
