@@ -30,6 +30,7 @@ from app.schemas.arc_blueprint import (
     GravityPull,
     SceneAffordance,
 )
+from app.schemas.execution_v3 import SceneBeat
 from app.services.chapter_execution import (
     _EXECUTION_STATE_CACHE,
     _IN_FLIGHT_OPTION_GENERATIONS,
@@ -115,7 +116,10 @@ def _patched_engine(render_prose: str):
     )
     resolution = TurnResolutionV3(
         outcome="partial_success",
-        scene_beats=["林澈扑到闸门前", "他把手伸进缝隙去够插销"],
+        scene_beats=[
+            SceneBeat(beat_no=1, action="林澈扑到闸门前", weight=2),
+            SceneBeat(beat_no=2, action="他把手伸进缝隙去够插销", weight=2),
+        ],
         draft_deltas=DraftDeltasV3(timeline_event_summary="林澈够到了插销"),
     )
     return (

@@ -521,6 +521,7 @@ def _runtime_blocks(
     sandbox: Any = None,
     target_arc_id: str | None = None,
     played_beats: str = "",
+    previous_tail: str = "",
 ) -> dict[str, str]:
     """把「选哪条路」需要的全部上下文摊成可拼装的块。
 
@@ -718,7 +719,7 @@ def _runtime_blocks(
 ## 去重参考
 - 本章前几回合已提交事件：{render_inline(committed_events)}
 - 上一批已否决选项标题：{render_inline(rejected_option_titles or [])}
-{(chr(10) + "## 本章已经演过的拍（三个方案都不得重演其中任何一件）" + chr(10) + played_beats.strip()) if played_beats and played_beats.strip() else ""}
+{(chr(10) + "## 本章已经演过的拍（三个方案都不得重演其中任何一件）" + chr(10) + played_beats.strip()) if played_beats and played_beats.strip() else ""}{(chr(10) + "## 上一拍怎么收的（三个方案的 action_intent 必须正面接住它收尾的提问或动作）" + chr(10) + previous_tail.strip()) if previous_tail and previous_tail.strip() else ""}
 """
     return {
         "context": decided,
@@ -741,6 +742,7 @@ def build_director_user_prompt(
     completed_waypoint_ids: list[str] | None = None,
     pressure_block: str = "",
     played_beats: str = "",
+    previous_tail: str = "",
     target_arc_id: str | None = None,
     chapter_pressure: ChapterPressure | None = None,
     strategy_block: str = "",
@@ -766,6 +768,7 @@ def build_director_user_prompt(
         sandbox=sandbox,
         target_arc_id=target_arc_id,
         played_beats=played_beats,
+        previous_tail=previous_tail,
     )
     pressure_part = (chr(10) + pressure_block) if pressure_block else ""
     return (
@@ -869,6 +872,8 @@ async def generate_director_options_v3(
     sandbox: Any = None,
     #: 节奏温控块（见 `services/rhythm.py`）。传空串等同于没有节奏提示。
     rhythm_block: str = "",
+    #: 上一拍互动片段的收尾（末两句）。三个选项必须接住这个提问 / 动作。
+    previous_tail: str = "",
 ) -> DirectorOptionsOutputV3:
     """选前：3 条轻意图。
 
@@ -898,6 +903,7 @@ async def generate_director_options_v3(
         strategy_block=strategy_block,
         rhythm_block=rhythm_block,
         sandbox=sandbox,
+        previous_tail=previous_tail,
     )
 
     response: GatewayResponse | None = None
@@ -954,6 +960,8 @@ async def generate_director_options_v3(
             + "\n- ".join(errors[:4])
         )
 
+    # 真实模型不走假数据兜底：网关重试耗尽后直接抛错，让作者看到"这次没成、重试"。
+    # 只有 fake provider（测试替身）在刻意没给 fallback 时才回退到确定性结构。
     char_whitelist = {}
     if bible and bible.get("characters"):
         for c in bible["characters"]:
@@ -1157,10 +1165,10 @@ def apply_resolution_v3(
 
 
 def _coerce_resolution(value: Any) -> TurnResolutionV3 | None:
-    """请求里可能带的是 `TurnResolution`，也可能是旧前端传的整段选项。
+    """把请求里传来的结算值解析成 `TurnResolutionV3`。
 
-    旧选项里有 `turn_beat_outline` 与 `state_deltas`，这里只取它已有的部分——
-    不再拿旧状态增量当作"已推演的结果"，让结算重算一次单线。
+    `scene_beats` 现在是结构化列表：字符串与 `SceneBeat` 都能被 Pydantic
+    正常校验。认不出来就返回 None，让调用方重新推演一次，不编结果。
     """
     if value is None:
         return None
@@ -1170,12 +1178,7 @@ def _coerce_resolution(value: Any) -> TurnResolutionV3 | None:
     if not isinstance(data, dict):
         return None
     try:
-        if "draft_deltas" in data or "scene_beats" in data:
-            return TurnResolutionV3.model_validate(data)
-        return TurnResolutionV3.model_validate({
-            "scene_beats": data.get("turn_beat_outline") or [],
-            "draft_deltas": data.get("state_deltas") or {},
-        })
+        return TurnResolutionV3.model_validate(data)
     except Exception:  # noqa: BLE001 - 坏结构退回"重新推演"
         return None
 

@@ -23,6 +23,7 @@ from app.schemas.arc_blueprint import (
     SceneAffordance,
 )
 from app.schemas.execution_v3 import (
+    SceneBeat,
     DirectorNotesV3,
     DirectorOptionV3,
     DraftDeltasV3,
@@ -68,7 +69,10 @@ def test_beat_from_option_uses_the_intent_as_action():
     )
     res = TurnResolutionV3(
         outcome="partial_success",
-        scene_beats=["翻找冷柜", "只找到一只空罐"],
+        scene_beats=[
+            SceneBeat(beat_no=1, action="翻找冷柜", weight=2),
+            SceneBeat(beat_no=2, action="只找到一只空罐", weight=2),
+        ],
         draft_deltas=DraftDeltasV3(
             timeline_event_summary="林巡翻遍冷柜只找到空罐",
             cost_paid={"summary": "冷柜门轴响了一声"},
@@ -278,7 +282,10 @@ def _option(option_id: str, action: str, *, summary: str = "") -> DirectorOption
 def _resolution(action: str, *, summary: str = "") -> TurnResolutionV3:
     return TurnResolutionV3(
         outcome="partial_success",
-        scene_beats=[action, "结果未知"],
+        scene_beats=[
+            SceneBeat(beat_no=1, action=action, weight=2),
+            SceneBeat(beat_no=2, action="结果未知", weight=2),
+        ],
         draft_deltas=DraftDeltasV3(
             timeline_event_summary=summary or f"{action}完成",
             cost_paid={"summary": "体力消耗"},
@@ -454,8 +461,9 @@ async def test_summary_mode_beat_result_is_end_state_not_whole_summary(
 
     ctx = ce._EXECUTION_STATE_CACHE[cache_key]
     record = ctx["turn_history"][-1]
-    # Canon 事实记录保留整段
-    assert record["timeline_summary"] == long_summary
+    # Canon 事实记录来自**结算**的客观一句，不是互动片段（片段是第二人称参考稿）
+    assert "撬开地板" in record["timeline_summary"]
+    assert record["timeline_summary"] != long_summary
     # 账本用的是短结果
     assert record["beat_result"] == end_state
     assert ctx["_beat_ledger"].beats[-1].result == end_state

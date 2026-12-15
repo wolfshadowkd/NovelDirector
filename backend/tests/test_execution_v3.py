@@ -803,8 +803,12 @@ async def test_generated_options_are_written_to_the_checkpoint(
 
 
 @pytest.mark.asyncio
-async def test_render_chapter_from_scenes_verbatim_light_mode():
-    """原味实录模式：保留各回合轻演绎片段并调用轻量衔接。"""
+async def test_render_chapter_does_not_stitch_interaction_snippets():
+    """互动片段不再有「原味实录」模式：成稿只按 beat 渲染，片段是第二人称参考稿。
+
+    模型返回 `{"prose": ...}`（旧拼接模式的形状）时按 fail-closed 返回空，
+    绝不把片段或半截稿当正文交出去。
+    """
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, patch
 
@@ -813,66 +817,59 @@ async def test_render_chapter_from_scenes_verbatim_light_mode():
     scenes = [
         {
             "turn_no": 1,
-            "summary": "他推开铁门，冷风灌进衣领。“别动。”门口的人举起手电。",
+            "summary": "你推开铁门，冷风灌进衣领。门口的人举起手电：“别动。”",
             "beats": [{"action": "推开铁门与守卫对峙", "weight": 2}],
         },
         {
             "turn_no": 2,
-            "summary": "他亮出旧铜牌，对方脸色微变，侧身让出半步。",
+            "summary": "你亮出旧铜牌，对方脸色微变，侧身让出半步。",
             "beats": [{"action": "亮出旧铜牌通行", "weight": 2}],
         },
     ]
     fake_resp = SimpleNamespace(
-        parsed_json={"prose": "他推开铁门，冷风灌进衣领。“别动。”门口的人举起手电。\n\n他亮出旧铜牌，对方脸色微变，侧身让出半步。"},
+        parsed_json={"prose": "你推开铁门。\n\n你亮出旧铜牌。"},
         content="",
+        provider="omlx",
     )
-    with patch("app.services.narrator_v3.model_gateway.chat_completion", AsyncMock(return_value=fake_resp)):
+    gateway = AsyncMock(return_value=fake_resp)
+    with patch("app.services.narrator_v3.model_gateway.chat_completion", gateway):
         prose, plan = await render_chapter_from_scenes(
             AsyncMock(),
             chapter_no=1,
             scenes=scenes,
             render_mode="verbatim_light",
         )
-    assert "旧铜牌" in prose
+    assert prose == "", "不得把互动片段拼成正文"
     assert len(plan) == 2
 
 
 @pytest.mark.asyncio
-async def test_render_from_scenes_forwards_render_mode_to_job(
-    sample_chapter_blueprint, monkeypatch
-):
-    """整章成稿的 `render_mode` 必须一路传到任务。
+async def test_render_chapter_prompt_does_not_carry_interaction_snippets():
+    """成稿提示词只给结构化 beat 与 end_state，不给第二人称互动片段。"""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, patch
 
-    漏传的后果不是报错而是静默：两种模式产出同一份稿子，作者以为切了
-    「原味实录」，拿到的还是精修稿。
-    """
-    from app.services import chapter_execution as ce
+    from app.services.narrator_v3 import render_chapter_from_scenes
 
-    project_id, chapter_id = "test_p_mode", "test_c_mode"
-    cache_key = f"{project_id}:{chapter_id}"
-    captured: dict[str, object] = {}
-
-    async def fake_start(
-        session, pid, cid, *, beats_total, target_word_count=None, render_mode="polish"
-    ):
-        captured["render_mode"] = render_mode
-        captured["target_word_count"] = target_word_count
-        return "job_1"
-
-    monkeypatch.setattr(ce.render_service, "start_scene_render_job", fake_start)
-    ce._EXECUTION_STATE_CACHE[cache_key] = {
-        "project_id": project_id,
-        "chapter_id": chapter_id,
-        "blueprint": sample_chapter_blueprint,
-        "scene_summaries": [{"turn_no": 1, "summary": "开场"}],
-        "status": "in_progress",
-    }
-    try:
-        out = await ce.render_chapter_prose_from_scenes(
-            AsyncMock(), project_id, chapter_id, render_mode="verbatim_light"
+    scenes = [
+        {
+            "turn_no": 1,
+            "summary": "你推开铁门，冷风灌进衣领。",
+            "beats": [{"action": "推开铁门与守卫对峙", "dialogue": "“别动。”", "weight": 2}],
+            "end_state": "守卫举着手电对准门口",
+        },
+    ]
+    fake_resp = SimpleNamespace(
+        parsed_json={"beats": [{"beat_no": 1, "text": "铁门被推开，冷风灌进衣领。"}]},
+        content="",
+        provider="omlx",
+    )
+    gateway = AsyncMock(return_value=fake_resp)
+    with patch("app.services.narrator_v3.model_gateway.chat_completion", gateway):
+        await render_chapter_from_scenes(
+            AsyncMock(), chapter_no=1, scenes=scenes, target_word_count=2500
         )
-    finally:
-        ce._EXECUTION_STATE_CACHE.pop(cache_key, None)
-
-    assert captured["render_mode"] == "verbatim_light"
-    assert out["render_job_id"] == "job_1"
+    prompt = gateway.await_args.kwargs["messages"][1]["content"]
+    assert "推开铁门与守卫对峙" in prompt
+    assert "守卫举着手电对准门口" in prompt
+    assert "你推开铁门" not in prompt, "互动片段的「你」不许进成稿提示词"

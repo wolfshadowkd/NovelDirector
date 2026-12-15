@@ -39,6 +39,7 @@ from app.schemas.execution_v3 import (
     DraftDeltasV3,
     InventoryOpV3,
     KnowledgeGainV3,
+    SceneBeat,
     StateDeltasV3,
     TurnResolutionV3,
 )
@@ -132,10 +133,14 @@ def _resolution(
     inventory: list[InventoryOpV3] | None = None,
 ) -> TurnResolutionV3:
     """选后结算：这一条路真的怎么走完、留下了什么。"""
+    actions = beats or ["他贴着门听了一会儿", "然后才动手翻找", "摸到半罐罐头，手背划了一道"]
     return TurnResolutionV3(
         outcome="partial_success",
-        scene_beats=beats
-        or ["他贴着门听了一会儿", "然后才动手翻找", "摸到半罐罐头，手背划了一道"],
+        scene_beats=[
+            SceneBeat(beat_no=index, action=action, weight=2)
+            for index, action in enumerate(actions, start=1)
+        ],
+        end_state="他退到墙角，手里攥着刚摸到的东西",
         draft_deltas=DraftDeltasV3(
             timeline_event_summary=summary,
             fulfills_affordance_ids=list(fulfills or []),
@@ -1117,10 +1122,13 @@ async def test_chapter_does_not_end_because_the_turn_budget_ran_out(monkeypatch)
     monkeypatch.setattr(ce, "_persist_checkpoint", AsyncMock())
     monkeypatch.setattr(ce, "generate_director_turn_options", AsyncMock(return_value=[]))
     scene = SimpleNamespace(
-        summary="他贴着墙根爬出断墙带，铁皮片还在内衬里。",
+        summary="你贴着墙根爬出断墙带，铁皮片还在内衬里。",
         end_state="秦九退到断墙带外沿",
-        beats=[],
-        model_dump=lambda **_k: {"summary": "他贴着墙根爬出断墙带。"},
+        beats=[
+            SceneBeat(beat_no=1, action="秦九贴着墙根爬出断墙带", weight=2),
+            SceneBeat(beat_no=2, action="铁皮片还在内衬里", weight=2),
+        ],
+        model_dump=lambda **_k: {"summary": "你贴着墙根爬出断墙带。", "beats": [{"action": "秦九贴着墙根爬出断墙带"}], "end_state": "秦九退到断墙带外沿"},
     )
     monkeypatch.setattr(ce, "summarize_turn_scene_v3", AsyncMock(return_value=scene))
     monkeypatch.setattr(
@@ -1187,11 +1195,22 @@ async def test_chapter_closes_when_words_and_hook_are_both_there(monkeypatch):
     monkeypatch.setattr(ce, "generate_director_turn_options", AsyncMock(return_value=[]))
     monkeypatch.setattr(ce, "_required_new_events", lambda *_a, **_k: [])
     monkeypatch.setattr(ce, "_chapter_pressure_for", AsyncMock(return_value=None))
+    # 收尾判据看**拍数**（不再看片段字数）：前面一回合已经凑够 9 拍，
+    # 这一回合再落 1 拍，正好到目标 2500 字 / 300 = 9 拍。
+    filled = [
+        SceneBeat(beat_no=i, action=f"前面第 {i} 拍", weight=2)
+        for i in range(1, 10)
+    ]
+    ctx["scene_summaries"] = [{"turn_no": 1, "summary": "前情", "beats": [b.model_dump() for b in filled[:8]], "end_state": ""}]
     scene = SimpleNamespace(
         summary="他把刀留在碎石里，两手空空地翻过矮墙。",
         end_state="秦九空手翻过矮墙，砍骨刀留在墙内",
-        beats=[],
-        model_dump=lambda **_k: {"summary": "翻过矮墙"},
+        beats=[SceneBeat(beat_no=1, action="翻过矮墙", weight=2)],
+        model_dump=lambda **_k: {
+            "summary": "翻过矮墙",
+            "beats": [{"action": "翻过矮墙"}],
+            "end_state": "秦九空手翻过矮墙，砍骨刀留在墙内",
+        },
     )
     monkeypatch.setattr(ce, "summarize_turn_scene_v3", AsyncMock(return_value=scene))
 
@@ -1234,11 +1253,20 @@ async def test_a_clean_landing_keeps_the_chapter_open(monkeypatch):
     monkeypatch.setattr(ce, "generate_director_turn_options", AsyncMock(return_value=[]))
     monkeypatch.setattr(ce, "_required_new_events", lambda *_a, **_k: [])
     monkeypatch.setattr(ce, "_chapter_pressure_for", AsyncMock(return_value=None))
+    # 拍数已经够（9 拍），但结尾收得干净：判据应该接着卡在钩子上。
+    enough = [SceneBeat(beat_no=i, action=f"前面第 {i} 拍", weight=2) for i in range(1, 10)]
+    ctx["scene_summaries"] = [
+        {"turn_no": 1, "summary": "前情", "beats": [b.model_dump() for b in enough], "end_state": ""}
+    ]
     scene = SimpleNamespace(
         summary="两人进了涵洞，生起火，把这一夜安稳过了。",
         end_state="秦九与苏黎在涵洞里过夜",
-        beats=[],
-        model_dump=lambda **_k: {"summary": "安稳过夜"},
+        beats=[SceneBeat(beat_no=1, action="两人进涵洞生火过夜", weight=2)],
+        model_dump=lambda **_k: {
+            "summary": "安稳过夜",
+            "beats": [{"action": "两人进涵洞生火过夜"}],
+            "end_state": "秦九与苏黎在涵洞里过夜",
+        },
     )
     monkeypatch.setattr(ce, "summarize_turn_scene_v3", AsyncMock(return_value=scene))
 
