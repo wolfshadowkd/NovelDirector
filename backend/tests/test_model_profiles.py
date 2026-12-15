@@ -114,14 +114,6 @@ def test_remote_key_is_normalized_when_switching(manager: ModelConfigManager) ->
     assert config.profiles["openai_compatible"].api_key == "sk-remote"
 
 
-def test_fallback_flag_survives_but_is_not_a_profile_field(manager: ModelConfigManager) -> None:
-    manager.update_config({"fallback_to_fake": False})
-    manager.update_config({"provider": "local", "model": "x"})
-    # 不给就保持原值，不会被重置成默认的 True
-    assert manager.get_config().fallback_to_fake is False
-    assert "fallback_to_fake" not in model_config.ProviderProfile.model_fields
-
-
 def test_provider_is_not_stored_inside_a_profile(manager: ModelConfigManager) -> None:
     manager.update_config(
         {
@@ -177,8 +169,8 @@ async def test_put_model_config_persists_both_profiles(client: httpx.AsyncClient
         assert body["profiles"]["openai_compatible"]["base_url"] == (
             "https://api.example.com/v1"
         )
-        # 界面上没有 fallback 选项，但字段仍要回传，前端类型不炸
-        assert "fallback_to_fake" in body
+        # 降级开关已彻底删除：接口不再回传这个字段。
+        assert "fallback_to_fake" not in body
 
         # GET 也要能看到两个档位
         got = await client.get("/api/model-config")

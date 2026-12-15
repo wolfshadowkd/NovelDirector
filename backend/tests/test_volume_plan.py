@@ -257,7 +257,10 @@ class TestGenerate:
         assert len(calls) == 1
 
     @pytest.mark.asyncio
-    async def test_validation_errors_are_fed_back_then_fall_back(self, monkeypatch):
+    async def test_validation_errors_are_fed_back_then_raise(self, monkeypatch):
+        """两次都不合格 → 抛错让作者重试，不静默换成确定性阶梯。"""
+        from app.core.errors import HardValidationFailed
+
         bad = _doc().model_dump(mode="json")
         bad["volumes"][0]["exit_criteria"] = []
         prompts: list[str] = []
@@ -267,13 +270,13 @@ class TestGenerate:
             return _Resp(bad)
 
         monkeypatch.setattr(vp.model_gateway, "chat_completion", _chat)
-        doc = await vp.generate_volume_plan(
-            None, architecture=ARCH, story_scale="medium_15_50w"
-        )
+        with pytest.raises(HardValidationFailed) as exc:
+            await vp.generate_volume_plan(
+                None, architecture=ARCH, story_scale="medium_15_50w"
+            )
         assert len(prompts) == 2
         assert "【重试】" in prompts[1] and "毕业条件" in prompts[1]
-        # 两次都不合格 → 按升级层级兜底，而不是抛异常
-        assert [v.volume_no for v in doc.volumes] == [1, 2, 3]
+        assert "毕业条件" in str(exc.value)
 
     @pytest.mark.asyncio
     async def test_fake_provider_uses_fallback(self, monkeypatch):

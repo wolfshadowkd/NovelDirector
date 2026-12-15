@@ -180,7 +180,6 @@ async def test_logged_request_params_are_compact(monkeypatch, isolated_llm_log):
             timeout=30,
             temperature=0.5,
             max_tokens=8192,
-            fallback_to_fake=False,
             # 这里要测的是「response_format 摘要」，必须让它真的被发出去。
             # `auto` 下本地未知模型会跳过语法遮罩（response_format 会掐掉思考），
             # 那样 payload 里压根没有 response_format，摘要逻辑就测不到了。

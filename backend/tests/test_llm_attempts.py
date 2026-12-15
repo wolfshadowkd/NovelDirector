@@ -107,7 +107,6 @@ def _install(monkeypatch, client) -> None:
             timeout=30,
             temperature=0.7,
             max_tokens=8192,
-            fallback_to_fake=False,
             thinking_mode="auto",
         ),
     )

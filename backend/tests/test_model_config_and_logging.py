@@ -23,7 +23,6 @@ async def test_model_config_endpoints(client: httpx.AsyncClient):
         "base_url": "http://127.0.0.1:11434/v1",
         "model": "qwen2.5:7b",
         "temperature": 0.8,
-        "fallback_to_fake": True,
     }
     res = await client.put("/api/model-config", json=update_payload)
     assert res.status_code == 200
@@ -41,7 +40,7 @@ async def test_model_config_endpoints(client: httpx.AsyncClient):
     assert "message" in test_res
 
     # Reset back to fake for unit tests
-    model_config_manager.update_config({"provider": "fake", "fallback_to_fake": True})
+    model_config_manager.update_config({"provider": "fake"})
 
 
 @pytest.mark.asyncio

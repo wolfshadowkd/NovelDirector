@@ -1,4 +1,5 @@
 import pytest
+from sqlalchemy import text
 
 from app.db.session import fetch_all, fetch_one
 from app.services.common import count_words
@@ -200,37 +201,58 @@ async def test_transition_beat_creation_flow(client, project, session_factory):
 
 
 @pytest.mark.asyncio
-async def test_degraded_review_blocks_finalize(client, project, session_factory):
+async def test_unparseable_review_is_an_error_not_a_zero_score_report(
+    client, project, session_factory, monkeypatch
+):
+    """审稿模型两次都给不出可解析的评分 → 报错，不写一份全 0 分的假报告。
+
+    旧行为是伪造 `ReviewScores(dimensions 全 0, total_score=0)` 再加一条
+    `model_degraded` 硬检查写进 `review_reports`：作者在历史里看到一条「审稿
+    记录」，里面没有一个数字来自模型。
+    """
+    from types import SimpleNamespace
+
+    from app.core.model_config import model_config_manager
+    from app.services import render as render_service
+    from app.services.chapter_execution import _EXECUTION_STATE_CACHE
+    from app.services.model_gateway import GatewayResponse
+
     pid = project["project"]["id"]
     cid = project["chapter_id"]
 
-    # Render chapter
-    await client.post(f"/api/projects/{pid}/chapters/{cid}/render")
-    curr_v = (await client.get(f"/api/projects/{pid}/chapters/{cid}/versions")).json()[0]
+    rendered = await client.post(f"/api/projects/{pid}/chapters/{cid}/render")
+    assert rendered.status_code == 200, rendered.text
 
-    # Insert a fake degraded report with model_degraded=True
-    async with session_factory() as session:
-        from sqlalchemy import text
-        await session.execute(
-            text(
-                """
-                INSERT INTO review_reports
-                    (chapter_id, chapter_version_id, round, profile_snapshot, hard_checks,
-                     hard_passed, text_checks, total_score, dimensions, passed, project_id,
-                     state_version)
-                VALUES
-                    (:cid, :vid, 1, '{}'::jsonb, '{"model_degraded": true}'::jsonb,
-                     TRUE, '{}'::jsonb, 85.0, '{}'::jsonb, TRUE, :pid, 0)
-                """
-            ),
-            {"cid": cid, "vid": curr_v["id"], "pid": pid},
+    async def garbage(**kwargs):
+        return GatewayResponse(
+            content="抱歉，这一章我评不了。",
+            parsed_json=None,
+            node="reviewer",
+            provider="openai_compatible",
+            model="stub",
+            latency_ms=1,
         )
-        await session.commit()
 
-    # Finalize should be blocked because latest review was degraded fallback
-    fin_res = await client.post(f"/api/projects/{pid}/chapters/{cid}/finalize")
-    assert fin_res.status_code == 409
-    assert "degraded fallback" in fin_res.text
+    _EXECUTION_STATE_CACHE.pop(f"{pid}:{cid}", None)
+    monkeypatch.setattr(
+        model_config_manager,
+        "get_config",
+        lambda: SimpleNamespace(provider="openai_compatible"),
+    )
+    monkeypatch.setattr(render_service.model_gateway, "invoke", garbage)
+
+    response = await client.post(f"/api/projects/{pid}/chapters/{cid}/review")
+    assert response.status_code == 422, response.text
+    assert "审稿模型两次" in response.text
+
+    async with session_factory() as session:
+        rows = (
+            await session.execute(
+                text("SELECT count(*) FROM review_reports WHERE chapter_id = :cid"),
+                {"cid": cid},
+            )
+        ).scalar_one()
+    assert rows == 0, "模型没评过就不该留下审稿记录"
 
 
 

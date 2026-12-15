@@ -131,7 +131,6 @@ def _install(
             timeout=30,
             temperature=0.7,
             max_tokens=max_tokens,
-            fallback_to_fake=False,
             thinking_mode=thinking_mode,
             reasoning_effort=reasoning_effort,
         ),

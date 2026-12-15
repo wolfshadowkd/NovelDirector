@@ -1283,7 +1283,7 @@ async def test_contract_compile_rejects_tool_call_artifact_as_rules(
     assert all("compile_structural_contract" not in rule["rule"] for rule in rules)
     assert all("name" not in rule for rule in rules)
 
-    # 回落时来源必须是 fallback，且要在 problems 里说明。
+    # 来源必须如实标成 fallback（确定性基线），且要在 problems 里说明。
     assert body["source"] == "fallback"
     assert any("工具调用" in problem or "基线" in problem for problem in body["problems"])
 

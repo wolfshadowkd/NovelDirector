@@ -68,7 +68,6 @@ async def test_failed_model_call_is_metered_with_zero_output(
             "api_key": "test",
             "model": "unreachable-test-model",
             "timeout": 2.0,
-            "fallback_to_fake": False,
         }
     )
 

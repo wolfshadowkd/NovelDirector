@@ -125,13 +125,10 @@ async def _gateway_returns(
     pid = project["project"]["id"]
     cid = project["chapter_id"]
     session_old = (await _client.post(f"/api/projects/{pid}/chapters/{cid}/sessions")).json()
-    body = (
-        await _client.post(
-            f"/api/projects/{pid}/sessions/{session_old['id']}/options",
-            headers={"X-Idempotency-Key": f"deg-{session_old['id']}"},
-        )
-    ).json()
-    return body
+    return await _client.post(
+        f"/api/projects/{pid}/sessions/{session_old['id']}/options",
+        headers={"X-Idempotency-Key": f"deg-{session_old['id']}"},
+    )
 
 
 def _gateway_response(parsed) -> GatewayResponse:
@@ -146,18 +143,18 @@ def _gateway_response(parsed) -> GatewayResponse:
 
 
 @pytest.mark.asyncio
-async def test_timeout_is_reported_as_timeout_not_as_format_error(
+async def test_timeout_is_surfaced_as_an_error_not_fake_options(
     client, project, live_model, monkeypatch
 ):
-    """turn 2 的真实情形：129 秒没等到输出。作者该看到「超时」。"""
-    body = await _gateway_returns(
+    """turn 2 的真实情形：129 秒没等到输出。作者该看到「超时」，而不是三张模板卡。"""
+    response = await _gateway_returns(
         client, project, monkeypatch, None, TimeoutError("timed out after 129.0s")
     )
 
-    assert body["degraded"] is True
-    assert body["degrade_reason"] == "llm_timeout"
-    assert "超时" in body["degrade_reason_text"]
-    assert [item["reason"] for item in body["dropped"]] == ["llm_timeout"]
+    assert response.status_code == 422, response.text
+    body = response.json()
+    assert "error" in body and "options" not in body
+    assert "请重试" in body["error"]["message"]
 
 
 
@@ -293,13 +290,11 @@ async def _post_options_with_sequence(client, project, monkeypatch, sequence):
     pid = project["project"]["id"]
     cid = project["chapter_id"]
     session_old = (await client.post(f"/api/projects/{pid}/chapters/{cid}/sessions")).json()
-    body = (
-        await client.post(
-            f"/api/projects/{pid}/sessions/{session_old['id']}/options",
-            headers={"X-Idempotency-Key": f"retry-{session_old['id']}"},
-        )
-    ).json()
-    return body, prompts
+    response = await client.post(
+        f"/api/projects/{pid}/sessions/{session_old['id']}/options",
+        headers={"X-Idempotency-Key": f"retry-{session_old['id']}"},
+    )
+    return response, prompts
 
 
 @pytest.mark.asyncio
@@ -307,13 +302,15 @@ async def test_unusable_batch_is_retried_once_with_a_smaller_ask(
     client, project, live_model, monkeypatch
 ):
     """整批写崩时再问一次，只要 1 个方案——别直接退回模板。"""
-    body, prompts = await _post_options_with_sequence(
+    response, prompts = await _post_options_with_sequence(
         client,
         project,
         monkeypatch,
         [{"options": [FLAT_STREAM_OPTION]}, {"options": [USABLE_OPTION]}],
     )
+    body = response.json()
 
+    assert response.status_code == 200, response.text
     assert len(prompts) == 2, prompts
     assert "请构思 1 个剧情选项" in prompts[1]
     assert "键值平铺串" in prompts[1]
@@ -327,7 +324,7 @@ async def test_two_unusable_batches_say_the_model_wrote_garbage(
     client, project, live_model, monkeypatch
 ):
     """两次都不成形：原因要写成「写崩了」，不能写成「返回了空内容」。"""
-    body, prompts = await _post_options_with_sequence(
+    response, prompts = await _post_options_with_sequence(
         client,
         project,
         monkeypatch,
@@ -335,7 +332,9 @@ async def test_two_unusable_batches_say_the_model_wrote_garbage(
     )
 
     assert len(prompts) == 2
-    assert body["degraded"] is True
-    assert body["degrade_reason"] == "llm_unusable_options"
-    assert "写崩" in body["degrade_reason_text"]
+    # 两次都不成形 → 报错让作者重试，不再拿规则模板选项顶上。
+    assert response.status_code == 422, response.text
+    body = response.json()
+    assert "options" not in body
+    assert "llm_unusable_options" in body["error"]["message"]
 

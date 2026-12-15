@@ -43,7 +43,6 @@ def _install(monkeypatch, client_cls, *, thinking_mode: str = "off") -> None:
             timeout=30,
             temperature=0.7,
             max_tokens=8192,
-            fallback_to_fake=False,
             # 默认 thinking_mode="off"：本文件测的是 response_format 的往返与重试。
             # `auto` 下本地端点的未知模型会跳过语法遮罩（因为 response_format 会掐掉
             # 思考，见 model_gateway.resolve_thinking 的实测记录），那样就测不到了。
@@ -241,8 +240,8 @@ async def test_retry_on_parse_failure_succeeds_within_3_retries(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_retry_exhaustion_triggers_fallback_if_provided(monkeypatch):
-    """连续4次都无法解析（超出最多重试3次）：有 fallback_fn 时应走 fallback。"""
+async def test_retry_exhaustion_raises_instead_of_faking_a_response(monkeypatch):
+    """连续 4 次都无法解析：直接抛错，不拿 fallback_fn 编一份"成功"的响应。"""
     client = _ContentSequencingClient([
         "bad 1",
         "bad 2",
@@ -251,16 +250,16 @@ async def test_retry_exhaustion_triggers_fallback_if_provided(monkeypatch):
     ])
     _install(monkeypatch, client)
 
-    response = await gw.model_gateway.invoke(
-        node="director",
-        messages=[{"role": "user", "content": "test"}],
-        response_format="json_object",
-        max_retries=3,
-        fallback_fn=lambda: {"fallback": True},
-    )
+    with pytest.raises(Exception):
+        await gw.model_gateway.invoke(
+            node="director",
+            messages=[{"role": "user", "content": "test"}],
+            response_format="json_object",
+            max_retries=3,
+            # 真实 provider 会忽略 fallback_fn：它只服务于 fake provider 测试替身。
+            fallback_fn=lambda: {"fallback": True},
+        )
 
-    assert response.fallback is True
-    assert response.parsed_json == {"fallback": True}
     assert client.calls == 4  # 1 initial + 3 retries
 
 

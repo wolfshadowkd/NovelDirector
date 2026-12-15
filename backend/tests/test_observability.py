@@ -11,6 +11,8 @@ Covers the defects recorded in `docs/review/CODE_VS_DESIGN_REVIEW.md` §5:
 
 from __future__ import annotations
 
+import json
+
 import pytest
 from sqlalchemy import text
 
@@ -287,26 +289,61 @@ class _StubResponse:
         return "stub"
 
 
-class _StubAsyncClient:
-    """替掉网关里的 httpx 客户端：不出网，但走完整的非 fake 记账路径。"""
-
-    def __init__(self, *args, **kwargs) -> None:
-        pass
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *exc) -> bool:
-        return False
-
-    async def post(self, url, headers=None, json=None):
-        body = {
-            "choices": [
-                {"message": {"content": '{"options": []}'}}
+#: 模型「正常返回」时的一条可用方案。真实 provider 拿不到可用选项会直接 422，
+#: 所以成本归属用例必须让 stub 交回一条能过校验的选项，而不是空列表。
+_USABLE_OPTION = {
+    "options": [
+        {
+            "type": "advance_main",
+            "title": "回到值班室核对记录",
+            "description": "先把这一夜的异常登记清楚。",
+            "items": [
+                {
+                    "seq": 1,
+                    "entity_type": "character",
+                    "field": "current_emotion",
+                    "to_value": {"label": "冷静"},
+                }
             ],
-            "usage": {"prompt_tokens": 120, "completion_tokens": 40},
+            "action_contract": {
+                "actors": [],
+                "required_knowledge": [],
+                "referenced_threads": [],
+                "target_entities": [],
+                "rule_refs": [],
+            },
+            "dramatic_intent": {"dramatic_goal": "冲击力"},
         }
-        return _StubResponse(body)
+    ]
+}
+
+
+def _stub_client_class(*contents: str):
+    """按调用顺序返回给定的 content 序列（用尽后重复最后一条）。"""
+
+    class _C:
+        calls = 0
+
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc) -> bool:
+            return False
+
+        async def post(self, url, headers=None, json=None):
+            index = min(type(self).calls, len(contents) - 1)
+            type(self).calls += 1
+            return _StubResponse(
+                {
+                    "choices": [{"message": {"content": contents[index]}}],
+                    "usage": {"prompt_tokens": 120, "completion_tokens": 40},
+                }
+            )
+
+    return _C
 
 
 @pytest.mark.asyncio
@@ -321,16 +358,10 @@ async def test_model_cost_is_attributed_to_a_director_round(
     from types import SimpleNamespace
 
     import app.services.model_gateway as gateway_module
-    from app.core.config import settings
-
-    # 这个测试用 stub 网关，模型「成功」但输出不可用 → 选项落到规则模板。
-    # 模板选项默认不许进正典（`director_block_template_commit`），但本测试
-    # 只关心成本归属，需要一个能提交的轮次，所以在这里放宽。
-    monkeypatch.setattr(settings, "director_block_template_commit", False)
 
     pid = project["project"]["id"]
 
-    # provider 报成非 fake，才会真的走 Director 节点（fake 模式直接跳模板）。
+    # provider 报成非 fake，才会真的走 Director 节点。
     monkeypatch.setattr(
         gateway_module.model_config_manager,
         "get_config",
@@ -341,11 +372,16 @@ async def test_model_cost_is_attributed_to_a_director_round(
             temperature=0.7,
             max_tokens=512,
             timeout=5.0,
-            fallback_to_fake=True,
         ),
     )
+    # 第一次调用故意交回空 options：真实 provider 会就地在**同一轮**里重试，
+    # 那次重试的账必须还落本轮。之后交回可用选项，让这一轮能提交。
     monkeypatch.setattr(
-        gateway_module, "httpx", SimpleNamespace(AsyncClient=_StubAsyncClient)
+        gateway_module,
+        "httpx",
+        SimpleNamespace(
+            AsyncClient=_stub_client_class('{"options": []}', json.dumps(_USABLE_OPTION, ensure_ascii=False))
+        ),
     )
 
     ds = await _open_session(client, project)
@@ -399,8 +435,8 @@ async def test_model_cost_is_attributed_to_a_director_round(
                 )
             ).mappings().all()
         ]
-    # stub 交回空 options → 同一轮里会再问一次（只要 1 个方案）。重试的账必须
-    # 仍然落在**本轮**：把重试记成下一轮，作者看到的轮次费用就会翻倍错位。
+    # 第一轮被空 options 打回一次后在同一轮内重试：重试的账必须仍然落在**本轮**，
+    # 把重试记成下一轮会让作者看到的轮次费用翻倍错位。
     assert set(rounds) == {1, 2}
     assert rounds == sorted(rounds)
     assert rounds.count(1) >= 1 and rounds.count(2) >= 1

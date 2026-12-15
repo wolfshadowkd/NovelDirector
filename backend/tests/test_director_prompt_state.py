@@ -48,7 +48,33 @@ def prompt_spy(monkeypatch):
     async def fake_invoke(*, node, messages, **kwargs):
         captured.append({"node": node, "messages": messages})
         if node == "director":
-            parsed = {"options": []}  # 故意空 → 走规则模板降级，prompt 已抓到
+            # 给一条结构完整的选项：真实 provider 拿不到可用选项会直接 422，
+            # 而这条用例测的是 prompt 内容，不是降级路径。
+            parsed = {
+                "options": [
+                    {
+                        "type": "advance_main",
+                        "title": "去面馆打听钟声",
+                        "description": "测试用推进。",
+                        "items": [
+                            {
+                                "seq": 1,
+                                "entity_type": "character",
+                                "field": "current_emotion",
+                                "to_value": {"label": "冷静"},
+                            }
+                        ],
+                        "action_contract": {
+                            "actors": [],
+                            "required_knowledge": [],
+                            "referenced_threads": [],
+                            "target_entities": [],
+                            "rule_refs": [],
+                        },
+                        "dramatic_intent": {"dramatic_goal": "冲击力"},
+                    }
+                ]
+            }
         else:
             parsed = fake_llm.custom_delta("林昭去面馆打听昨晚的钟声", {}, "chapter")
         return GatewayResponse(

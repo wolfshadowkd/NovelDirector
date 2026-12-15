@@ -207,7 +207,6 @@ async def test_gateway_registers_the_model_call_and_can_be_cancelled(monkeypatch
             timeout=30,
             temperature=0.5,
             max_tokens=8192,
-            fallback_to_fake=False,
             thinking_mode="auto",
         ),
     )
@@ -283,7 +282,6 @@ async def test_each_model_call_in_one_request_is_its_own_task(monkeypatch):
             timeout=30,
             temperature=0.5,
             max_tokens=8192,
-            fallback_to_fake=False,
             thinking_mode="auto",
         ),
     )
@@ -355,7 +353,6 @@ async def test_a_model_call_without_task_header_is_still_visible(monkeypatch):
             timeout=30,
             temperature=0.5,
             max_tokens=8192,
-            fallback_to_fake=False,
             thinking_mode="auto",
         ),
     )
@@ -535,7 +532,6 @@ def _patch_gateway(monkeypatch, client):
             timeout=30,
             temperature=0.5,
             max_tokens=8192,
-            fallback_to_fake=False,
             thinking_mode="auto",
         ),
     )
