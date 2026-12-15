@@ -51,8 +51,6 @@ function statusLabel(status: LLMLogEntry["status"]): string {
       return "⏳ 进行中";
     case "SUCCESS":
       return "已完成";
-    case "FALLBACK":
-      return "降级返回";
     case "TRUNCATED":
       return "输出被截断";
     case "TIMEOUT":
@@ -74,7 +72,7 @@ function statusLabel(status: LLMLogEntry["status"]): string {
  */
 function statusTone(status: LLMLogEntry["status"]): "neutral" | "good" | "warn" | "bad" {
   if (status === "SUCCESS") return "good";
-  if (status === "PENDING" || status === "FALLBACK" || status === "TRUNCATED") return "warn";
+  if (status === "PENDING" || status === "TRUNCATED") return "warn";
   if (status === "CANCELLED" || status === "ABANDONED") return "neutral";
   return "bad";
 }
@@ -624,7 +622,6 @@ export function LogViewerModal({ open, onClose, projectId }: Props) {
                 <option value="">全部状态</option>
                 <option value="PENDING">进行中 (PENDING)</option>
                 <option value="SUCCESS">成功 (SUCCESS)</option>
-                <option value="FALLBACK">降级 (FALLBACK)</option>
                 <option value="CANCELLED">已终止 (CANCELLED)</option>
                 <option value="ERROR">错误 (ERROR)</option>
                 <option value="TRUNCATED">输出被截断 (TRUNCATED)</option>

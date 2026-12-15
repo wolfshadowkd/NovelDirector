@@ -527,7 +527,7 @@ async def test_select_strategy_never_shrinks_below_played_scenes(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_strategy_failure_falls_back_instead_of_blocking_chapter(monkeypatch):
+async def test_strategy_failure_raises_instead_of_falling_back(monkeypatch):
     ctx = _ctx()
     ce._EXECUTION_STATE_CACHE["p1:ch1"] = ctx
     ce.ensure_chapter_strategy(ctx)
@@ -538,14 +538,13 @@ async def test_strategy_failure_falls_back_instead_of_blocking_chapter(monkeypat
     monkeypatch.setattr(ce, "generate_chapter_strategies", boom)
 
     # 2026-12-12：策略层默认关闭，这条链路只在开关打开时才走模型。
-    # 这里显式打开，测的是"打开时失败要退回默认策略"。
+    # 2026-12-15：打开时模型失败**照实报错**，不再吞掉异常返回一份默认策略。
     with patch.object(ce.settings, "chapter_strategy_enabled", True):
-        options = await ce.generate_chapter_strategy_options(AsyncMock(), "p1", "ch1")
+        with pytest.raises(ce.HardValidationFailed, match="model down"):
+            await ce.generate_chapter_strategy_options(AsyncMock(), "p1", "ch1")
 
-    # 拿不到模型结果就退回当前策略——作者点"生成策略"是为了更好，不是为了才能开始写
-    assert len(options) == 1
-    assert options[0]["strategy_id"] == "S0"
-    assert "model down" in ctx["strategy_error"]
+    assert ctx["chapter_strategy"]["strategy_id"] == "S0"
+    assert "strategy_options" not in ctx
 
     ce._EXECUTION_STATE_CACHE.pop("p1:ch1", None)
 

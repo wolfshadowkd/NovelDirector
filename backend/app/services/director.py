@@ -236,9 +236,8 @@ async def create_session(
 # ---------------------------------------------------------------------------
 
 
-#: 模型这次为什么没给出可用选项（`degraded` 只回答「是不是模型给的」，回答不了
-#: 「模型到底怎么了」）。前端按这张表分文案：说「超时」和说「模型不可用」对作者
-#: 是两回事——前者换个批次可能就好，后者点了也白点。
+#: 模型这次为什么没给出可用选项。真实模型失败时用来拼报错文案：
+#: 说「超时」和说「模型不可用」对作者是两回事——前者换个批次可能就好，后者点了也白点。
 DROP_REASONS: dict[str, str] = {
     "llm_timeout": "模型这次超时了，没有在时限内写完全部选项",
     "llm_invalid_json": "模型写出的选项不是完整 JSON（通常在长提示下中途被截断或串了格式）",
@@ -1691,13 +1690,12 @@ async def generate_options(
     # number and idempotency key stable while we wait.
     specs: list[dict[str, Any]] = []
     dropped: list[dict[str, Any]] = []
-    #: 模型这一侧到底出了什么事（见 `DROP_REASONS`）。`degraded` 只说「现在的
-    #: 选项卡不是模型给的」，说不清是超时、截断，还是模型给了但全被规则拦了——
-    #: 而这三种情况下作者该做的事完全不同。
-    degrade_reason: str | None = None
+    #: 这一轮为什么没成。只用来拼报错文案（见 `DROP_REASONS`），不再落库、不再回传：
+    #: 真实模型没给出可用选项就是失败，不存在「降级成模板选项」这种成功态。
+    fail_reason: str | None = None
     is_fake = model_config_manager.get_config().provider == "fake"
     if is_fake:
-        degrade_reason = "fake_provider"
+        fail_reason = "fake_provider"
     else:
         try:
             specs, dropped, saw_options = await _generate_director_options_llm(
@@ -1711,11 +1709,11 @@ async def generate_options(
                 round_no=int(turn["round_no"]),
                 user_id=user_id,
             )
-        except Exception as exc:  # noqa: BLE001 - 模型失败要降级，但不能静默
+        except Exception as exc:  # noqa: BLE001 - 失败原因要带给作者，不能静默
             reason = _llm_reason(exc)
-            degrade_reason = reason
+            fail_reason = reason
             logger.warning(
-                "Director option generation failed (%s); rule template fallback: %s",
+                "Director option generation failed (%s): %s",
                 reason,
                 exc,
             )
@@ -1726,7 +1724,7 @@ async def generate_options(
                 # 模型写了东西，但一条都成不了形。实测（2026-11-14 turn 10）它把
                 # items 写成了「键,值,键,值」的平铺串，17KB 里连一个完整对象都
                 # 没有。这种情况**再问一次**，而且只问 1 个方案：结构负担小一半，
-                # 通常这一次就能拿到能用的选项，比直接退回模板对作者有用得多。
+                # 通常这一次就能拿到能用的选项。
                 logger.warning(
                     "Director batch produced no usable option (saw_options=%s, dropped=%s); retrying with 1 option",
                     saw_options,
@@ -1746,9 +1744,9 @@ async def generate_options(
                         option_count=1,
                         emphasize_shape=True,
                     )
-                except Exception as exc:  # noqa: BLE001 - 重试也失败就走模板
+                except Exception as exc:  # noqa: BLE001
                     reason = _llm_reason(exc)
-                    degrade_reason = reason
+                    fail_reason = reason
                     logger.warning("Director retry failed (%s): %s", reason, exc)
                     dropped.append({"reason": reason})
                     specs = []
@@ -1756,7 +1754,7 @@ async def generate_options(
                     dropped = retry_dropped
                     if not specs:
                         # 两次都不成形：说清楚是「写崩了」而不是「什么都没写」。
-                        degrade_reason = (
+                        fail_reason = (
                             "llm_unusable_options" if saw_options else "llm_empty_output"
                         )
     # Flush the usage record the gateway wrote on this session before the write
@@ -1767,22 +1765,17 @@ async def generate_options(
         await session.execute(
             text("SELECT pg_advisory_xact_lock(hashtext(:pid))"), {"pid": project_id}
         )
-        degraded = not specs
-        if degraded:
+        if not specs:
             # 真实模型两次都没给出可用选项就报错，让作者重试；不拿规则模板顶上，
             # 否则界面上会出现三张「和模型选项长得一模一样」的卡片。
             # 规则模板只留给 fake provider（端到端测试需要确定性选项）。
             if not is_fake:
                 raise HardValidationFailed(
-                    "本回合没有生成出可用选项"
-                    f"（{degrade_reason or 'llm_all_options_filtered'}），请重试"
+                    "本回合没有生成出可用选项："
+                    f"{DROP_REASONS.get(fail_reason or '', fail_reason or 'llm_all_options_filtered')}"
+                    "。请重试。"
                 )
             specs = _option_specs(state, chapter)[:MAX_OPTIONS]
-            degrade_reason = degrade_reason or "fake_provider"
-        await session.execute(
-            text("UPDATE director_turns SET degrade_reason = :r WHERE id = :tid"),
-            {"r": degrade_reason if degraded else None, "tid": turn["id"]},
-        )
         await record_event(
             session,
             event_type="round_started",
@@ -1794,8 +1787,6 @@ async def generate_options(
                 "turn_no": int(turn["turn_no"]),
                 "state_version": int(state["state_version"]),
                 "reroll": reroll,
-                "degraded": degraded,
-                "degrade_reason": degrade_reason,
                 "dropped": len(dropped),
             },
         )
@@ -1885,11 +1876,6 @@ async def generate_options(
                 },
             )
         bundle = await _bundle(session, project_id, session_id, turn)
-        bundle["degraded"] = degraded
-        bundle["degrade_reason"] = degrade_reason if degraded else None
-        bundle["degrade_reason_text"] = (
-            DROP_REASONS.get(degrade_reason or "") if degraded else None
-        )
         bundle["dropped"] = dropped
         bundle["reroll_budget"] = budget
         return bundle
@@ -1960,7 +1946,7 @@ async def _render_preview(
         ),
         round_no=option.get("round_no"),
     )
-    return {"text": res.content, "cached": False, "degraded": False}
+    return {"text": res.content, "cached": False}
 
 
 def _cache_put(option_id: str, value: dict[str, Any]) -> None:
@@ -2051,7 +2037,6 @@ async def preview_option(
         return {
             "text": None,
             "cached": False,
-            "degraded": True,
             "reason": "preview_timeout",
             "hint": "试演超时，可直接查看下方状态变更或稍后重试。",
         }
@@ -2106,20 +2091,16 @@ async def select_option(
     if option.get("state_delta_id"):
         return await result_for_delta(session, project_id, str(option["state_delta_id"]))
 
-    # 模板选项可以展示，但不能进正典。
+    # 模板选项不能进正典。
     #
-    # 模板选项（`source='rule_template'`）的文字是按当前状态套出来的通用句
-    # （「X 在 Y 章透露了一条关键信息」），评分是固定常数，不含任何针对本章的
-    # 判断。它一旦提交，就会写成 `state_deltas` / `delta_items`，再被派生进
-    # BeatRenderSpec，最后被 Narrator 的「只呈现 facts_to_present」规则逼着写进
-    # 正文——通用句就这样变成了故事事实。这与 `finalize` 拒绝降级正文是同一条
-    # 原则：降级可以，不可逆的那一步必须拦住。
-    #
-    # `provider=fake` 是显式的模拟模式（测试与离线演示），整条链路都是模拟的，
-    # 不适用这条限制。
+    # 模板选项（`source='rule_template'`）只可能来自 fake provider（真实模型拿不到
+    # 可用选项时直接报错，见 `generate_options`）。它一旦提交，就会写成
+    # `state_deltas` / `delta_items`，再被派生进 BeatRenderSpec，最后被 Narrator 的
+    # 「只呈现 facts_to_present」规则逼着写进正文——通用句就这样变成了故事事实。
+    # 这一条是给历史遗留行（`provider=fake` 时期落库的选项）留的闸门：
+    # `provider=fake` 是显式的模拟模式，整条链路都是模拟的，不适用这条限制。
     if (
-        settings.director_block_template_commit
-        and option.get("source") == "rule_template"
+        option.get("source") == "rule_template"
         and model_config_manager.get_config().provider != "fake"
     ):
         raise Conflict(
@@ -2837,11 +2818,6 @@ async def get_active_session(
         "filtered_count": bundle["filtered_count"],
         "turn_id": bundle["turn_id"],
         "needs_options": not bundle["options"],
-        # 刷新页面也要说清「为什么这批不是模型给的」：原因存在 turn 上，
-        # 只落 analytics_events 的话过了保留期横幅就成了一句话也没有的警告。
-        "degraded": bool(last_turn.get("degrade_reason")),
-        "degrade_reason": last_turn.get("degrade_reason"),
-        "degrade_reason_text": DROP_REASONS.get(last_turn.get("degrade_reason") or ""),
         "goal": goal,
     }
 

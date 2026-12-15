@@ -22,6 +22,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from app.core.errors import HardValidationFailed
 from app.schemas.runtime_state import RuntimeStateV2
 from app.services import chapter_execution as ce
 
@@ -137,26 +138,44 @@ class TestRestorePreviousChapterState:
         assert restored.beat_no == 0
 
     @pytest.mark.asyncio
-    async def test_no_snapshot_falls_back_to_genesis(self):
+    async def test_no_snapshot_on_first_chapter_starts_from_genesis(self):
+        """起跑章（前面没有定稿章）拿不到快照 → 从 Genesis 初始化，这是唯一合法的回退。"""
         with patch.object(ce, "fetch_one", AsyncMock(return_value=None)):
-            assert await ce._restore_previous_chapter_state(None, "p", 3) is None
+            assert await ce._restore_previous_chapter_state(None, "p", 1) is None
 
     @pytest.mark.asyncio
-    async def test_initial_snapshot_shape_falls_back(self):
-        """`kind='initial'` 的快照没有 snapshot_state，不能拿它起跑。"""
+    async def test_missing_snapshot_after_finalized_chapter_raises(self):
+        """前面已有定稿章却找不到快照：不能从 Genesis 重新起跑。
+
+        那样第 2 章会把第 1 章攒下的物品、伤、得罪的人全部抹掉，交出去的是一条
+        假起跑线。宁可报错让作者重试/修复快照。
+        """
+        fetch = AsyncMock(side_effect=[None, {"n": 1}])
+        with patch.object(ce, "fetch_one", fetch):
+            with pytest.raises(HardValidationFailed) as exc:
+                await ce._restore_previous_chapter_state(None, "p", 2)
+        assert "找不到上一章的状态快照" in str(exc.value.message)
+
+    @pytest.mark.asyncio
+    async def test_snapshot_without_payload_raises(self):
+        """`snapshot` 缺 `snapshot_state` = 坏数据，同样不能拿 Genesis 顶替。"""
         row = {"snapshot": {"world": {}, "state_version": 0}, "snap_chapter_no": 1}
         with patch.object(ce, "fetch_one", AsyncMock(return_value=row)):
-            assert await ce._restore_previous_chapter_state(None, "p", 2) is None
+            with pytest.raises(HardValidationFailed) as exc:
+                await ce._restore_previous_chapter_state(None, "p", 2)
+        assert "缺少 snapshot_state" in str(exc.value.message)
 
     @pytest.mark.asyncio
-    async def test_incompatible_snapshot_falls_back_instead_of_crashing(self):
-        """快照结构落后于 schema 时必须回退，绝不能因为旧数据打不开章节。"""
+    async def test_incompatible_snapshot_raises_instead_of_resetting_state(self):
+        """快照结构与 schema 不兼容：报错，不要悄悄退回 T=0。"""
         row = {
             "snapshot": {"snapshot_state": {"story_id": "x", "unknown_field": 1}},
             "snap_chapter_no": 1,
         }
         with patch.object(ce, "fetch_one", AsyncMock(return_value=row)):
-            assert await ce._restore_previous_chapter_state(None, "p", 2) is None
+            with pytest.raises(HardValidationFailed) as exc:
+                await ce._restore_previous_chapter_state(None, "p", 2)
+        assert "无法还原" in str(exc.value.message)
 
     @pytest.mark.asyncio
     async def test_inherited_chapter_waypoints_are_dropped(self):
@@ -201,15 +220,19 @@ class TestRestorePreviousChapterState:
         with patch.object(ce, "fetch_one", fetch):
             await ce._restore_previous_chapter_state(None, "p", 2)
 
-        sql = fetch.await_args.args[1]
+        # 第一次查询是找快照（后面那次是「前面有没有定稿章」的计数）。
+        sql = fetch.await_args_list[0].args[1]
         assert "? 'snapshot_state'" in sql
         # 必须在 ORDER BY / LIMIT 之前生效，否则改不了「取哪一行」的结果
         assert sql.index("snapshot_state") < sql.index("ORDER BY")
 
     @pytest.mark.asyncio
-    async def test_query_error_falls_back_instead_of_crashing(self):
+    async def test_query_error_raises_instead_of_resetting_state(self):
+        """读快照的 SQL 都失败了：报错让作者重试，别把这一章当成新书起跑。"""
         with patch.object(ce, "fetch_one", AsyncMock(side_effect=RuntimeError("db down"))):
-            assert await ce._restore_previous_chapter_state(None, "p", 2) is None
+            with pytest.raises(HardValidationFailed) as exc:
+                await ce._restore_previous_chapter_state(None, "p", 2)
+        assert "db down" in str(exc.value.message)
 
 
 class TestPreviousChapterTail:

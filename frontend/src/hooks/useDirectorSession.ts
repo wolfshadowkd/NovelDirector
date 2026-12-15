@@ -37,9 +37,6 @@ export function useDirectorSession(_args: {
       filteredCount: 0,
       dropped: [],
       driftHint: null,
-      degraded: false,
-      degradeReason: null,
-      degradeReasonText: null,
     },
     actions: {
       startSession: async () => {},

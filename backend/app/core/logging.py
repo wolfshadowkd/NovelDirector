@@ -337,7 +337,7 @@ def log_llm_interaction(
     output_tokens: int = 0,
     reasoning_tokens: int = 0,
     content_tokens: int = 0,
-    status: str = "SUCCESS",  # "SUCCESS" | "FALLBACK" | "ERROR" | "TRUNCATED" | "CANCELLED"
+    status: str = "SUCCESS",  # "SUCCESS" | "ERROR" | "EMPTY" | "TRUNCATED" | "TIMEOUT" | "CANCELLED" | "ABANDONED" | "PENDING"
     error: str | None = None,
     entry_id: str | None = None,
     task_name: str | None = None,

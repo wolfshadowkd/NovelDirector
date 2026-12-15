@@ -412,7 +412,6 @@ class ArcBlueprintV3(BaseModel):
     arc_summary: str
     foreshadow_windows: list[ForeshadowWindowSpec] = Field(default_factory=list)
     chapters: list[ChapterBlueprint] = Field(min_length=1)
-    #: 降级交付说明。非空表示这份蓝图是「带着已知缺陷交出去的」——页面上必须显示。
-    #: 2026-11-25：压力包闸门原来直接 422，作者等 9 分钟拿到一句「请点击重新生成」，
-    #: 点一次错一次。改成降级交付后，这里就是那条必须让作者看见的话。
+    #: 警告说明（如剔除未建档的幽灵实体）。非空表示蓝图里有些点名的实体被剔除了，
+    #: 页面要显示给作者看；它不是降级交付，蓝图本身是真实模型产物。
     warnings: list[str] = Field(default_factory=list)

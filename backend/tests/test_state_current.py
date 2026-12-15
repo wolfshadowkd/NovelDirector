@@ -5,8 +5,8 @@
 1. 新项目只有 T=0 的 v0 快照时，直接返回它，而不是空状态；
 2. 有章节定稿快照时返回最新版本，并带章号/版本/分支；
 3. 分支隔离：别的分支的快照不能串进来；
-4. 旧项目的 v0 没有 `snapshot_state` 时，回退到 Genesis 确定性初始化，
-   且不写库（v0 是冻结资产）。
+4. 没有任何带 `snapshot_state` 的快照时直接报错——不再用 Genesis 重建一份
+   「看起来像 T=0」的展示态顶替。
 """
 
 from __future__ import annotations
@@ -137,9 +137,14 @@ async def test_other_branch_snapshot_is_ignored(client, project, session_factory
 
 
 @pytest.mark.asyncio
-async def test_legacy_initial_without_payload_falls_back_to_genesis(
+async def test_missing_snapshot_payload_is_an_error_not_a_rebuilt_t0(
     client, project, session_factory
 ):
+    """v0 缺少 snapshot_state 时不再回退到 Genesis 重建展示态：直接报错。
+
+    重建出来的是「看起来像 T=0」的假状态：前几章攒下的物品/关系/认知全被抹掉，
+    而且读到的与写进去的不是同一份东西。
+    """
     pid = project["project"]["id"]
 
     async with session_factory() as session:
@@ -156,14 +161,9 @@ async def test_legacy_initial_without_payload_falls_back_to_genesis(
         await session.commit()
 
     response = await client.get(f"/api/projects/{pid}/state/current")
-    assert response.status_code == 200, response.text
+    assert response.status_code == 422, response.text
     body = response.json()
-
-    # 不写库：冻结的 v0 仍然是旧形状，读取时确定性重建。
-    assert body["source"] == "genesis_fallback"
-    assert body["state_version"] == 0
-    assert body["chapter_no"] == 0
-    assert body["state"]["chapter_no"] == 0
+    assert "快照" in body["error"]["message"]
 
     async with session_factory() as session:
         row = (

@@ -9,9 +9,9 @@
 所以「当前状态」就是**当前分支 state_version 最大的那份快照**，不需要重放
 `state_deltas`，也不需要区分 initial / chapter_finalize。
 
-旧项目（V3 之前）的 v0 快照没有 `snapshot_state`。这里回退到「从 Genesis 确定性
-初始化」，与第 1 章起跑用的是同一个函数。回退结果只用于展示，不写库：v0 是冻结
-资产，不能因为一次读取就改它。
+没有任何一份带 `snapshot_state` 的快照时直接报错——不再用 Genesis 重建一份
+「看起来像 T=0」的展示态顶替：那会把前几章已经发生过的状态悄悄抹掉，而且读
+到的和写进去的不是同一份东西。
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.errors import NotFound
+from app.core.errors import HardValidationFailed, NotFound
 from app.db.session import fetch_one
 
 #: 当前状态查询：只认带 `snapshot_state` 的快照，按版本取最新。
@@ -37,38 +37,6 @@ _CURRENT_SQL = """
      ORDER BY s.state_version DESC, s.created_at DESC
      LIMIT 1
 """
-
-
-async def _genesis_fallback_state(
-    session: AsyncSession, project_id: str, project: dict[str, Any]
-) -> dict[str, Any]:
-    """旧项目没有 v0 `snapshot_state` 时，从 Genesis 确定性重建一份 T=0。"""
-    from app.services import bible_store
-    from app.services import contract_document as contract_document_service
-    from app.services.runtime_state import init_runtime_state_v2
-
-    bible_doc = await bible_store.load_document(session, project_id) or {}
-    contract_doc: dict[str, Any] = {}
-    contract_view = await contract_document_service.get_contract_document(
-        session, project_id
-    )
-    document = getattr(contract_view, "document", None)
-    if hasattr(document, "model_dump"):
-        contract_doc = document.model_dump(mode="json")
-    elif isinstance(document, dict):
-        contract_doc = document
-
-    legacy_genesis = project.get("genesis")
-    state = init_runtime_state_v2(
-        story_id=project_id,
-        genesis=legacy_genesis if isinstance(legacy_genesis, dict) else {},
-        bible=bible_doc,
-        contract=contract_doc,
-        architecture=project.get("narrative_architecture"),
-    ).model_dump(mode="json")
-    state["chapter_no"] = 0
-    state["beat_no"] = 0
-    return state
 
 
 def _iso(value: Any) -> str | None:
@@ -107,15 +75,10 @@ async def load_current_state(session: AsyncSession, project_id: str) -> dict[str
                 "state": state,
             }
 
-    # 老项目：kind='initial' 没有 snapshot_state。展示回退结果，不写库。
-    state = await _genesis_fallback_state(session, project_id, project)
-    return {
-        "project_id": project_id,
-        "branch_no": branch,
-        "state_version": 0,
-        "chapter_no": 0,
-        "source": "genesis_fallback",
-        "chapter_id": None,
-        "updated_at": None,
-        "state": state,
-    }
+    # 找不到带 payload 的快照：直接报错。旧项目缺 snapshot_state 时以前会在
+    # 这里用 Genesis 重建一份展示态——那会让界面显示一份与真实快照无关的
+    # T=0，作者以为前几章白写了。
+    raise HardValidationFailed(
+        "当前分支还没有可还原的状态快照（缺少 snapshot_state），请先完成一次章节定稿或重新建书",
+        details={"project_id": project_id, "branch_no": branch},
+    )

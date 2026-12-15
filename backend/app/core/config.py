@@ -34,12 +34,6 @@ class Settings(BaseSettings):
     # FR-DIR-06：每章 5 次、每场 2 次（PRD 原文数字，之前实现写成 4）。
     max_rerolls_per_chapter: int = 5  # chapter-level option re-roll budget
     max_rerolls_per_scene: int = 2  # scene-level option re-roll budget
-    # 降级选项能不能被提交进正典。默认不允许：模板选项可以看（否则模型挂掉时
-    # 界面全空），但不能静默变成故事事实——这与 `finalize` 拒绝降级正文是同一条
-    # 原则（「降级可以，不可逆的那一步必须被拦住」）。
-    # 模型不可用时请「换一批」重试，或走自定义输入。
-    # 设 DIRECTOR_BLOCK_TEMPLATE_COMMIT=0 可放宽（离线演示用）。
-    director_block_template_commit: bool = True
     snapshot_every_versions: int = 20
     # FR-DIR-07：试演超时先降级显示摘要，不阻塞确认流程。
     preview_timeout_seconds: float = 20.0

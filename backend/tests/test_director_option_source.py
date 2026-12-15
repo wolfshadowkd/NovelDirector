@@ -57,8 +57,12 @@ def test_rule_template_scores_are_marked_in_scores_too():
 
 
 @pytest.mark.asyncio
-async def test_degraded_round_options_carry_rule_template_source(client, project):
-    """provider=fake 走的就是降级路径：接口必须把 source 原样下发。"""
+async def test_fake_provider_options_carry_rule_template_source(client, project):
+    """provider=fake 的选项来自规则模板：接口必须把 source 原样下发。
+
+    真实模型拿不到可用选项时直接报错（见 `test_director_degrade_reason`），
+    所以 `source='rule_template'` 只会出现在 fake provider 的模拟链路里。
+    """
     pid = project["project"]["id"]
     cid = project["chapter_id"]
 
@@ -70,7 +74,7 @@ async def test_degraded_round_options_carry_rule_template_source(client, project
         )
     ).json()
 
-    assert batch["degraded"] is True
+    assert "degraded" not in batch
     assert batch["options"]
     for option in batch["options"]:
         assert option["source"] == "rule_template", option["title"]

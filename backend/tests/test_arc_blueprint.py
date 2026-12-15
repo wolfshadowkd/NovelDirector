@@ -549,7 +549,7 @@ async def test_one_chapter_on_every_attempt_still_fails_loudly(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# 压力包闸门：降级交付，不再 422
+# 压力包闸门：不合格就重试，重试用尽直接报错
 # ---------------------------------------------------------------------------
 
 
@@ -705,10 +705,12 @@ async def test_alias_pressure_block_is_parsed_and_passes(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_unusable_pressure_degrades_with_warnings_instead_of_raising(monkeypatch):
-    """压力包彻底不可用 → 仍然交出蓝图，缺陷写进 warnings。
+async def test_unusable_pressure_raises_instead_of_degraded_delivery(monkeypatch):
+    """压力包彻底不可用 + 契约有违规 → 重试用尽报错，不降级交付。
 
-    这是用户明确要求的那条：不能让「有了问题就阻塞、无法继续」。
+    「降级交付 arc_01（压力包 0 处 / 契约 5 处）」就是这里：旧 `_degrade`
+    把 5 处未过的契约打包成 warnings 交出去，作者以为规划成功。
+    现在必须抛 `HardValidationFailed`，并把两类缺陷原样放进 details。
     """
     from app.services import arc_blueprint as mod
 
@@ -717,6 +719,59 @@ async def test_unusable_pressure_degrades_with_warnings_instead_of_raising(monke
     for chapter in bp.chapters:
         # 既没有对手也没有代价——这一章真的没牌可打
         chapter.pressure = {"antagonist_intent": "随便拦一下"}
+        # 契约槽位一个没填、钩子也只有抽象威胁——开篇契约必挂
+        chapter.commercial_guardrails = mod.CommercialGuardrails(
+            hook_requirement="危险即将爆发",
+        )
+
+    calls = 0
+
+    async def fake_chat_completion(**kwargs):
+        nonlocal calls
+        calls += 1
+        return mod.GatewayResponse(
+            content="{}",
+            parsed_json=bp,
+            node="onboarding",
+            provider="local",
+            model="local-model",
+            latency_ms=10,
+        )
+
+    monkeypatch.setattr(mod.model_gateway, "chat_completion", fake_chat_completion)
+
+    with pytest.raises(mod.HardValidationFailed) as exc_info:
+        await generate_arc_blueprint_v3(
+            session=AsyncMock(),
+            kernel={},
+            bible=bible,
+            genesis={},
+            contract=contract,
+            architecture={},
+            target_arc_id="arc_01",
+            pressure_canon=_pressure_canon(),
+        )
+
+    assert calls == 3, "重试了 3 次才放弃"
+    message = str(exc_info.value)
+    assert "连续重试仍未通过校验" in message
+    details = exc_info.value.details or {}
+    assert details.get("gate_errors"), "契约缺陷必须写进 details"
+    assert len(details.get("problems") or []) == 3, "三章都没有对手和代价，压力包缺陷要报 3 条"
+
+
+@pytest.mark.asyncio
+async def test_zero_pressure_problems_still_reports_arc_contract_errors(monkeypatch):
+    """压力包 0 处 / 契约 5 处：只要契约没过，就不能交出一份"成功"的蓝图。"""
+    from app.services import arc_blueprint as mod
+
+    bible, contract = _locked_bible_and_contract()
+    bp = _blueprint_with(3)
+    # 压力包完全得体（保留 _blueprint_with 的 canon 对齐），但契约槽位全空
+    for chapter in bp.chapters:
+        chapter.commercial_guardrails = mod.CommercialGuardrails(
+            hook_requirement="危险即将爆发",
+        )
 
     async def fake_chat_completion(**kwargs):
         return mod.GatewayResponse(
@@ -730,22 +785,27 @@ async def test_unusable_pressure_degrades_with_warnings_instead_of_raising(monke
 
     monkeypatch.setattr(mod.model_gateway, "chat_completion", fake_chat_completion)
 
-    result = await generate_arc_blueprint_v3(
-        session=AsyncMock(),
-        kernel={},
-        bible=bible,
-        genesis={},
-        contract=contract,
-        architecture={},
-        target_arc_id="arc_01",
-        pressure_canon=_pressure_canon(),
-    )
+    with pytest.raises(mod.HardValidationFailed) as exc_info:
+        await generate_arc_blueprint_v3(
+            session=AsyncMock(),
+            kernel={},
+            bible=bible,
+            genesis={},
+            contract=contract,
+            architecture={},
+            target_arc_id="arc_01",
+            pressure_canon=_pressure_canon(),
+        )
 
-    assert len(result.chapters) == 3
-    assert result.warnings, "降级必须留痕，不能静默"
-    assert any("压力包" in w for w in result.warnings)
-    # 拿不到对手就别硬塞一个查不到人的 id，交给 Director 自由发挥
-    assert all(ch.pressure is None for ch in result.chapters)
+    details = exc_info.value.details or {}
+    # 这一份夹具的 pressure 是扁平字段，`_blueprint_with` 没把它转成
+    # ChapterPressure 形状，所以压力包也会报 3 条；关键断言是契约那 4 处
+    # 一条不少地出现在 gate_errors 里，而不会被某份 warnings 吞掉。
+    gate_errors = details.get("gate_errors") or []
+    assert len(gate_errors) >= 4
+    assert any("W1" in e for e in gate_errors)
+    assert any("W3" in e for e in gate_errors)
+    assert any("W4" in e for e in gate_errors)
 
 
 def test_schema_example_carries_the_author_chapter_word_target():

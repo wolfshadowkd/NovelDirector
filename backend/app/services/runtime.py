@@ -425,7 +425,7 @@ async def insert_baseline(
     #
     # Genesis 文档本身仍以 projects.genesis 为唯一权威：快照只记引用与指纹，
     # 不再复制整份文档。两份 20 KB 的副本迟早会在某次迁移里静默分叉。
-    snapshot_state: dict[str, Any] | None = None
+    snapshot_state: dict[str, Any] = {}
     try:
         from app.services import bible_store
         from app.services import contract_document as contract_document_service
@@ -455,9 +455,12 @@ async def insert_baseline(
         snapshot_state["chapter_no"] = 0
         snapshot_state["beat_no"] = 0
     except Exception as exc:  # noqa: BLE001
-        # 初始化失败不该让建书失败：Genesis 与旧投影仍然可用，实时状态读模型
-        # 会在缺少 snapshot_state 时回退到 Genesis 确定性初始化。
-        logger.warning("T=0 快照初始化失败，只写 Genesis 投影：%s", exc)
+        # 不写一份缺 snapshot_state 的 T=0 快照：那等于开局状态没冻住，
+        # 第 1 章会退回去读 Genesis 重新算，跟作者确认过的开局不是同一份。
+        # 建书失败比交一本起跑线不对的书便宜。
+        raise HardValidationFailed(
+            f"开局状态（T=0 快照）写入失败：{exc}，请重试"
+        ) from exc
 
     safe_status = status if status in {"confirmed", "reconstructed"} else "confirmed"
     digest = checksum(
@@ -485,9 +488,8 @@ async def insert_baseline(
             "narrative_reducer_version": NARRATIVE_REDUCER_VERSION,
         },
     }
-    if snapshot_state is not None:
-        # T=0 的运行时权威载荷。和章节快照同构，读取器不必再按 kind 分支。
-        body["snapshot_state"] = snapshot_state
+    # T=0 的运行时权威载荷。和章节快照同构，读取器不必再按 kind 分支。
+    body["snapshot_state"] = snapshot_state
     if genesis:
         # Genesis 文档不再复制进快照：唯一权威是 projects.genesis。这里只留
         # 引用与指纹，让「这份快照按哪份 Genesis 生成」可追溯，又不会出现

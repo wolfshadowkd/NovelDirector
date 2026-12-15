@@ -57,6 +57,7 @@ from app.schemas.execution_v3 import (
     PressurePackView,
     PressureSpentView,
     TurnExecutionRecord,
+    TurnUpdateView,
 )
 from app.schemas.runtime_state import RuntimeStateV2
 from app.schemas.pressure import ChapterPressure, PressureCanon, PressureExhausted
@@ -288,12 +289,34 @@ async def _load_chapter_and_blueprint(
     return chapter_dict, fallback_bp
 
 
+async def _has_finalized_chapter_before(
+    session: AsyncSession, project_id: str, chapter_no: int
+) -> bool:
+    """本章之前是否已经有定稿/发布的章。用来区分「起跑章」与「快照丢了」。"""
+    row = await fetch_one(
+        session,
+        """
+        SELECT COUNT(*) AS n FROM chapters
+         WHERE project_id = :pid
+           AND chapter_no < :cur
+           AND status IN ('finalized', 'published')
+        """,
+        pid=project_id,
+        cur=chapter_no,
+    )
+    return int((row or {}).get("n") or 0) > 0
+
+
 async def _restore_previous_chapter_state(
     session: AsyncSession,
     project_id: str,
     chapter_no: int | None,
 ) -> RuntimeStateV2 | None:
-    """从当前分支最近一份可还原快照恢复运行时状态；恢复不了返回 None。
+    """从当前分支最近一份可还原快照恢复运行时状态；起跑章返回 None。
+
+    恢复不了**不再**退回 Genesis：前面已有定稿章却找不到/读不懂快照，说明数据
+    出了问题，拿 Genesis 重来会把前几章的得失悄悄抹掉，交出去的是一条假起跑线。
+    这种情况一律抛错，让作者看到「这一章的状态没接上」并重试/修复。
 
     ## 为什么需要
 
@@ -360,34 +383,37 @@ async def _restore_previous_chapter_state(
             cur=int(chapter_no),
         )
     except Exception as exc:  # noqa: BLE001
-        logger.warning("跨章状态：查询上一份快照失败，回退到 Genesis 初始化：%s", exc)
-        return None
+        raise HardValidationFailed(
+            f"跨章状态：读取上一份状态快照失败：{exc}，请重试"
+        ) from exc
 
     if not row:
-        logger.info(
-            "跨章状态：第 %s 章找不到可还原快照，从 Genesis 初始化", chapter_no
-        )
+        # 只有「这本书还没有定稿章」时，从 Genesis 起跑才是对的（第 1 章 / 新分支）。
+        # 前面已经有定稿章却找不到可还原快照 = 数据缺失：从 Genesis 重来等于把
+        # 前几章攒下的东西（物品、伤、得罪的人）悄悄抹掉，交出去的是一条假起跑线。
+        if await _has_finalized_chapter_before(session, project_id, int(chapter_no)):
+            raise HardValidationFailed(
+                f"第 {chapter_no} 章找不到上一章的状态快照：前面已有定稿章节，"
+                "从 Genesis 重新起跑会抹掉它们的结算结果。请重试，或先修复快照。"
+            )
+        logger.info("跨章状态：第 %s 章之前没有定稿章，从 Genesis 初始化", chapter_no)
         return None
 
     payload = (row.get("snapshot") or {}).get("snapshot_state")
     if not isinstance(payload, dict):
-        # 历史遗留的坏数据会走到这里。宁可重来，也不要拿半个状态起跑。
-        logger.warning(
-            "跨章状态：第 %s 章沿用的快照缺少 snapshot_state（来源章 %s），回退到 Genesis 初始化",
-            chapter_no,
-            row.get("snap_chapter_no"),
+        raise HardValidationFailed(
+            f"第 {chapter_no} 章沿用的状态快照缺少 snapshot_state"
+            f"（来源章 {row.get('snap_chapter_no')}）：快照已损坏。"
+            "不能拿 Genesis 顶替——那样前几章的结果会被抹掉。"
         )
-        return None
 
     try:
         restored = RuntimeStateV2.model_validate(payload)
     except Exception as exc:  # noqa: BLE001
-        # 快照结构版本落后于当前 schema 时会走到这里。回退 + 告警，
-        # 绝不因为一份旧快照让作者打不开这一章。
-        logger.warning(
-            "跨章状态：快照结构与当前 schema 不兼容，回退到 Genesis 初始化：%s", exc
-        )
-        return None
+        raise HardValidationFailed(
+            f"第 {chapter_no} 章的状态快照无法还原：{exc}。"
+            "从 Genesis 重来会抹掉前几章的结果，所以这里不降级。"
+        ) from exc
 
     # 快照里的 chapter_no 是「上一章 / T=0」，本章要改回自己；beat_no 归零重开。
     restored.chapter_no = int(chapter_no)
@@ -449,8 +475,9 @@ async def _load_previous_chapter_tail(
             cur=int(chapter_no),
         )
     except Exception as exc:  # noqa: BLE001
-        logger.warning("跨章衔接：读取上一章正文失败：%s", exc)
-        return ""
+        raise HardValidationFailed(
+            f"跨章衔接：读取上一章正文失败：{exc}，请重试"
+        ) from exc
     return ((row or {}).get("content") or "").strip()[-400:]
 
 
@@ -463,9 +490,9 @@ async def _load_or_init_runtime_state(
 ) -> tuple[RuntimeStateV2, dict[str, Any], dict[str, Any], dict[str, Any] | None]:
     """加载或初始化项目的 RuntimeStateV2。
 
-    优先从当前分支最近一份可还原快照恢复（含 T=0 的 v0 快照）；只有快照缺失、
-    结构不兼容、或旧项目的 v0 还没有 `snapshot_state` 时，才从 Genesis 重新
-    初始化（见 `_restore_previous_chapter_state`）。
+    优先从当前分支最近一份可还原快照恢复（含 T=0 的 v0 快照）；只有**起跑章**
+    （之前没有定稿章）才从 Genesis 初始化。快照读不到/读不懂直接抛错，不用 Genesis
+    顶替（见 `_restore_previous_chapter_state`）。
     """
     project = await fetch_one(
         session,
@@ -499,7 +526,8 @@ async def _load_or_init_runtime_state(
     arch_doc = project.get("narrative_architecture")
 
     # 第 2 章起继承上一章收尾状态；第 1 章优先用 T=0 的 v0 快照。
-    # 都拿不到才回退 Genesis（老项目 / 快照不可用，是保底不是常态）。
+    # 只有起跑章（前面没有定稿章）拿不到快照时才从 Genesis 初始化；其余情况
+    # `_restore_previous_chapter_state` 会抛错，不会悄悄把状态退回 T=0。
     rs = await _restore_previous_chapter_state(session, project_id, chapter_no)
     if rs is None:
         rs = init_runtime_state_v2(
@@ -1421,8 +1449,9 @@ async def generate_chapter_strategy_options(
 ) -> list[dict[str, Any]]:
     """生成 3 组章节策略供作者选定。
 
-    失败不致命：拿不到模型结果就退回默认策略，并把 `strategy_error` 写进上下文。
-    作者点「生成策略」是为了**更好**，不是为了**才能开始写**。
+    策略层默认关闭（`chapter_strategy_enabled=False`），这里直接返回当前派生策略。
+    打开开关时模型失败**照实报错**（`HardValidationFailed`）——以前这里吞掉异常、
+    返回一份默认策略，作者点了「生成策略」以为拿到模型方案，其实是确定性派生。
     """
     cache_key = f"{project_id}:{chapter_id}"
     ctx = _EXECUTION_STATE_CACHE.get(cache_key)
@@ -1465,12 +1494,10 @@ async def generate_chapter_strategy_options(
             user_id=user_id,
         )
     except Exception as exc:  # noqa: BLE001
-        logger.warning("章节策略: 生成失败，保留当前策略：%s", exc)
-        ctx["strategy_error"] = str(exc)
-        return [summarize_strategy(ensure_chapter_strategy(ctx))]
+        logger.warning("章节策略: 生成失败：%s", exc)
+        raise HardValidationFailed(f"章节策略生成失败：{exc}，请重试") from exc
 
     ctx["strategy_options"] = [summarize_strategy(s) for s in strategies]
-    ctx.pop("strategy_error", None)
     return list(ctx["strategy_options"])
 
 
@@ -2228,12 +2255,14 @@ async def execute_turn_select_and_render(
     if isinstance(updated_state, RuntimeStateV2):
         updated_state.editorial_context.last_beat_ending_state = _closing_tail(prose_piece)
 
+    turn_updates = _summarize_turn_updates(deltas, ctx.get("bible"))
     record = TurnExecutionRecord(
         turn_no=current_turn,
         selected_option=selected_opt,
         scene_text=prose_piece,
         word_count=count_words(prose_piece),
         state_deltas=deltas,
+        updates=turn_updates,
         timeline_summary=timeline_summary or draft_deltas.timeline_event_summary,
         beat_result=clip_result(beat_result),
         resolution=resolution,
@@ -2326,6 +2355,92 @@ async def execute_turn_select_and_render(
         await _persist_checkpoint(session, project_id, chapter_id, ctx)
 
     return await get_or_create_execution_context(session, project_id, chapter_id, user_id=user_id)
+
+
+def _summarize_turn_updates(
+    deltas: Any,
+    bible: Any,
+) -> TurnUpdateView:
+    """把这一回合真的变了的实质状态收成一份列表（道具 / 关系 / 情报 / 角色状态）。
+
+    只收「有变化」的项：空好感变化、重复获得的同名道具都不算。
+    角色 ID 一律换成名字，前端不再需要自己拼名字表。
+    """
+    names: dict[str, str] = {}
+    if isinstance(bible, dict):
+        for c in bible.get("characters") or []:
+            if isinstance(c, dict):
+                cid = str(c.get("character_id") or c.get("id") or "")
+                if cid:
+                    names[cid] = str(c.get("name") or cid)
+
+    def _name(cid: str) -> str:
+        return names.get(cid, cid)
+
+    inventory: list[dict[str, Any]] = []
+    for op in getattr(deltas, "inventory_ops", []) or []:
+        action = str(getattr(op, "action", "") or "")
+        item = str(getattr(op, "item_name", "") or "").strip()
+        if not item or action not in ("gain", "lose", "use", "transfer"):
+            continue
+        inventory.append(
+            {
+                "action": action,
+                "item_name": item,
+                "owner": _name(str(getattr(op, "owner_character_id", "") or "")),
+            }
+        )
+
+    relationships: list[dict[str, Any]] = []
+    for rel in getattr(deltas, "relationship_updates", []) or []:
+        ids = [str(x) for x in (getattr(rel, "character_ids", None) or [])]
+        dynamic = str(getattr(rel, "new_dynamic", "") or "").strip()
+        if not ids and not dynamic:
+            continue
+        relationships.append(
+            {
+                "characters": [_name(x) for x in ids],
+                "new_dynamic": dynamic,
+            }
+        )
+
+    knowledge: list[dict[str, Any]] = []
+    for kg in getattr(deltas, "knowledge_gains", []) or []:
+        fact = str(getattr(kg, "fact", "") or "").strip()
+        if not fact:
+            continue
+        knowledge.append(
+            {
+                "character": _name(str(getattr(kg, "character_id", "") or "")),
+                "fact": fact,
+            }
+        )
+
+    characters: list[dict[str, Any]] = []
+    for cu in getattr(deltas, "character_updates", []) or []:
+        cid = str(getattr(cu, "character_id", "") or "")
+        status = str(getattr(cu, "status", "") or "").strip()
+        emo = str(getattr(cu, "emotional_state", "") or "").strip()
+        loc = str(getattr(cu, "location_name", "") or "").strip()
+        physical = str(getattr(cu, "physical_condition", "") or "").strip()
+        if not (status or emo or loc or physical):
+            continue
+        characters.append(
+            {
+                "character": _name(cid),
+                "status": status,
+                "emotional_state": emo,
+                "location_name": loc,
+                "physical_condition": physical,
+            }
+        )
+
+    return TurnUpdateView(
+        inventory=inventory,
+        relationships=relationships,
+        knowledge=knowledge,
+        characters=characters,
+    )
 
 
 def _closing_pressure_text(ctx: dict[str, Any]) -> str:

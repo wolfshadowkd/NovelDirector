@@ -190,21 +190,17 @@ async def _generate_card(
     # Director 也只能把 slug 当成"代价"往正文里抄。
     #
     # canon 已经存在时这一步是纯读（一次 SELECT）；只有真没有才生成一次。
-    # 读失败不能拖垮排章：canon 是"这章更有戏"的加成，不是"这章能不能写"的前提，
-    # 拿不到就当这本书没有 L0 法则，蓝图退回 v3.0 行为。
-    pressure_canon = None
-    try:
-        pressure_canon = await load_or_create_canon(
-            session,
-            project_id=project_id,
-            kernel={},
-            bible=bible_doc or {},
-            contract=contract_doc or {},
-            genre_primary=str(project.get("genre_primary") or ""),
-            user_id=user_id,
-        )
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("next_chapter: L0 压力法则读取失败，本章不带压力包：%s", exc)
+    # 拿不到就报错，不带压力包往下排：没有 L0 名册，蓝图只能凭空发明对手与代价
+    # id，交出去的是一张「没有对手、没有代价」的假局面卡。
+    pressure_canon = await load_or_create_canon(
+        session,
+        project_id=project_id,
+        kernel={},
+        bible=bible_doc or {},
+        contract=contract_doc or {},
+        genre_primary=str(project.get("genre_primary") or ""),
+        user_id=user_id,
+    )
 
     try:
         blueprint = await generate_arc_blueprint_v3(

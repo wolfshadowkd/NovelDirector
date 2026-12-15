@@ -785,7 +785,6 @@ async def generate_arc_blueprint_v3(
     max_attempts = 3
     extra = ""
     #: 最后一次「结构完整但有缺陷」的蓝图。重试用尽后要把它交出去，不能扔。
-    last_blueprint: ArcBlueprintV3 | None = None
     last_problems: list[str] = []
     last_gate_errors: list[str] = []
     for attempt in range(max_attempts):
@@ -872,8 +871,7 @@ async def generate_arc_blueprint_v3(
         if not problems and not gate_errors:
             return bp_obj
 
-        # 记住这份「结构完整、但有缺陷」的蓝图：重试用尽后交出去，而不是扔掉。
-        last_blueprint = bp_obj
+        # 记住缺陷清单：重试用尽后把问题原样报给作者，不带着缺陷交付。
         if problems:
             last_problems = problems
         if gate_errors:
@@ -894,10 +892,21 @@ async def generate_arc_blueprint_v3(
             target_arc_id, bible, chapter_word_target=chapter_word_target
         )
 
-    if last_blueprint is not None:
-        # 走到这里说明：蓝图结构完整、章数够，只是压力包/开篇契约有瑕疵。
-        # 原来这里 raise → 422，把作者等了 9 分钟的成果连同错误一起扔掉。
-        return _degrade(last_blueprint, last_problems, last_gate_errors)
+    if last_problems or last_gate_errors:
+        parts: list[str] = []
+        if last_problems:
+            parts.append(
+                f"压力包 {len(last_problems)} 处不达标：" + "；".join(last_problems[:4])
+            )
+        if last_gate_errors:
+            parts.append(
+                f"开篇三章契约 {len(last_gate_errors)} 处未通过："
+                + "；".join(last_gate_errors[:4])
+            )
+        raise HardValidationFailed(
+            "分章蓝图连续重试仍未通过校验（" + " / ".join(parts) + "），请点击重新生成",
+            details={"problems": last_problems, "gate_errors": last_gate_errors},
+        )
 
     raise HardValidationFailed("分章蓝图: 模型未返回有效剧情蓝图结构，请点击重试")
 
@@ -1015,44 +1024,6 @@ def _retry_note(problems: list[str], gate_errors: list[str]) -> str:
     )
 
 
-def _degrade(
-    bp: ArcBlueprintV3,
-    problems: list[str],
-    gate_errors: list[str],
-) -> ArcBlueprintV3:
-    """带着已知缺陷交付，并把缺陷写进 `warnings`。
-
-    2026-11-25 的判断：压力包和开篇契约是**质量加成**，不是「这章能不能写」的
-    前提。它们不合格时，交一份带警告的蓝图，比让作者对着 422 反复重跑有用得多
-    ——尤其是当缺陷来自解析器而不是模型时，重跑永远得到同一份东西。
-
-    唯一仍然 fail-closed 的是「章数不足」和「输出不是合法 JSON」，那两种情况下
-    交出去的东西是假的。
-    """
-    warnings: list[str] = []
-    if problems:
-        warnings.append(
-            f"压力包有 {len(problems)} 处不达标，已按现有数据降级交付："
-            "导演台仍可开写，但这一章可打的牌比预期少。"
-        )
-        warnings.extend(f"- {p}" for p in problems[:8])
-        if len(problems) > 8:
-            warnings.append(f"- （其余 {len(problems) - 8} 处略）")
-    if gate_errors:
-        warnings.append(f"开篇三章契约有 {len(gate_errors)} 处未通过，已放行交付：")
-        warnings.extend(f"- {e}" for e in gate_errors[:8])
-    # 保留调用方已经挂上的警告（幽灵角色剔除等）：降级说明是**追加**，
-    # 不是替换——把"剔了谁"覆盖掉，作者就永远不知道为什么本章少了一个人。
-    bp.warnings = list(bp.warnings) + warnings
-    logger.warning(
-        "arc_blueprint: 降级交付 %s（压力包 %s 处 / 契约 %s 处）",
-        bp.target_arc_id,
-        len(problems),
-        len(gate_errors),
-    )
-    return bp
-
-
 def _parse_blueprint(response: GatewayResponse | None) -> ArcBlueprintV3 | None:
     if response is None or not response.parsed_json:
         return None
@@ -1084,15 +1055,13 @@ def _attach_chapter_pressure(
 ) -> tuple[ArcBlueprintV3, list[str]]:
     """把模型给的 `pressure` 块收敛成 ChapterPressure 并逐章校验。
 
-    返回 `(蓝图, 缺陷清单)`。**缺陷清单不再是阻断条件**，而是重试提示 + 交付警告：
+    返回 `(蓝图, 缺陷清单)`。缺陷清单**是**重试条件：调用方把清单喂回模型,
+    重试用尽仍不合格就抛 `HardValidationFailed`，把缺陷原样报给作者。
 
-    - 有缺陷时先喂回模型重写一次（提示词层面能修的都修得掉）；
-    - 重试用尽仍然有缺陷，就带着这份压力包交付，把缺陷写进 `bp.warnings`。
-
-    原来的做法是 fail-closed 直接 422（2026-11-25 实测：模型把代价写成
-    `available_cost_ids`，解析出 0 条，连报三次不合格，作者等 9 分钟只拿到
-    「请点击重新生成」，而重跑还是同一份输出）。压力包是「这章更有戏」的加成，
-    不是「这章能不能写」的前提——它不该有拦住建书的权力。
+    2026-11-25 那次的根因是解析器不认模型的别名写法（`available_cost_ids` /
+    `escalation` / 扁平小时数），修的是 `parse_chapter_pressure` 的别名兼容，
+    而不是把校验关掉——现在别名照样能过（见 `test_alias_pressure_block_is_parsed_and_passes`）。
+    「降级交付」曾经把一份契约 5 处未过的蓝图当正常产物交出去，作者以为规划成功。
     """
     problems: list[str] = []
     for chapter in bp.chapters:

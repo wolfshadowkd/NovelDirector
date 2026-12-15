@@ -314,8 +314,8 @@ async def test_unusable_batch_is_retried_once_with_a_smaller_ask(
     assert len(prompts) == 2, prompts
     assert "请构思 1 个剧情选项" in prompts[1]
     assert "键值平铺串" in prompts[1]
-    assert body["degraded"] is False
-    assert body["degrade_reason"] is None
+    # 成功的一轮没有「降级」这种状态：要么是模型给的选项，要么报错。
+    assert "degraded" not in body and "degrade_reason" not in body
     assert [option["title"] for option in body["options"]] == ["重试后拿到的方案"]
 
 
@@ -336,5 +336,7 @@ async def test_two_unusable_batches_say_the_model_wrote_garbage(
     assert response.status_code == 422, response.text
     body = response.json()
     assert "options" not in body
-    assert "llm_unusable_options" in body["error"]["message"]
+    # 报错文案说人话（不是 slug）：作者要能直接看懂这次是「写崩了」
+    assert "写崩了" in body["error"]["message"]
+    assert "llm_unusable_options" not in body["error"]["message"]
 

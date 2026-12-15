@@ -179,28 +179,32 @@ async def test_l0_canon_is_forwarded_into_the_blueprint_prompt(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_canon_read_failure_does_not_block_chapter_planning(monkeypatch):
-    """canon 是加成不是前提：读不出来也要照常排章，只是这一章没有压力包。"""
+async def test_canon_read_failure_blocks_chapter_planning(monkeypatch):
+    """压力法则是 L1 对抗层的正典：读不出来就报错，不能排一张「没有对手」的假卡。
+
+    真实模型拿不出合格 canon 时 `generate_pressure_canon` 已经抛错（见
+    `story_pressure`）；这里如果再把异常吞掉，蓝图就会在没有 L0 名册的情况下
+    凭空发明对手与代价 id，作者拿到的是看上去排好了、其实没有对抗层的局面卡。
+    """
     _patch(monkeypatch, counts=(1, 1), project=_PROJECT)
     monkeypatch.setattr(
         "app.services.chapter_execution._load_or_init_runtime_state",
         AsyncMock(return_value=(None, {}, {}, None)),
     )
     monkeypatch.setattr(
+        "app.services.chapter_plan._ensure_bible_expanded",
+        AsyncMock(return_value={"waves": [], "error": "", "module_status": {}, "problems": []}),
+    )
+    monkeypatch.setattr(
         "app.services.story_pressure.load_or_create_canon",
         AsyncMock(side_effect=RuntimeError("db down")),
     )
-    seen: dict = {}
+    called = AsyncMock()
+    monkeypatch.setattr("app.services.arc_blueprint.generate_arc_blueprint_v3", called)
 
-    async def fake_generate(**kwargs):
-        seen.update(kwargs)
-        raise RuntimeError("stop here")
-
-    monkeypatch.setattr("app.services.arc_blueprint.generate_arc_blueprint_v3", fake_generate)
-
-    await next_chapter.ensure_next_chapter(AsyncMock(), "p1")
-
-    assert seen.get("pressure_canon") is None
+    with pytest.raises(RuntimeError):
+        await next_chapter.ensure_next_chapter(AsyncMock(), "p1")
+    called.assert_not_called()
 
 
 # --------------------------------------------------------------------------- #
