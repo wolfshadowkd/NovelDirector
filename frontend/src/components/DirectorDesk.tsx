@@ -814,8 +814,8 @@ function ChapterSituationCard({ execCtx }: { execCtx: ChapterExecutionContextVie
               style={{ color: execCtx.exit_state.can_close ? "var(--good)" : "var(--muted)" }}
               title={execCtx.exit_state.hook_reasons.join("；")}
             >
-              📐 {execCtx.exit_state.current_chars} / {execCtx.exit_state.word_window.min}~
-              {execCtx.exit_state.word_window.max} 字 ·{" "}
+              📐 已写 {execCtx.exit_state.beats_total ?? 0} / {execCtx.exit_state.beats_needed ?? 0} 拍
+              · {" "}
               {execCtx.exit_state.can_close ? "可以把这一章收在这里" : execCtx.exit_state.reason}
             </div>
           )}
@@ -1107,7 +1107,6 @@ export function DirectorDesk({
   /** 最近一次 409 的针对性提示，比笼统的 errorText 更有用 */
   const [execHint, setExecHint] = useState<string | null>(null);
   const [streamStage, setStreamStage] = useState<string | null>(null);
-  const [renderMode, setRenderMode] = useState<"polish" | "verbatim_light">("polish");
   /** 跨章结算失败的原因，就地显示在按钮上方。
    *  报告区在页面底部，顶部那条 notice 常常在视野外——作者点了「确认定稿并跨章」
    *  看到的就是"没反应"，实际是错误提示在屏幕另一头。 */
@@ -1344,13 +1343,11 @@ export function DirectorDesk({
     }
   }
 
-  async function handleRenderChapterFromScenes(mode: "polish" | "verbatim_light") {
-    setExecBusy(`render-chapter-${mode}`);
+  async function handleRenderChapterFromScenes() {
+    setExecBusy("render-chapter");
     setExecHint(null);
     try {
-      const started = await api.renderFromScenes(projectId, chapter.id, {
-        render_mode: mode,
-      });
+      const started = await api.renderFromScenes(projectId, chapter.id, {});
       const jobId = started.render_job_id;
       for (let i = 0; i < 90; i++) {
         await new Promise((r) => setTimeout(r, 1500));
@@ -1359,9 +1356,7 @@ export function DirectorDesk({
           await loadExecutionContext({ silent: true });
           onChanged();
           setLocalNotice(
-            mode === "verbatim_light"
-              ? "🎭 已按「原味实录模式」完成整章轻量衔接成稿，可前往「正文与校审」查看或直接触发质检。"
-              : "✨ 已按「小说精修模式」完成整章统筹精修成稿，可前往「正文与校审」查看或直接触发质检。"
+            "✨ 已按结算 beat 完成整章成稿，可前往「正文与校审」查看或直接触发质检。"
           );
           return;
         }
@@ -1892,14 +1887,14 @@ export function DirectorDesk({
                 <li key={item.id} className="overdue">
                   <Badge tone="bad">逾期</Badge>
                   <span>{item.content}</span>
-                  <em>窗口止于第 {item.reveal_window_end} 章</em>
+                  <em>到期提醒：逾期未回收</em>
                 </li>
               ))}
               {alerts.soon.map((item) => (
                 <li key={item.id} className="soon">
                   <Badge tone="warn">临近</Badge>
                   <span>{item.content}</span>
-                  <em>窗口止于第 {item.reveal_window_end} 章</em>
+                  <em>到期提醒：临近该回收</em>
                 </li>
               ))}
             </ul>
@@ -1916,7 +1911,7 @@ export function DirectorDesk({
                   <div style={{ display: "flex", alignItems: "center", gap: 6, width: "100%" }}>
                     <Badge tone="accent">{arc.name}</Badge>
                     <span className="muted small" style={{ marginLeft: "auto" }}>
-                      {arc.target_chapters?.length ? `第 ${arc.target_chapters.join(",")} 章` : ""}
+                      {arc.target_chapters?.length ? `预计跨 ${arc.target_chapters.length} 节` : ""}
                     </span>
                   </div>
                   <span style={{ fontSize: 13 }}>{arc.core_promise}</span>
@@ -1949,7 +1944,7 @@ export function DirectorDesk({
       {/* ------------------------------------------------ 中栏：推进 */}
       <div className="desk-col desk-center">
         <Card
-          title={`第 ${chapter.chapter_no} 章 · ${chapter.title}`}
+          title={chapter.title || "本章"}
           subtitle="推进过程以对话时间线呈现，汇聚回合试演、Delta 状态事实与选择留痕。"
           actions={
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
@@ -2170,15 +2165,14 @@ export function DirectorDesk({
                       )}
                     </div>
                     <div style={{ display: "flex", gap: "12px", fontSize: "13px" }}>
-                      <span className="muted">本回合预算: <b>~{execCtx.turn_budget} 字</b></span>
-                      {/* 双口径：target_word_count 是平台口径（含标点），所以进度按平台口径算；
-                          读者感知的汉字数单独标出，免得作者按汉字数算进度永远"差一截"。 */}
+                      {/* 互动片段（150~250 字）是参考稿，不是正文，不再计入"已写"字数；
+                          字数进度只在整章成稿后（prose_rendered=true）才有意义。 */}
                       <span className="muted">
                         {execCtx.prose_rendered === false ? (
                           <>
-                            已规划: <b>{execCtx.scene_summaries?.length ?? 0} 个场景</b>
+                            已规划: <b>{execCtx.scene_summaries?.length ?? 0} 个回合</b>
                             <span style={{ color: "var(--muted)" }}>
-                              （摘要 {execCtx.current_chars} 字，正文待整章渲染）
+                              （互动片段仅作参考，正文待整章成稿）
                             </span>
                           </>
                         ) : (
@@ -2464,7 +2458,7 @@ export function DirectorDesk({
                                   color: "#d2a8ff",
                                 }}
                               >
-                                💬 关系变化：{rel.new_dynamic || `${rel.character_ids.join("⇄")} (好感${rel.affinity_delta >= 0 ? "+" : ""}${rel.affinity_delta})`}
+                                💬 关系变化：{rel.new_dynamic || `${rel.character_ids.map(nameOfCharacter).join(" ⇄ ")} 关系有变`}
                               </span>
                             ))}
                             {charUpdates
@@ -2481,7 +2475,7 @@ export function DirectorDesk({
                                     color: "#79c0ff",
                                   }}
                                 >
-                                  🎭 {cu.character_id}：{cu.emotional_state || cu.status}
+                                  🎭 {nameOfCharacter(cu.character_id)}：{cu.emotional_state || cu.status}
                                 </span>
                               ))}
                             {knowGains.map((kg, i) => (
@@ -2536,25 +2530,16 @@ export function DirectorDesk({
                     >
                       <div style={{ fontSize: "12px", color: "var(--muted)", lineHeight: 1.5 }}>
                         <b style={{ color: "var(--text)", fontSize: "13px" }}>🎬 整章成稿渲染</b>
-                        <div>交互推演完成后，可按全局视角一次统稿出章（跨回合去重 + 打磨章末钩子）。</div>
+                        <div>交互推演完成后，按结算 beat 一次写出整章正文（跨回合去重 + 打磨章末钩子）。</div>
                       </div>
                       <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
-                        <select
-                          value={renderMode}
-                          onChange={(e) => setRenderMode(e.target.value as "polish" | "verbatim_light")}
-                          disabled={!!execBusy}
-                          style={{ fontSize: "12px", padding: "5px 8px", borderRadius: "6px" }}
-                        >
-                          <option value="polish">✨ 小说精修模式（2500~2800字）</option>
-                          <option value="verbatim_light">🎭 原味实录模式（保留轻演绎）</option>
-                        </select>
                         <button
                           type="button"
                           className="primary small"
-                          onClick={() => handleRenderChapterFromScenes(renderMode)}
+                          onClick={() => handleRenderChapterFromScenes()}
                           disabled={!!execBusy}
                         >
-                          {execBusy?.startsWith("render-chapter-") ? (
+                          {execBusy?.startsWith("render-chapter") ? (
                             <Spinner label="整章渲染中…" />
                           ) : (
                             "📜 生成本章正文"

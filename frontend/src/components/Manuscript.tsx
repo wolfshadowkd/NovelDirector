@@ -41,7 +41,6 @@ const HARD_CHECK_LABEL: Record<string, string> = {
   has_beat_map: "拍子映射完整",
   state_version_matches: "状态版本一致",
   chapter_length: "章节字数在目标区间（±10%）",
-  model_degraded: "模型未降级",
 };
 
 /**
@@ -346,13 +345,10 @@ export function Manuscript({
       return;
     }
     const target = await showRenderedVersion(job.chapter_version_id);
-    const degraded = job.degraded
-      ? `注意：有 ${job.degraded_beats.length} 拍走了本地降级文案，定稿前必须重新渲染。`
-      : "";
     if (mode === "rerender") {
-      setNotice(`已生成第 ${target?.version ?? "新"} 版正文，旧版本保留为历史。${degraded}`);
+      setNotice(`已生成第 ${target?.version ?? "新"} 版正文，旧版本保留为历史。`);
     } else {
-      setNotice(`已渲染 ${job.word_count ?? target?.word_count ?? 0} 字。${degraded}`);
+      setNotice(`已渲染 ${job.word_count ?? target?.word_count ?? 0} 字。`);
     }
     onChanged();
   }
@@ -824,9 +820,6 @@ export function Manuscript({
               {renderJob.status === "succeeded" && (
                 <p className="muted small render-job-note">
                   已生成 {renderJob.word_count?.toLocaleString() ?? "—"} 字
-                  {renderJob.degraded
-                    ? ` · ${renderJob.degraded_beats?.length ?? 0} 拍走了本地降级文案，定稿前需重渲染`
-                    : ""}
                   {renderJob.finished_at ? ` · ${formatTime(renderJob.finished_at)}` : ""}
                 </p>
               )}
@@ -1533,13 +1526,10 @@ export function Manuscript({
               </div>
 
               {/* 把「被什么卡住」写出来。只说「存在违背」时，作者只能去翻长报告，
-                  而最常见的两种卡点（字数额度、模型故障降级）其实一句话就能点明。 */}
+                  而最常见的卡点（字数额度）其实一句话就能点明。 */}
               {(() => {
                 const checks = (latestReview.report.hard_checks ?? {}) as Record<string, any>;
                 const notes: string[] = [];
-                if (checks.model_degraded) {
-                  notes.push("本次审稿模型调用失败，用的是兜底分数——判定不可信，请重新校审");
-                }
                 const lengthCheck = checks.chapter_length;
                 if (lengthCheck && lengthCheck.in_range === false) {
                   notes.push(
