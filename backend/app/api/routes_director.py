@@ -554,10 +554,9 @@ class RenderFromScenesRequest(BaseModel):
     """V3 章节的整章成稿：可选覆盖目标字数，不传就用本章字数规划。"""
 
     target_word_count: int | None = None
-    # 两种成稿口味：`polish` 按字数配额扩写润色；`verbatim_light` 保留轻演绎
-    # 原文、只做衔接与去重。限定字面量，拼错的模式名返回 422，而不是静默
-    # 退化成 `polish` 让作者以为切了档。
-    render_mode: Literal["polish", "verbatim_light"] = "polish"
+    # 成稿只有一条路：按结算 beat 渲染。字段保留只为兼容旧前端请求体，
+    # 传什么都不改变行为——互动片段是参考稿，不再有"拼接片段当正文"的模式。
+    render_mode: str = "polish"
 
 
 @router.post("/chapters/{chapter_id}/execution/render-from-scenes")

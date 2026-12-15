@@ -21,9 +21,11 @@ from app.core.errors import (
     Conflict,
     ConflictGateFailed,
     GateNotPassed,
+    HardValidationFailed,
     IdempotencyMismatch,
     NotFound,
 )
+from app.core.model_config import model_config_manager
 from app.db.session import fetch_one
 from app.schemas.arc_blueprint import (
     ChapterBlueprint,
@@ -37,6 +39,7 @@ from app.schemas.chapter_strategy import (
     ChapterStrategy,
     ConvergenceState,
     anchor_states,
+    beats_needed_for,
     clock_guard_ids,
     evaluate_exit,
     hook_ready,
@@ -201,6 +204,12 @@ async def _load_chapter_and_blueprint(
                 user_id=user_id,
             )
         except Exception as exc:  # noqa: BLE001
+            # 不退回通用骨架：一份「探查线索 → 遭遇周旋 → 底牌突围」的兜底蓝图
+            # 会让这一章看上去已经排好，实际用的是和别的书一样的骨架。
+            if model_config_manager.get_config().provider != "fake":
+                raise HardValidationFailed(
+                    f"第 {ch_no} 章的局面卡没有排出来：{exc}，请重试"
+                ) from exc
             logger.warning("blueprint: 第 %s 章补排局面卡失败，退回兜底蓝图：%s", ch_no, exc)
             card = None
 
@@ -247,9 +256,21 @@ async def _load_chapter_and_blueprint(
                 pressure=ch.get("pressure"),
             )
         except Exception as exc:
+            # 解析失败说明快照里的局面卡坏了。拿一份标准蓝图顶上等于换掉作者
+            # 已经确认过的局面，必须报错让他重排。
+            if model_config_manager.get_config().provider != "fake":
+                raise HardValidationFailed(
+                    f"第 {ch_no} 章的局面卡解析失败：{exc}，请重排本章局面卡"
+                ) from exc
             logger.warning("解析计划中的 ChapterBlueprint 失败: %s，使用标准蓝图", exc)
 
-    # 兜底蓝图
+    # 走到这里只剩 fake provider：真实模型没给出局面卡就报错，不拿通用骨架顶上。
+    if model_config_manager.get_config().provider != "fake":
+        raise HardValidationFailed(
+            f"第 {ch_no} 章没有可用的局面卡（plan_snapshot 缺这一章，补充也失败），请重排本章"
+        )
+
+    # fake provider 的确定性蓝图
     fallback_bp = ChapterBlueprint(
         chapter_no=ch_no,
         working_title=chapter_dict.get("title") or f"第{ch_no}章",
@@ -829,8 +850,14 @@ async def get_or_create_execution_context(
         current_turn=ctx["current_turn"],
         estimated_turns=ctx["estimated_turns"],
         target_word_count=ctx["target_word_count"],
-        current_chars=ctx["current_chars"],
-        current_hanzi=ctx.get("current_hanzi", count_hanzi(ctx.get("full_prose"))),
+        # 还没成稿时 `full_prose` 里装的是第二人称互动片段（参考稿），不算正文
+        # 字数：已生成字数只在整章成稿后（prose_rendered=True）才报告。
+        current_chars=int(ctx["current_chars"]) if ctx.get("prose_rendered", True) else 0,
+        current_hanzi=(
+            ctx.get("current_hanzi", count_hanzi(ctx.get("full_prose")))
+            if ctx.get("prose_rendered", True)
+            else 0
+        ),
         turn_budget=turn_budget,
         pending_waypoints=ctx["pending_waypoints"],
         completed_waypoints=ctx["completed_waypoints"],
@@ -1172,6 +1199,47 @@ def _strategy_of(ctx: dict[str, Any]) -> ChapterStrategy | None:
         return None
 
 
+def _closing_tail(text: str, *, sentences: int = 2) -> str:
+    """取一段文本的收尾（末 `sentences` 句），用于接缝提示词。
+
+    选项必须接住上一拍结尾的提问 / 动作，靠的就是这末两句。整段贴进去
+    会把提示词挤满，只留收尾最合适。
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return ""
+    import re as _re
+
+    parts = [s.strip() for s in _re.split(r"[。！？\n]+", raw) if s.strip()]
+    if len(parts) <= sentences:
+        return raw
+    return "。".join(parts[-sentences:]) + "。"
+
+
+def _previous_turn_tail(ctx: dict[str, Any]) -> str:
+    """上一拍在互动层收在哪里（末两句）。首拍没有上一拍时返回空串。"""
+    history = ctx.get("turn_history") or []
+    if not history:
+        return ""
+    last = history[-1]
+    if not isinstance(last, dict):
+        return ""
+    return _closing_tail(str(last.get("scene_text") or ""))
+
+
+def _beats_total(ctx: dict[str, Any]) -> int:
+    """本章已产出的 beat 总数（结构层）。
+
+    互动片段 `summary` 的 150~250 字只是参考稿，不计入。收尾判据看这个数：
+    按 `CHARS_PER_BEAT` 折算后够不够写成一章。
+    """
+    total = 0
+    for scene in ctx.get("scene_summaries") or []:
+        if isinstance(scene, dict):
+            total += len(scene.get("beats") or [])
+    return total
+
+
 def _used_scenes(ctx: dict[str, Any]) -> int:
     """已经演完的场景数。
 
@@ -1260,6 +1328,8 @@ def _exit_state_for_ctx(ctx: dict[str, Any]) -> ChapterExitState:
         scene_budget=int(strategy.scene_budget),
         word_window=window,
         hook=(ready, reasons),
+        beats_total=_beats_total(ctx),
+        beats_needed=beats_needed_for(window),
     )
 
 
@@ -1550,6 +1620,10 @@ async def _pressure_canon_for(
             user_id=user_id,
         )
     except Exception as exc:  # noqa: BLE001
+        # 压力法则拿不到就等于这一回合没有对手、没有倒计时、没有代价：
+        # 不静默关掉对抗层，让作者看到失败并重试。fake provider 才允许继续。
+        if model_config_manager.get_config().provider != "fake":
+            raise
         logger.warning("pressure_canon: 获取失败，本回合无压力法则：%s", exc)
     ctx["_pressure_canon"] = canon
     return canon
@@ -1611,6 +1685,12 @@ async def _chapter_pressure_for(
             previous=ctx.get("_chapter_pressure_state"),
         )
     except Exception as exc:  # noqa: BLE001
+        # 压力包是 L1 对抗层的数据源：解析失败就明说，别让这一章悄悄变成
+        # 「没有对手、没有代价」的空打。fake provider 才允许无压力包继续跑。
+        if model_config_manager.get_config().provider != "fake":
+            raise HardValidationFailed(
+                f"第 {ctx.get('chapter_no')} 章的压力包解析失败：{exc}，请重排本章压力包"
+            ) from exc
         logger.warning("pressure: 本章压力包解析失败，降级为无压力包：%s", exc)
         ctx["_chapter_pressure"] = None
         return None
@@ -1831,6 +1911,7 @@ async def generate_director_turn_options(
             rhythm_block=_rhythm_block_for(ctx),
             convergence=convergence,
             sandbox=ctx.get("sandbox"),
+            previous_tail=_previous_turn_tail(ctx),
         )
 
         options = options_out.options
@@ -1977,9 +2058,9 @@ async def execute_turn_select_and_render(
     draft_deltas = resolution.draft_deltas
     # 账本的「做了什么」用作者选中的意图，结果与代价来自结算——三者不能混着写，
     # 否则下一回合的判重会把"意图"和"结果"当同一句话比。
+    last_beat_action = resolution.scene_beats[-1].action if resolution.scene_beats else ""
     draft_beat.result = clip_result(
-        str(draft_deltas.timeline_event_summary or "")
-        or (resolution.scene_beats[-1] if resolution.scene_beats else "")
+        str(draft_deltas.timeline_event_summary or "") or last_beat_action
     )
     if draft_deltas.cost_paid and draft_deltas.cost_paid.summary:
         draft_beat.cost = draft_deltas.cost_paid.summary
@@ -2035,7 +2116,7 @@ async def execute_turn_select_and_render(
         settlement = sandbox_engine.evaluate_persisted_turn(
             stage,
             updated_state.model_dump(mode="json") if hasattr(updated_state, "model_dump") else updated_state,
-            "；".join(resolution.scene_beats) or str(selected_opt.action_intent or ""),
+            "；".join(b.action for b in resolution.scene_beats) or str(selected_opt.action_intent or ""),
             selected_opt.scene_location or "",
         )
         extra_events = [
@@ -2102,10 +2183,15 @@ async def execute_turn_select_and_render(
         prose_piece = scene_summary.summary.strip()
         ctx.setdefault("scene_summaries", []).append(scene_summary.model_dump(mode="json"))
         ctx["prose_rendered"] = False
-        timeline_summary = scene_summary.summary
-        # 账本要的是"结果"，不是整段摘要：`summary` 300+ 字，塞进账本会把判重行
-        # 和 Narrator 的提示词一起撑爆。摘要里有 `end_state`（这一场结束时人和物
-        # 停在哪），它才是"结果"；没有就退到最后一拍的动作。
+        # `timeline_summary` 是 Canon 事实记录，必须用**结算**的客观一句话；
+        # 互动片段是第二人称的表演参考稿，不是事实记录。
+        timeline_summary = (
+            str(draft_deltas.timeline_event_summary or "").strip()
+            or (scene_summary.end_state or "").strip()
+            or scene_summary.summary
+        )
+        # 账本要的是"结果"，不是整段片段：`end_state`（这一场结束时人和物停在哪）
+        # 才是结果；没有就退到最后一拍的动作。
         beat_result = (scene_summary.end_state or "").strip() or (
             scene_summary.beats[-1].action if scene_summary.beats else ""
         )
@@ -2140,10 +2226,7 @@ async def execute_turn_select_and_render(
     ctx["current_chars"] = len(ctx["full_prose"])
 
     if isinstance(updated_state, RuntimeStateV2):
-        import re
-        tail_sents = [s.strip() for s in re.split(r"[。！？\n]", prose_piece) if s.strip()]
-        last_anchor = " ".join(tail_sents[-2:]) if len(tail_sents) >= 2 else (tail_sents[-1] if tail_sents else prose_piece[-80:])
-        updated_state.editorial_context.last_beat_ending_state = last_anchor
+        updated_state.editorial_context.last_beat_ending_state = _closing_tail(prose_piece)
 
     record = TurnExecutionRecord(
         turn_no=current_turn,

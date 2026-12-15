@@ -1,15 +1,15 @@
-"""摘要先行（Narrator v3.1）的验收测试。
+"""互动片段 + 整章按 beat 渲染（Narrator v3.2）的验收测试。
 
-改造动机（2026-11-25/26 的日志）：
-- 逐回合渲染 600~1000 字，一次 500 秒跑完才发现闸门不过，整章重来；
-- 正文太长，每次调用只看得到部分上文，于是「Turn2 捡了手表、Turn3 又捡一次」。
+两层职责：
+- 结算产出结构化 beat（唯一事实来源）；
+- 互动层只把 beat 演成 150~250 字第二人称短片段，**不许改写 / 新增 beat**；
+- 成稿按 beat 一次渲染，**不读互动片段**（避免「你」与片段细节漏进成稿）。
 
-新链路：逐回合只出 300~500 字摘要 + 3~6 个 beat，正文在整章末尾**一次**渲染。
 这里锁四件事：
-1. 摘要能解析成 beats，解析失败要兜底而不是抛异常；
-2. 整章渲染只调用**一次**模型，按 beat 顺序拼接；
-3. 每个 beat 的字数配额按叙事权重分配，合计等于整章目标字数；
-4. 渲染不出正文时 fail-closed，绝不把摘要当正文交出去。
+1. 片段节点只认模型给的 summary，beats 原样抄自结算，模型吐出的 beats 被丢弃；
+2. 片段两次都拿不到 → 抛错，不拿"必须产生的结果"糊弄作者；
+3. 整章渲染按 beat 顺序拼接，缺拍 / 非 JSON 重试后仍失败就返回空（fail-closed）；
+4. 每个 beat 的字数配额按叙事权重分配，合计等于整章目标字数。
 """
 
 from __future__ import annotations
@@ -72,15 +72,27 @@ def test_beat_budgets_scale_down_when_many_beats():
     assert max(row["budget"] for row in plan) < 600
 
 
-@pytest.mark.asyncio
-async def test_summarize_turn_parses_beats():
-    payload = {
-        "summary": "陈屿清点罐头时应急灯转红，苏晚在隔壁笑了一声。",
-        "beats": [
-            {"action": "陈屿翻罐头", "dialogue": "", "prop": "罐头", "weight": 1},
-            {"action": "灯转红", "dialogue": "四十分钟。", "prop": "应急灯", "weight": 2},
+def _resolution() -> dict:
+    return {
+        "outcome": "partial_success",
+        "scene_beats": [
+            {"action": "陈屿翻罐头", "dialogue": "", "subtext": "", "prop": "罐头", "weight": 1},
+            {"action": "灯转红", "dialogue": "“四十分钟。”", "subtext": "", "prop": "应急灯", "weight": 2},
         ],
         "end_state": "两人在走廊，剩 40 分钟",
+        "draft_deltas": {"timeline_event_summary": "应急灯转红，剩 40 分钟"},
+    }
+
+
+@pytest.mark.asyncio
+async def test_summarize_turn_copies_beats_from_resolution_and_drops_model_beats():
+    """片段节点只演 summary：beats / end_state 原样抄结算，模型另给的 beats 丢弃。"""
+    payload = {
+        "summary": "你捏开罐头皮，指甲缝里全是灰。应急灯忽然转红，苏晚在隔壁笑了一声：“还有四十分钟呢。”",
+        "beats": [
+            {"action": "模型自己编的拍", "dialogue": "", "prop": "", "weight": 3},
+        ],
+        "end_state": "模型自己写的结束处境",
     }
     with patch(
         "app.services.narrator_v3.model_gateway.chat_completion", AsyncMock(return_value=_resp(payload))
@@ -90,36 +102,58 @@ async def test_summarize_turn_parses_beats():
             chapter_no=1,
             current_turn=1,
             estimated_turns=3,
-            selected_option={"dramatic_intent": {"dramatic_goal": "清点物资"}},
+            selected_option={"action_intent": "清点物资", "scene_location": "走廊"},
+            resolution=_resolution(),
             runtime_state={},
             previous_scenes=[],
         )
     assert isinstance(out, TurnSceneSummary)
-    assert len(out.beats) == 2
-    assert out.beats[1].weight == 2
-    assert "40 分钟" in out.end_state
+    assert "你捏开罐头皮" in out.summary
+    assert [b.action for b in out.beats] == ["陈屿翻罐头", "灯转红"]
+    assert out.beats[1].dialogue == "“四十分钟。”"
+    assert out.end_state == "两人在走廊，剩 40 分钟"
 
 
 @pytest.mark.asyncio
-async def test_summarize_turn_falls_back_instead_of_raising():
-    """模型返回空 → 用方案的"必须产生的结果"兜底，绝不返回空摘要。"""
-    option = {
-        "dramatic_intent": {"dramatic_goal": "清点物资"},
-        "state_deltas": {"timeline_event_summary": "应急灯亮起 40 分钟倒计时"},
-    }
-    with patch(
-        "app.services.narrator_v3.model_gateway.chat_completion", AsyncMock(return_value=_resp(None))
-    ):
-        out = await summarize_turn_scene_v3(
+async def test_summarize_turn_raises_when_model_returns_no_summary():
+    """两次都拿不到片段 → 抛错，不拿"必须产生的结果"编一段像摘要的东西。"""
+    from app.core.errors import HardValidationFailed
+
+    gateway = AsyncMock(return_value=_resp({"summary": ""}))
+    with patch("app.services.narrator_v3.model_gateway.chat_completion", gateway):
+        with pytest.raises(HardValidationFailed):
+            await summarize_turn_scene_v3(
+                session=AsyncMock(),
+                chapter_no=1,
+                current_turn=1,
+                estimated_turns=3,
+                selected_option={"action_intent": "清点物资", "scene_location": "走廊"},
+                resolution=_resolution(),
+                runtime_state={},
+            )
+    assert gateway.await_count == 2, "第一次拿不到片段要重试一次，不立刻放弃"
+
+
+@pytest.mark.asyncio
+async def test_summarize_turn_prompt_uses_resolution_beats_not_summary_facts():
+    """片段提示词里给的是结算 beat，且明确告诉模型不许新增事实。"""
+    gateway = AsyncMock(return_value=_resp({"summary": "你伸手去摸罐头皮。"}))
+    with patch("app.services.narrator_v3.model_gateway.chat_completion", gateway):
+        await summarize_turn_scene_v3(
             session=AsyncMock(),
             chapter_no=1,
             current_turn=1,
             estimated_turns=3,
-            selected_option=option,
+            selected_option={"action_intent": "清点物资", "scene_location": "走廊"},
+            resolution=_resolution(),
             runtime_state={},
         )
-    assert out.summary == "应急灯亮起 40 分钟倒计时"
-    assert len(out.beats) == 1, "没有 beat 时必须补一个，否则整章渲染会拿到空清单"
+    prompt = gateway.await_args.kwargs["messages"][1]["content"]
+    assert "陈屿翻罐头" in prompt
+    assert "灯转红" in prompt
+    assert "四十分钟。" in prompt
+    assert "不许新增" in prompt or "不许改写" in prompt
+    assert "150~250" in prompt
 
 
 @pytest.mark.asyncio
@@ -145,16 +179,33 @@ async def test_render_chapter_uses_one_call_and_keeps_beat_order():
 
 
 @pytest.mark.asyncio
-async def test_render_chapter_accepts_plain_prose_when_json_is_missing():
-    """模型没按 JSON 输出时，整段当正文用——总比丢稿好。"""
-    with patch(
-        "app.services.narrator_v3.model_gateway.chat_completion",
-        AsyncMock(return_value=SimpleNamespace(parsed_json=None, content="他推开门，风灌进来。", provider="omlx")),
-    ):
-        prose, _ = await render_chapter_from_scenes(
+async def test_render_chapter_returns_empty_when_json_is_missing_twice():
+    """模型没按 JSON 输出：重试一次，两次都拿不到 beats 就返回空（不拿普通文本充数）。"""
+    gateway = AsyncMock(
+        return_value=SimpleNamespace(parsed_json=None, content="他推开门，风灌进来。", provider="omlx")
+    )
+    with patch("app.services.narrator_v3.model_gateway.chat_completion", gateway):
+        prose, plan = await render_chapter_from_scenes(
             session=AsyncMock(), chapter_no=1, scenes=_scenes(), target_word_count=2500
         )
-    assert prose == "他推开门，风灌进来。"
+    assert prose == ""
+    assert len(plan) == 4
+    assert gateway.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_render_chapter_raises_when_beats_missing_twice():
+    """缺拍 = 残章：重试一次仍缺就抛错，不拿"已有部分"交差。"""
+    from app.core.errors import HardValidationFailed
+
+    payload = {"beats": [{"beat_no": 1, "text": "陈屿把手伸进罐头皮。"}]}
+    gateway = AsyncMock(return_value=_resp(payload))
+    with patch("app.services.narrator_v3.model_gateway.chat_completion", gateway):
+        with pytest.raises(HardValidationFailed):
+            await render_chapter_from_scenes(
+                session=AsyncMock(), chapter_no=1, scenes=_scenes(), target_word_count=2500
+            )
+    assert gateway.await_count == 2
 
 
 @pytest.mark.asyncio
@@ -203,14 +254,15 @@ async def test_render_chapter_prose_writes_back_and_flags_rendered():
 @pytest.mark.asyncio
 async def test_summarizer_gets_ledger_and_required_events():
     """摘要阶段同样要拿到"本章已演过什么"，否则它会把同一件事再规划一遍。"""
-    gateway = AsyncMock(return_value=_resp({"summary": "一段摘要", "beats": [{"action": "翻冷柜"}]}))
+    gateway = AsyncMock(return_value=_resp({"summary": "一段摘要"}))
     with patch("app.services.narrator_v3.model_gateway.chat_completion", gateway):
         await summarize_turn_scene_v3(
             session=AsyncMock(),
             chapter_no=1,
             current_turn=2,
             estimated_turns=3,
-            selected_option={"dramatic_intent": {"dramatic_goal": "找吃的"}},
+            selected_option={"action_intent": "找吃的", "scene_location": "走廊"},
+            resolution=_resolution(),
             runtime_state={},
             beat_ledger_text="T1｜翻找冷柜｜拿到两罐豆子",
             required_new_events=["必须发生一次塌方"],
