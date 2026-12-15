@@ -154,7 +154,6 @@ def build_narrative_projection(
             "chapter_version_id": str(row.get("chapter_version_id")),
             "round": row.get("round"),
             "dimensions": row.get("dimensions") or {},
-            "confirmed": not bool((row.get("hard_checks") or {}).get("model_degraded")),
         }
         for row in review_rows
     ]

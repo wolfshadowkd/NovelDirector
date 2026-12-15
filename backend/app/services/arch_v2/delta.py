@@ -22,6 +22,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import Conflict, HardValidationFailed, NotFound
+from app.core.model_config import model_config_manager
 from app.db.session import fetch_all, fetch_one
 from app.schemas.contracts import DeltaDraft, DeltaItemIn
 from app.services.arch_v2 import canon, validation
@@ -153,6 +154,9 @@ async def extract_draft(
         "chapter_text": (chapter_text or "")[:16000],
         "chapter_spec": spec or {},
     }
+    # 真实模型失败就抛错（网关已重试），不拿空草案当"提取成功"。
+    # 确定性 fallback 只留给 fake provider 测试替身。
+    is_fake = model_config_manager.get_config().provider == "fake"
     fallback = _fallback_delta(payload["chapter_spec"])
     try:
         response = await model_gateway.chat_completion(
@@ -168,10 +172,12 @@ async def extract_draft(
             temperature=0.2,
             max_tokens=16384,
             response_format={"type": "json_object"},
-            fallback_fn=lambda: fallback,
+            fallback_fn=(lambda: fallback) if is_fake else None,
         )
-        parsed = response.parsed_json or fallback
-    except Exception:  # noqa: BLE001 - 模型失败仍产出空草案，让作者看到断点
+        parsed = response.parsed_json or (fallback if is_fake else {})
+    except Exception as exc:  # noqa: BLE001
+        if not is_fake:
+            raise HardValidationFailed(f"Delta Draft 提取失败：{exc}，请重试") from exc
         parsed = fallback
 
     raw_items = parsed.get("delta_draft") if isinstance(parsed, dict) else None
@@ -261,7 +267,9 @@ async def extract_draft(
     return {
         "draft": _draft_view(draft, items),
         "validation": result,
-        "source": "model" if raw_items else "fallback",
+        # 来源按**谁产出了这份草案**标，不按「有没有条目」标：模型如实说
+        # "这章没有可提取的状态变化"时把它写成 fallback，会让作者以为系统编了东西。
+        "source": "fallback" if is_fake else "model",
     }
 
 

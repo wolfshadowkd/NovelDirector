@@ -42,6 +42,8 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.errors import HardValidationFailed
+from app.core.model_config import model_config_manager
 from app.db.session import fetch_all, fetch_one
 from app.services.common import ambient_transaction, json_dumps, transaction
 
@@ -569,7 +571,7 @@ async def grow_arc(
     volume: dict[str, Any] | None,
     user_id: str | None = None,
 ) -> dict[str, Any] | None:
-    """现场生成下一幕。模型不可用时退回 `fallback_arc`，绝不返回 None。"""
+    """现场生成下一幕。真实模型失败直接抛错；只有 fake provider 退回 `fallback_arc`。"""
     from app.services.model_gateway import model_gateway
 
     last = max(arcs, key=lambda arc: int(arc.get("order_hint") or 0)) if arcs else {}
@@ -619,7 +621,13 @@ async def grow_arc(
             parsed = json.loads(parsed)
         if not isinstance(parsed, dict) or not str(parsed.get("arc_goal") or "").strip():
             raise ValueError("幕间生成没有给出 arc_goal")
-    except Exception as exc:  # noqa: BLE001 - 生不出来就用兜底，绝不阻断
+    except Exception as exc:  # noqa: BLE001
+        # 幕是全书骨架：编一幕出来，后面每一章都建在虚构的台阶上。
+        # 真实模型失败就抛错让作者重试，fallback_arc 只留给 fake provider。
+        if model_config_manager.get_config().provider != "fake":
+            raise HardValidationFailed(
+                f"幕间生成下一幕失败：{exc}，请重试"
+            ) from exc
         logger.warning("volume_state: 现场生成下一幕失败，用确定性兜底：%s", exc)
         return fallback_arc(arcs, volume)
 

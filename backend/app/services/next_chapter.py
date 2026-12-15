@@ -30,6 +30,7 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.errors import HardValidationFailed
 from app.db.session import fetch_one
 from app.schemas.arc_blueprint import ChapterBlueprint
 from app.services import craft, length
@@ -368,11 +369,15 @@ async def blueprint_for_chapter(
     为什么必须有这条：快照里读不到时，导演台会退化成一份写死的通用蓝图——
     于是「第一章炸裂，第二章开始每章都是探查线索→遭遇周旋→底牌突围」，
     而作者看不出哪里错了。宁可多花一次模型调用，也不要静默换模板。
-    失败返回 `None`，调用方用兜底蓝图并告警。
+    失败直接抛 `HardValidationFailed`：调用方不该用一份通用骨架替作者顶上。
     """
     result = await _generate_card(session, project_id, chapter_no=chapter_no, user_id=user_id)
     if isinstance(result, dict):
-        return None
+        # 不返回 None 让调用方去套通用骨架：把模型的真实失败原因带出去。
+        raise HardValidationFailed(
+            f"第 {chapter_no} 章的局面卡没有排出来："
+            f"{result.get('error') or '模型没有返回可用结果'}，请重试"
+        )
     bp, arc_summary = result
 
     volume = await fetch_one(

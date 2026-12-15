@@ -23,6 +23,8 @@ from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.errors import HardValidationFailed
+from app.core.model_config import model_config_manager
 from app.services.arch_v2 import authority, documents
 from app.services.arch_v2 import context as context_service
 from app.services.arch_v2.authority import STORY_BIBLE, STORY_KERNEL, STORY_PLANNING
@@ -940,12 +942,22 @@ async def compile_contract(
             temperature=0.2,
             max_tokens=16384,
             response_format={"type": "json_object"},
-            fallback_fn=lambda: fallback,
+            # 真实模型失败就抛错（网关已重试）：契约是硬红线，不能静默换成一份
+            # 只有身份规则的空基线让作者以为编译成功。fallback 只留给 fake provider。
+            fallback_fn=(
+                (lambda: fallback)
+                if model_config_manager.get_config().provider == "fake"
+                else None
+            ),
         )
-    except Exception:  # noqa: BLE001 - 模型层失败退回确定性基线，不阻断作者
+    except Exception as exc:  # noqa: BLE001
+        if model_config_manager.get_config().provider != "fake":
+            raise HardValidationFailed(f"契约编译失败：{exc}，请重试") from exc
         response = None
 
-    raw: Any = (response.parsed_json if response and response.parsed_json else None) or fallback
+    raw: Any = (response.parsed_json if response and response.parsed_json else None)
+    if not raw and model_config_manager.get_config().provider == "fake":
+        raw = fallback
     # 本地模型在长提示下有两种退化输出，都必须当「没编译出」处理：
     # - 顶层数组：可能是规则列表，也可能是一段工具调用痕迹
     #   （`[{"name": ..., "input": ..., "output": ...}]`）；
@@ -970,8 +982,18 @@ async def compile_contract(
         bible=bible,
     )
 
+    # 只要结果里有任何一段不是模型给的（数组/工具痕迹被判废），来源就不能写 model。
     used_fallback = junk_payload
     if not any(document["narrative_constraints"].values()):
+        reason = (
+            "模型这次返回的不是契约对象（像是数组或工具调用痕迹）"
+            if junk_payload
+            else "本次没有编译出任何规则"
+        )
+        # fake provider 才允许拿确定性基线继续跑测试；真实模型必须报错重试。
+        # 一份「只有身份规则」的基线看起来像编译成功，作者会照着它往下写。
+        if model_config_manager.get_config().provider != "fake":
+            raise HardValidationFailed(f"契约编译失败：{reason}，请重试")
         baseline, baseline_problems = normalize_contract(
             fallback,
             contract_type=contract_type,
@@ -983,15 +1005,7 @@ async def compile_contract(
         if any(baseline["narrative_constraints"].values()):
             document = baseline
             used_fallback = True
-            reason = (
-                "模型这次返回的不是契约对象（像是数组或工具调用痕迹）"
-                if junk_payload
-                else "本次没有编译出任何规则"
-            )
-            problems = [
-                *baseline_problems,
-                f"{reason}：已按已确认的内核回落到确定性基线，请复核后确认",
-            ]
+            problems = [*baseline_problems, f"{reason}：已按已确认的内核回落到确定性基线"]
         else:
             problems = [*problems, "本次没有编译出任何规则，且内核也派生不出基线"]
 

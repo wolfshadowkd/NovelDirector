@@ -60,8 +60,9 @@ class ReviewScores(BaseModel):
     """Contract for the Reviewer node's JSON output.
 
     Before this existed, a missing key crashed the request with KeyError/500 and
-    a stringly-typed total_score crashed float(). Validation makes malformed
-    model output a *degraded* review instead of an outage.
+    a stringly-typed total_score crashed float(). 现在解析不了就是失败：见
+    `_coerce_review_scores` 的宽容收敛与 `review_chapter` 的两次重试，两次都不成
+    就抛 `HardValidationFailed`——不再拿一份编出来的分数当判决。
     """
 
     model_config = ConfigDict(extra="allow")
@@ -971,7 +972,6 @@ async def _execute_render(
     beat_payloads: list[dict[str, Any]] = []
     beat_map: dict[str, Any] = {}
     beat_types: list[str] = []
-    degraded_beats: list[str] = []
     try:
         for index, beat in enumerate(beats, start=1):
             spec = specs_by_beat.get(str(beat["id"]))
@@ -1038,8 +1038,13 @@ async def _execute_render(
                 prompt_template="beat_render",
                 prompt_version="v1",
                 render_job_id=job_id,
-                fallback_fn=lambda b=beat, s=spec_body: fake_llm.render_beat(
-                    b, b, state, s, target_words=beat_length["beat_words"]
+                # 真实模型失败就报错，不拿模板句当正文；模板只留给 fake provider。
+                fallback_fn=(
+                    (lambda b=beat, s=spec_body: fake_llm.render_beat(
+                        b, b, state, s, target_words=beat_length["beat_words"]
+                    ))
+                    if model_config_manager.get_config().provider == "fake"
+                    else None
                 ),
             )
             content = res.content
@@ -1051,11 +1056,6 @@ async def _execute_render(
 
             rendered.append(content)
             beat_types.append(str(beat.get("beat_type")))
-            if res.fallback:
-                # Real model failed and the local fake wrote this beat. The text
-                # is a placeholder, not authored prose: record it and block
-                # finalize instead of shipping it silently.
-                degraded_beats.append(str(beat["id"]))
             beat_map[str(beat["id"])] = {
                 "seq": beat["seq"],
                 "beat_type": beat["beat_type"],
@@ -1206,18 +1206,12 @@ async def _execute_render(
         await session.execute(
             text(
                 "UPDATE chapter_versions SET content = :content, word_count = :wc, "
-                "beat_map = CAST(:map AS JSONB), "
-                "render_params = render_params || CAST(:params AS JSONB) WHERE id = :vid"
+                "beat_map = CAST(:map AS JSONB) WHERE id = :vid"
             ),
             {
                 "content": full_text,
                 "wc": word_count,
                 "map": json_dumps(beat_map),
-                "params": json_dumps(
-                    {"degraded": True, "degraded_beats": degraded_beats}
-                    if degraded_beats
-                    else {"degraded": False}
-                ),
                 "vid": chapter_version_id,
             },
         )
@@ -1276,8 +1270,6 @@ async def _execute_render(
                     "chapter_version_id": chapter_version_id,
                     "word_count": word_count,
                     "beat_types": beat_types,
-                    "degraded": bool(degraded_beats),
-                    "degraded_beats": degraded_beats,
                     "beats_total": len(beats),
                     "beats_done": len(beats),
                 }
@@ -1294,8 +1286,6 @@ async def _execute_render(
         "chapter_version": chapter_version,
         "render_job": job,
         "replay": False,
-        "degraded": bool(degraded_beats),
-        "degraded_beats": degraded_beats,
     }
 
 
@@ -1601,7 +1591,6 @@ async def _execute_scene_render(
                     "word_count": outcome["word_count"],
                     "beats_done": outcome["beats_total"],
                     "beats_total": outcome["beats_total"],
-                    "degraded": False,
                 }
             ),
         )
@@ -1676,8 +1665,6 @@ def _job_view(job: dict[str, Any], payload: dict[str, Any] | None = None) -> dic
         "progress": (done / total) if total else (1.0 if job["status"] == "succeeded" else 0.0),
         "chapter_version_id": payload.get("chapter_version_id"),
         "word_count": payload.get("word_count"),
-        "degraded": bool(payload.get("degraded")),
-        "degraded_beats": payload.get("degraded_beats") or [],
         "error": payload.get("error") or job.get("last_error"),
         "created_at": str(job.get("created_at")),
         "updated_at": str(job.get("updated_at")) if job.get("updated_at") else None,
@@ -1900,7 +1887,6 @@ async def review_chapter(
     cache_ctx = _EXECUTION_STATE_CACHE.get(f"{project_id}:{chapter_id}")
     rev_v2 = cache_ctx.get("review_result") if cache_ctx else None
 
-    degraded_review = False
     # 只有「确实是 V2 审稿结果」才走缓存捷径；V3 的结果会返回 None，
     # 落到下面照常跑审稿模型（详见 `_review_scores_from_cache` 的说明）。
     validated = _review_scores_from_cache(rev_v2)
@@ -1953,24 +1939,17 @@ async def review_chapter(
             )
             await session.commit()
             validated = _coerce_review_scores(retry.parsed_json)
+        if validated is None and is_fake_provider:
+            validated = _coerce_review_scores(
+                fake_llm.review_scores(content_text, [b for b in beat_types if b])
+            )
         if validated is None:
-            if is_fake_provider:
-                validated = _coerce_review_scores(
-                    fake_llm.review_scores(content_text, [b for b in beat_types if b])
-                )
-            if validated is None:
-                # 两次都没解出来：如实报告「这一章没有被评过」，而不是用一个
-                # 编出来的分数冒充判决。`model_degraded` 表达的是"评分不可用"，
-                # 调用方据此禁止自动放行——这才是失败应有的状态。
-                degraded_review = True
-                validated = ReviewScores(
-                    dimensions={k: 0.0 for k in REVIEW_DIMENSIONS},
-                    total_score=0.0,
-                    hard_checks={},
-                    text_checks={
-                        "key_issues": ["审稿模型两次都未按契约返回可解析的评分"],
-                    },
-                )
+            # 两次都没解出来：这一章就是没被评过。以前这里会写一份全 0 分、
+            # `model_degraded=True` 的报告，让作者在历史上看到一条「审稿记录」，
+            # 其实里面没有一个字来自模型。失败就是失败，报出去让作者重试。
+            raise HardValidationFailed(
+                "审稿模型两次都未按契约返回可解析的评分，请重试"
+            )
     scores = validated.model_dump()
 
     async with transaction(session):
@@ -2031,8 +2010,6 @@ async def review_chapter(
             "hard": True,
             "in_range": length_plan["accept_min"] <= words <= length_plan["accept_max"],
         }
-        if degraded_review:
-            hard_checks["model_degraded"] = True
         # 15.8：第二层固定一条「规划钩子兑现」检查。钩子应该在章末落地，
         # 所以先看最后 30% 正文，再退回全文；阈值放宽到 0.4 是刻意的——
         # 这是软检查，宁可漏报也不要因为改了几个字就误判。
@@ -2117,15 +2094,6 @@ async def review_chapter(
         )
 
         pending_issues: list[dict[str, Any]] = []
-        if degraded_review:
-            pending_issues.append(
-                {
-                    "dimension": "other",
-                    "severity": "high",
-                    "evidence": "真实模型校审失败，报告源于本地降级估分",
-                    "fix_instruction": "当前校审报告处于模型降级状态，禁止作为定稿依据。请检查模型配置后重新校审。",
-                }
-            )
         if not hard_passed:
             pending_issues.append(
                 {
@@ -2260,15 +2228,6 @@ async def finalize_chapter(
                 "chapter has no current rendered version",
                 details={"chapter_id": chapter_id},
             )
-        render_params = version.get("render_params") or {}
-        if isinstance(render_params, dict) and render_params.get("degraded"):
-            raise Conflict(
-                "current chapter version contains fallback (fake) prose; re-render before finalizing",
-                details={
-                    "chapter_version_id": str(version["id"]),
-                    "degraded_beats": render_params.get("degraded_beats") or [],
-                },
-            )
         report = await fetch_one(
             session,
             "SELECT * FROM review_reports WHERE project_id = :pid AND chapter_version_id = :vid "
@@ -2281,13 +2240,6 @@ async def finalize_chapter(
                 "finalize requires a passing review for the current chapter version",
                 details={"chapter_version_id": str(version["id"])},
             )
-        hard_checks = report.get("hard_checks") or {}
-        if hard_checks.get("model_degraded"):
-            raise Conflict(
-                "latest review report was generated via degraded fallback; cannot finalize based on degraded review. Please re-run review with an active model.",
-                details={"chapter_version_id": str(version["id"])},
-            )
-
         project = await fetch_one(
             session,
             "SELECT id, state_version, current_branch, current_plan_version_id "
@@ -2875,7 +2827,11 @@ async def rerender_beat(
         prompt_template="beat_rerender",
         prompt_version="v1",
         render_job_id=None,
-        fallback_fn=lambda: fake_llm.render_beat(beat, beat, state, spec_body),
+        fallback_fn=(
+            (lambda: fake_llm.render_beat(beat, beat, state, spec_body))
+            if model_config_manager.get_config().provider == "fake"
+            else None
+        ),
     )
 
     content = res.content.strip()
@@ -2887,7 +2843,6 @@ async def rerender_beat(
             details={
                 "beat_id": beat_id,
                 "model": res.model,
-                "fallback": bool(res.fallback),
                 "error": res.error,
             },
         )
@@ -2940,7 +2895,6 @@ async def rerender_beat(
                     "is_current": bool(existing_run.get("is_current")),
                     "created_at": str(existing_run["created_at"]),
                     "replay": True,
-                    "degraded": bool(res.fallback),
                 }
         job = await fetch_one(
             session,
@@ -2959,7 +2913,6 @@ async def rerender_beat(
                 {
                     "style_preference": style_preference,
                     "custom_instruction": custom_instruction,
-                    "degraded": bool(res.fallback),
                 }
             ),
         )
@@ -2970,10 +2923,7 @@ async def rerender_beat(
             chapter_id,
             state_version=int(project["state_version"]),
             skip_beat_id=beat_id,
-            extra_params={
-                "degraded": bool(res.fallback),
-                "degraded_beats": [beat_id] if res.fallback else [],
-            },
+            extra_params={},
         )
 
         run = await fetch_one(
@@ -3014,7 +2964,6 @@ async def rerender_beat(
         "model": res.model,
         "style_preference": style_preference,
         "is_current": True,
-        "degraded": bool(res.fallback),
         "created_at": str(run["created_at"]),
     }
 

@@ -13,15 +13,19 @@ Director/Delta/投射/伏笔十个维度，并且明确规定 `blocking` 必须�
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.model_config import model_config_manager
 from app.db.session import fetch_all, fetch_one
 from app.services.arch_v2 import authority
 from app.services.arch_v2.authority import DELTA_DRAFT, monotonic_severity
 from app.services.common import json_dumps
 from app.services.model_gateway import model_gateway
+
+logger = logging.getLogger("noveldirector.arch_v2.validation")
 
 SYSTEM_PROMPT = """你是一名长篇小说一致性校验专家。
 
@@ -391,9 +395,15 @@ async def _llm_review(
             temperature=0.1,
             max_tokens=16384,
             response_format={"type": "json_object"},
-            fallback_fn=lambda: {"checks": [], "issues": []},
+            # 语义复核只是非阻断建议：模型失败就明说"没看"，不拿空结果冒充"没发现问题"。
+            fallback_fn=(
+                (lambda: {"checks": [], "issues": []})
+                if model_config_manager.get_config().provider == "fake"
+                else None
+            ),
         )
-    except Exception:  # noqa: BLE001 - 语义复核失败不得阻断
+    except Exception as exc:  # noqa: BLE001 - 语义复核失败不得阻断提交
+        logger.warning("语义复核失败（未产生建议，不阻断提交）：%s", exc)
         return []
     parsed = response.parsed_json or {}
     issues = parsed.get("issues") if isinstance(parsed, dict) else None

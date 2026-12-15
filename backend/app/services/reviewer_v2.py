@@ -28,6 +28,8 @@ from app.schemas.execution_v3 import (
     ReviewerScoresV2,
 )
 
+from app.core.errors import HardValidationFailed
+from app.core.model_config import model_config_manager
 from app.services.model_gateway import GatewayResponse, model_gateway
 from app.services.quality.gate import (
     CHECKLIST,
@@ -244,7 +246,13 @@ async def run_reviewer_v2(
             no_think=False,  # 开启深度思考，保障严密全章质量与人设审读
             response_format={"type": "json_object"},
             schema_validator=ChapterReviewOutputV2,
-            fallback_fn=_fallback_review,
+            # 真实模型失败不拿假评分顶替：网关重试耗尽后由调用方走显式重试 /
+            # `model_degraded`。fallback 只留给 fake provider 测试替身。
+            fallback_fn=(
+                _fallback_review
+                if model_config_manager.get_config().provider == "fake"
+                else None
+            ),
         )
         if response and response.parsed_json:
             parsed = response.parsed_json
@@ -255,9 +263,13 @@ async def run_reviewer_v2(
             if isinstance(parsed, dict):
                 return ChapterReviewOutputV2.model_validate(parsed)
     except Exception as exc:
-        logger.warning("Reviewer v2 审阅失败: %s，使用兜底审查报告", exc)
+        logger.warning("Reviewer v2 审阅失败: %s", exc)
+        if model_config_manager.get_config().provider != "fake":
+            raise HardValidationFailed(
+                f"Reviewer v2 审阅失败：{exc}，请重试"
+            ) from exc
 
-    # 兜底规则评估
+    # fake provider 的确定性审查报告（真实 provider 已在上面抛错）。
     scores = ReviewerScoresV2(
         hook_and_cliffhanger=8,
         tone_and_emotion_fit=8,
@@ -820,7 +832,13 @@ async def run_chapter_editor(
                 temperature=temperature,
                 max_tokens=16384,
                 no_think=True,
-                fallback_fn=lambda: draft_text,
+                # 精修失败就是没修成，返回 None 让调用方保留原稿：
+                # 拿原稿当"精修结果"会让作者以为改过了。
+                fallback_fn=(
+                    (lambda: draft_text)
+                    if model_config_manager.get_config().provider == "fake"
+                    else None
+                ),
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning("ChapterEditor 精修失败: %s，保留原稿", exc)

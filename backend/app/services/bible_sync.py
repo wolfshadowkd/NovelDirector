@@ -23,6 +23,8 @@ from app.schemas.contracts import (
 )
 from app.schemas.bible_sync import BibleDeltaPatch
 from app.schemas.contract_v2 import CharacterVoiceGuard
+from app.core.errors import HardValidationFailed
+from app.core.model_config import model_config_manager
 from app.services.model_gateway import model_gateway
 
 logger = logging.getLogger("noveldirector.bible_sync")
@@ -210,14 +212,23 @@ async def generate_bible_sync_patch(
             no_think=True,
             response_format={"type": "json_object"},
             schema_validator=BibleDeltaPatch,
-            fallback_fn=lambda: fallback.model_dump(mode="json"),
+            # 真实模型失败就抛错；空补丁只留给 fake provider 测试替身。
+            fallback_fn=(
+                (lambda: fallback.model_dump(mode="json"))
+                if model_config_manager.get_config().provider == "fake"
+                else None
+            ),
         )
         if response and response.parsed_json:
             if isinstance(response.parsed_json, BibleDeltaPatch):
                 return response.parsed_json
             return BibleDeltaPatch.model_validate(response.parsed_json)
+        if model_config_manager.get_config().provider != "fake":
+            raise HardValidationFailed("小说圣经同步没有返回可解析的补丁，请重试")
         return fallback
     except Exception as e:
+        if model_config_manager.get_config().provider != "fake":
+            raise HardValidationFailed(f"小说圣经同步失败：{e}，请重试") from e
         logger.warning("Failed to generate bible sync patch via LLM: %s. Returning empty patch.", e)
         return fallback
 

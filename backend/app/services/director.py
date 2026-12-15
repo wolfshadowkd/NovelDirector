@@ -1769,10 +1769,16 @@ async def generate_options(
         )
         degraded = not specs
         if degraded:
+            # 真实模型两次都没给出可用选项就报错，让作者重试；不拿规则模板顶上，
+            # 否则界面上会出现三张「和模型选项长得一模一样」的卡片。
+            # 规则模板只留给 fake provider（端到端测试需要确定性选项）。
+            if not is_fake:
+                raise HardValidationFailed(
+                    "本回合没有生成出可用选项"
+                    f"（{degrade_reason or 'llm_all_options_filtered'}），请重试"
+                )
             specs = _option_specs(state, chapter)[:MAX_OPTIONS]
-            degrade_reason = degrade_reason or (
-                "fake_provider" if is_fake else "llm_all_options_filtered"
-            )
+            degrade_reason = degrade_reason or "fake_provider"
         await session.execute(
             text("UPDATE director_turns SET degrade_reason = :r WHERE id = :tid"),
             {"r": degrade_reason if degraded else None, "tid": turn["id"]},
@@ -1947,7 +1953,11 @@ async def _render_preview(
         session=session,
         prompt_template="actor_preview",
         prompt_version="v1",
-        fallback_fn=lambda: fake_llm.preview_option(option, state),
+        fallback_fn=(
+            (lambda: fake_llm.preview_option(option, state))
+            if model_config_manager.get_config().provider == "fake"
+            else None
+        ),
         round_no=option.get("round_no"),
     )
     return {"text": res.content, "cached": False, "degraded": False}
@@ -2467,12 +2477,18 @@ async def draft_custom_input(
         prompt_version="v2",
         response_format="json_object",
         round_no=await _peek_round_no(session, session_id),
-        fallback_fn=lambda: fake_llm.custom_delta(
-            payload.text,
-            state,
-            str(ds["chapter_id"]),
-            chapter_no=int(chapter.get("chapter_no") or 1),
-            loop_iteration=int(chapter.get("loop_iteration") or 1),
+        fallback_fn=(
+            (
+                lambda: fake_llm.custom_delta(
+                    payload.text,
+                    state,
+                    str(ds["chapter_id"]),
+                    chapter_no=int(chapter.get("chapter_no") or 1),
+                    loop_iteration=int(chapter.get("loop_iteration") or 1),
+                )
+            )
+            if model_config_manager.get_config().provider == "fake"
+            else None
         ),
     )
 

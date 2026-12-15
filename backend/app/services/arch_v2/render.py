@@ -13,7 +13,8 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.errors import NotFound
+from app.core.model_config import model_config_manager
+from app.core.errors import HardValidationFailed, NotFound
 from app.db.session import fetch_one
 from app.services.arch_v2 import context as context_service
 from app.services.common import count_words, json_dumps
@@ -73,6 +74,8 @@ async def render_chapter(
         session, project_id, chapter_no=int(chapter["chapter_no"]), budget_tokens=10000
     )
     context = assembled["context"]
+    # 真实模型失败就报错；模板文字只留给 fake provider 测试替身。
+    is_fake = model_config_manager.get_config().provider == "fake"
     fallback = {"chapter_text": _fallback_text(spec), "render_metadata": {}}
     try:
         response = await model_gateway.chat_completion(
@@ -99,13 +102,21 @@ async def render_chapter(
             temperature=0.8,
             max_tokens=16384,
             response_format={"type": "json_object"},
-            fallback_fn=lambda: fallback,
+            fallback_fn=(lambda: fallback) if is_fake else None,
         )
-        parsed = response.parsed_json if isinstance(response.parsed_json, dict) else fallback
-    except Exception:  # noqa: BLE001
+        parsed = response.parsed_json if isinstance(response.parsed_json, dict) else (
+            fallback if is_fake else {}
+        )
+    except Exception as exc:  # noqa: BLE001
+        if not is_fake:
+            raise HardValidationFailed(f"整章渲染失败：{exc}，请重试") from exc
         parsed = fallback
 
-    text_value = str(parsed.get("chapter_text") or "").strip() or fallback["chapter_text"]
+    text_value = str(parsed.get("chapter_text") or "").strip() or (
+        fallback["chapter_text"] if is_fake else ""
+    )
+    if not text_value:
+        raise HardValidationFailed("整章渲染未返回 chapter_text，请重试")
     metadata = parsed.get("render_metadata") if isinstance(parsed.get("render_metadata"), dict) else {}
     return {
         "chapter_id": chapter_id,

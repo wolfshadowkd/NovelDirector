@@ -18,7 +18,8 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.errors import NotFound
+from app.core.errors import HardValidationFailed, NotFound
+from app.core.model_config import model_config_manager
 from app.db.session import fetch_all, fetch_one
 from app.services.arch_v2 import context as context_service
 from app.services.arch_v2.authority import CHAPTER_SPEC
@@ -85,6 +86,8 @@ async def _ask(
     user_id: str | None,
     max_tokens: int = 16384,
 ) -> dict[str, Any]:
+    # 真实模型失败就报错（网关已重试）；确定性 fallback 只留给 fake provider。
+    is_fake = model_config_manager.get_config().provider == "fake"
     try:
         response = await model_gateway.chat_completion(
             node=node,
@@ -99,11 +102,13 @@ async def _ask(
             temperature=0.5,
             max_tokens=max_tokens,
             response_format={"type": "json_object"},
-            fallback_fn=lambda: fallback,
+            fallback_fn=(lambda: fallback) if is_fake else None,
         )
         parsed = response.parsed_json
-        return parsed if isinstance(parsed, dict) else fallback
-    except Exception:  # noqa: BLE001 - 单段失败用确定性 fallback，整章仍可推进
+        return parsed if isinstance(parsed, dict) else (fallback if is_fake else {})
+    except Exception as exc:  # noqa: BLE001
+        if not is_fake:
+            raise HardValidationFailed(f"{node} 节点失败：{exc}，请重试") from exc
         return fallback
 
 
@@ -282,6 +287,8 @@ async def compile_spec(
     )
     scenes = [scene for scene in scene_beats]
     problems = _validate_spec(direction, scenes)
+    if not scenes and model_config_manager.get_config().provider != "fake":
+        raise HardValidationFailed("章节 spec 没有生成出任何场景，请重试")
 
     from app.services.arch_v2 import documents as document_service
 
@@ -346,7 +353,7 @@ def _normalize_scenes(raw: list[Any]) -> list[dict[str, Any]]:
                 "beats": [],
             }
         )
-    return scenes or _fallback_scenes({})
+    return scenes
 
 
 def _normalize_beats(raw: list[Any], scenes: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -367,21 +374,9 @@ def _normalize_beats(raw: list[Any], scenes: list[dict[str, Any]]) -> list[dict[
                     "changes": _normalize_changes(beat.get("changes")),
                 }
             )
-        out.append(
-            {
-                **scene,
-                "beats": beats
-                or [
-                    {
-                        "beat_key": f"beat_{index + 1}_1",
-                        "seq": 1,
-                        "beat_type": "action",
-                        "description": scene.get("goal") or "推进本场目标",
-                        "changes": [],
-                    }
-                ],
-            }
-        )
+        # 模型没给这一场的 beat 就留空：结构层不替它编一拍。下游渲染会因此
+        # 少一段事实，但不会把编出来的拍子写进正文。
+        out.append({**scene, "beats": beats})
     return out
 
 

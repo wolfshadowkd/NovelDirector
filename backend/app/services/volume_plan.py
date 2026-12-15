@@ -365,21 +365,20 @@ async def generate_volume_plan(
                     + "\n- ".join(errors)
                 )
                 continue
-            logger.warning("volume_plan: 两次都有违规，降级兜底：%s", errors[:3])
-            return _fallback_volume_plan(
-                architecture,
-                story_scale=story_scale,
-                word_count_target=word_count_target,
-                chapter_word_target=chapter_word_target,
+            logger.warning("volume_plan: 两次都有违规，不再静默降级：%s", errors[:3])
+            raise HardValidationFailed(
+                "卷级阶梯两次都未通过校验：" + "；".join(errors[:4])
             )
 
         return doc
 
-    if last_errors:
-        logger.warning("volume_plan: 最终失败，降级兜底：%s", last_errors[:3])
-    return _fallback_volume_plan(
-        architecture,
-        story_scale=story_scale,
-        word_count_target=word_count_target,
-        chapter_word_target=chapter_word_target,
-    )
+    # 两次都没给出合法 JSON：真实模型报错让作者重试，不拿确定性阶梯冒充成功。
+    if response is not None and getattr(response, "provider", "") == "fake":
+        return _fallback_volume_plan(
+            architecture,
+            story_scale=story_scale,
+            word_count_target=word_count_target,
+            chapter_word_target=chapter_word_target,
+        )
+    detail = "；".join(last_errors[:3]) if last_errors else "模型未返回合法 JSON"
+    raise HardValidationFailed(f"卷级阶梯生成失败：{detail}，请重试")

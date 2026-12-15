@@ -14,6 +14,8 @@ from typing import Any, Optional
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.errors import HardValidationFailed
+from app.core.model_config import model_config_manager
 from app.services.model_gateway import GatewayResponse, model_gateway
 from app.schemas.arc_blueprint import ChapterBlueprint
 from app.schemas.runtime_state import (
@@ -347,6 +349,13 @@ async def run_chapter_state_committer(
             final_chapter_text=final_chapter_text,
         )
     except Exception as exc:
+        # 真实模型失败就抛错：一份确定性兜底对账会带着"已对账"的假象写进状态，
+        # 下次开章读到的就是编出来的处境。兜底只留给 fake provider 测试替身。
+        if (
+            model_config_manager.get_config().provider != "fake"
+            and not (response is not None and getattr(response, "provider", "") == "fake")
+        ):
+            raise HardValidationFailed(f"终稿对账失败：{exc}，请重试") from exc
         logger.warning("ChapterStateCommitter 对账模型调用异常: %s，使用确定性兜底", exc)
         return _fallback_reconciliation(
             chapter_no=chapter_no,
@@ -534,7 +543,11 @@ def _finish_reconciliation(
     if problems:
         logger.warning("ChapterStateCommitter 结果含占位/未知实体，已清洗：%s", "；".join(problems[:5]))
     if original_char_count and not recon.character_reconciliations:
-        logger.warning("ChapterStateCommitter 的角色对账全被清洗，退回确定性兜底")
+        logger.warning("ChapterStateCommitter 的角色对账全被清洗")
+        if model_config_manager.get_config().provider != "fake":
+            raise HardValidationFailed(
+                "终稿对账的角色结果全是占位/未知实体，已被清洗为空；请重试对账"
+            )
         return _fallback_reconciliation(
             chapter_no=chapter_no,
             chapter_blueprint=chapter_blueprint,

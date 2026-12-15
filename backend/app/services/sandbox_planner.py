@@ -27,6 +27,8 @@ from app.schemas.sandbox import (
     SandboxTrigger,
     TriggerCondition,
 )
+from app.core.errors import HardValidationFailed
+from app.core.model_config import model_config_manager
 from app.services.model_gateway import GatewayResponse, model_gateway
 from app.services.prompt_format import render_block
 
@@ -395,15 +397,28 @@ async def design_sandbox(
             temperature=0.7,
             max_tokens=6144,
             response_format={"type": "json_object"},
-            fallback_fn=lambda: fallback.model_dump(mode="json"),
+            # 真实模型失败就抛错；确定性舞台只留给 fake provider 测试替身。
+            fallback_fn=(
+                (lambda: fallback.model_dump(mode="json"))
+                if model_config_manager.get_config().provider == "fake"
+                else None
+            ),
         )
-    except Exception as exc:  # noqa: BLE001 - 模型层失败退回确定性舞台
+    except Exception as exc:  # noqa: BLE001
+        if model_config_manager.get_config().provider != "fake":
+            raise HardValidationFailed(f"舞台设计失败：{exc}，请重试") from exc
         logger.warning("sandbox: 模型调用失败，回落确定性舞台：%s", exc)
         response = None
 
     raw: Any = (response.parsed_json if response and response.parsed_json else None) or {}
+    if not raw and model_config_manager.get_config().provider != "fake":
+        # 空输出不能落进 normalize_sandbox 的 fallback 分支：那会拿确定性舞台
+        # 顶上，作者以为这是模型为本书设计的局。
+        raise HardValidationFailed("舞台设计没有返回可用 JSON，请重试")
     sandbox, problems = normalize_sandbox(raw, fallback=fallback)
     if not sandbox.boundary and not sandbox.exit_condition:
+        if model_config_manager.get_config().provider != "fake":
+            raise HardValidationFailed("模型没有给出可用的舞台（缺边界与出口条件），请重试")
         sandbox = fallback
         problems = ["模型没有给出可用的舞台，已回落到确定性舞台"]
     sandbox.project_id = project_id

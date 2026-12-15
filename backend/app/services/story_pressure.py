@@ -27,6 +27,7 @@ from app.schemas.pressure import (
     PressureCanon,
     PressureExhausted,
 )
+from app.core.errors import HardValidationFailed
 from app.services.model_gateway import GatewayResponse, model_gateway
 
 logger = logging.getLogger("noveldirector.story_pressure")
@@ -308,6 +309,15 @@ async def generate_pressure_canon(
             + "\n- ".join(problems)
         )
 
+    detail = "；".join(last_problems[:4]) if last_problems else "模型没有给出可用的压力法则"
+    # 压力法则是整本书 L1 对抗层的正典：拿一份空 canon 交差等于让后面每一章
+    # 都退化成「没有对手、没有代价」。真实模型失败就报错让作者重试。
+    from app.core.model_config import model_config_manager
+
+    if model_config_manager.get_config().provider != "fake":
+        raise HardValidationFailed(
+            f"压力法则生成失败（连续 3 次不合格）：{detail}，请重试"
+        )
     return {
         "canon": last_canon or PressureCanon(),
         "problems": last_problems
@@ -794,9 +804,9 @@ async def load_or_create_canon(
 ) -> PressureCanon | None:
     """读 `projects.pressure_canon`；没有就生成一次并落库。
 
-    返回 None 表示"这本书暂时没有压力法则"——调用方（ArcBlueprint）会退回 v3.0
-    行为，而不是拿一个空 canon 去校验出 20 条错误。建书阶段该拦住的问题由
-    `generate_pressure_canon` 的 problems 显式报出来。
+    真实模型拿不出合格的压力法则时 `generate_pressure_canon` 直接抛错，不再
+    返回一份空 canon 让下游以为「这本书不需要对抗层」。None 只是签名上的兜底
+    分支（调用方注入的桩），生产路径不会走到。
     """
     if session is None or not project_id:
         result = await generate_pressure_canon(
