@@ -1306,7 +1306,7 @@ export interface SceneAffordance {
 export interface OnboardingPlanResult {
   volume_title: string;
   volume_goal: string;
-  /** 降级交付说明。非空 = 局面卡能用但有已知缺陷（压力包/开篇契约），要显示成提示条。 */
+  /** 蓝图附加警告（如剔除了未建档的幽灵实体）。非空要显示成提示条。 */
   warnings?: string[];
   chapters: {
     chapter_no: number;

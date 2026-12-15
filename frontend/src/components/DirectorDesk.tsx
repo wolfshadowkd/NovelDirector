@@ -1667,7 +1667,7 @@ export function DirectorDesk({
         parts.push(`⚠️ 扩写失败，已按现有档案排卡：${res.bible_error}`);
       }
       if (res.warnings.length > 0) {
-        parts.push(`降级交付 ${res.warnings.length} 条，见局面卡警告`);
+        parts.push(`局面卡有 ${res.warnings.length} 条警告，见局面卡提示`);
       }
       setLocalNotice(parts.join("；"));
       await loadExecutionContext();

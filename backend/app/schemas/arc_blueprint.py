@@ -412,6 +412,6 @@ class ArcBlueprintV3(BaseModel):
     arc_summary: str
     foreshadow_windows: list[ForeshadowWindowSpec] = Field(default_factory=list)
     chapters: list[ChapterBlueprint] = Field(min_length=1)
-    #: 警告说明（如剔除未建档的幽灵实体）。非空表示蓝图里有些点名的实体被剔除了，
-    #: 页面要显示给作者看；它不是降级交付，蓝图本身是真实模型产物。
+    #: 附加警告（如剔除未建档的幽灵实体）。蓝图本身是真实模型产物，
+    #: 不合格的压力包/开篇契约不再降级交付，而是直接报错。
     warnings: list[str] = Field(default_factory=list)
