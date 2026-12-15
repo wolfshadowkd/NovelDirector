@@ -132,7 +132,13 @@ async def test_the_endpoint_is_remembered_so_the_next_call_skips_the_probe(monke
 
 @pytest.mark.asyncio
 async def test_other_400s_still_fail_loudly(monkeypatch):
-    client = _RecordingClient(reject_times=1, reject_text="messages must be a list")
+    """与 response_format 无关的 400：摘掉思考扩展字段重试一次后仍须抛错。
+
+    thinking_mode=off 时 payload 显式带关思考字段（enable_thinking=False 等）；
+    严格网关不认这些字段时靠「摘字段重试」兜底，所以通用的 400 会多一次
+    廉价重试——但第二次仍 400 就必须大声失败，不许无限重试。
+    """
+    client = _RecordingClient(reject_times=99, reject_text="messages must be a list")
     _install(monkeypatch, client)
 
     with pytest.raises(RuntimeError) as excinfo:
@@ -143,7 +149,10 @@ async def test_other_400s_still_fail_loudly(monkeypatch):
         )
 
     assert "HTTP 400" in str(excinfo.value)
-    assert len(client.payloads) == 1, "与 response_format 无关的 400 不该被重试"
+    assert client.payloads[0]["enable_thinking"] is False
+    assert len(client.payloads) == 2, "摘掉思考字段后重试一次，两次都 400 才抛错"
+    assert "enable_thinking" not in client.payloads[1]
+    assert "chat_template_kwargs" not in client.payloads[1]
     assert BASE_URL + "/chat/completions" not in gw._JSON_MODE_REJECTED
 
 

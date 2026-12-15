@@ -122,8 +122,13 @@ class ThinkingDecision:
     三个开关必须分开，各自的风险不同：
 
     * `enabled`：注入思考收敛指令（纯提示词，发错也无害）；
-    * `send_enable_thinking`：把 `enable_thinking` 写进 HTTP payload——远程端点
+    * `send_enable_thinking`：把 `enable_thinking=true` 写进 HTTP payload——远程端点
       不认识这个字段会直接 400，所以不能跟着 `enabled` 一起走；
+    * `send_disable_thinking`：显式请求关闭思考（配置 `off` 或调用方 `no_think`）时
+      把 `enable_thinking=false` 等关思考字段写进 payload。**不发等于没关**：默认
+      就思考的模型（本地 Qwen 系）收到裸请求会照常思考几千 token——2026-12-15
+      日志实测：配置 `thinking_mode=off`、payload 里一个关思考字段都没有，
+      kernel 调用仍产出 5026 reasoning token（97 秒）；
     * `skip_grammar_mask`：是否跳过 `response_format` 的严格语法遮罩。
     """
 
@@ -141,6 +146,9 @@ class ThinkingDecision:
     #: 写进日志的判定来源，前端徽章直接读它，不再靠正则猜模型名。
     mode: str
     reason: str
+    #: 用户明确要求关思考（配置 off / 调用方 no_think）：必须显式下发关思考字段，
+    #: 否则默认思考的模型会照常思考。
+    send_disable_thinking: bool = False
 
 
 def resolve_thinking(
@@ -185,10 +193,16 @@ def resolve_thinking(
     253~293 token 后能干净地交出 JSON，没有围栏。
     """
     if no_think:
-        return ThinkingDecision(False, False, False, "disabled_via_no_think", "调用方要求关闭思考")
+        return ThinkingDecision(
+            False, False, False, "disabled_via_no_think", "调用方要求关闭思考",
+            send_disable_thinking=True,
+        )
     mode = (configured or "auto").strip().lower()
     if mode == "off":
-        return ThinkingDecision(False, False, False, "disabled_by_config", "配置里关闭了思考")
+        return ThinkingDecision(
+            False, False, False, "disabled_by_config", "配置里关闭了思考",
+            send_disable_thinking=True,
+        )
     if mode == "on":
         return ThinkingDecision(
             True, True, True, "enabled_by_config", "配置里强制开启思考"
@@ -845,7 +859,11 @@ class ModelGateway:
             "max_tokens": max_tokens if max_tokens is not None else config.max_tokens,
             "stream": False,
         }
-        if no_think:
+        if no_think or decision.send_disable_thinking:
+            # 调用级 no_think 与配置级 off 走同一条显式关思考字段。只靠
+            # `enabled=False` 不发任何字段时，默认就思考的模型（本地 Qwen 系）
+            # 会照常思考——2026-12-15 日志：thinking_mode=off 的 kernel 调用
+            # payload 里没有任何关思考字段，实测 5026 reasoning token / 97 秒。
             # 这三个字段**发得出去**，但生不生效取决于模型的 chat template：
             #
             #   2026-11-28 对 omlx 实测（同一道题）：
@@ -1155,15 +1173,19 @@ class ModelGateway:
                         reasoning_tokens = estimate_tokens(reasoning_text)
                     content_tokens = max(0, output_tokens - reasoning_tokens)
 
-                    if no_think and reasoning_tokens > 0:
+                    if (
+                        (no_think or decision.mode == "disabled_by_config")
+                        and reasoning_tokens > 0
+                    ):
                         # 请求里明确关了思考，模型还是想了：它的 chat template 不认
                         # `enable_thinking` / `chat_template_kwargs`。
                         # 实测（2026-11-29，审计同一道题）：Inkling-Unbound 654 token、
                         # Qwen3.8-27B 0 token。这条日志必须留——否则"已关闭思考"
                         # 只是一句自我安慰，作者只看到审计慢了 14 秒却不知道为什么。
                         logger.info(
-                            "[ModelGateway] %s 已请求 no_think，模型仍产生 %d 思考 token（%s 不认 enable_thinking）",
+                            "[ModelGateway] %s 已明确关闭思考（%s），模型仍产生 %d 思考 token（%s 不认 enable_thinking）",
                             node,
+                            decision.mode,
                             reasoning_tokens,
                             model_name,
                         )

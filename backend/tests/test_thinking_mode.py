@@ -42,25 +42,40 @@ QWEN38 = "Qwen3.8-27B-TurboFCFusion-735-882-Here-Uncen-NEO-CODER-MAX-MTP-Q4_K_M"
 
 class TestResolveThinking:
     @pytest.mark.parametrize(
-        ("model", "mode", "base_url", "no_think", "enabled", "send", "skip_mask", "logged"),
+        (
+            "model",
+            "mode",
+            "base_url",
+            "no_think",
+            "enabled",
+            "send",
+            "skip_mask",
+            "logged",
+            "send_disable",
+        ),
         [
             # 事故现场：本地端点 + 不在白名单里的新模型 → 必须按思考模型处理。
             # skip_mask=True：实测该端点一旦收到 response_format，思考直接被掐掉
             # （reasoning_tokens=0，0.9 秒直出），所以结构化节点也不能挂语法遮罩。
-            (QWEN38, "auto", LOCAL_URL, False, True, True, True, "enabled_local_default"),
+            (QWEN38, "auto", LOCAL_URL, False, True, True, True, "enabled_local_default", False),
             # 白名单命中：原始事故场景（Inkling 被语法锁掐掉思考链）——跳过遮罩
-            ("deepseek-r1:8b", "auto", REMOTE_URL, False, True, True, True, "enabled_whitelist"),
-            ("Inkling-2-Mini-oQ4e-mtp", "auto", REMOTE_URL, False, True, True, True, "enabled_whitelist"),
+            ("deepseek-r1:8b", "auto", REMOTE_URL, False, True, True, True, "enabled_whitelist", False),
+            ("Inkling-2-Mini-oQ4e-mtp", "auto", REMOTE_URL, False, True, True, True, "enabled_whitelist", False),
             # 远程 + 不认识 → 保守：不发非标准字段
-            ("gpt-4o", "auto", REMOTE_URL, False, False, False, False, "not_applicable"),
+            ("gpt-4o", "auto", REMOTE_URL, False, False, False, False, "not_applicable", False),
             # 显式强制
-            ("gpt-4o", "on", REMOTE_URL, False, True, True, True, "enabled_by_config"),
-            ("deepseek-r1:8b", "off", LOCAL_URL, False, False, False, False, "disabled_by_config"),
+            ("gpt-4o", "on", REMOTE_URL, False, True, True, True, "enabled_by_config", False),
+            # 配置 off：必须显式下发关思考字段。不发时默认思考的模型照常想
+            # （2026-12-15 kernel 日志：off 下 payload 无任何关思考字段，
+            # 实测 5026 reasoning token / 97 秒）。
+            ("deepseek-r1:8b", "off", LOCAL_URL, False, False, False, False, "disabled_by_config", True),
             # 调用方要求关闭，优先于一切配置
-            ("deepseek-r1:8b", "on", LOCAL_URL, True, False, False, False, "disabled_via_no_think"),
+            ("deepseek-r1:8b", "on", LOCAL_URL, True, False, False, False, "disabled_via_no_think", True),
         ],
     )
-    def test_matrix(self, model, mode, base_url, no_think, enabled, send, skip_mask, logged):
+    def test_matrix(
+        self, model, mode, base_url, no_think, enabled, send, skip_mask, logged, send_disable
+    ):
         decision = gw.resolve_thinking(
             model, mode, base_url=base_url, no_think=no_think
         )
@@ -68,6 +83,7 @@ class TestResolveThinking:
         assert decision.send_enable_thinking is send
         assert decision.skip_grammar_mask is skip_mask
         assert decision.mode == logged
+        assert decision.send_disable_thinking is send_disable
 
     def test_unknown_config_value_falls_back_to_auto(self):
         # 老配置文件里没有这个字段，或者写了个不认识的值，都不能炸。
@@ -163,7 +179,13 @@ async def test_local_unknown_model_gets_directive_and_thinking_flag(monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_thinking_off_sends_no_flag_and_keeps_json_schema(monkeypatch):
+async def test_thinking_off_sends_explicit_disable_and_keeps_json_schema(monkeypatch):
+    """配置 off 必须显式下发关思考字段（以前只不发任何字段）。
+
+    默认就思考的本地模型收到裸请求会照常思考：2026-12-15 日志里
+    thinking_mode=off 的 kernel 调用 payload 没有任何关思考字段，
+    实测 5026 reasoning token / 97.7 秒。
+    """
     client = _OkClient()
     _install(monkeypatch, client, base_url=LOCAL_URL, thinking_mode="off")
 
@@ -174,7 +196,11 @@ async def test_thinking_off_sends_no_flag_and_keeps_json_schema(monkeypatch):
     )
 
     payload = client.payloads[0]
-    assert "enable_thinking" not in payload
+    assert payload["enable_thinking"] is False
+    assert payload["chat_template_kwargs"] == {"enable_thinking": False}
+    assert payload["thinking_budget"] == 0
+    # 没开思考就不该有收敛指令与 reasoning_effort
+    assert "思考与推演收敛硬约束" not in payload["messages"][0]["content"]
     assert payload["response_format"]["type"] == "json_schema"
 
 
