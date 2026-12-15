@@ -80,6 +80,10 @@ DIRECTOR_SYSTEM_PROMPT = """你是商业网文共创系统的场景导演节点�
 ## 每个方案只写这些
 - `action_intent`：**打算干什么**，一句话，只写第一步的动作与意图，**不写结果、不写"他因此……"**。
   判定标准：读完之后作者仍不知道成败——那才是他要做的选择。
+  - 它是**互动式短文案**：用第二人称「你」（如「你推开配电房的门」），或极简动作宣言
+    （如「先稳住她」），**15~25 个字**。
+  - **不写结果、不带地点前缀、不带类型标签、不剧透**。地点单独放 `scene_location`。
+  - 读起来像游戏里的行动选项，不是一句话剧情提要。
 - `stakes_and_risk`：**机会与风险**，一句话。成了能换到什么、不免要付出或背上什么。
   不要在这里把代价写成整段文案；具体落地是选定之后的事。
 - `director_notes`：给写手的两条，**不给作者看**，用于防剧透。
@@ -99,7 +103,7 @@ DIRECTOR_SYSTEM_PROMPT = """你是商业网文共创系统的场景导演节点�
       "strategy_type": "advance_main | humor_relief | conflict_escalation | reversal | foreshadow | character_arc",
       "title": "string（8~16字，这条路怎么走）",
       "scene_location": "string（这一拍发生在哪里）",
-      "action_intent": "string（打算干什么：一句话，不写结果）",
+      "action_intent": "string（互动式短文案，15~25字，第二人称或极简动作宣言；不写结果、不带地点前缀、不带类型标签）",
       "stakes_and_risk": "string（机会与风险：成了换到什么、不免要付出或背上什么）",
       "director_notes": {
         "information_gap": "string（这一场人物之间的认知差）",
@@ -1138,7 +1142,13 @@ def settlement_deltas(draft: DraftDeltasV3) -> StateDeltasV3:
         character_updates=char_updates,
         relationship_updates=rel_updates,
         inventory_ops=inv_ops,
-        knowledge_gains=list(draft.knowledge_gains),
+        # 只保留「这一拍正文里真的写出来的情报」：fact 为空或 fact_key 为空
+        # 的条目是模型占位，落进运行时状态就是「还没写出来就已被知晓」。
+        knowledge_gains=[
+            kg
+            for kg in draft.knowledge_gains
+            if str(kg.fact or "").strip() and str(kg.fact_key or "").strip()
+        ],
         thread_progress_updates=thread_updates,
         foreshadow_ops=list(draft.foreshadow_ops),
         unlocks_guard_ids=list(draft.unlocks_guard_ids),

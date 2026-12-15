@@ -615,6 +615,29 @@ class ChapterRefineResult(BaseModel):
 from app.schemas.runtime_state import ChapterReconciliationOutput
 
 
+class TurnUpdateView(BaseModel):
+    """一回合已落地的实质状态变化摘要（供前端「本回合更新」折叠条）。
+
+    为什么单独给一份而不是让前端从 `state_deltas` 自己数：
+    `state_deltas` 是状态引擎的输入（含 `affinity_delta=0` 之类空操作），
+    这里只留**真的变了**的东西，并在生成那一刻就按展示口径裁剪好。
+    """
+
+    inventory: list[dict[str, Any]] = Field(default_factory=list)
+    relationships: list[dict[str, Any]] = Field(default_factory=list)
+    knowledge: list[dict[str, Any]] = Field(default_factory=list)
+    characters: list[dict[str, Any]] = Field(default_factory=list)
+
+    @property
+    def total(self) -> int:
+        return (
+            len(self.inventory)
+            + len(self.relationships)
+            + len(self.knowledge)
+            + len(self.characters)
+        )
+
+
 class TurnExecutionRecord(BaseModel):
     """单回合推进与正文留痕"""
 
@@ -623,6 +646,9 @@ class TurnExecutionRecord(BaseModel):
     scene_text: str
     word_count: int
     state_deltas: StateDeltasV3 = Field(default_factory=StateDeltasV3)
+    #: 本回合真的发生了的更新（道具 / 关系 / 情报 / 角色状态）。
+    #: 与 `state_deltas` 区分：后者是引擎输入，含无变化的占位项。
+    updates: TurnUpdateView | None = None
     timeline_summary: str = ""
     #: 节拍账本里的"结果"（短，≤120 字）。摘要先行模式下 `timeline_summary` 是整段
     #: 场景摘要（300+ 字），直接当"结果"会把账本撑成正文，所以单独存一份短的。

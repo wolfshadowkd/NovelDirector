@@ -271,3 +271,36 @@ async def test_summarizer_gets_ledger_and_required_events():
     assert "T1｜翻找冷柜" in prompt
     assert "必须发生一次塌方" in prompt
     assert "严禁重演" in prompt
+
+
+def test_director_option_prompt_demands_short_interactive_copy():
+    """选项文案是互动式短文案（15~25 字、第二人称/极简动作宣言、无地点前缀/类型标签/结果）。"""
+    from app.services.director_v3 import DIRECTOR_SYSTEM_PROMPT
+
+    assert "15~25 个字" in DIRECTOR_SYSTEM_PROMPT
+    assert "第二人称" in DIRECTOR_SYSTEM_PROMPT
+    assert "不带地点前缀" in DIRECTOR_SYSTEM_PROMPT
+    assert "不带类型标签" in DIRECTOR_SYSTEM_PROMPT
+    assert "不剧透" in DIRECTOR_SYSTEM_PROMPT
+
+
+def test_director_option_prompt_carries_previous_tail():
+    """上一拍末两句必须进提示词，三选项才接得住上一拍结尾。"""
+    from app.services.director_v3 import build_director_user_prompt
+
+    prompt = build_director_user_prompt(
+        chapter_no=1,
+        chapter_title="停尸房夜班",
+        current_turn=2,
+        estimated_turns=4,
+        chapter_blueprint={
+            "chapter_goal": "撑过第一夜",
+            "entry_premise": "你在值班室听到走廊有脚步声",
+            "scene_affordances": [],
+        },
+        runtime_state={},
+        contract={},
+        previous_tail="脚步声停在门外。你握着门把，屏住了呼吸。",
+    )
+    assert "上一拍怎么收的" in prompt
+    assert "脚步声停在门外" in prompt

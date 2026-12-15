@@ -294,6 +294,68 @@ def test_settlement_never_writes_a_placeholder_timeline_fact(sample_runtime_stat
     assert summaries == [], "空事实不该留下一条时间线事件"
 
 
+def test_settlement_drops_knowledge_gains_without_fact(sample_runtime_state):
+    """``fact`` 为空的情报增益是占位，不能写进运行时状态。
+
+    旧实现原样收下 ``draft.knowledge_gains``，于是一条还没在正文里写出来的
+    「情报」先被记成角色已知——下一回合的模型据此当作既成事实来写。
+    """
+    from app.schemas.execution_v3 import DraftDeltasV3
+    from app.services.director_v3 import settlement_deltas
+
+    draft = DraftDeltasV3.model_validate(
+        {
+            "knowledge_gains": [
+                {"character_id": "char_mc", "fact_key": "empty_place", "fact": ""},
+                {"character_id": "char_mc", "fact_key": "  ", "fact": "只有 key 没内容"},
+                {"character_id": "char_mc", "fact_key": "watch_signal", "fact": "表盘裂纹里藏着信号"},
+            ]
+        }
+    )
+    deltas = settlement_deltas(draft)
+    assert [kg.fact_key for kg in deltas.knowledge_gains] == ["watch_signal"]
+
+    new_state = apply_state_deltas_v3(sample_runtime_state, deltas)
+    facts = new_state.world_snapshot.knowledge_states["char_mc"].facts
+    assert [f.fact_key for f in facts] == ["watch_signal"]
+
+
+def test_turn_updates_only_keep_real_changes(sample_runtime_state):
+    """「本回合更新」折叠条只列真的变了的项，且角色用名字不用 ID。"""
+    from app.schemas.execution_v3 import DraftDeltasV3
+    from app.services.chapter_execution import _summarize_turn_updates
+    from app.services.director_v3 import settlement_deltas
+
+    draft = DraftDeltasV3.model_validate(
+        {
+            "character_updates": [
+                {"character_id": "char_mc", "status": "alive", "emotional_state": "警觉", "location_name": "配电房"},
+            ],
+            "relationship_updates": [
+                {"character_ids": ["char_mc", "char_partner"], "new_dynamic": "互相试探"},
+            ],
+            "inventory_ops": [
+                {"action": "gain", "owner_character_id": "char_mc", "item_name": "应急灯"},
+                {"action": "pledge", "owner_character_id": "char_mc", "item_name": ""},
+            ],
+            "knowledge_gains": [
+                {"character_id": "char_mc", "fact_key": "watch_signal", "fact": "表盘裂纹里藏着信号"},
+            ],
+        }
+    )
+    deltas = settlement_deltas(draft)
+    updates = _summarize_turn_updates(
+        deltas, {"characters": [{"character_id": "char_mc", "name": "林越"}]}
+    )
+    assert updates.total == 4
+    assert updates.inventory == [
+        {"action": "gain", "item_name": "应急灯", "owner": "林越"}
+    ]
+    assert updates.relationships[0]["characters"] == ["林越", "char_partner"]
+    assert updates.knowledge == [{"character": "林越", "fact": "表盘裂纹里藏着信号"}]
+    assert updates.characters[0]["emotional_state"] == "警觉"
+
+
 @pytest.mark.asyncio
 async def test_generate_director_options_v3_with_mock(sample_chapter_blueprint, sample_runtime_state):
     """选前只回三条轻意图：状态增量不在这一步产生。"""
