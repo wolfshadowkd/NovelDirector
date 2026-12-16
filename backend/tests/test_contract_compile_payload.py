@@ -11,9 +11,6 @@
 
 from __future__ import annotations
 
-import asyncio
-from unittest.mock import AsyncMock
-
 import pytest
 
 from app.services import contract_constitution as cc

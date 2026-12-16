@@ -60,9 +60,10 @@ def test_migration_head_and_table_count(engine):
         #       「已登台」与「已声明但未登台」的后备实体。
         # 0041：卷的运行时事实 (goals.start_chapter / end_chapter + projects.volume_ladder)
         #       ——章号范围是封卷那一刻才成立的事实，不是开书前排出来的计划。
+        # 0042：删除 director_turns.degrade_reason——降级机制整体下线，不再有读写方。
         # 每次新增迁移都要改这里——它钉的是「库到底跑到了哪一版」，
         # 不改就会出现「代码以为有这一列、库其实没有」的静默 500。
-        assert version == "0041"
+        assert version == "0042"
         count = conn.execute(
             text("SELECT count(*) FROM pg_tables WHERE schemaname = 'public'")
         ).scalar_one()

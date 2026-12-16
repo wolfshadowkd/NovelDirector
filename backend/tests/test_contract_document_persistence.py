@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 
 import pytest
@@ -516,3 +517,127 @@ async def test_contract_confirm_step_refuses_a_contract_without_style_guard(
     )
     assert response.status_code == 422, response.text
     assert "文风护栏" in response.text
+
+
+# ---------------------------------------------------------------------------
+# 旧契约补齐文风护栏（POST /contract/document/repair-guard）
+# ---------------------------------------------------------------------------
+
+
+async def _set_kernel(session_factory, project_id: str, kernel: dict) -> None:
+    async with session_factory() as session:
+        await session.execute(
+            text("UPDATE projects SET kernel = CAST(:k AS jsonb) WHERE id = :pid"),
+            {"k": json.dumps(kernel, ensure_ascii=False), "pid": project_id},
+        )
+        await session.commit()
+
+
+def _raw_document_without_guard() -> dict:
+    doc = _raw_document()
+    doc.pop("style_and_tone_guard", None)
+    return doc
+
+
+@pytest.mark.asyncio
+async def test_repair_guard_derives_from_kernel_without_touching_rules(
+    client, session_factory, project_id
+):
+    """旧契约缺护栏 → 只补 style_and_tone_guard，来源写清是内核基调派生。"""
+    await _set_kernel(session_factory, project_id, _kernel())
+    async with session_factory() as session:
+        await service.write_contract_document(
+            session, project_id, _raw_document_without_guard()
+        )
+        await session.commit()
+
+    response = await client.post(
+        f"/api/projects/{project_id}/contract/document/repair-guard"
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    guard = body["document"]["style_and_tone_guard"]
+    assert guard["tone_rules"] == ["冷峻"]
+    assert guard["provenance"]["source"] == "kernel.story_identity.narrative_tone"
+    assert guard["provenance"]["status"] == "derived"
+    # 已确认的规则一条没动
+    rules = body["document"]["narrative_constraints"]["world_and_canon"]
+    assert len(rules) == 1
+    assert rules[0]["rule_id"] == "CR-001"
+    assert rules[0]["rule"] == "每次回溯不得超过一小时。"
+    assert body["rule_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_repair_guard_is_idempotent_and_keeps_a_richer_guard(
+    client, session_factory, project_id
+):
+    """已有护栏（模型编译的）不能被派生的最小护栏覆盖。"""
+    await _set_kernel(session_factory, project_id, _kernel())
+    async with session_factory() as session:
+        await service.write_contract_document(session, project_id, _raw_document())
+        await session.commit()
+
+    response = await client.post(
+        f"/api/projects/{project_id}/contract/document/repair-guard"
+    )
+    assert response.status_code == 200, response.text
+    guard = response.json()["document"]["style_and_tone_guard"]
+    assert guard["tone_rules"] == ["冷峻克制，短句收束"]
+
+
+@pytest.mark.asyncio
+async def test_repair_guard_refuses_when_kernel_has_no_tone(
+    client, session_factory, project_id
+):
+    """内核没有叙事基调时拒绝派生：不能拿一句空泛默认话冒充护栏。"""
+    kernel = _kernel()
+    kernel["story_identity"]["narrative_tone"] = []
+    await _set_kernel(session_factory, project_id, kernel)
+    async with session_factory() as session:
+        await service.write_contract_document(
+            session, project_id, _raw_document_without_guard()
+        )
+        await session.commit()
+
+    response = await client.post(
+        f"/api/projects/{project_id}/contract/document/repair-guard"
+    )
+    assert response.status_code == 422, response.text
+    assert "叙事基调" in response.text
+
+    async with session_factory() as session:
+        view = await service.get_contract_document(session, project_id)
+    assert view.document.style_and_tone_guard is None
+
+
+@pytest.mark.asyncio
+async def test_repair_guard_refuses_when_there_is_no_contract_document(
+    client, project_id
+):
+    response = await client.post(
+        f"/api/projects/{project_id}/contract/document/repair-guard"
+    )
+    assert response.status_code == 422, response.text
+    assert "契约文档" in response.text
+
+
+@pytest.mark.asyncio
+async def test_repair_guard_leaves_legacy_v2_contract_untouched(
+    client, session_factory, project_id
+):
+    v2 = {
+        "contract_version": "2.0",
+        "contract_stage": "structural",
+        "timeline_guards": [{"id": "T1"}],
+        "style_and_tone_guard": {"pov": "第一人称"},
+    }
+    async with session_factory() as session:
+        await service.write_raw_contract_document(session, project_id, v2)
+        await session.commit()
+
+    response = await client.post(
+        f"/api/projects/{project_id}/contract/document/repair-guard"
+    )
+    assert response.status_code == 422, response.text
+    assert "结构契约" in response.text

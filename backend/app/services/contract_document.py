@@ -261,6 +261,78 @@ async def get_contract_document(
     )
 
 
+async def repair_style_guard(
+    session: AsyncSession, project_id: str
+) -> ContractDocumentView:
+    """给已落库的契约补上缺失的文风护栏（从已确认内核的叙事基调派生）。
+
+    为什么需要这条修复路径：2026-12-15 之前编译的契约（修复前 `normalize_contract`
+    不保留、提示词也不要求 `style_and_tone_guard`）整块缺失护栏。契约页按新规则
+    把它标成「文风护栏缺失」，而页面上没有重新编译的入口——作者只能看着红条。
+
+    只补 `style_and_tone_guard` 这一块，**不动任何一条规则**：已确认的规则是
+    章节闸门的尺子，重排一次会改变整本书的判定；缺的只是「这本书该写成什么样」。
+    派生来源与运行时 `style_context` 的兜底同源（已确认内核
+    `story_identity.narrative_tone`），并如实写进 provenance。
+
+    幂等：护栏已齐备时原样返回，不写库。内核没有叙事基调时拒绝派生——那会
+    退回一句空泛的默认话，等于假数据。
+    """
+    from app.services import kernel as kernel_service
+
+    row = await fetch_one(
+        session,
+        """
+        SELECT d.document AS document, p.contract_version AS version
+          FROM projects p
+          LEFT JOIN contract_documents d
+            ON d.project_id = p.id AND d.contract_version = p.contract_version
+         WHERE p.id = :pid
+        """,
+        pid=project_id,
+    )
+    if not row:
+        raise NotFound("project not found", details={"project_id": project_id})
+    raw = row.get("document")
+    if not isinstance(raw, dict) or not raw:
+        raise HardValidationFailed(
+            "这本书还没有落库的契约文档，没有可补齐的文风护栏。"
+            "请先完成契约编译与确认。",
+            details={"project_id": project_id},
+        )
+    if is_structural_contract(raw):
+        raise HardValidationFailed(
+            "历史结构契约 v2 不适用文风护栏补齐，请保留原样。",
+            details={"project_id": project_id},
+        )
+    if not constitution.contract_style_guard_problems(raw):
+        return await get_contract_document(session, project_id)
+
+    kernel_view = await kernel_service.current_kernel(session, project_id)
+    kernel = kernel_view.get("confirmed") or kernel_view.get("kernel") or {}
+    identity = kernel.get("story_identity") if isinstance(kernel, dict) else None
+    identity = identity if isinstance(identity, dict) else {}
+    tones = identity.get("narrative_tone")
+    tone_list = (
+        [str(t).strip() for t in tones if str(t).strip()]
+        if isinstance(tones, list)
+        else [str(tones).strip()] if str(tones or "").strip() else []
+    )
+    if not tone_list:
+        raise HardValidationFailed(
+            "已确认的故事内核里没有叙事基调（story_identity.narrative_tone），"
+            "无法派生文风护栏。请回立项向导「创作契约」重新编译。",
+            details={"project_id": project_id},
+        )
+
+    patched = {**raw, "style_and_tone_guard": constitution.guard_from_kernel(kernel)}
+    # 用 ContractDocument 直接校验并写回：跳过 normalize_contract 的再次规整，
+    # 避免已确认的规则被重新投影（只允许新增护栏这一块）。
+    document = ContractDocument.model_validate(patched)
+    await write_contract_document(session, project_id, document)
+    return await get_contract_document(session, project_id)
+
+
 def enforce_compiled(document: ContractDocument) -> None:
     """建书前的最后一道关：没有规则的契约不该被当成「已确认」。
 

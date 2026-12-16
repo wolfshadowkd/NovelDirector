@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
-import type { ContractDocumentView } from "../types";
+import type { ContractDocument, ContractDocumentView } from "../types";
 import { ContractCard, isContractV2 } from "./ContractCard";
 import { Badge, Card, Empty, errorText, Spinner } from "./ui";
 
@@ -29,6 +29,18 @@ export function ContractPanel({
   const [view, setView] = useState<ContractDocumentView | null>(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
+  const [repairing, setRepairing] = useState(false);
+  const [repairError, setRepairError] = useState("");
+
+  const repairGuard = () => {
+    setRepairing(true);
+    setRepairError("");
+    api
+      .repairContractGuard(projectId)
+      .then((data) => setView(data))
+      .catch((err) => setRepairError(errorText(err)))
+      .finally(() => setRepairing(false));
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -58,6 +70,11 @@ export function ContractPanel({
   // 两种形状：新契约按八类约束组织，历史结构契约 v2 挂在 `timeline_guards`
   // 等字段上。先判形状再判空，否则一份完整的 v2 契约会被误报成坏数据。
   const legacy = isContractV2(document);
+  const guardMissing =
+    !legacy &&
+    document !== null &&
+    (!(document as ContractDocument).style_and_tone_guard ||
+      ((document as ContractDocument).style_and_tone_guard?.tone_rules?.length ?? 0) === 0);
 
   return (
     <div style={{ display: "grid", gap: 12 }}>
@@ -99,7 +116,19 @@ export function ContractPanel({
             若确实看到这段，说明库里的内容被改过，建议重新编译后重建契约。
           </div>
         ) : (
-          <ContractCard contract={document} />
+          <>
+            {repairError && (
+              <div className="check-banner check-warn" style={{ marginBottom: 10 }}>
+                <b>补齐文风护栏失败</b>
+                <span>{repairError}</span>
+              </div>
+            )}
+            <ContractCard
+              contract={document}
+              onRepairGuard={guardMissing ? repairGuard : undefined}
+              repairing={repairing}
+            />
+          </>
         )}
       </Card>
     </div>

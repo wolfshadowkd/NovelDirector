@@ -584,6 +584,26 @@ async def get_contract_document(
 
 
 @router.post(
+    "/projects/{project_id}/contract/document/repair-guard",
+    response_model=ContractDocumentView,
+)
+async def repair_contract_style_guard(
+    project_id: str,
+    session: SessionDep,
+    user: UserDep,
+) -> ContractDocumentView:
+    """给旧契约补上缺失的文风护栏。
+
+    2026-12-15 之前编译的契约整块没有 `style_and_tone_guard`。这里只从已确认
+    内核的叙事基调派生并写入这一块，不改任何一条规则；幂等，已齐备时原样返回。
+    """
+    await project_service.get_project(session, project_id, str(user["id"]))
+    view = await contract_document_service.repair_style_guard(session, project_id)
+    await session.commit()
+    return view
+
+
+@router.post(
     "/projects/{project_id}/opening/options",
     response_model=OpeningProposalResponse,
 )

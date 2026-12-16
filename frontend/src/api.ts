@@ -1009,6 +1009,18 @@ export const api = {
     ),
 
   /**
+   * 给旧契约补上缺失的文风护栏。
+   *
+   * 只从已确认内核的叙事基调派生 `style_and_tone_guard`，不改任何一条规则；
+   * 幂等，护栏已齐备时原样返回。用于修复 2026-12-15 之前编译的旧契约。
+   */
+  repairContractGuard: (projectId: string) =>
+    request<import("./types").ContractDocumentView>(
+      `/api/projects/${projectId}/contract/document/repair-guard`,
+      { method: "POST" },
+    ),
+
+  /**
    * 第 3 步：生成 3 个平行的 t=0 开局候选（OpeningProposal）。
    *
    * 这一步在 Bible **之前**：此刻还没有角色名与地点名，正是靠开局卡把它们定下来。

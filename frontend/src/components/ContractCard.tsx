@@ -81,12 +81,17 @@ export const ContractCard: React.FC<{
   milestones?: Array<{ milestone_id: string; summary: string }>;
   onConfirm?: () => void;
   busy?: boolean;
+  /** 成书后的契约页：旧契约缺护栏时就地补齐（从已确认内核派生，不改规则）。 */
+  onRepairGuard?: () => void;
+  repairing?: boolean;
 }> = ({
   document: docProp,
   contract: contractProp,
   problems = [],
   onConfirm,
   busy = false,
+  onRepairGuard,
+  repairing = false,
 }) => {
   const document = docProp ?? contractProp;
   if (!document) return null;
@@ -122,6 +127,19 @@ export const ContractCard: React.FC<{
             这份契约没有 style_and_tone_guard.tone_rules（全书文风要求）。
             确认之后正文将没有项目级文风约束——请重新编译契约，补齐后再确认。
           </span>
+          {onRepairGuard && (
+            <span>
+              <button
+                className="ghost small"
+                onClick={onRepairGuard}
+                disabled={repairing}
+                title="从已确认内核的叙事基调派生一份最小文风护栏，不改动任何一条规则"
+                style={{ marginTop: 4 }}
+              >
+                {repairing ? "正在补齐…" : "从已确认内核补齐文风护栏"}
+              </button>
+            </span>
+          )}
         </div>
       )}
 

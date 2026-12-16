@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from typing import Any
 
@@ -43,6 +44,8 @@ from app.services.contract import (
 from app.schemas.contract_v2 import StyleAndToneGuard
 from app.services.kernel import clean_novel_title
 from app.services.model_gateway import GatewayResponse, model_gateway
+
+logger = logging.getLogger("noveldirector.contract_constitution")
 
 CONTRACT_VERSION = "1.0"
 
@@ -952,12 +955,17 @@ def _fallback_document(
         "narrative_constraints": grouped,
         "unresolved_constraints": [],
         "change_policy": {},
-        "style_and_tone_guard": _guard_from_kernel(kernel or {}),
+        "style_and_tone_guard": guard_from_kernel(kernel or {}),
     }
 
 
-def _guard_from_kernel(kernel: dict[str, Any]) -> dict[str, Any]:
-    """从已确认的内核派一份最小文风护栏（只给 fake provider 与降级兜底用）。"""
+def guard_from_kernel(kernel: dict[str, Any]) -> dict[str, Any]:
+    """从已确认的内核派一份最小文风护栏。
+
+    两个用途：fake provider 的确定性基线；以及给旧契约补齐缺失的护栏
+    （`contract_document.repair_style_guard`——与运行时 `style_context`
+    的兜底同源：已确认内核的 `story_identity.narrative_tone`）。
+    """
     identity = kernel.get("story_identity") if isinstance(kernel, dict) else None
     identity = identity if isinstance(identity, dict) else {}
     tones = identity.get("narrative_tone")
