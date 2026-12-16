@@ -287,14 +287,17 @@ BLUEPRINT_SYSTEM = """你是商业网络小说创作系统的核心设定骨架�
    - 骨架只保存开局前客观成立的稳定身份、规则边界与叙事定位；
    - 严禁将剧情开篇后才会发生的事件结果、动态伤病、临时位置或中后期才获得的物品能力写入骨架。
 2. 零占位符与按需启用：
-   - 严禁输出“未知/未定/不详/待补充/暂无/...”等占位字符串。
+   - 严禁输出“未知/未定/待补充/暂无/...”等占位字符串。
+   - 唯一例外：核心档位的 age 若角色本无年龄概念（怪物 / 机械 / 灵体 / 异界投影等），
+     必须写「不详（原因）」（如「不详（异界意志投影，无年龄概念）」），**不得留空**——
+     留空会被闸门判为数据缺失而拦截；其他字段不适用这个例外。
    - 根据题材实际需要决定是否创建 power_systems 或 factions；若作品根本不需要对应模块，可在 not_applicable_modules 中声明并使该模块返回 []，严禁为了填表而强行凑数。
 3. 保证开篇可演性与对抗张力：
    - characters：严格包含且仅包含 1 名主角（role_tier='protagonist'）；必须至少包含 1 名在开篇阶段即可直接制造麻烦或对立冲突的具名对手（role_tier='antagonist'，其 baseline_goal 必须与主角诉求形成直接冲突，严禁反派目标与主角完全一致）。
    - 命名：Kernel 不负责起名，角色与地名由你在这份骨架里首次确定；若 Kernel 或作者创意里已经写出某个人名/地名，沿用原文，不要另起一个。
    - 角色档位（role_tier）分两层，档案完整度不同：
-     · 核心档位 protagonist / primary_support / key_partner / antagonist：必须写全 gender、age、public_identity、core_contrast、baseline_goal、narrative_value。这些角色贯穿全书，档案缺失下游正文只能现编身份。
-     · 次要档位 recurring_guest / supporting / minor / other：只需写全 name 与 public_identity，其余字段留空是**正常答案**，不要为了填表编造性别/年龄/诉求。真正会反复出场、与主角持续对抗或合作的人应定为核心档位，不要用 supporting 兜底。
+     · 核心档位 protagonist / primary_support / key_partner / antagonist：必须写全 gender、age、public_identity、core_contrast、baseline_goal、narrative_value。这些角色贯穿全书，档案缺失下游正文只能现编身份。age 若角色本无年龄概念（怪物 / 机械 / 灵体 / 异界投影等），写「不详（原因）」，不得留空。
+     · 次要档位 recurring_guest / supporting / minor / other：必须写全 name、gender、public_identity、narrative_value（为何必须存在：他在这一场承担什么具体功能）；age / core_contrast / baseline_goal 等其余字段留空是**正常答案**，不要为了填表编造。真正会反复出场、与主角持续对抗或合作的人应定为核心档位，不要用 supporting 兜底。
    - 每个核心角色必须具备清晰的 core_contrast（性格反差/记忆点）与 narrative_value（为何必须存在）。
    - 至少安排 1 名次要档位的普通关联人物（role_tier 取 supporting / recurring_guest / minor），让开篇世界有可互动的生活质感。
    - locations：开篇及初期阶段至少规划 3 个具体可感的场景（覆盖起点处境、麻烦/冲突来源、阶段性目标地），地名须具象可交互，严禁只写抽象概念名词。
@@ -401,8 +404,12 @@ _OPENING_PACK_RULES = """你是商业网络小说创作系统的开局包设计�
      · 核心档位（protagonist / primary_support / key_partner / antagonist）：写全
        character_id / name / role_tier / gender / age / public_identity /
        core_contrast / baseline_goal / narrative_value；
-     · 次要档位（recurring_guest / supporting / minor / other）：写全
-       character_id / name / role_tier / public_identity 即可，其余字段可以留空，
+       age 若角色本无年龄概念（怪物 / 机械 / 灵体 / 异界投影等），写「不详（原因）」
+       （如「不详（异界意志投影，无年龄概念）」），不得留空——留空会被判为数据缺失；
+     · 次要档位（recurring_guest / supporting / minor / other）：至少写全
+       character_id / name / role_tier / gender / public_identity / narrative_value
+       （narrative_value 写清他在这一场承担什么具体功能：施压、递信息、生活质感、
+       线索来源等；写不出功能的人不要放进名单）。年龄 / 外貌 / 性格 / 目标可以留空，
        不要为了填表编造。
    **B. 已声明但未登台（stage='inactive'）——用户原始创意里点名过、但 t=0 还没出现的人**
    - 只从「原始创意」里抽取：创意里点名的反派、导师、后期对手、关键 NPC 才登记。
@@ -429,7 +436,7 @@ _OPENING_PACK_RULES = """你是商业网络小说创作系统的开局包设计�
 6. ID 规则：所有业务 ID 在整份输出内唯一、稳定。@ID_CONVENTION@
    前缀之后用名称拼音或英文短语（char_xuwen、loc_night_shop），不要用 char_01 这类序号；
    relationships 只能引用本轮人物，factions.base_location_id 只能引用本轮地点。
-7. 禁止占位符：不得输出「未知 / 未定 / 待补充 / 暂无」之类的内容；写不出就不写这一条（inactive 实体可以少写字段，但不能写占位符）。
+7. 禁止占位符：不得输出「未知 / 未定 / 待补充 / 暂无」之类的内容；写不出就不写这一条（inactive 实体可以少写字段，但不能写占位符）。唯一例外：核心档位的 age 若角色本无年龄概念（怪物 / 机械 / 灵体 / 异界投影等），写「不详（原因）」，**不得留空**。
 
 ## 第二部分：Genesis t=0（genesis）
 1. 开局镜头就是 t=0 的全部事实：
@@ -924,9 +931,11 @@ def _character_profile_problems(chars: list[dict[str, Any]]) -> list[str]:
     """档案完整度按档位分层——`roles.py` 是唯一口径，判定统一走 `is_core_role()`。
 
     核心档位贯穿全书，缺性别/年龄/反差/诉求会让正文现编身份，必须报；
-    次要档位（supporting 等）只需名字 + 一句话身份，其余留空是正常答案，
-    强迫一次性角色写全档案只会逼模型编造。最小骨架（开局包）与完整骨架
-    共用这一条：变的只有是否要求对手/普通人/地点数量，不变的是分档。
+    次要档位（supporting 等）最小集是名字 + 一句话身份 + 性别 + 叙事功能
+    （`MINIMAL_PROFILE_FIELDS`）——性别缺了正文只能猜代词，叙事功能缺了这个人
+    就没有存在理由；年龄 / 外貌 / 性格 / 目标仍留空是正常答案，强迫一次性
+    角色写全档案只会逼模型编造。最小骨架（开局包）与完整骨架共用这一条：
+    变的只有是否要求对手/普通人/地点数量，不变的是分档。
 
     inactive 角色不查：它们还没登台（骨架期从用户创意里抽出来的后期人物），
     只要求 ID + 名称，缺什么等调度上场时再按实际需要补。

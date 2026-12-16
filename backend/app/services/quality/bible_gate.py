@@ -37,8 +37,10 @@ __all__ = ["GateReport", "check_bible", "check_bible_blueprint_report", "check_b
 # 只在"整字段就是占位符"时判缺陷。Bible 里 legitimate 的散文（如人物
 # knowledge_boundary 里写"城市以北仍是未知区域"）不该被误杀，所以用 fullmatch，
 # 并且只扫"必须写实"的键（见 _CONCRETE_KEYS）。
-# 注意 `不详` 不在名单里：对手的年龄写"不详"是叙事设计（刻意不交代），不是缺口；
-# 提示词禁止的是拿它当偷懒占位。要收紧得先能区分这两者。
+# 注意 `不详` 不在名单里：角色本无年龄概念（怪物 / 机械 / 灵体 / 异界投影等）时，
+# 核心档位 age 写「不详（原因）」是提示词要求的合法答案（见 `BLUEPRINT_SYSTEM`
+# 第 2 条与 `_OPENING_PACK_RULES` 第 7 条），不是偷懒占位；提示词禁止的是拿它当
+# 通用占位符（尤其其他字段）。要收紧得先能区分这两者。
 _PLACEHOLDER_FULL = re.compile(
     r"^(待定|待补|待补充|待确认|未知|未定|暂无|无|空|TBD|TODO|N/?A|\.{3,}|…+|string|null|none|同上)$",
     re.IGNORECASE,
@@ -251,19 +253,25 @@ def _check_bible_core(
         msg = "factions 为空：开篇至少需要 1 个具名对手所属势力"
         (errs if include_expansion else warn).append(msg)
 
-    # 6) 档案完整度按档位分层（与 roles.py 同一口径）：核心档位必须有性别/年龄
-    #    （骨架阶段），扩写后还需外貌；次要档位（supporting 等）留空是正常答案，
-    #    不在此拦——它们的一句话身份由 6c 提醒。否则开局包按最小骨架生成的
-    #    supporting 会在这里被卡死（骨架字段扩写也补不回来）。
-    char_attrs = ("gender", "age", "appearance") if include_expansion else ("gender", "age")
+    # 6) 档案完整度按档位分层（与 roles.py 同一口径）：
+    #    - 所有已登台角色（含次要档位）：性别 + 叙事功能（narrative_value）必填。
+    #      性别缺了正文只能猜代词、跨章容易变性；叙事功能缺了这个人就没有存在
+    #      理由——开篇在场的具名人物总得承担点什么。
+    #    - 核心档位另需年龄（骨架阶段）与外貌（扩写后）。
+    #    次要档位的年龄 / 外貌 / 性格 / 诉求仍可留空，不在此拦；一句话身份由 6c
+    #    提醒。inactive 后备实体已被 `_active_only` 滤掉，不查。
     for char in b.get("characters") or []:
         c = _as_dict(char)
-        if not is_core_role(c.get("role_tier")):
-            continue
         name = _text(c.get("name")) or c.get("character_id")
-        for attr in char_attrs:
+        attrs = ["gender", "narrative_value"]
+        if is_core_role(c.get("role_tier")):
+            attrs.append("age")
+            if include_expansion:
+                attrs.append("appearance")
+        for attr in attrs:
             if not _text(c.get(attr)):
-                errs.append(f"人物「{name}」缺少 {attr}")
+                hint = "（核心档位必填；无年龄概念请写「不详（原因）」，不要留空）" if attr == "age" else ""
+                errs.append(f"人物「{name}」缺少 {attr}{hint}")
 
     # 6c) 所有人物都要求一句话身份，别让它们在正文里变成「凭空冒出的路人」。
     #     只提醒、不拦：缺了 identity 仍然可以成书，只是作者得在正文里现编。

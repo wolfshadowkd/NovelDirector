@@ -1316,8 +1316,8 @@ def from_legacy_document(document: dict[str, Any]) -> dict[str, list[Any]]:
             character_id=str(item.get("character_id") or f"char_{idx:02d}"),
             name=str(item.get("name") or ""),
             role_tier=str(item.get("role_tier") or "supporting"),
-            # 缺性别就是「没写」，不是「其他」——次要角色本来就不要求档案，
-            # 补一个具体取值会让闸门误以为作者已经指定过。
+            # 缺性别就是「没写」，不是「其他」——补一个具体取值会让闸门
+            # 误以为作者已经指定过（inactive 后备角色允许缺性别；active 由闸门拦）。
             gender=str(item.get("gender") or ""),
             age=str(item.get("age") or ""),
             public_identity=str(item.get("public_identity") or ""),

@@ -267,34 +267,75 @@ def test_missing_world_text_is_flagged():
     assert any("当前世界表象" in p for p in problems)
 
 
-def test_minor_characters_only_need_a_minimal_profile():
-    """次要档位只需名字 + 一句话身份（`roles.py` 的 `MINIMAL_PROFILE_FIELDS`）。
+def test_minor_characters_need_gender_and_narrative_value_but_not_age():
+    """次要档位最小集 = 名字 + 身份 + 性别 + 叙事功能（`MINIMAL_PROFILE_FIELDS`）。
 
-    把老周的 gender / age / core_contrast / baseline_goal / narrative_value 全删掉，
-    只留 public_identity，骨架自检不报他缺字段——强迫一次性角色写全档案只会
-    逼模型编造。核心档位缺字段仍必须报（见下两个用例）。
+    老周不给 age / core_contrast / baseline_goal，骨架自检不报缺字段——强迫一次性
+    角色写全档案只会逼模型编造。但 gender 与 narrative_value 是骨架级事实：
+    缺了正文只能猜代词、或这个人就没了存在理由。
     """
     payload = _blueprint()
-    payload["characters"][2] = {"character_id": "char_03", "name": "老周", "role_tier": "minor", "public_identity": "配给站门口修鞋的"}
+    payload["characters"][2] = {
+        "character_id": "char_03",
+        "name": "老周",
+        "role_tier": "minor",
+        "gender": "男",
+        "public_identity": "配给站门口修鞋的",
+        "narrative_value": "提供开局世界的生活质感，顺带点出配给站的门禁规矩",
+    }
     problems = pipeline._skeleton_problems(payload, [])
     assert not any("角色「老周」缺少" in p for p in problems)
 
 
-def test_opening_pack_minor_on_stage_needs_only_minimal_profile():
-    """开局包（minimal）：柳四式 supporting 在场人物只给名字+身份，不报缺字段。
+def test_minor_character_without_gender_or_narrative_value_is_flagged():
+    """次要档位缺性别 / 叙事功能必须报——只剩名字的人不该出现在骨架里。"""
+    payload = _blueprint()
+    payload["characters"][2] = {
+        "character_id": "char_03",
+        "name": "老周",
+        "role_tier": "minor",
+        "public_identity": "配给站门口修鞋的",
+    }
+    problems = pipeline._skeleton_problems(payload, [])
+    joined = next(p for p in problems if "角色「老周」缺少" in p)
+    assert "gender" in joined
+    assert "narrative_value" in joined
 
-    这是真实日志复现的形状：Schema 告诉模型次要档位留空是正常答案，而旧校验
-    对所有人套 CORE_PROFILE_FIELDS，于是同一份输出必报一条假问题。
+
+def test_opening_pack_minor_on_stage_needs_minimal_profile_with_gender_and_function():
+    """开局包（minimal）：柳四式 supporting 在场人物给最小集即可，不要求年龄/外貌。
+
+    真实日志复现的形状：Schema 曾告诉模型次要档位留空是正常答案，而旧校验对
+    所有人套 CORE_PROFILE_FIELDS，于是同一份输出必报一条假问题。现在最小集
+    明确包含 gender 与 narrative_value，其余（age / core_contrast / baseline_goal）
+    仍可留空。
     """
     payload = _blueprint()
     payload["characters"][2] = {
         "character_id": "chr_liu_si",
         "name": "柳四",
         "role_tier": "supporting",
+        "gender": "男",
         "public_identity": "长明街昼夜便利店的午夜清点员",
+        "narrative_value": "用一句抱怨把便利店的夜班规矩和主角的处境交代出来",
     }
     problems = pipeline._skeleton_problems(payload, [], minimal=True)
     assert not any("柳四" in p for p in problems)
+
+
+def test_opening_pack_minor_missing_gender_is_flagged():
+    """开局包里的 active 次要角色缺性别同样要报，不能因为档位低就放过。"""
+    payload = _blueprint()
+    payload["characters"][2] = {
+        "character_id": "chr_liu_si",
+        "name": "柳四",
+        "role_tier": "supporting",
+        "public_identity": "长明街昼夜便利店的午夜清点员",
+        "narrative_value": "用一句抱怨把便利店的夜班规矩和主角的处境交代出来",
+    }
+    problems = pipeline._skeleton_problems(payload, [], minimal=True)
+    assert any("角色「柳四」缺少 gender" in p for p in problems)
+    assert not any("角色「柳四」缺少 narrative_value" in p for p in problems)
 
 
 def test_opening_pack_core_tier_missing_profile_is_flagged():
@@ -310,8 +351,8 @@ def test_opening_pack_core_tier_missing_profile_is_flagged():
     assert any("角色「柳四」缺少 gender" in p for p in problems)
 
 
-def test_bible_gate_minor_character_missing_gender_age_not_blocking():
-    """确认闸门同样分档：次要档位缺性别/年龄（扩写后缺外貌）不拦，只提醒身份。"""
+def test_bible_gate_minor_character_missing_gender_is_blocking_but_age_is_not():
+    """确认闸门同样分档：次要档位缺年龄/外貌不拦，缺性别或叙事功能必须拦。"""
     from app.services.quality.bible_gate import (
         check_bible_blueprint_report,
         check_bible_report,
@@ -323,7 +364,9 @@ def test_bible_gate_minor_character_missing_gender_age_not_blocking():
                 "character_id": "chr_liu_si",
                 "name": "柳四",
                 "role_tier": "supporting",
+                "gender": "男",
                 "public_identity": "午夜清点员",
+                "narrative_value": "用一句抱怨交代便利店的夜班规矩",
             }
         ],
         "locations": [
@@ -332,9 +375,36 @@ def test_bible_gate_minor_character_missing_gender_age_not_blocking():
     }
     for report in (check_bible_blueprint_report(bible), check_bible_report(bible)):
         assert not any(
-            "柳四" in p and any(a in p for a in ("gender", "age", "appearance"))
+            "柳四" in p and any(a in p for a in ("age", "appearance"))
             for p in report.blocking
         )
+
+    bible["characters"][0].pop("gender")
+    bible["characters"][0].pop("narrative_value")
+    for report in (check_bible_blueprint_report(bible), check_bible_report(bible)):
+        assert any("柳四" in p and "gender" in p for p in report.blocking)
+        assert any("柳四" in p and "narrative_value" in p for p in report.blocking)
+
+
+def test_bible_gate_ignores_inactive_character_missing_gender():
+    """inactive 是创意里抽出来的未登台后备人物，缺性别/叙事功能不查。"""
+    from app.services.quality.bible_gate import check_bible_blueprint_report
+
+    bible = {
+        "characters": [
+            {
+                "character_id": "chr_future",
+                "name": "后期反派",
+                "role_tier": "antagonist",
+                "stage": "inactive",
+            }
+        ],
+        "locations": [
+            {"location_id": "loc_01", "name": "便利店", "strategic_value": "开局现场"}
+        ],
+    }
+    report = check_bible_blueprint_report(bible)
+    assert not any("后期反派" in p for p in report.blocking)
 
 
 def test_bible_gate_core_character_missing_gender_age_blocking():
@@ -357,6 +427,57 @@ def test_bible_gate_core_character_missing_gender_age_blocking():
     report = check_bible_blueprint_report(bible)
     assert any("许问" in p and "gender" in p for p in report.blocking)
     assert any("许问" in p and "age" in p for p in report.blocking)
+
+
+def test_core_character_age_unknown_marker_is_accepted():
+    """非人对手（怪物 / 异界投影）没有年龄时写「不详（原因）」是合法答案。
+
+    留空会被闸门当成「模型没返回数据」拦下（见 `bible_gate` 第 6 段），
+    所以提示词要求写显式标注；标注了就必须放行——骨架问题与闸门都不报。
+    """
+    from app.services.quality.bible_gate import check_bible_blueprint_report
+
+    payload = _blueprint()
+    antagonist = next(c for c in payload["characters"] if c["role_tier"] == "antagonist")
+    antagonist["age"] = "不详（异界意志投影，无年龄概念）"
+    assert pipeline._skeleton_problems(payload, []) == []
+
+    bible = {
+        "characters": [
+            {
+                "character_id": "char_eye",
+                "name": "巨瞳",
+                "role_tier": "antagonist",
+                "gender": "其他",
+                "age": "不详（异界意志投影，无年龄概念）",
+                "public_identity": "异世界意志的具象化投影",
+                "core_contrast": "无悲喜，只负责对焦锁定",
+                "baseline_goal": "把穿越者拖入异世界",
+                "narrative_value": "开局镜头的直接施压源",
+            }
+        ],
+        "locations": [
+            {"location_id": "loc_01", "name": "虚空", "strategic_value": "开局现场"}
+        ],
+    }
+    report = check_bible_blueprint_report(bible)
+    assert not any("巨瞳" in p for p in report.blocking)
+
+
+def test_core_character_missing_age_still_blocking_with_hint():
+    """真留空仍然拦，但报错文案要告诉模型/作者该怎么写，而不是只报「缺少 age」。"""
+    from app.services.quality.bible_gate import check_bible_blueprint_report
+
+    payload = _blueprint()
+    antagonist = next(c for c in payload["characters"] if c["role_tier"] == "antagonist")
+    antagonist["age"] = ""
+    assert any("林巡查官" in p and "缺少 age" in p for p in pipeline._skeleton_problems(payload, []))
+
+    bible = {"characters": [dict(antagonist)]}
+    report = check_bible_blueprint_report(bible)
+    hits = [p for p in report.blocking if "林巡查官" in p and "缺少 age" in p]
+    assert hits
+    assert "不详" in hits[0]
 
 
 def test_core_characters_missing_profile_are_flagged():

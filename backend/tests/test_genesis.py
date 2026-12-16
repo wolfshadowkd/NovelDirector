@@ -475,6 +475,7 @@ _BLUEPRINT_BIBLE = {
             "gender": "男",
             "age": "24",
             "appearance": "",
+            "narrative_value": "唯一能听见钟声的人，故事的全部推进都系在他身上",
         }
     ],
     "mystery_registry": [
@@ -523,6 +524,7 @@ _CLOSED_BIBLE_EXCEPT_REVEAL_PLAN = {
             "gender": "男",
             "age": "27岁",
             "appearance": "瘦高，右眼角有一道浅褐色细疤。",
+            "narrative_value": "唯一能听见钟声的人，故事的全部推进都系在他身上",
         }
     ],
     "mystery_registry": [

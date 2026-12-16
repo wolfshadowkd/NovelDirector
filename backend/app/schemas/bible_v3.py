@@ -283,16 +283,28 @@ class BibleCharacter(_Entity):
         description=(
             "角色档位。核心档位（protagonist/primary_support/key_partner/antagonist）"
             "必须写全档案；次要档位（recurring_guest/supporting/minor/other）"
-            "只要求 name 与 public_identity，其余字段留空是正常答案，不要为了填表编造。"
+            "至少写全 name、gender、public_identity、narrative_value，"
+            "年龄/外貌/性格反差/诉求可留空，不要为了填表编造。"
         ),
     )
     narrative_anchor: NarrativeAnchor = "recurring"
     gender: str = Field(
-        default="", description="核心档位必填（男/女/其他）；次要档位可留空。"
+        default="",
+        description=(
+            "性别（男/女/其他）。所有已登台（active）角色必填，含次要档位；"
+            "stage='inactive' 的未登台后备角色可留空。"
+        ),
     )
-    age: str = Field(default="", description="核心档位必填；次要档位可留空。")
+    age: str = Field(
+        default="",
+        description=(
+            "核心档位必填；次要档位可留空。若角色本无年龄概念（怪物 / 机械 / 灵体 / "
+            "异界投影等），写「不详（原因）」，例如「不详（异界意志投影，无年龄概念）」，"
+            "不得留空——留空会被闸门判为数据缺失。"
+        ),
+    )
     public_identity: str = Field(
-        default="", description="一句话身份（用本书世界观里的说法）。所有档位都建议填写。"
+        default="", description="一句话身份（用本书世界观里的说法）。所有已登台角色必填。"
     )
     core_contrast: str = Field(
         default="", description="性格反差/记忆点。核心档位必填；次要档位可留空。"
@@ -301,7 +313,12 @@ class BibleCharacter(_Entity):
         default="", description="开局前的稳定诉求。核心档位必填；次要档位可留空。"
     )
     narrative_value: str = Field(
-        default="", description="为何必须存在。核心档位必填；次要档位可留空。"
+        default="",
+        description=(
+            "为何必须存在：他在这一场 / 这条线里承担的具体叙事功能"
+            "（施压、递信息、生活质感、线索来源、误导等）。"
+            "所有已登台（active）角色必填，含次要档位；inactive 可留空。"
+        ),
     )
     appearance: str | None = Field(
         default=None, description="外貌。核心档位必填；次要档位可留空。"

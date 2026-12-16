@@ -150,6 +150,13 @@ PHASE_SKELETON_RULES = """
   - 但可以报**硬矛盾**：inactive 实体与 active 实体的身份/位置/规则直接冲突
     （例如两个不同 ID 其实是同一个人、后备势力地盘与当前地点互相排斥），
     这会在它登台前就埋下错误。
+- **stage=active 的所有角色（含次要档位）**：性别（gender）与叙事功能
+  （narrative_value，他为何必须存在）是骨架级必填；缺了属于骨架缺口，应报
+  blocking 或 warning。年龄、外貌、性格反差、诉求对次要档位可留空，不要报。
+- **核心档位（protagonist / primary_support / key_partner / antagonist）的年龄（age）**
+  骨架级必填；若角色本无年龄概念（怪物 / 机械 / 灵体 / 异界投影等），「不详（原因）」
+  是合法答案，**不要**把它当占位符报出来，更不要要求模型补一个具体数字；
+  只有 age 整格留空才报缺口。
 - 字段路径必须落在骨架字段上（world.name / world.core_premise / world.background /
   world.setting / world.summary / characters[*].public_identity /
   characters[*].baseline_goal / relationships[*].relation_label /

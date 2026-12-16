@@ -17,12 +17,14 @@
 
 ## 档位与「档案完整度」
 
-不是每个角色都值得一份完整人物档案。一个只出场两次的摊主，写清性别/年龄/
-外貌/性格反差/内在诉求，既浪费生成预算，也会逼模型为了填满字段而编造。
-所以档位分两层：
+不是每个角色都值得一份完整人物档案。一个只出场两次的摊主，写清年龄/外貌/
+性格反差/内在诉求，既浪费生成预算，也会逼模型为了填满字段而编造。
+但「性别」与「叙事功能（为何必须存在）」是骨架级事实，不是细节：性别决定代词
+与读者第一印象，叙事功能决定这个人该不该出现在名单里。缺了它们，一个次要
+角色就只剩名字，正文只能临场猜性别、或变成凭空消失的报幕员。所以档位分两层：
 
     CORE_ROLE_TIERS   主角 / 次主角 / 核心搭档 / 对手 —— 需要完整档案
-    MINOR_ROLE_TIERS  配角 / 反复出场的路人 / 次要 / 其他 —— 名字 + 一句话身份即可
+    MINOR_ROLE_TIERS  配角 / 反复出场的路人 / 次要 / 其他 —— 名字 + 身份 + 性别 + 叙事功能
 
 判定一律用 `is_core_role()`，不要在业务代码里再写一遍 `in (...)`。
 """
@@ -61,7 +63,8 @@ CORE_ROLE_TIERS: frozenset[str] = frozenset(
     {"protagonist", "primary_support", "key_partner", "antagonist"}
 )
 
-#: 次要档位：允许只写名字与一句话身份，其余字段留空是**正常答案**，不是缺漏。
+#: 次要档位：允许只写最小档案（名字 + 身份 + 性别 + 叙事功能），
+#: 年龄、外貌、性格反差、诉求留空是**正常答案**，不是缺漏。
 MINOR_ROLE_TIERS: frozenset[str] = frozenset(ROLE_TIER_VALUES) - CORE_ROLE_TIERS
 
 #: 核心档位在骨架阶段就要写全的档案字段。
@@ -74,8 +77,18 @@ CORE_PROFILE_FIELDS: tuple[str, ...] = (
     "narrative_value",
 )
 
-#: 次要档位至少要有的字段：名字 + 一句话身份（否则正文里只能现编）。
-MINIMAL_PROFILE_FIELDS: tuple[str, ...] = ("name", "public_identity")
+#: 次要档位至少要有的字段：名字 + 一句话身份 + 性别 + 叙事功能。
+#:
+#: 为什么不是只有名字 + 身份：性别缺失时 Narrator 只能默认「他」或临场猜，
+#: 跨章容易变性；`narrative_value` 缺失时这个角色就没有存在理由——开篇在场的
+#: 具名人物总得承担点什么（施压 / 递信息 / 生活质感 / 线索），写不出功能的人
+#: 不该进骨架。外貌、性格、目标仍留给扩写与正文按需即兴。
+MINIMAL_PROFILE_FIELDS: tuple[str, ...] = (
+    "name",
+    "public_identity",
+    "gender",
+    "narrative_value",
+)
 
 
 def is_core_role(tier: object) -> bool:
