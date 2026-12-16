@@ -893,6 +893,16 @@ function TurnScene({
 
   const total = invOps.length + relRows.length + knowRows.length + charRows.length;
 
+  // 这一拍是作者点了哪条路才走到的：正文精简掉头图之后，这一行是节拍之间
+  // 唯一的「我选的」痕迹。没有它，读完一段再看到下一组选项就断了线。
+  const choice = turn.selected_option;
+  const choiceText = (choice?.action_intent || choice?.title || "").trim();
+  const rawOptionId = (choice?.option_id || "").trim();
+  const choiceMark =
+    rawOptionId && rawOptionId.length <= 2 && rawOptionId.toLowerCase() !== "custom"
+      ? ` ${rawOptionId}：`
+      : "：";
+
   const updateParts: string[] = [];
   if (invOps.length > 0) updateParts.push(`道具×${invOps.length}`);
   if (relRows.length > 0) updateParts.push(`关系×${relRows.length}`);
@@ -908,6 +918,38 @@ function TurnScene({
         padding: "18px 18px 12px",
       }}
     >
+      {choiceText && (
+        <div
+          title={
+            choice?.title && choice.title !== choiceText ? choice.title : undefined
+          }
+          style={{
+            display: "flex",
+            alignItems: "baseline",
+            flexWrap: "wrap",
+            gap: "6px",
+            marginBottom: "12px",
+            paddingBottom: "10px",
+            borderBottom: "1px dashed var(--line-soft)",
+            fontSize: "12px",
+            lineHeight: 1.65,
+            color: "var(--muted)",
+          }}
+        >
+          <span style={{ color: "var(--accent)", fontWeight: 600, flexShrink: 0 }}>
+            你选了{choiceMark}
+          </span>
+          <span style={{ color: "var(--text-soft)", minWidth: 0, overflowWrap: "anywhere" }}>
+            {choiceText}
+          </span>
+          {choice?.scene_location && (
+            <span style={{ color: "var(--muted)", flexShrink: 0 }}>
+              · {choice.scene_location}
+            </span>
+          )}
+        </div>
+      )}
+
       <div
         style={{
           lineHeight: 1.9,
